@@ -271,7 +271,7 @@ impl Source for X11Source {
 
     fn read_outputs(&mut self) -> Result<Outputs, BackendError> {
         match self.backend.read_state()? {
-            Read::Done(state) => Ok(events::known_outputs(&state)),
+            Read::Done(state, _) => Ok(events::known_outputs(&state)),
             Read::Changed(reason) => Err(BackendError::Request(format!(
                 "the configuration changed while the outputs were read: {reason}"
             ))),

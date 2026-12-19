@@ -1,0 +1,649 @@
+//! Executor tests against a scripted connection: a model of the server that checks every
+//! request the way RandR does and refuses, or loses the connection, at chosen requests.
+//!
+//! The plans come from [`plan`](crate::plan) on its own test fixtures; each is run with a
+//! failure injected at every position, forward and while undoing.
+
+use std::collections::BTreeMap;
+
+use crabrandr_core::model::{OutputSettings, Reflection, ResolvedLayout, Rotation, Scale};
+
+use super::*;
+use crate::plan::plan;
+use crate::plan::tests::{
+    C0, C1, C2, DP1, M1080, ROTATE_0, ROTATE_90, ROTATE_180, dual, dual_layout, footprint, layout,
+    light, primary, rotated_scaled, screen, settings, single, triple,
+};
+use crate::state::OutputInfo;
+
+const INJECTED: &str = "injected refusal";
+
+/// A model of the server: applies what RandR would accept, refuses the rest, and refuses
+/// or loses the connection at the request numbers it is told to.
+struct FakeServer {
+    state: RandrState,
+    screen: ScreenInfo,
+    /// Transforms sent and not yet put in effect, per CRTC.
+    pending: BTreeMap<u32, [i32; 9]>,
+    /// Every request received, refused ones included.
+    sent: Vec<Request>,
+    /// Request numbers, from 0, to refuse.
+    refuse: Vec<usize>,
+    /// The request number at which the connection is lost.
+    lose_at: Option<usize>,
+}
+
+impl FakeServer {
+    fn new(state: &RandrState, screen: &ScreenInfo) -> Self {
+        Self {
+            state: state.clone(),
+            screen: *screen,
+            pending: BTreeMap::new(),
+            sent: Vec::new(),
+            refuse: Vec::new(),
+            lose_at: None,
+        }
+    }
+
+    fn crtc(&self, id: u32) -> Result<&CrtcInfo, String> {
+        self.state
+            .crtcs
+            .iter()
+            .find(|crtc| crtc.id == id)
+            .ok_or_else(|| format!("BadCrtc {id:#x}"))
+    }
+
+    fn output(&self, id: u32) -> Result<&OutputInfo, String> {
+        self.state
+            .outputs
+            .iter()
+            .find(|output| output.id == id)
+            .ok_or_else(|| format!("BadOutput {id:#x}"))
+    }
+
+    fn fits(crtc: &CrtcInfo, width: u16, height: u16) -> bool {
+        crtc.mode == 0
+            || (i32::from(crtc.x) + i32::from(crtc.width) <= i32::from(width)
+                && i32::from(crtc.y) + i32::from(crtc.height) <= i32::from(height))
+    }
+
+    fn carry_out(&mut self, request: &Request) -> Result<(), String> {
+        match request {
+            &Request::SetCrtcTransform {
+                crtc, transform, ..
+            } => {
+                if !self.crtc(crtc)?.transforms {
+                    return Err("BadValue: no transform support".into());
+                }
+                self.pending.insert(crtc, transform);
+                Ok(())
+            }
+            Request::SetCrtcConfig(config) => self.configure(config),
+            &Request::SetScreenSize {
+                width,
+                height,
+                width_mm,
+                height_mm,
+            } => {
+                let screen = self.screen;
+                if !(screen.min_width..=screen.max_width).contains(&width)
+                    || !(screen.min_height..=screen.max_height).contains(&height)
+                    || width_mm == 0
+                    || height_mm == 0
+                {
+                    return Err(format!("BadValue: screen {width}x{height}"));
+                }
+                if let Some(crtc) = self
+                    .state
+                    .crtcs
+                    .iter()
+                    .find(|crtc| !Self::fits(crtc, width, height))
+                {
+                    return Err(format!("BadMatch: CRTC {:#x} past the edge", crtc.id));
+                }
+                self.screen = ScreenInfo {
+                    width,
+                    height,
+                    width_mm,
+                    height_mm,
+                    ..screen
+                };
+                Ok(())
+            }
+            &Request::SetOutputPrimary { output } => {
+                if output != 0 {
+                    self.output(output)?;
+                }
+                self.state.primary = output;
+                Ok(())
+            }
+        }
+    }
+
+    /// `RRSetCrtcConfig`: puts a pending transform in effect, on or off.
+    fn configure(&mut self, config: &CrtcConfig) -> Result<(), String> {
+        let crtc = *self.crtc(config.crtc)?;
+        let transform = self
+            .pending
+            .get(&config.crtc)
+            .copied()
+            .unwrap_or(crtc.transform);
+        let lit = if config.mode == 0 {
+            if !config.outputs.is_empty() {
+                return Err("BadMatch: outputs without a mode".into());
+            }
+            CrtcInfo {
+                x: config.x,
+                y: config.y,
+                width: 0,
+                height: 0,
+                mode: 0,
+                rotation: config.rotation,
+                transform,
+                ..crtc
+            }
+        } else {
+            if crtc.rotations & config.rotation != config.rotation {
+                return Err("BadMatch: rotation not supported".into());
+            }
+            if config.outputs.is_empty() {
+                return Err("BadMatch: a mode without outputs".into());
+            }
+            for &id in &config.outputs {
+                let output = self.output(id)?;
+                if !output.crtcs.contains(&config.crtc) {
+                    return Err(format!("BadMatch: CRTC not possible for {id:#x}"));
+                }
+                if !output.modes.contains(&config.mode) {
+                    return Err(format!("BadMatch: mode not offered by {id:#x}"));
+                }
+                if output.crtc != 0
+                    && output.crtc != config.crtc
+                    && self.crtc(output.crtc)?.mode != 0
+                {
+                    return Err(format!("BadMatch: output {id:#x} is on another CRTC"));
+                }
+                if config
+                    .outputs
+                    .iter()
+                    .any(|&other| other != id && !output.clones.contains(&other))
+                {
+                    return Err("BadMatch: not clones".into());
+                }
+            }
+            let (width, height) = footprint(&self.state, config.mode, config.rotation, &transform);
+            let lit = CrtcInfo {
+                x: config.x,
+                y: config.y,
+                width,
+                height,
+                mode: config.mode,
+                rotation: config.rotation,
+                transform,
+                ..crtc
+            };
+            if !Self::fits(&lit, self.screen.width, self.screen.height) {
+                return Err("BadValue: CRTC past the edge of the screen".into());
+            }
+            lit
+        };
+        self.pending.remove(&config.crtc);
+        *self
+            .state
+            .crtcs
+            .iter_mut()
+            .find(|info| info.id == config.crtc)
+            .expect("checked above") = lit;
+        for output in &mut self.state.outputs {
+            if config.outputs.contains(&output.id) {
+                output.crtc = config.crtc;
+            } else if output.crtc == config.crtc {
+                output.crtc = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every pending transform is the one in effect, which the server takes for
+    /// nothing pending.
+    fn nothing_pending(&self) -> bool {
+        self.pending
+            .iter()
+            .all(|(&id, transform)| self.crtc(id).is_ok_and(|crtc| crtc.transform == *transform))
+    }
+}
+
+impl Sender for FakeServer {
+    fn send(&mut self, request: &Request) -> Result<(), SendError> {
+        let number = self.sent.len();
+        self.sent.push(request.clone());
+        if self.lose_at == Some(number) {
+            return Err(SendError::ConnectionLost("broken pipe".into()));
+        }
+        assert!(
+            self.lose_at.is_none_or(|lost| number < lost),
+            "sent after the connection was lost"
+        );
+        if self.refuse.contains(&number) {
+            return Err(SendError::Refused(format!("{INJECTED} {number}")));
+        }
+        self.carry_out(request).map_err(SendError::Refused)
+    }
+}
+
+/// A state, its screen and a layout to apply to it.
+struct Scenario {
+    name: String,
+    state: RandrState,
+    screen: ScreenInfo,
+    layout: ResolvedLayout,
+}
+
+impl Scenario {
+    fn plan(&self) -> Vec<PlannedRequest> {
+        plan(&self.state, &self.screen, &self.layout)
+            .unwrap_or_else(|error| panic!("{}: {error}", self.name))
+    }
+
+    /// Runs the plan on a fresh server set up by `setup`.
+    fn run(&self, setup: impl FnOnce(&mut FakeServer)) -> (FakeServer, Result<(), ApplyError>) {
+        let mut server = FakeServer::new(&self.state, &self.screen);
+        setup(&mut server);
+        let result = execute(&mut server, &self.state, &self.screen, &self.plan());
+        (server, result)
+    }
+}
+
+fn layouts() -> Vec<ResolvedLayout> {
+    vec![
+        layout(&[("eDP-1", Some(settings(1920, 1080, 0, 0)))]),
+        dual_layout(),
+        layout(&[
+            ("eDP-1", Some(settings(1920, 1080, 0, 360))),
+            ("DP-1", Some(primary(settings(2560, 1440, 1920, 0)))),
+            ("DP-2", Some(settings(2560, 1440, 4480, 0))),
+        ]),
+        layout(&[
+            (
+                "eDP-1",
+                Some(OutputSettings {
+                    scale: Scale::uniform(1.5).unwrap(),
+                    ..settings(1920, 1080, 0, 0)
+                }),
+            ),
+            (
+                "DP-1",
+                Some(OutputSettings {
+                    rotation: Rotation::Left,
+                    reflection: Reflection::X,
+                    ..settings(2560, 1440, 2880, 0)
+                }),
+            ),
+        ]),
+        layout(&[
+            ("eDP-1", None),
+            ("DP-1", Some(primary(settings(2560, 1440, 0, 0)))),
+            (
+                "DP-2",
+                Some(OutputSettings {
+                    rotation: Rotation::Right,
+                    ..settings(2560, 1440, 2560, 0)
+                }),
+            ),
+        ]),
+    ]
+}
+
+/// The panel and DP-1 at 1920x1080 side by side, each on a CRTC that supports a rotation
+/// the other one needs: the plan turns one off and swaps them.
+fn crossed() -> (RandrState, ScreenInfo) {
+    let (mut state, _) = single();
+    light(
+        &mut state,
+        DP1,
+        C1,
+        M1080,
+        (1920, 0),
+        ROTATE_0,
+        CrtcInfo::IDENTITY,
+    );
+    state.crtcs[0].rotations = ROTATE_0 | ROTATE_90;
+    state.crtcs[1].rotations = ROTATE_0 | ROTATE_180;
+    state.crtcs[2].rotations = ROTATE_0;
+    (state, screen(3840, 1080))
+}
+
+fn crossed_layout(dp1_x: i32) -> ResolvedLayout {
+    layout(&[
+        (
+            "eDP-1",
+            Some(OutputSettings {
+                rotation: Rotation::Inverted,
+                ..settings(1920, 1080, 0, 0)
+            }),
+        ),
+        (
+            "DP-1",
+            Some(OutputSettings {
+                rotation: Rotation::Left,
+                ..settings(1920, 1080, dp1_x, 0)
+            }),
+        ),
+    ])
+}
+
+/// Every fixture to every layout, and back from each layout to every fixture; the CRTC
+/// swaps of the plan tests; a CRTC without transform support.
+fn scenarios() -> Vec<Scenario> {
+    let mut fixtures: Vec<(&str, (RandrState, ScreenInfo))> = vec![
+        ("single", single()),
+        ("dual", dual()),
+        ("triple", triple()),
+        ("rotated and scaled", rotated_scaled()),
+    ];
+    let (mut plain, plain_screen) = triple();
+    plain.crtcs[2].transforms = false;
+    fixtures.push(("triple, C2 without transforms", (plain, plain_screen)));
+
+    let mut scenarios = Vec::new();
+    for (name, (state, screen)) in &fixtures {
+        for (index, layout) in layouts().into_iter().enumerate() {
+            scenarios.push(Scenario {
+                name: format!("{name} to layout {index}"),
+                state: state.clone(),
+                screen: *screen,
+                layout,
+            });
+        }
+    }
+    for (dp1_x, how) in [(2760, "grows"), (1920, "narrows")] {
+        let (state, screen) = crossed();
+        scenarios.push(Scenario {
+            name: format!("crossed CRTCs, screen {how}"),
+            state,
+            screen,
+            layout: crossed_layout(dp1_x),
+        });
+    }
+    scenarios
+}
+
+/// The scenarios whose plans have at least `min` requests; checks there are some.
+fn with_requests(min: usize) -> Vec<Scenario> {
+    let scenarios: Vec<Scenario> = scenarios()
+        .into_iter()
+        .filter(|scenario| scenario.plan().len() >= min)
+        .collect();
+    assert!(scenarios.len() >= 20, "too few plans to test");
+    scenarios
+}
+
+/// The undo requests sent when request `failing` of the scenario's plan is refused.
+fn undo_count(scenario: &Scenario, failing: usize) -> usize {
+    let (server, _) = scenario.run(|server| server.refuse = vec![failing]);
+    server.sent.len() - failing - 1
+}
+
+#[test]
+fn every_plan_reaches_its_layout() {
+    for scenario in scenarios() {
+        let (server, result) = scenario.run(|_| {});
+        assert_eq!(result, Ok(()), "{}", scenario.name);
+        assert_eq!(
+            server.sent.len(),
+            scenario.plan().len(),
+            "{}",
+            scenario.name
+        );
+        assert_eq!(
+            plan(&server.state, &server.screen, &scenario.layout),
+            Ok(vec![]),
+            "{}: planning again needs no request",
+            scenario.name
+        );
+    }
+}
+
+#[test]
+fn refusal_at_every_step_restores_the_previous_state() {
+    let mut rolled_back = 0;
+    for scenario in with_requests(1) {
+        let requests = scenario.plan();
+        for (failing, planned) in requests.iter().enumerate() {
+            let what = format!("{}, request {failing} refused", scenario.name);
+            let (server, result) = scenario.run(|server| server.refuse = vec![failing]);
+            assert_eq!(
+                result,
+                Err(ApplyError::StepFailed {
+                    output: planned.output.clone(),
+                    step: planned.step,
+                    reason: format!("{INJECTED} {failing}"),
+                }),
+                "{what}"
+            );
+            let forward: Vec<&Request> = requests[..=failing].iter().map(|r| &r.request).collect();
+            let sent: Vec<&Request> = server.sent[..=failing].iter().collect();
+            assert_eq!(sent, forward, "{what}: the plan goes out in order");
+            assert_eq!(server.state, scenario.state, "{what}: state restored");
+            assert_eq!(server.screen, scenario.screen, "{what}: screen restored");
+            assert!(server.nothing_pending(), "{what}: a transform left pending");
+            if failing > 0 {
+                assert!(server.sent.len() > failing + 1, "{what}: nothing undone");
+                rolled_back += 1;
+            }
+        }
+    }
+    assert!(rolled_back >= 100, "only {rolled_back} rollbacks tested");
+}
+
+#[test]
+fn refused_undo_at_every_position_reports_rollback_failure() {
+    let mut cases = 0;
+    for scenario in with_requests(2) {
+        let requests = scenario.plan();
+        for (failing, planned) in requests.iter().enumerate() {
+            for undo in 0..undo_count(&scenario, failing) {
+                let refused_undo = failing + 1 + undo;
+                let what = format!("{}, request {failing} and undo {undo}", scenario.name);
+                let (server, result) =
+                    scenario.run(|server| server.refuse = vec![failing, refused_undo]);
+                let Err(ApplyError::RollbackFailed {
+                    output,
+                    step,
+                    reason,
+                    rollback_reason,
+                }) = result
+                else {
+                    panic!("{what}: {result:?}");
+                };
+                assert_eq!(
+                    (output, step, reason),
+                    (
+                        planned.output.clone(),
+                        planned.step,
+                        format!("{INJECTED} {failing}")
+                    ),
+                    "{what}"
+                );
+                assert!(
+                    rollback_reason.starts_with("undoing step '")
+                        && rollback_reason.ends_with(&format!("{INJECTED} {refused_undo}")),
+                    "{what}: {rollback_reason}"
+                );
+                assert_eq!(server.sent.len(), refused_undo + 1, "{what}: undo goes on");
+                cases += 1;
+            }
+        }
+    }
+    assert!(cases >= 100, "only {cases} cases tested");
+}
+
+#[test]
+fn lost_connection_at_every_request_stops_at_once() {
+    for scenario in with_requests(1) {
+        let requests = scenario.plan();
+        for failing in 0..requests.len() {
+            let what = format!("{}, lost at request {failing}", scenario.name);
+            let (server, result) = scenario.run(|server| server.lose_at = Some(failing));
+            assert_eq!(
+                result,
+                Err(ApplyError::Backend(BackendError::ConnectionLost(
+                    "broken pipe".into()
+                ))),
+                "{what}"
+            );
+            assert_eq!(server.sent.len(), failing + 1, "{what}");
+
+            for undo in 0..undo_count(&scenario, failing) {
+                let lost = failing + 1 + undo;
+                let (server, result) = scenario.run(|server| {
+                    server.refuse = vec![failing];
+                    server.lose_at = Some(lost);
+                });
+                assert!(
+                    matches!(
+                        result,
+                        Err(ApplyError::Backend(BackendError::ConnectionLost(_)))
+                    ),
+                    "{what}, undo {undo}: {result:?}"
+                );
+                assert_eq!(server.sent.len(), lost + 1, "{what}, undo {undo}");
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_names_the_step_and_output_it_undoes() {
+    // Single to dual: the screen grows, DP-1 is set up on C1, DP-1 becomes primary. The
+    // primary request fails and undoing DP-1's configure is refused.
+    let (state, screen) = single();
+    let scenario = Scenario {
+        name: "single to dual".into(),
+        state,
+        screen,
+        layout: dual_layout(),
+    };
+    let requests = scenario.plan();
+    assert_eq!(
+        requests.iter().map(|r| r.step).collect::<Vec<_>>(),
+        [
+            ApplyStep::ScreenSize,
+            ApplyStep::Scale,
+            ApplyStep::Configure,
+            ApplyStep::Primary
+        ]
+    );
+    // The refused primary request changed nothing. Undo, in order: C1's transform and C1
+    // off, for the configure; C1's transform, for the transform; the screen size.
+    let (_, result) = scenario.run(|server| server.refuse = vec![3, 5]);
+    assert_eq!(
+        result,
+        Err(ApplyError::RollbackFailed {
+            output: Some(ConnectorName::new("DP-1")),
+            step: ApplyStep::Primary,
+            reason: format!("{INJECTED} 3"),
+            rollback_reason: format!("undoing step 'disable': {INJECTED} 5"),
+        })
+    );
+    let (server, _) = scenario.run(|server| server.refuse = vec![3]);
+    let undo: Vec<&Request> = server.sent[4..].iter().collect();
+    assert_eq!(
+        undo,
+        [
+            &Request::SetCrtcTransform {
+                crtc: C1,
+                transform: CrtcInfo::IDENTITY,
+                filter: Filter::Nearest
+            },
+            &Request::SetCrtcConfig(off(C1)),
+            &Request::SetCrtcTransform {
+                crtc: C1,
+                transform: CrtcInfo::IDENTITY,
+                filter: Filter::Nearest
+            },
+            &Request::SetScreenSize {
+                width: 1920,
+                height: 1080,
+                width_mm: 480,
+                height_mm: 270
+            },
+        ]
+    );
+}
+
+#[test]
+fn undoing_a_resize_with_unknown_physical_size_assumes_96_dpi() {
+    let (state, mut screen) = single();
+    screen.width_mm = 0;
+    screen.height_mm = 0;
+    let requests = plan(&state, &screen, &dual_layout()).unwrap();
+    let mut server = FakeServer::new(&state, &screen);
+    server.refuse = vec![requests.len() - 1];
+    let result = execute(&mut server, &state, &screen, &requests);
+    assert!(
+        matches!(result, Err(ApplyError::StepFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(server.state, state);
+    // 1920 and 1080 pixels at 96 DPI.
+    assert_eq!(
+        server.sent.last(),
+        Some(&Request::SetScreenSize {
+            width: 1920,
+            height: 1080,
+            width_mm: 508,
+            height_mm: 286
+        })
+    );
+}
+
+#[test]
+fn scaled_crtc_gets_its_transform_back_with_bilinear_filter() {
+    // Rotated and scaled to dual: the panel's CRTC loses its scale of 1.5.
+    let (state, screen) = rotated_scaled();
+    let requests = plan(&state, &screen, &dual_layout()).unwrap();
+    let configure = requests
+        .iter()
+        .position(|r| matches!(&r.request, Request::SetCrtcConfig(config) if config.crtc == C0))
+        .unwrap();
+    let mut server = FakeServer::new(&state, &screen);
+    server.refuse = vec![configure + 1];
+    let result = execute(&mut server, &state, &screen, &requests);
+    assert!(
+        matches!(result, Err(ApplyError::StepFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(server.state, state);
+    assert!(server.sent.contains(&Request::SetCrtcTransform {
+        crtc: C0,
+        transform: state.crtcs[0].transform,
+        filter: Filter::Bilinear,
+    }));
+}
+
+#[test]
+fn empty_plan_sends_nothing() {
+    let (state, screen) = dual();
+    let mut server = FakeServer::new(&state, &screen);
+    assert_eq!(execute(&mut server, &state, &screen, &[]), Ok(()));
+    assert!(server.sent.is_empty());
+}
+
+#[test]
+fn plan_naming_an_unknown_crtc_is_refused_before_sending() {
+    let (state, screen) = single();
+    let mut requests = plan(&state, &screen, &dual_layout()).unwrap();
+    requests.push(PlannedRequest {
+        step: ApplyStep::Disable,
+        output: None,
+        request: Request::SetCrtcConfig(off(C2 + 100)),
+    });
+    let mut server = FakeServer::new(&state, &screen);
+    let result = execute(&mut server, &state, &screen, &requests);
+    assert!(
+        matches!(&result, Err(ApplyError::Backend(BackendError::Request(reason))) if reason.contains("CRTC")),
+        "{result:?}"
+    );
+    assert!(server.sent.is_empty());
+}

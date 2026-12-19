@@ -12,17 +12,26 @@
 //!
 //! [`subscribe`](DisplayBackend::subscribe) opens a second connection to the same display
 //! and hands it to the [`subscription`] thread.
+//!
+//! An apply checks the layout ([`ResolvedLayout::validate`]), grabs the server, reads the
+//! state and the screen, [plans](crate::plan) the requests and [executes](crate::exec)
+//! them, rolling back on a refusal, then lets the server go. Until the first request
+//! nothing changes: every error up to there means the screen is as it was.
 
 use std::sync::OnceLock;
 
 use crabrandr_core::backend::{ApplyError, BackendError, DisplayBackend, EventReceiver};
 use crabrandr_core::model::{Output, ResolvedLayout};
+use x11rb::CURRENT_TIME;
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::errors::{ConnectError, ConnectionError, ReplyError};
 use x11rb::protocol::randr::{self, ConnectionExt as _};
+use x11rb::protocol::render;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
+use crate::exec::{self, SendError, Sender};
+use crate::plan::{self, Request};
 use crate::state::{CrtcInfo, ModeInfo, OutputInfo, Property, RandrState, ScreenInfo};
 use crate::{subscription, translate};
 
@@ -61,18 +70,47 @@ pub enum X11ConnectError {
 
 /// A RandR display backend on one X11 screen.
 ///
-/// [`query`](DisplayBackend::query) and [`subscribe`](DisplayBackend::subscribe) are
-/// implemented. [`apply`](DisplayBackend::apply) is not yet: it refuses every layout with
-/// [`ApplyError::Rejected`] before sending anything, and the error says so.
+/// Implements [`query`](DisplayBackend::query), [`apply`](DisplayBackend::apply) and
+/// [`subscribe`](DisplayBackend::subscribe).
 pub struct X11Backend {
     pub(crate) connection: RustConnection,
     pub(crate) root: xproto::Window,
     /// The index of the root's screen in the connection setup.
     screen: usize,
-    /// The display connected to, so a subscription can open its own connection to it.
+    /// The display connected to, so a subscription, or a fresh read of the physical size,
+    /// can open its own connection to it.
     display: Option<String>,
+    /// The screen's physical size, if known to be current; see [`Physical`].
+    physical: Option<Physical>,
     /// Set by the first call that loses the connection; every later call returns it.
     lost: OnceLock<BackendError>,
+}
+
+/// The screen's size in pixels and millimetres.
+///
+/// No RandR request reports the physical size without making the server re-probe its
+/// outputs, so it comes from the connection setup, which shows the screen as it was when
+/// the connection was made, and from the size each apply sets. It is current while the
+/// screen still has its pixel size: a size another client set since is noticed by the
+/// pixel size and read again from the setup of a new connection. (A client that changes
+/// the physical size alone, or changes the size and back, goes unnoticed.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Physical {
+    width: u16,
+    height: u16,
+    width_mm: u32,
+    height_mm: u32,
+}
+
+impl Physical {
+    fn of(screen: &xproto::Screen) -> Self {
+        Self {
+            width: screen.width_in_pixels,
+            height: screen.height_in_pixels,
+            width_mm: screen.width_in_millimeters.into(),
+            height_mm: screen.height_in_millimeters.into(),
+        }
+    }
 }
 
 impl X11Backend {
@@ -99,11 +137,13 @@ impl X11Backend {
             });
         }
         let root = connection.setup().roots[screen].root;
+        let physical = Physical::of(&connection.setup().roots[screen]);
         Ok(Self {
             connection,
             root,
             screen,
             display,
+            physical: Some(physical),
             lost: OnceLock::new(),
         })
     }
@@ -125,18 +165,139 @@ impl X11Backend {
     /// Reads again when the configuration changed under the pass, like
     /// [`query`](DisplayBackend::query). For bug reports and test fixtures.
     pub fn read_raw_state(&self) -> Result<RandrState, BackendError> {
-        self.guard(|| {
-            let mut reason = String::new();
-            for _ in 0..ATTEMPTS {
-                match self.read_state()? {
-                    Read::Done(state) => return Ok(state),
-                    Read::Changed(why) => reason = why,
+        self.guard(|| self.read_settled().map(|(state, _)| state))
+    }
+
+    /// The state and the config timestamp of its screen resources, read again while the
+    /// configuration changes under a pass.
+    fn read_settled(&self) -> Result<(RandrState, xproto::Timestamp), BackendError> {
+        let mut reason = String::new();
+        for _ in 0..ATTEMPTS {
+            match self.read_state()? {
+                Read::Done(state, timestamp) => return Ok((state, timestamp)),
+                Read::Changed(why) => reason = why,
+            }
+        }
+        Err(BackendError::Request(format!(
+            "the configuration kept changing while it was read: {reason}"
+        )))
+    }
+
+    /// Applies an already validated `layout`; see [`DisplayBackend::apply`].
+    ///
+    /// Grabs the server for the whole sequence, rollback included, so no other client sees
+    /// the steps in between or changes the configuration among them. The physical size is
+    /// read again first when it is stale, which takes a new connection: one cannot be made
+    /// while the server is grabbed.
+    fn apply_validated(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        for _ in 0..ATTEMPTS {
+            let physical = match self.physical {
+                Some(physical) => physical,
+                None => self.read_physical()?,
+            };
+            self.physical = Some(physical);
+            self.connection.grab_server().map_err(lost)?;
+            let outcome = self.apply_grabbed(layout, physical);
+            self.connection.ungrab_server().map_err(lost)?;
+            self.connection.flush().map_err(lost)?;
+            match outcome {
+                Grabbed::Stale => self.physical = None,
+                Grabbed::Done(result, physical) => {
+                    self.physical = physical;
+                    return result;
                 }
             }
-            Err(BackendError::Request(format!(
-                "the configuration kept changing while it was read: {reason}"
-            )))
-        })
+        }
+        Err(BackendError::Request(
+            "the screen kept changing size while the layout was applied".into(),
+        )
+        .into())
+    }
+
+    /// Reads the physical size from the setup of a new connection.
+    fn read_physical(&self) -> Result<Physical, BackendError> {
+        let (connection, _) = x11rb::connect(self.display.as_deref())
+            .map_err(|error| BackendError::Request(format!("cannot reconnect: {error}")))?;
+        connection
+            .setup()
+            .roots
+            .get(self.screen)
+            .map(Physical::of)
+            .ok_or_else(|| BackendError::Request("the screen is gone".into()))
+    }
+
+    /// Reads, plans and executes while the server is grabbed, assuming `physical`.
+    fn apply_grabbed(&self, layout: &ResolvedLayout, physical: Physical) -> Grabbed {
+        let (state, config_timestamp, screen) = match self.read_for_apply(physical) {
+            Ok(Some(read)) => read,
+            Ok(None) => return Grabbed::Stale,
+            Err(error) => return Grabbed::Done(Err(error.into()), Some(physical)),
+        };
+        let requests = match plan::plan(&state, &screen, layout) {
+            Ok(requests) => requests,
+            Err(error) => return Grabbed::Done(Err(error.into()), Some(physical)),
+        };
+        let mut sender = X11Sender {
+            connection: &self.connection,
+            root: self.root,
+            config_timestamp,
+        };
+        let result = exec::execute(&mut sender, &state, &screen, &requests);
+        let physical = match &result {
+            Ok(()) => Some(
+                requests
+                    .iter()
+                    .find_map(|planned| match planned.request {
+                        Request::SetScreenSize {
+                            width,
+                            height,
+                            width_mm,
+                            height_mm,
+                        } => Some(Physical {
+                            width,
+                            height,
+                            width_mm,
+                            height_mm,
+                        }),
+                        _ => None,
+                    })
+                    .unwrap_or(physical),
+            ),
+            // Rolled back, or refused before anything changed.
+            Err(ApplyError::StepFailed { .. } | ApplyError::Backend(BackendError::Request(_))) => {
+                Some(physical)
+            }
+            Err(_) => None,
+        };
+        Grabbed::Done(result, physical)
+    }
+
+    /// The state, its config timestamp and the screen, or `None` when the screen no longer
+    /// has the pixel size `physical` belongs to.
+    fn read_for_apply(
+        &self,
+        physical: Physical,
+    ) -> Result<Option<(RandrState, xproto::Timestamp, ScreenInfo)>, BackendError> {
+        let conn = &self.connection;
+        let geometry = conn.get_geometry(self.root).map_err(lost)?;
+        let range = conn.randr_get_screen_size_range(self.root).map_err(lost)?;
+        let geometry = geometry.reply().map_err(failed)?;
+        let range = range.reply().map_err(failed)?;
+        if (geometry.width, geometry.height) != (physical.width, physical.height) {
+            return Ok(None);
+        }
+        let (state, timestamp) = self.read_settled()?;
+        let screen = ScreenInfo {
+            width: geometry.width,
+            height: geometry.height,
+            width_mm: physical.width_mm,
+            height_mm: physical.height_mm,
+            min_width: range.min_width,
+            min_height: range.min_height,
+            max_width: range.max_width,
+            max_height: range.max_height,
+        };
+        Ok(Some((state, timestamp, screen)))
     }
 
     /// The screen's current size in pixels and millimetres and the range it may take, for a
@@ -297,12 +458,111 @@ impl X11Backend {
             return Ok(Read::Changed("the screen resources changed".into()));
         }
 
-        Ok(Read::Done(RandrState {
-            outputs,
-            crtcs,
-            modes,
-            primary,
-        }))
+        Ok(Read::Done(
+            RandrState {
+                outputs,
+                crtcs,
+                modes,
+                primary,
+            },
+            timestamp,
+        ))
+    }
+}
+
+/// How an apply under the server grab ended.
+enum Grabbed {
+    /// The screen's pixel size is not the one the physical size belongs to.
+    Stale,
+    /// The result, and the physical size afterwards if it is known.
+    Done(Result<(), ApplyError>, Option<Physical>),
+}
+
+/// Sends plan requests over the backend's connection, waiting for each answer.
+struct X11Sender<'a> {
+    connection: &'a RustConnection,
+    root: xproto::Window,
+    /// The config timestamp of the screen resources the plan was made from.
+    config_timestamp: xproto::Timestamp,
+}
+
+impl Sender for X11Sender<'_> {
+    fn send(&mut self, request: &Request) -> Result<(), SendError> {
+        let conn = self.connection;
+        let lost = |error: ConnectionError| SendError::ConnectionLost(error.to_string());
+        match request {
+            Request::SetCrtcConfig(config) => {
+                let reply = conn
+                    .randr_set_crtc_config(
+                        config.crtc,
+                        CURRENT_TIME,
+                        self.config_timestamp,
+                        config.x,
+                        config.y,
+                        config.mode,
+                        randr::Rotation::from(config.rotation),
+                        &config.outputs,
+                    )
+                    .map_err(lost)?
+                    .reply()
+                    .map_err(refused)?;
+                if reply.status == randr::SetConfig::SUCCESS {
+                    Ok(())
+                } else {
+                    Err(SendError::Refused(format!(
+                        "the server answered {:?}",
+                        reply.status
+                    )))
+                }
+            }
+            Request::SetCrtcTransform {
+                crtc,
+                transform,
+                filter,
+            } => {
+                let [m11, m12, m13, m21, m22, m23, m31, m32, m33] = *transform;
+                let transform = render::Transform {
+                    matrix11: m11,
+                    matrix12: m12,
+                    matrix13: m13,
+                    matrix21: m21,
+                    matrix22: m22,
+                    matrix23: m23,
+                    matrix31: m31,
+                    matrix32: m32,
+                    matrix33: m33,
+                };
+                conn.randr_set_crtc_transform(*crtc, transform, filter.name(), &[])
+                    .map_err(lost)?
+                    .check()
+                    .map_err(refused)
+            }
+            &Request::SetScreenSize {
+                width,
+                height,
+                width_mm,
+                height_mm,
+            } => conn
+                .randr_set_screen_size(self.root, width, height, width_mm, height_mm)
+                .map_err(lost)?
+                .check()
+                .map_err(refused),
+            &Request::SetOutputPrimary { output } => conn
+                .randr_set_output_primary(self.root, output)
+                .map_err(lost)?
+                .check()
+                .map_err(refused),
+        }
+    }
+}
+
+/// An X11 error refuses the request; a connection error loses the connection.
+fn refused(error: ReplyError) -> SendError {
+    match error {
+        ReplyError::ConnectionError(error) => SendError::ConnectionLost(error.to_string()),
+        ReplyError::X11Error(error) => {
+            SendError::Refused(format!("X11 error {:?}", error.error_kind))
+        }
     }
 }
 
@@ -335,7 +595,7 @@ fn read_outputs(
     let mut attempt = 1;
     loop {
         let error = match read()? {
-            Read::Done(state) => match translate::outputs(&state) {
+            Read::Done(state, _) => match translate::outputs(&state) {
                 Ok(outputs) => return Ok(outputs),
                 Err(error) => BackendError::Request(error.to_string()),
             },
@@ -352,7 +612,8 @@ fn read_outputs(
 
 /// The outcome of one pass over the RandR state.
 pub(crate) enum Read {
-    Done(RandrState),
+    /// The state, and the config timestamp of the screen resources it was read from.
+    Done(RandrState, xproto::Timestamp),
     /// The configuration changed under the pass; the reason, should no pass succeed.
     Changed(String),
 }
@@ -392,13 +653,16 @@ impl DisplayBackend for X11Backend {
         self.guard(|| read_outputs(|| self.read_state()))
     }
 
-    /// Not implemented yet: refuses every layout before sending anything.
-    fn apply(&mut self, _layout: &ResolvedLayout) -> Result<(), ApplyError> {
+    /// Validates `layout`, then plans and executes it under a server grab (R-X11-2,
+    /// R-X11-3); see the module docs of [`exec`](crate::exec) for what each error means.
+    fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
         self.guard(|| Ok(()))?;
-        Err(ApplyError::Rejected {
-            output: None,
-            reason: "applying layouts through RandR is not implemented yet".into(),
-        })
+        layout.validate()?;
+        let result = self.apply_validated(layout);
+        if let Err(ApplyError::Backend(error @ BackendError::ConnectionLost(_))) = &result {
+            let _ = self.lost.set(error.clone());
+        }
+        result
     }
 
     /// Opens a second connection to the same display and reads RandR notifications from it
@@ -471,7 +735,10 @@ mod tests {
     fn untranslatable_state_is_read_again() {
         let calls = Cell::new(0);
         let read = scripted(
-            vec![Ok(Read::Done(state(true))), Ok(Read::Done(state(false)))],
+            vec![
+                Ok(Read::Done(state(true), 0)),
+                Ok(Read::Done(state(false), 0)),
+            ],
             &calls,
         );
         let outputs = read_outputs(read).unwrap();
@@ -485,7 +752,7 @@ mod tests {
         let read = scripted(
             vec![
                 Ok(Read::Changed("the screen resources changed".into())),
-                Ok(Read::Done(state(false))),
+                Ok(Read::Done(state(false), 0)),
             ],
             &calls,
         );
@@ -496,7 +763,9 @@ mod tests {
     #[test]
     fn translation_error_is_reported_after_the_last_attempt() {
         let calls = Cell::new(0);
-        let reads = (0..ATTEMPTS).map(|_| Ok(Read::Done(state(true)))).collect();
+        let reads = (0..ATTEMPTS)
+            .map(|_| Ok(Read::Done(state(true), 0)))
+            .collect();
         let error = read_outputs(scripted(reads, &calls)).unwrap_err();
         assert_eq!(calls.get(), ATTEMPTS);
         assert_eq!(
@@ -528,5 +797,202 @@ mod tests {
         let read = scripted(vec![Err(lost.clone())], &calls);
         assert_eq!(read_outputs(read), Err(lost));
         assert_eq!(calls.get(), 1);
+    }
+
+    /// Tests against a live X server, opt-in: they change its configuration, so they run
+    /// only on the display `CRABRANDR_TEST_DISPLAY` names and never fall back to
+    /// `$DISPLAY`. Point it at a private Xvfb with its default output and a 1280x1024
+    /// screen, never at the display you work on:
+    ///
+    /// ```sh
+    /// Xvfb :87 -screen 0 1280x1024x24 -nolisten tcp &
+    /// CRABRANDR_TEST_DISPLAY=:87 cargo test -p crabrandr-x11 -- --ignored
+    /// ```
+    ///
+    /// Xvfb cannot change its screen size, so every layout here keeps it.
+    mod live {
+        use crabrandr_core::backend::ApplyStep;
+        use crabrandr_core::model::{
+            ConnectorName, OutputConfig, OutputSettings, Position, Reflection, RequestedMode,
+            Rotation, Scale,
+        };
+
+        use super::super::*;
+
+        fn display() -> String {
+            std::env::var("CRABRANDR_TEST_DISPLAY").expect(
+                "set CRABRANDR_TEST_DISPLAY to a private Xvfb display: these tests change \
+                 its configuration",
+            )
+        }
+
+        /// Xvfb's one output showing `width`x`height` at `x`,`y`.
+        fn layout(width: u32, height: u32, x: i32, y: i32, primary: bool) -> ResolvedLayout {
+            let settings = OutputSettings {
+                mode: RequestedMode {
+                    width,
+                    height,
+                    refresh: None,
+                    interlaced: false,
+                },
+                position: Position { x, y },
+                rotation: Rotation::Normal,
+                reflection: Reflection::Normal,
+                scale: Scale::ONE,
+                primary,
+            };
+            ResolvedLayout {
+                outputs: [(
+                    ConnectorName::new("screen"),
+                    OutputConfig::Enabled(settings),
+                )]
+                .into(),
+            }
+        }
+
+        /// The whole screen, primary.
+        fn full() -> ResolvedLayout {
+            layout(1280, 1024, 0, 0, true)
+        }
+
+        /// A quarter of the screen in its bottom right corner, so the screen keeps its
+        /// size; no primary output.
+        fn corner() -> ResolvedLayout {
+            layout(640, 512, 640, 512, false)
+        }
+
+        /// Gives Xvfb's output a 640x512 mode next to its 1280x1024 one.
+        fn add_small_mode(backend: &X11Backend) {
+            let conn = &backend.connection;
+            let state = backend.read_raw_state().unwrap();
+            let output = state
+                .outputs
+                .iter()
+                .find(|output| output.name == b"screen")
+                .expect("an Xvfb output named screen");
+            let name = b"640x512";
+            let info = randr::ModeInfo {
+                width: 640,
+                height: 512,
+                name_len: name.len() as u16,
+                ..Default::default()
+            };
+            let mode = conn
+                .randr_create_mode(backend.root, info, name)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .mode;
+            conn.randr_add_output_mode(output.id, mode)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        /// Refuses request number `at` without sending it; sends the others.
+        struct FailAt<'a> {
+            inner: X11Sender<'a>,
+            at: usize,
+            count: usize,
+        }
+
+        impl Sender for FailAt<'_> {
+            fn send(&mut self, request: &Request) -> Result<(), SendError> {
+                let number = self.count;
+                self.count += 1;
+                if number == self.at {
+                    return Err(SendError::Refused("injected".into()));
+                }
+                self.inner.send(request)
+            }
+        }
+
+        fn shown(backend: &X11Backend) -> OutputSettings {
+            *backend.query().unwrap()[0].current.settings().unwrap()
+        }
+
+        #[test]
+        #[ignore = "changes the configuration of the X server CRABRANDR_TEST_DISPLAY names"]
+        fn applies_and_rolls_back_on_a_private_server() {
+            let mut backend = X11Backend::connect(Some(&display())).unwrap();
+            let physical = backend.physical.unwrap();
+            assert_eq!(
+                (physical.width, physical.height),
+                (1280, 1024),
+                "start Xvfb at 1280x1024"
+            );
+            add_small_mode(&backend);
+
+            backend.apply(&full()).unwrap();
+            let settings = shown(&backend);
+            assert_eq!(
+                (settings.mode.width, settings.position.x, settings.primary),
+                (1280, 0, true)
+            );
+            backend.apply(&corner()).unwrap();
+            let settings = shown(&backend);
+            assert_eq!(
+                (settings.mode.width, settings.position, settings.primary),
+                (640, Position { x: 640, y: 512 }, false)
+            );
+            assert_eq!(
+                backend.physical,
+                Some(physical),
+                "the screen keeps its size"
+            );
+
+            // A refusal at every step of the way back to the full screen restores the
+            // corner layout.
+            let (state, timestamp, screen) = backend.read_for_apply(physical).unwrap().unwrap();
+            let requests = plan::plan(&state, &screen, &full()).unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|planned| planned.step)
+                    .collect::<Vec<_>>(),
+                [ApplyStep::Configure, ApplyStep::Primary]
+            );
+            for at in 0..requests.len() {
+                let mut sender = FailAt {
+                    inner: X11Sender {
+                        connection: &backend.connection,
+                        root: backend.root,
+                        config_timestamp: timestamp,
+                    },
+                    at,
+                    count: 0,
+                };
+                let result = exec::execute(&mut sender, &state, &screen, &requests);
+                assert_eq!(
+                    result,
+                    Err(ApplyError::StepFailed {
+                        output: requests[at].output.clone(),
+                        step: requests[at].step,
+                        reason: "injected".into(),
+                    })
+                );
+                assert_eq!(backend.read_raw_state().unwrap(), state, "refused at {at}");
+            }
+            backend.apply(&full()).unwrap();
+            assert_eq!(shown(&backend).mode.width, 1280);
+
+            // The server's own refusal comes back as one, and changes nothing.
+            let mut sender = X11Sender {
+                connection: &backend.connection,
+                root: backend.root,
+                config_timestamp: timestamp,
+            };
+            let too_large = Request::SetScreenSize {
+                width: screen.max_width,
+                height: screen.max_height.saturating_add(1),
+                width_mm: 100,
+                height_mm: 100,
+            };
+            assert_eq!(
+                sender.send(&too_large),
+                Err(SendError::Refused("X11 error Value".into()))
+            );
+            assert_eq!(shown(&backend).mode.width, 1280);
+        }
     }
 }

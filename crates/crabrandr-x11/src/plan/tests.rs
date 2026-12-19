@@ -15,16 +15,16 @@ use crate::translate;
 
 const CONNECTED: u8 = 0;
 const DISCONNECTED: u8 = 1;
-const ROTATE_0: u16 = 1;
-const ROTATE_90: u16 = 1 << 1;
-const ROTATE_180: u16 = 1 << 2;
+pub(crate) const ROTATE_0: u16 = 1;
+pub(crate) const ROTATE_90: u16 = 1 << 1;
+pub(crate) const ROTATE_180: u16 = 1 << 2;
 const ROTATE_270: u16 = 1 << 3;
 const REFLECT_X: u16 = 1 << 4;
 const ALL_ROTATIONS: u16 = 0b11_1111;
 const ONE: i32 = 1 << 16;
 
 /// 1920x1080 at 60 Hz.
-const M1080: u32 = 1;
+pub(crate) const M1080: u32 = 1;
 /// 1920x1080 at 50 Hz.
 const M1080_50: u32 = 2;
 /// 2560x1440 at 59.951 Hz.
@@ -37,13 +37,13 @@ const M1080_ALT: u32 = 5;
 const VIRTUAL: u32 = 6;
 
 const EDP: u32 = 0x41;
-const DP1: u32 = 0x42;
+pub(crate) const DP1: u32 = 0x42;
 const DP2: u32 = 0x43;
 const HDMI: u32 = 0x44;
 
-const C0: u32 = 0x30;
-const C1: u32 = 0x31;
-const C2: u32 = 0x32;
+pub(crate) const C0: u32 = 0x30;
+pub(crate) const C1: u32 = 0x31;
+pub(crate) const C2: u32 = 0x32;
 
 fn mode(id: u32, width: u16, height: u16, dot_clock: u32, htotal: u16, vtotal: u16) -> ModeInfo {
     ModeInfo {
@@ -122,7 +122,12 @@ fn machine() -> RandrState {
 
 /// The footprint of a mode, computed apart from the planner: in floating point, from the
 /// transform as the server holds it.
-fn footprint(state: &RandrState, mode: u32, rotation: u16, transform: &[i32; 9]) -> (u16, u16) {
+pub(crate) fn footprint(
+    state: &RandrState,
+    mode: u32,
+    rotation: u16,
+    transform: &[i32; 9],
+) -> (u16, u16) {
     let mode = state.modes.iter().find(|info| info.id == mode).unwrap();
     let (width, height) = if rotation & (ROTATE_90 | ROTATE_270) != 0 {
         (mode.height, mode.width)
@@ -136,7 +141,7 @@ fn footprint(state: &RandrState, mode: u32, rotation: u16, transform: &[i32; 9])
 }
 
 /// Turns `output` on, on `crtc`, consistently on both sides.
-fn light(
+pub(crate) fn light(
     state: &mut RandrState,
     output: u32,
     crtc: u32,
@@ -165,7 +170,7 @@ fn light(
         .crtc = crtc;
 }
 
-fn screen(width: u16, height: u16) -> ScreenInfo {
+pub(crate) fn screen(width: u16, height: u16) -> ScreenInfo {
     ScreenInfo {
         width,
         height,
@@ -180,7 +185,7 @@ fn screen(width: u16, height: u16) -> ScreenInfo {
 }
 
 /// The fixture "single": the panel alone, 1920x1080 at 0,0.
-fn single() -> (RandrState, ScreenInfo) {
+pub(crate) fn single() -> (RandrState, ScreenInfo) {
     let mut state = machine();
     light(
         &mut state,
@@ -195,7 +200,7 @@ fn single() -> (RandrState, ScreenInfo) {
 }
 
 /// The fixture "dual": the panel at 0,0 and DP-1 at 2560x1440 right of it, primary.
-fn dual() -> (RandrState, ScreenInfo) {
+pub(crate) fn dual() -> (RandrState, ScreenInfo) {
     let (mut state, _) = single();
     light(
         &mut state,
@@ -211,7 +216,7 @@ fn dual() -> (RandrState, ScreenInfo) {
 }
 
 /// The fixture "triple": the panel, then DP-1 and DP-2 at 2560x1440 side by side.
-fn triple() -> (RandrState, ScreenInfo) {
+pub(crate) fn triple() -> (RandrState, ScreenInfo) {
     let (mut state, _) = dual();
     light(
         &mut state,
@@ -227,7 +232,7 @@ fn triple() -> (RandrState, ScreenInfo) {
 
 /// The fixture "rotated and scaled": the panel scaled by 1.5, DP-1 rotated left and
 /// mirrored right of it.
-fn rotated_scaled() -> (RandrState, ScreenInfo) {
+pub(crate) fn rotated_scaled() -> (RandrState, ScreenInfo) {
     let mut state = machine();
     let half_again = [ONE * 3 / 2, 0, 0, 0, ONE * 3 / 2, 0, 0, 0, ONE];
     light(&mut state, EDP, C0, M1080, (0, 0), ROTATE_0, half_again);
@@ -243,7 +248,7 @@ fn rotated_scaled() -> (RandrState, ScreenInfo) {
     (state, screen(4320, 2560))
 }
 
-fn settings(width: u32, height: u32, x: i32, y: i32) -> OutputSettings {
+pub(crate) fn settings(width: u32, height: u32, x: i32, y: i32) -> OutputSettings {
     OutputSettings {
         mode: RequestedMode {
             width,
@@ -259,14 +264,14 @@ fn settings(width: u32, height: u32, x: i32, y: i32) -> OutputSettings {
     }
 }
 
-fn primary(settings: OutputSettings) -> OutputSettings {
+pub(crate) fn primary(settings: OutputSettings) -> OutputSettings {
     OutputSettings {
         primary: true,
         ..settings
     }
 }
 
-fn layout(outputs: &[(&str, Option<OutputSettings>)]) -> ResolvedLayout {
+pub(crate) fn layout(outputs: &[(&str, Option<OutputSettings>)]) -> ResolvedLayout {
     ResolvedLayout {
         outputs: outputs
             .iter()
@@ -279,7 +284,7 @@ fn layout(outputs: &[(&str, Option<OutputSettings>)]) -> ResolvedLayout {
 }
 
 /// What the dual fixture shows, as a layout.
-fn dual_layout() -> ResolvedLayout {
+pub(crate) fn dual_layout() -> ResolvedLayout {
     layout(&[
         ("eDP-1", Some(settings(1920, 1080, 0, 0))),
         ("DP-1", Some(primary(settings(2560, 1440, 1920, 0)))),
