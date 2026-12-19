@@ -1,0 +1,34 @@
+# cargo-deny policy. Run with `cargo deny check`; CI runs it on every PR.
+# Licence rule: the project is MIT OR Apache-2.0 (AGENTS.md), so dependencies may only use
+# licences that can be combined with it. Ask before adding anything to the allow list.
+
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+[advisories]
+# Known vulnerabilities, unmaintained and yanked crates fail the check.
+unmaintained = "all"
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
