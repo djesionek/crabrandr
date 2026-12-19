@@ -1,0 +1,4 @@
+[
+  {"success": true},
+  {"success": false, "parse_error": true, "error": "Expected one of these tokens: 'workspace'"}
+]

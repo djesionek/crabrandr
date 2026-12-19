@@ -10,3 +10,6 @@ workspace = true
 
 [dependencies]
 crabrandr-core = { path = "../crabrandr-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

@@ -1,0 +1,6 @@
+[
+  {"id": 94, "num": 1, "name": "1: www", "visible": true, "focused": true, "urgent": false,
+   "rect": {"x": 0, "y": 0, "width": 1280, "height": 800}, "output": "eDP-1"},
+  {"id": 95, "num": -1, "name": "scratch", "visible": false, "focused": false, "urgent": true,
+   "rect": {"x": 1280, "y": 0, "width": 1920, "height": 1080}, "output": "HDMI-1"}
+]

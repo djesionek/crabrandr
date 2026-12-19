@@ -1,0 +1,167 @@
+//! Blocking request/reply client.
+
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::error::{Error, Result};
+use crate::frame::{read_message, write_message};
+use crate::types::{CommandOutcome, Node, Output, Workspace};
+
+pub(crate) const RUN_COMMAND: u32 = 0;
+pub(crate) const GET_WORKSPACES: u32 = 1;
+pub(crate) const SUBSCRIBE: u32 = 2;
+pub(crate) const GET_OUTPUTS: u32 = 3;
+pub(crate) const GET_TREE: u32 = 4;
+
+/// Finds the i3 socket: `$I3SOCK`, else the output of `i3 --get-socketpath`.
+pub fn socket_path() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("I3SOCK").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    let out = Command::new("i3")
+        .arg("--get-socketpath")
+        .output()
+        .map_err(|_| Error::NoSocketPath)?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let path = text.trim();
+    if out.status.success() && !path.is_empty() {
+        Ok(PathBuf::from(path))
+    } else {
+        Err(Error::NoSocketPath)
+    }
+}
+
+pub(crate) fn set_timeouts(stream: &UnixStream, timeout: Option<Duration>) -> Result<()> {
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    Ok(())
+}
+
+fn open_stream(path: &Path, timeout: Duration) -> Result<UnixStream> {
+    let stream = UnixStream::connect(path)?;
+    set_timeouts(&stream, Some(timeout))?;
+    Ok(stream)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SuccessReply {
+    pub success: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Sends one request on `stream` and returns the reply payload, skipping any event
+/// messages that arrive first.
+pub(crate) fn exchange(stream: &mut UnixStream, kind: u32, payload: &[u8]) -> Result<Vec<u8>> {
+    write_message(stream, kind, payload)?;
+    loop {
+        let (reply_kind, body) = read_message(stream)?;
+        if reply_kind & 0x8000_0000 != 0 {
+            continue;
+        }
+        if reply_kind != kind {
+            return Err(Error::Protocol(format!(
+                "reply type {reply_kind} to request type {kind}"
+            )));
+        }
+        return Ok(body);
+    }
+}
+
+/// A connection for queries and commands. If i3 went away, the next call reconnects;
+/// queries are retried once on the fresh connection.
+#[derive(Debug)]
+pub struct Client {
+    path: PathBuf,
+    /// Look the socket path up again on every reconnect (a full i3 restart changes it).
+    discover: bool,
+    timeout: Duration,
+    stream: Option<UnixStream>,
+}
+
+/// How long a request waits for i3 unless [`Client::set_timeout`] says otherwise.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Client {
+    /// Connects to the socket found by [`socket_path`].
+    pub fn connect() -> Result<Client> {
+        let mut client = Client::connect_to(socket_path()?)?;
+        client.discover = true;
+        Ok(client)
+    }
+
+    /// Connects to a specific socket.
+    pub fn connect_to(path: impl AsRef<Path>) -> Result<Client> {
+        let path = path.as_ref().to_path_buf();
+        let stream = open_stream(&path, DEFAULT_TIMEOUT)?;
+        Ok(Client {
+            path,
+            discover: false,
+            timeout: DEFAULT_TIMEOUT,
+            stream: Some(stream),
+        })
+    }
+
+    /// Bounds every connect, write and read; exceeding it yields [`Error::Timeout`].
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+        if let Some(stream) = &self.stream {
+            let _ = set_timeouts(stream, Some(timeout));
+        }
+    }
+
+    fn request(&mut self, kind: u32, payload: &[u8], retry: bool) -> Result<Vec<u8>> {
+        let had_stream = self.stream.is_some();
+        match self.try_request(kind, payload) {
+            Err(Error::Io(_)) if retry && had_stream => self.try_request(kind, payload),
+            other => other,
+        }
+    }
+
+    fn try_request(&mut self, kind: u32, payload: &[u8]) -> Result<Vec<u8>> {
+        if self.stream.is_none() {
+            if self.discover {
+                self.path = socket_path()?;
+            }
+            self.stream = Some(open_stream(&self.path, self.timeout)?);
+        }
+        let stream = self.stream.as_mut().expect("connected above");
+        let result = exchange(stream, kind, payload);
+        if matches!(
+            result,
+            Err(Error::Io(_) | Error::Protocol(_) | Error::Timeout)
+        ) {
+            self.stream = None;
+        }
+        result
+    }
+
+    /// `RUN_COMMAND`: runs i3 commands; one outcome per command. Not retried after a
+    /// connection failure, because the command may already have run.
+    pub fn run_command(&mut self, command: &str) -> Result<Vec<CommandOutcome>> {
+        let body = self.request(RUN_COMMAND, command.as_bytes(), false)?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// `GET_TREE`: the root container with all descendants.
+    pub fn get_tree(&mut self) -> Result<Node> {
+        let body = self.request(GET_TREE, b"", true)?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// `GET_WORKSPACES`.
+    pub fn get_workspaces(&mut self) -> Result<Vec<Workspace>> {
+        let body = self.request(GET_WORKSPACES, b"", true)?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// `GET_OUTPUTS`.
+    pub fn get_outputs(&mut self) -> Result<Vec<Output>> {
+        let body = self.request(GET_OUTPUTS, b"", true)?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+}
