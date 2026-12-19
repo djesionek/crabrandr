@@ -1,0 +1,123 @@
+//! The file that holds the [`ApplyRecord`] of an apply under way.
+//!
+//! An [`ApplyJournal`] works inside a state directory that the caller picks
+//! (`$XDG_STATE_HOME/crabrandr` is the binary's decision). It holds at most one record, in
+//! [`JOURNAL_FILE`]: a TOML file that starts with `version`, then `kind`, and the tables
+//! `previous` and `target`, each a resolved layout. Writes are atomic, by the same helper
+//! the profile store uses, so a reader finds the old record or the new one, never half.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use super::{ApplyRecord, RecordKind};
+use crate::model::ResolvedLayout;
+use crate::store::write_atomic;
+
+/// Name of the record file inside the state directory.
+pub const JOURNAL_FILE: &str = "apply-journal.toml";
+
+/// The file format this program writes and reads.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Why the record could not be read, written or removed.
+#[derive(Debug, thiserror::Error)]
+pub enum JournalError {
+    #[error("{}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
+    /// The file is there but holds no record this program can use: not valid TOML, a
+    /// field missing or wrong, or another version.
+    #[error("the apply record is not valid: {0}")]
+    Invalid(String),
+}
+
+/// The record file in one state directory. See the [module docs](super).
+#[derive(Debug, Clone)]
+pub struct ApplyJournal {
+    path: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    version: u32,
+    kind: RecordKind,
+    previous: ResolvedLayout,
+    target: ResolvedLayout,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    version: i64,
+}
+
+impl ApplyJournal {
+    /// The journal in `state_dir`. Nothing is read or created until it is used; the
+    /// directory is created on the first write.
+    pub fn new(state_dir: impl AsRef<Path>) -> Self {
+        Self {
+            path: state_dir.as_ref().join(JOURNAL_FILE),
+        }
+    }
+
+    /// Where the record is kept.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Writes `record`, replacing any record there.
+    pub fn write(&self, record: &ApplyRecord) -> Result<(), JournalError> {
+        let file = File {
+            version: FORMAT_VERSION,
+            kind: record.kind,
+            previous: record.previous.clone(),
+            target: record.target.clone(),
+        };
+        let text =
+            toml_edit::ser::to_string(&file).map_err(|e| JournalError::Invalid(e.to_string()))?;
+        write_atomic(&self.path, &text).map_err(|e| self.io_error(e))
+    }
+
+    /// The record, or `None` if there is none. [`JournalError::Invalid`] means a file is
+    /// there that cannot be used.
+    pub fn read(&self) -> Result<Option<ApplyRecord>, JournalError> {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(self.io_error(e)),
+        };
+        let invalid = |e: toml_edit::de::Error| JournalError::Invalid(e.to_string());
+        let header: Header = toml_edit::de::from_str(&text).map_err(invalid)?;
+        if header.version != i64::from(FORMAT_VERSION) {
+            return Err(JournalError::Invalid(format!(
+                "version {} is not known; only version {FORMAT_VERSION} is",
+                header.version
+            )));
+        }
+        let file: File = toml_edit::de::from_str(&text).map_err(invalid)?;
+        Ok(Some(ApplyRecord {
+            kind: file.kind,
+            previous: file.previous,
+            target: file.target,
+        }))
+    }
+
+    /// Removes the record. No record is not an error.
+    pub fn remove(&self) -> Result<(), JournalError> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(self.io_error(e)),
+        }
+    }
+
+    fn io_error(&self, source: io::Error) -> JournalError {
+        JournalError::Io {
+            path: self.path.clone(),
+            source,
+        }
+    }
+}

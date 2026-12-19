@@ -6,6 +6,7 @@ pub mod cli;
 pub mod client;
 pub mod daemon;
 pub mod debug_dump;
+pub mod engine;
 pub mod lid;
 pub mod paths;
 pub mod protocol;
