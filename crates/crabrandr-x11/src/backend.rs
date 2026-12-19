@@ -202,6 +202,8 @@ impl X11Backend {
                 crtc: info.crtc,
                 modes: info.modes,
                 num_preferred: info.num_preferred,
+                crtcs: info.crtcs,
+                clones: info.clones,
                 edid: edid
                     .filter(|property| property.type_ != u32::from(xproto::AtomEnum::NONE))
                     .map(|property| Property {
@@ -221,16 +223,19 @@ impl X11Backend {
             if let Some(read) = stale(info.status) {
                 return Ok(read);
             }
-            let transform = match transform.reply() {
-                Ok(transform) => transform.current_transform,
+            let (transform, transforms) = match transform.reply() {
+                Ok(transform) => (transform.current_transform, transform.has_transforms),
                 Err(error) => return changed_or_failed(error),
             };
             crtcs.push(CrtcInfo {
                 id,
                 x: info.x,
                 y: info.y,
+                width: info.width,
+                height: info.height,
                 mode: info.mode,
                 rotation: info.rotation.into(),
+                rotations: info.rotations.into(),
                 transform: [
                     transform.matrix11,
                     transform.matrix12,
@@ -242,6 +247,7 @@ impl X11Backend {
                     transform.matrix32,
                     transform.matrix33,
                 ],
+                transforms,
             });
         }
 
@@ -387,6 +393,8 @@ mod tests {
                 crtc: 0,
                 modes: if dangling { vec![1, 2] } else { vec![1] },
                 num_preferred: 1,
+                crtcs: vec![],
+                clones: vec![],
                 edid: None,
             }],
             crtcs: vec![],

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::state::RandrState;
 
 /// The number of the dump layout. A reader refuses a dump with another number.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 /// A [`RandrState`] with the header a dump file carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,8 +261,8 @@ mod tests {
     #[test]
     fn another_format_is_refused() {
         let json =
-            r#"{"format": 2, "state": {"outputs": [], "crtcs": [], "modes": [], "primary": 0}}"#;
-        assert!(matches!(parse(json), Err(ParseError::Format { found: 2 })));
+            r#"{"format": 3, "state": {"outputs": [], "crtcs": [], "modes": [], "primary": 0}}"#;
+        assert!(matches!(parse(json), Err(ParseError::Format { found: 3 })));
     }
 
     #[test]

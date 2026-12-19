@@ -1,10 +1,10 @@
 //! Layouts by monitor identity, and their resolution to connector names (R-PROF-4).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
-use super::{ConnectorName, MonitorId, OutputConfig, Setup};
+use super::{ConnectorName, MonitorId, OutputConfig, Position, Setup};
 
 /// How each monitor is configured, stored by monitor identity (R-PROF-4).
 ///
@@ -31,6 +31,82 @@ pub struct ResolvedLayout {
 pub enum ResolveError {
     #[error("monitor {0} is in the layout but not connected")]
     MonitorNotConnected(MonitorId),
+}
+
+/// Why a resolved layout cannot be applied on any display system, whatever its outputs
+/// offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutError {
+    /// More than one output is primary; names the second, in connector order.
+    SeveralPrimaries {
+        first: ConnectorName,
+        second: ConnectorName,
+    },
+    /// An enabled output starts left of or above the screen, which begins at 0,0.
+    NegativePosition {
+        output: ConnectorName,
+        position: Position,
+    },
+}
+
+impl LayoutError {
+    /// The output the reason belongs to.
+    pub fn output(&self) -> &ConnectorName {
+        match self {
+            Self::SeveralPrimaries { second, .. } => second,
+            Self::NegativePosition { output, .. } => output,
+        }
+    }
+
+    /// The reason, without the output it belongs to.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::SeveralPrimaries { first, .. } => format!("{first} is primary too"),
+            Self::NegativePosition { position, .. } => {
+                format!("position {},{} is negative", position.x, position.y)
+            }
+        }
+    }
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.output(), self.reason())
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+impl ResolvedLayout {
+    /// Checks what no display system can take: more than one primary output, or an
+    /// enabled output at a negative position. What depends on the outputs (modes, CRTCs,
+    /// screen size) is the backend's to check. Outputs are checked in connector order.
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        let mut primary: Option<&ConnectorName> = None;
+        for (connector, settings) in self
+            .outputs
+            .iter()
+            .filter_map(|(connector, config)| Some((connector, config.settings()?)))
+        {
+            let position = settings.position;
+            if position.x < 0 || position.y < 0 {
+                return Err(LayoutError::NegativePosition {
+                    output: connector.clone(),
+                    position,
+                });
+            }
+            if settings.primary {
+                if let Some(first) = primary {
+                    return Err(LayoutError::SeveralPrimaries {
+                        first: first.clone(),
+                        second: connector.clone(),
+                    });
+                }
+                primary = Some(connector);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Layout {
@@ -187,6 +263,63 @@ mod tests {
     fn fails_when_a_layout_monitor_is_not_connected() {
         let result = docked_layout().resolve(&setup(&[(MonitorId::Internal, "eDP-1")]));
         assert_eq!(result, Err(ResolveError::MonitorNotConnected(edid_id('a'))));
+    }
+
+    #[test]
+    fn valid_layout_passes_validation() {
+        let resolved = docked_layout()
+            .resolve(&setup(&[
+                (MonitorId::Internal, "eDP-1"),
+                (edid_id('a'), "DP-1"),
+            ]))
+            .unwrap();
+        assert_eq!(resolved.validate(), Ok(()));
+        assert_eq!(ResolvedLayout::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn several_primaries_are_invalid() {
+        let resolved = ResolvedLayout {
+            outputs: [
+                (connector("DP-1"), enabled(1920, true)),
+                (connector("eDP-1"), enabled(0, true)),
+            ]
+            .into(),
+        };
+        let error = resolved.validate().unwrap_err();
+        assert_eq!(
+            error,
+            LayoutError::SeveralPrimaries {
+                first: connector("DP-1"),
+                second: connector("eDP-1"),
+            }
+        );
+        assert_eq!(error.to_string(), "eDP-1: DP-1 is primary too");
+    }
+
+    #[test]
+    fn negative_position_of_an_enabled_output_is_invalid() {
+        let mut resolved = ResolvedLayout {
+            outputs: [
+                (connector("DP-1"), enabled(-1920, false)),
+                (connector("eDP-1"), enabled(0, true)),
+            ]
+            .into(),
+        };
+        let error = resolved.validate().unwrap_err();
+        assert_eq!(
+            error,
+            LayoutError::NegativePosition {
+                output: connector("DP-1"),
+                position: Position { x: -1920, y: 0 },
+            }
+        );
+        assert_eq!(error.to_string(), "DP-1: position -1920,0 is negative");
+
+        resolved
+            .outputs
+            .insert(connector("DP-1"), OutputConfig::Disabled);
+        assert_eq!(resolved.validate(), Ok(()));
     }
 
     #[test]

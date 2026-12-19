@@ -17,7 +17,7 @@ mod output;
 mod profile;
 mod setup;
 
-pub use layout::{Layout, ResolveError, ResolvedLayout};
+pub use layout::{Layout, LayoutError, ResolveError, ResolvedLayout};
 pub use monitor::{EdidHash, MonitorId, ParseMonitorIdError};
 pub use output::{
     Connection, ConnectorName, Edid, InvalidRefreshRate, InvalidScaleFactor, Mode, Output,
