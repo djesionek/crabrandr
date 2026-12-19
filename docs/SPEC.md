@@ -111,9 +111,16 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   bad checksum so transient corruption does not create a new identity.
 - **R-PROF-2** If two connected monitors have identical EDIDs (same model, no serial), they
   are disambiguated by connector name, and the profile records that it depends on connector
-  names.
+  names. Every output of such a group (two internal panels count too) gets the identity
+  `fallback:<hash>`, the lowercase hex SHA-256 of `duplicate`, a zero byte, the original
+  identity as written, a zero byte and the connector name. A setup with any `fallback:`
+  identity is connector-dependent.
 - **R-PROF-3** A setup's fingerprint is the sorted set of its monitor identities. On laptops
   the lid state (open/closed) is part of the fingerprint when `lid_aware = true` (default).
+  The fingerprint is the lowercase hex SHA-256 of `crabrandr-fingerprint-v1`, a zero byte,
+  `lid=` plus `open`, `closed` or `none` and a zero byte, then each identity as written
+  followed by a zero byte, sorted by bytes. `none` is used without a lid or with
+  `lid_aware = false`.
   Lid state is not RandR data; it is read from logind, and a lid change counts as a setup
   change even when no RandR event accompanies it.
 - **R-PROF-4** A profile stores its layout by monitor identity, not connector name, and is
