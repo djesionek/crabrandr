@@ -108,8 +108,9 @@ pub trait WmIntegration {
 // `finish_restore` needs to resume; resumed by a due restore that began after the last
 // suspension and ran to the end. The daemon calls `update` with a ticket taken before the
 // state was read; before the update it hands every event the WM sent before the read to
-// `on_wm_event` (for i3 a barrier such as a tick event). Any suspension or resume after the
-// read invalidates the ticket.
+// `on_wm_event` (for i3 a barrier such as a tick event). Any suspension or finished
+// restore (ran or cut off) after the read invalidates the ticket. Restores should not
+// overlap; if they do, the first to finish decides whether tracking resumes.
 struct SnapshotTracker; // on_wm_event, on_setup_change, on_apply, restore_due, finish_restore, begin_read, update
 fn update(&self, ticket: ReadTicket, previous: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout) -> SnapshotUpdate;
 fn restore_due(&self, display_settled: bool, setup: &Setup, profile: Option<&Layout>, wm_outputs: Option<&[WmOutput]>) -> Option<RestoreTicket>;

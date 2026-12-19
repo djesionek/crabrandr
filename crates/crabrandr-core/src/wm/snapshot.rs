@@ -40,9 +40,9 @@ pub enum IgnoreReason {
     /// The [`SnapshotTracker`] is suspended: the outputs, the setup or the layout changed
     /// and no restore has completed since.
     AwaitingRestore,
-    /// The tracker was suspended or resumed after the state was read: the state may show an
-    /// output change the tracker had not yet heard of, or the arrangement a restore has
-    /// replaced since.
+    /// The tracker was suspended or a restore finished after the state was read: the state
+    /// may show an output change the tracker had not yet heard of, or the arrangement a
+    /// restore has changed since.
     StaleRead,
     /// A monitor the profile turns on is not in the current setup: the setup has changed
     /// and the profile is no longer the one that fits it.
@@ -106,11 +106,12 @@ pub(crate) fn update_snapshot(
 /// While suspended, [`restore_due`](Self::restore_due) tells the daemon when to restore
 /// (R-WM-3) and hands out a [`RestoreTicket`] for that restore. The tracker resumes when
 /// [`finish_restore`](Self::finish_restore) takes the ticket back with the restore's
-/// result, provided the restore ran to the end and nothing suspended the tracker after the
-/// ticket was issued. A restore that began earlier was planned for an arrangement that has
+/// result, provided the restore ran to the end and, since the ticket was issued, nothing
+/// suspended the tracker and no other restore finished. A restore that began earlier was planned for an arrangement that has
 /// changed since, and does not count; one cut off because the window manager could not be
 /// reached does not count either, so a half-restored arrangement is never recorded. Only a
-/// due restore yields a ticket, so nothing else can resume the tracker.
+/// due restore yields a ticket, so nothing else can resume the tracker. For restores that
+/// overlap, see "Overlapping restores" under [`finish_restore`](Self::finish_restore).
 ///
 /// A new tracker is suspended, so the daemon restores before it first tracks.
 ///
@@ -131,12 +132,12 @@ pub(crate) fn update_snapshot(
 ///    received by then to [`on_setup_change`](Self::on_setup_change). For i3 this needs a
 ///    barrier, such as a tick event sent after the read: once it arrives, every earlier
 ///    event has been delivered;
-/// 3. pass the ticket to [`update`](Self::update). Any suspension or resume since the
-///    ticket was issued invalidates it, and the state is ignored.
+/// 3. pass the ticket to [`update`](Self::update). Any suspension or finished restore
+///    since the ticket was issued invalidates it, and the state is ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnapshotTracker {
-    /// Advanced on every suspension and every resume, so that a ticket tells whether either
-    /// happened after it was issued.
+    /// Advanced on every suspension and every finished restore, so that a ticket tells
+    /// whether either happened after it was issued.
     generation: u64,
     tracking: bool,
 }
@@ -216,8 +217,9 @@ impl SnapshotTracker {
         }
     }
 
-    /// Ends a restore and resumes tracking if it ran to the end and nothing suspended the
-    /// tracker after `ticket` was issued. Returns whether tracking resumed.
+    /// Ends a restore and resumes tracking if it ran to the end and, since `ticket` was
+    /// issued, nothing suspended the tracker and no other restore finished. Returns whether
+    /// tracking resumed.
     ///
     /// `executed` is what [`WmIntegration::execute`](super::WmIntegration::execute)
     /// returned for the restore's commands; a restore with nothing to do passes `Ok` with
@@ -227,16 +229,28 @@ impl SnapshotTracker {
     /// may not have run: the arrangement may be half restored, so the tracker stays
     /// suspended and [`restore_due`](Self::restore_due) asks for the restore again.
     ///
-    /// Resuming invalidates every [`ReadTicket`] issued before: states read while the
-    /// tracker was suspended may show the arrangement the restore has just replaced.
+    /// Every finished restore, whether it ran or was cut off and whether it resumes
+    /// tracking or not, invalidates every [`ReadTicket`] and [`RestoreTicket`] issued
+    /// before it: a state read earlier may show the arrangement the restore has just
+    /// changed.
+    ///
+    /// # Overlapping restores
+    ///
+    /// [`restore_due`](Self::restore_due) keeps handing out tickets until a restore has
+    /// finished, so the daemon should run one restore at a time. If restores overlap
+    /// anyway, the first to finish decides: if it ran, tracking resumes; if it was cut
+    /// off, the others no longer resume either and the next call to
+    /// [`restore_due`](Self::restore_due) asks for a new restore. Each later one still
+    /// invalidates the states read before it ended, so a state read between two finishing
+    /// restores is never recorded.
     pub fn finish_restore(
         &mut self,
         ticket: RestoreTicket,
         executed: &Result<Vec<CommandOutcome>, WmError>,
     ) -> bool {
         let resumed = executed.is_ok() && ticket.0 == self.generation;
+        self.generation = self.generation.wrapping_add(1);
         if resumed {
-            self.generation = self.generation.wrapping_add(1);
             self.tracking = true;
         }
         resumed
@@ -252,8 +266,8 @@ impl SnapshotTracker {
     /// `previous` of the active profile (R-WM-1, R-WM-2).
     ///
     /// Ignored with [`IgnoreReason::AwaitingRestore`] while suspended, and with
-    /// [`IgnoreReason::StaleRead`] when the tracker was suspended or resumed after
-    /// `ticket` was issued. The caller must have handed every window manager event sent
+    /// [`IgnoreReason::StaleRead`] when the tracker was suspended or a restore finished
+    /// after `ticket` was issued. The caller must have handed every window manager event sent
     /// before the read to [`on_wm_event`](Self::on_wm_event) first; see
     /// [Reading the state](Self#reading-the-state).
     ///
@@ -1200,8 +1214,9 @@ mod tests {
 
     #[test]
     fn a_due_restore_resumes_once() {
-        // Two tickets from the same due restore: the first to finish resumes, and the
-        // second, finishing while tracking, changes nothing.
+        // Two overlapping restores: the first to finish resumes. The second, finishing
+        // while tracking, does not resume again, but a state read before it ended is
+        // stale: its commands may have moved workspaces after the read.
         let mut tracker = SnapshotTracker::new();
         let first = due_restore(&tracker);
         let second = due_restore(&tracker);
@@ -1209,7 +1224,7 @@ mod tests {
         let read = tracker.begin_read();
         assert!(!tracker.finish_restore(second, &ran()));
         assert!(tracker.is_tracking());
-        assert!(matches!(
+        let docked = |tracker: &SnapshotTracker, read| {
             tracker.update(
                 read,
                 &WmSnapshot::default(),
@@ -1217,10 +1232,172 @@ mod tests {
                 &docked_state(),
                 &docked_setup(),
                 &docked_profile(),
-            ),
+            )
+        };
+        assert_eq!(
+            docked(&tracker, read),
+            SnapshotUpdate::Ignored(IgnoreReason::StaleRead)
+        );
+        assert!(matches!(
+            docked(&tracker, tracker.begin_read()),
             SnapshotUpdate::Updated(_)
         ));
         assert!(!due(&tracker, true, Some(&outputs(&[PANEL, DOCK], &[]))));
+    }
+
+    #[test]
+    fn a_cut_off_restore_stops_an_overlapping_one_from_resuming() {
+        let mut tracker = SnapshotTracker::new();
+        let first = due_restore(&tracker);
+        let second = due_restore(&tracker);
+        let cut_off = Err(WmError::Connection("broken pipe".to_owned()));
+        assert!(!tracker.finish_restore(first, &cut_off));
+        assert!(!tracker.finish_restore(second, &ran()));
+        assert!(!tracker.is_tracking());
+        let third = due_restore(&tracker);
+        assert!(tracker.finish_restore(third, &ran()));
+    }
+
+    /// One thing the daemon does, as [`every_ordering_keeps_stale_reads_out`] enumerates them.
+    #[derive(Debug, Clone, Copy)]
+    enum Op {
+        /// An output event, setup change or apply.
+        Suspend,
+        /// `restore_due` hands out a ticket (only taken while one is due).
+        BeginRestore,
+        /// The restore with this ticket finishes: `true` ran, `false` was cut off.
+        FinishRestore(usize, bool),
+        /// A read ticket is taken and the state read.
+        Read,
+        /// The update for this read is applied.
+        Update(usize),
+    }
+
+    /// What has happened so far in one ordering, with the time of each step.
+    #[derive(Clone)]
+    struct History {
+        tracker: SnapshotTracker,
+        now: usize,
+        last_suspension: usize,
+        last_finished_restore: Option<usize>,
+        restores: Vec<(RestoreTicket, bool)>,
+        reads: Vec<(ReadTicket, usize, bool)>,
+        steps: Vec<Op>,
+    }
+
+    /// The window manager's outputs, its state, the setup and the profile, all docked:
+    /// every update the tracker lets through reaches the guard and is recorded.
+    struct Docked {
+        outputs: Vec<WmOutput>,
+        state: WmState,
+        setup: Setup,
+        profile: Layout,
+    }
+
+    /// Runs every ordering of at most `depth` more steps after `history`. Returns how many
+    /// updates were recorded, and checks each: no update records a state read before the
+    /// last suspension or before the last finished restore.
+    fn explore(history: &History, depth: usize, docked: &Docked) -> usize {
+        if depth == 0 {
+            return 0;
+        }
+        let mut next = vec![Op::Suspend, Op::Read];
+        let due = history.tracker.restore_due(
+            true,
+            &docked.setup,
+            Some(&docked.profile),
+            Some(&docked.outputs),
+        );
+        if due.is_some() {
+            next.push(Op::BeginRestore);
+        }
+        for (i, (_, finished)) in history.restores.iter().enumerate() {
+            if !finished {
+                next.push(Op::FinishRestore(i, true));
+                next.push(Op::FinishRestore(i, false));
+            }
+        }
+        for (i, (_, _, applied)) in history.reads.iter().enumerate() {
+            if !applied {
+                next.push(Op::Update(i));
+            }
+        }
+
+        let mut recorded = 0;
+        for op in next {
+            let mut h = history.clone();
+            h.now += 1;
+            h.steps.push(op);
+            match op {
+                Op::Suspend => {
+                    h.tracker.on_apply();
+                    h.last_suspension = h.now;
+                }
+                Op::BeginRestore => h.restores.push((due.unwrap(), false)),
+                Op::FinishRestore(i, ran_to_the_end) => {
+                    let executed = if ran_to_the_end {
+                        ran()
+                    } else {
+                        Err(WmError::Connection("broken pipe".to_owned()))
+                    };
+                    let _ = h.tracker.finish_restore(h.restores[i].0, &executed);
+                    h.restores[i].1 = true;
+                    h.last_finished_restore = Some(h.now);
+                }
+                Op::Read => h.reads.push((h.tracker.begin_read(), h.now, false)),
+                Op::Update(i) => {
+                    let (ticket, read_at, _) = h.reads[i];
+                    h.reads[i].2 = true;
+                    let decision = h.tracker.update(
+                        ticket,
+                        &WmSnapshot::default(),
+                        &docked.outputs,
+                        &docked.state,
+                        &docked.setup,
+                        &docked.profile,
+                    );
+                    match decision {
+                        SnapshotUpdate::Updated(_) | SnapshotUpdate::Unchanged => {
+                            assert!(
+                                read_at > h.last_suspension
+                                    && h.last_finished_restore.is_none_or(|f| read_at > f),
+                                "stale read recorded: {:?}",
+                                h.steps
+                            );
+                            recorded += 1;
+                        }
+                        SnapshotUpdate::Ignored(
+                            IgnoreReason::AwaitingRestore | IgnoreReason::StaleRead,
+                        ) => {}
+                        other => panic!("{other:?} after {:?}", h.steps),
+                    }
+                }
+            }
+            recorded += explore(&h, depth - 1, docked);
+        }
+        recorded
+    }
+
+    #[test]
+    fn every_ordering_keeps_stale_reads_out() {
+        // From a new tracker (suspended at time 0), every ordering of up to seven steps.
+        let docked = Docked {
+            outputs: outputs(&[PANEL, DOCK], &[]),
+            state: docked_state(),
+            setup: docked_setup(),
+            profile: docked_profile(),
+        };
+        let start = History {
+            tracker: SnapshotTracker::new(),
+            now: 0,
+            last_suspension: 0,
+            last_finished_restore: None,
+            restores: Vec::new(),
+            reads: Vec::new(),
+            steps: Vec::new(),
+        };
+        // Some orderings do record: the check is not vacuous.
+        assert!(explore(&start, 7, &docked) > 0);
     }
 
     #[test]
