@@ -37,8 +37,9 @@
 //!   scale, each lists the others as clones, and all list one mode id for their mode: the
 //!   one the first of them chose if it is common, else the lowest common one. A bipartite
 //!   matching decides first whether every output can get a CRTC at all, so a layout with
-//!   too many outputs fails at once; searching for the best assignment only starts when
-//!   one exists.
+//!   too many outputs fails at once; it is exact unless outputs could share. The search for
+//!   the best assignment leaves every branch in which the outputs that can share with no
+//!   one no longer each find a free CRTC.
 //! - **Screen.** The new size is the bounding box of the enabled outputs, at least the
 //!   screen's minimum; a larger box than the maximum is refused. The physical size keeps
 //!   the current DPI per axis, or assumes 96 DPI when the current physical size is unknown.
@@ -672,13 +673,17 @@ type Cost = (usize, usize);
 
 /// The best CRTC per target, as indices into the state's CRTCs; `None` if there is none.
 ///
-/// A search over all assignments, cut short by a lower bound on what the outputs still
-/// to place will cost: those whose current CRTC is out of reach will move, and those
-/// beyond the free CRTCs will share. Callers rule out the unsatisfiable case first with
-/// [`first_without_crtc`], since the bound only works against an assignment found.
+/// A search over all assignments in the server's order, current CRTC first, so the first
+/// of equally good ones wins. Two cuts keep it short: a subtree is left when the outputs
+/// still to place that can share with no one do not each find a free CRTC (a matching),
+/// and once an assignment is found, when a lower bound on what the outputs still to place
+/// will cost (those whose current CRTC is out of reach move, those beyond the free CRTCs
+/// share) cannot beat it.
 fn assign(targets: &[Target]) -> Option<Vec<usize>> {
     struct Search<'a> {
         targets: &'a [Target],
+        /// Per target, whether it can share a CRTC with no other target.
+        loner: Vec<bool>,
         /// Per CRTC index, the targets assigned to it so far.
         users: Vec<Vec<usize>>,
         chosen: Vec<usize>,
@@ -719,12 +724,36 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
             (moved, remaining.saturating_sub(free))
         }
 
+        /// Whether the targets from `next` on that can share with no one still each find a
+        /// free CRTC: a quick test that cuts subtrees without any assignment.
+        fn loners_fit(&self, next: usize) -> bool {
+            let candidates: Vec<Vec<usize>> = (0..self.targets.len())
+                .map(|index| {
+                    let free = |crtc: &&usize| self.users[**crtc].is_empty();
+                    match index >= next && self.loner[index] {
+                        true => self.targets[index]
+                            .candidates
+                            .iter()
+                            .filter(free)
+                            .copied()
+                            .collect(),
+                        false => Vec::new(),
+                    }
+                })
+                .collect();
+            let loners = (next..self.targets.len()).filter(|&index| self.loner[index]);
+            all_matched(loners, &candidates, self.users.len())
+        }
+
         fn run(&mut self, cost: Cost) {
             let next = self.chosen.len();
             let Some(target) = self.targets.get(next) else {
                 self.best = Some((cost, self.chosen.clone()));
                 return;
             };
+            if !self.loners_fit(next) {
+                return;
+            }
             if let Some((best, _)) = &self.best {
                 let bound = self.bound(next);
                 if (cost.0 + bound.0, cost.1 + bound.1) >= *best {
@@ -751,8 +780,15 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
         }
     }
 
+    let loner = (0..targets.len())
+        .map(|index| {
+            (0..targets.len())
+                .all(|other| other == index || !targets[index].can_share_with(&targets[other]))
+        })
+        .collect();
     let mut search = Search {
         targets,
+        loner,
         users: vec![Vec::new(); crtc_count(targets)],
         chosen: Vec::with_capacity(targets.len()),
         best: None,
@@ -804,28 +840,6 @@ fn first_without_crtc(targets: &[Target]) -> Option<usize> {
         })
         .collect();
 
-    fn augment(
-        label: usize,
-        candidates: &[Vec<usize>],
-        holder: &mut [Option<usize>],
-        seen: &mut [bool],
-    ) -> bool {
-        for &crtc in &candidates[label] {
-            if std::mem::replace(&mut seen[crtc], true) {
-                continue;
-            }
-            let free = match holder[crtc] {
-                None => true,
-                Some(other) => augment(other, candidates, holder, seen),
-            };
-            if free {
-                holder[crtc] = Some(label);
-                return true;
-            }
-        }
-        false
-    }
-
     let mut holder = vec![None; crtcs];
     let mut placed = vec![false; targets.len()];
     for (index, &label) in group.iter().enumerate() {
@@ -840,24 +854,67 @@ fn first_without_crtc(targets: &[Target]) -> Option<usize> {
     None
 }
 
+/// Finds `label` a CRTC among its `candidates` along an augmenting path, moving the labels
+/// already placed (`holder`, per CRTC) to other candidates of theirs where needed.
+fn augment(
+    label: usize,
+    candidates: &[Vec<usize>],
+    holder: &mut [Option<usize>],
+    seen: &mut [bool],
+) -> bool {
+    for &crtc in &candidates[label] {
+        if std::mem::replace(&mut seen[crtc], true) {
+            continue;
+        }
+        let free = match holder[crtc] {
+            None => true,
+            Some(other) => augment(other, candidates, holder, seen),
+        };
+        if free {
+            holder[crtc] = Some(label);
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `labels` can each get its own CRTC among `candidates[label]`.
+fn all_matched(
+    labels: impl IntoIterator<Item = usize>,
+    candidates: &[Vec<usize>],
+    crtcs: usize,
+) -> bool {
+    let mut holder = vec![None; crtcs];
+    labels
+        .into_iter()
+        .all(|label| augment(label, candidates, &mut holder, &mut vec![false; crtcs]))
+}
+
 /// [`assign`], or the first output, in the server's order, that the ones before it leave
 /// without a CRTC.
 ///
-/// The matching in [`first_without_crtc`] decides this at once unless outputs could
-/// share: then a group of them may need more than one CRTC, which only searching prefixes
-/// of the outputs tells.
+/// Unless outputs could share, the matching in [`first_without_crtc`] tells this exactly.
+/// Otherwise a group of outputs that could share may still need several CRTCs, so the
+/// matching only bounds where the outputs run out: the shortest prefix of them that has no
+/// assignment, up to that bound, names the output.
 fn assign_or_explain(targets: &[Target]) -> Result<Vec<usize>, PlanError> {
     let not_enough = |index: usize| PlanError::NotEnoughCrtcs(targets[index].name.clone());
-    if let Some(index) = first_without_crtc(targets) {
+    let relaxed = first_without_crtc(targets);
+    let sharing = (0..targets.len())
+        .any(|index| (0..index).any(|other| targets[index].can_share_with(&targets[other])));
+    if !sharing && let Some(index) = relaxed {
         return Err(not_enough(index));
     }
-    if let Some(assignment) = assign(targets) {
+    if relaxed.is_none()
+        && let Some(assignment) = assign(targets)
+    {
         return Ok(assignment);
     }
-    let failing = (1..targets.len())
+    let limit = relaxed.map_or(targets.len(), |index| index + 1);
+    let count = (1..limit)
         .find(|&count| assign(&targets[..count]).is_none())
-        .unwrap_or(targets.len());
-    Err(not_enough(failing - 1))
+        .unwrap_or(limit);
+    Err(not_enough(count - 1))
 }
 
 /// What a CRTC shows: now, or once the layout is applied.

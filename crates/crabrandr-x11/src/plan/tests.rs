@@ -1775,3 +1775,277 @@ fn many_mirrored_clones_share_one_crtc_at_once() {
         11
     );
 }
+
+#[test]
+fn last_output_needing_the_first_crtc_is_placed_at_once() {
+    // Every output can use every CRTC, except the last output: it can only use the first.
+    let (mut state, screen, wanted) = wall(12, 12);
+    let ids: Vec<u32> = state.crtcs.iter().map(|crtc| crtc.id).collect();
+    state.outputs[11].crtcs = vec![ids[0]];
+    let requests = quickly(|| run((state, screen), &wanted));
+    let last = configs(&requests)
+        .into_iter()
+        .find(|config| config.outputs == [0x10b])
+        .unwrap();
+    assert_eq!(last.crtc, ids[0]);
+}
+
+#[test]
+fn clone_group_needing_two_crtcs_names_the_output_left_over() {
+    // The panel and DP-1 could share, but have no CRTC in common, so they take both. DP-2
+    // is then left without one, before HDMI-1 is.
+    let mut state = machine();
+    state.crtcs.pop();
+    state.outputs[0].crtcs = vec![C0];
+    state.outputs[1].crtcs = vec![C1];
+    state.outputs[0].clones = vec![DP1];
+    state.outputs[1].clones = vec![EDP];
+    state.outputs[2].crtcs = vec![C0, C1];
+    state.outputs[3] = OutputInfo {
+        crtcs: vec![C0],
+        ..output(HDMI, "HDMI-1", &[M1080])
+    };
+    let wanted = layout(&[
+        ("eDP-1", Some(settings(1920, 1080, 0, 0))),
+        ("DP-1", Some(settings(1920, 1080, 0, 0))),
+        ("DP-2", Some(settings(1920, 1080, 1920, 0))),
+        ("HDMI-1", Some(settings(1920, 1080, 3840, 0))),
+    ]);
+    assert_eq!(
+        plan_error((state, screen(1920, 1080)), &wanted),
+        PlanError::NotEnoughCrtcs(ConnectorName::new("DP-2"))
+    );
+}
+
+// The recorded dumps of `tests/fixtures`.
+
+/// A fixture's state, and a screen as large as its enabled CRTCs reach: the dump records
+/// no screen size.
+fn fixture(json: &str) -> (RandrState, ScreenInfo) {
+    let state = crate::dump::parse(json).unwrap().state;
+    let reach = |start: i16, extent: u16| u16::try_from(i32::from(start) + i32::from(extent));
+    let width = state
+        .crtcs
+        .iter()
+        .filter(|crtc| crtc.mode != 0)
+        .map(|crtc| reach(crtc.x, crtc.width).unwrap())
+        .max()
+        .unwrap();
+    let height = state
+        .crtcs
+        .iter()
+        .filter(|crtc| crtc.mode != 0)
+        .map(|crtc| reach(crtc.y, crtc.height).unwrap())
+        .max()
+        .unwrap();
+    (state, screen(width, height))
+}
+
+fn laptop_only() -> (RandrState, ScreenInfo) {
+    fixture(include_str!("../../tests/fixtures/laptop-only.json"))
+}
+
+fn docked_identical() -> (RandrState, ScreenInfo) {
+    fixture(include_str!(
+        "../../tests/fixtures/docked-identical-monitors.json"
+    ))
+}
+
+fn desktop_rotated_scaled() -> (RandrState, ScreenInfo) {
+    fixture(include_str!(
+        "../../tests/fixtures/desktop-rotated-scaled.json"
+    ))
+}
+
+/// What the state shows now, as a layout: every output, enabled or not.
+fn current_layout(state: &RandrState) -> ResolvedLayout {
+    ResolvedLayout {
+        outputs: translate::outputs(state)
+            .unwrap()
+            .into_iter()
+            .map(|output| (output.connector, output.current))
+            .collect(),
+    }
+}
+
+/// `layout` with `name` set to `config`.
+fn with(layout: &ResolvedLayout, name: &str, config: Option<OutputSettings>) -> ResolvedLayout {
+    let mut changed = layout.clone();
+    changed.outputs.insert(
+        ConnectorName::new(name),
+        config.map_or(OutputConfig::Disabled, OutputConfig::Enabled),
+    );
+    changed
+}
+
+fn settings_of(layout: &ResolvedLayout, name: &str) -> OutputSettings {
+    *layout.outputs[&ConnectorName::new(name)]
+        .settings()
+        .unwrap()
+}
+
+#[test]
+fn every_recorded_fixture_plans_its_own_layout_as_nothing() {
+    for fixture in [laptop_only(), docked_identical(), desktop_rotated_scaled()] {
+        let own = current_layout(&fixture.0);
+        assert_eq!(run(fixture, &own), vec![]);
+    }
+}
+
+#[test]
+fn every_recorded_fixture_turns_each_output_off_in_turn() {
+    for fixture in [laptop_only, docked_identical, desktop_rotated_scaled] {
+        let own = current_layout(&fixture().0);
+        let enabled: Vec<&ConnectorName> = own
+            .outputs
+            .iter()
+            .filter(|(_, config)| config.is_enabled())
+            .map(|(name, _)| name)
+            .collect();
+        if enabled.len() < 2 {
+            continue;
+        }
+        for name in enabled {
+            let mut off = own.clone();
+            off.outputs.insert(name.clone(), OutputConfig::Disabled);
+            let requests = run(fixture(), &off);
+            assert_eq!(requests[0].step, Disable, "{name}");
+        }
+    }
+}
+
+#[test]
+fn laptop_only_fixture_changes_mode_and_turns_scaled() {
+    let own = current_layout(&laptop_only().0);
+    let panel = settings_of(&own, "eDP-1");
+    let full_hd = with(
+        &own,
+        "eDP-1",
+        Some(OutputSettings {
+            mode: request(1920, 1080, None),
+            ..panel
+        }),
+    );
+    let requests = run(laptop_only(), &full_hd);
+    assert_eq!(
+        steps(&requests),
+        [
+            (ScreenSize, None, 0),
+            (ScaleStep, Some("eDP-1"), 50),
+            (Configure, Some("eDP-1"), 50),
+        ]
+    );
+    run(
+        laptop_only(),
+        &with(
+            &own,
+            "eDP-1",
+            Some(OutputSettings {
+                rotation: Rotation::Left,
+                scale: Scale::uniform(0.8).unwrap(),
+                ..panel
+            }),
+        ),
+    );
+}
+
+#[test]
+fn docked_fixture_opens_the_lid_and_rearranges() {
+    let own = current_layout(&docked_identical().0);
+    // The panel comes on right of both monitors, on the free CRTC.
+    let lid_open = with(&own, "eDP-1", Some(settings(1366, 768, 5120, 0)));
+    let requests = run(docked_identical(), &lid_open);
+    assert_eq!(configs(&requests)[0].crtc, 52);
+
+    // The two identical monitors swap places: each stays on its CRTC.
+    let (left, right) = (settings_of(&own, "DP-1"), settings_of(&own, "DP-2"));
+    let swapped = with(
+        &with(
+            &own,
+            "DP-1",
+            Some(OutputSettings {
+                position: right.position,
+                ..left
+            }),
+        ),
+        "DP-2",
+        Some(OutputSettings {
+            position: left.position,
+            ..right
+        }),
+    );
+    let requests = run(docked_identical(), &swapped);
+    assert_eq!(
+        steps(&requests),
+        [
+            (ScaleStep, Some("DP-1"), 50),
+            (Configure, Some("DP-1"), 50),
+            (ScaleStep, Some("DP-2"), 51),
+            (Configure, Some("DP-2"), 51),
+        ]
+    );
+
+    // Both drop to 1920x1080: shrunk before the screen shrinks.
+    let smaller = with(
+        &with(
+            &own,
+            "DP-1",
+            Some(OutputSettings {
+                mode: request(1920, 1080, None),
+                ..left
+            }),
+        ),
+        "DP-2",
+        Some(OutputSettings {
+            mode: request(1920, 1080, None),
+            position: Position { x: 1920, y: 0 },
+            ..right
+        }),
+    );
+    let requests = run(docked_identical(), &smaller);
+    assert_eq!(requests.last().unwrap().step, ScreenSize);
+}
+
+#[test]
+fn desktop_fixture_drops_scale_and_rotation() {
+    let own = current_layout(&desktop_rotated_scaled().0);
+    let uhd = settings_of(&own, "DP-0");
+    let tv = settings_of(&own, "HDMI-0");
+    let plain = with(
+        &with(
+            &own,
+            "DP-0",
+            Some(OutputSettings {
+                scale: Scale::ONE,
+                ..uhd
+            }),
+        ),
+        "HDMI-0",
+        Some(OutputSettings {
+            rotation: Rotation::Normal,
+            ..tv
+        }),
+    );
+    let requests = run(desktop_rotated_scaled(), &plain);
+    assert!(requests.contains(&PlannedRequest {
+        step: ApplyStep::Scale,
+        output: Some(ConnectorName::new("DP-0")),
+        request: Request::SetCrtcTransform {
+            crtc: 60,
+            transform: CrtcInfo::IDENTITY,
+            filter: Filter::Nearest,
+        },
+    }));
+
+    // The TV moves into the space the unscaled monitor freed, upright.
+    let moved = with(
+        &plain,
+        "HDMI-0",
+        Some(OutputSettings {
+            position: Position { x: 3840, y: 0 },
+            rotation: Rotation::Normal,
+            ..tv
+        }),
+    );
+    run(desktop_rotated_scaled(), &moved);
+}

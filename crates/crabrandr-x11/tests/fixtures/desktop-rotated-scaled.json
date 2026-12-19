@@ -1,5 +1,5 @@
 {
-  "format": 1,
+  "format": 2,
   "crabrandr": "",
   "redacted": true,
   "note": "Synthetic fixture, built by hand: made-up vendor ids, serials and names; not a capture of any real monitor.",
@@ -16,6 +16,11 @@
           1
         ],
         "num_preferred": 1,
+        "crtcs": [
+          60,
+          61
+        ],
+        "clones": [],
         "edid": {
           "type_atom": 19,
           "format": 8,
@@ -33,6 +38,11 @@
           3
         ],
         "num_preferred": 1,
+        "crtcs": [
+          60,
+          61
+        ],
+        "clones": [],
         "edid": {
           "type_atom": 19,
           "format": 8,
@@ -46,6 +56,11 @@
         "crtc": 0,
         "modes": [],
         "num_preferred": 0,
+        "crtcs": [
+          60,
+          61
+        ],
+        "clones": [],
         "edid": null
       },
       {
@@ -55,6 +70,11 @@
         "crtc": 0,
         "modes": [],
         "num_preferred": 0,
+        "crtcs": [
+          60,
+          61
+        ],
+        "clones": [],
         "edid": null
       }
     ],
@@ -63,8 +83,11 @@
         "id": 60,
         "x": 0,
         "y": 0,
+        "width": 5760,
+        "height": 3240,
         "mode": 5,
         "rotation": 1,
+        "rotations": 63,
         "transform": [
           98304,
           0,
@@ -75,14 +98,18 @@
           0,
           0,
           65536
-        ]
+        ],
+        "transforms": true
       },
       {
         "id": 61,
         "x": 3840,
         "y": 0,
+        "width": 1080,
+        "height": 1920,
         "mode": 1,
         "rotation": 2,
+        "rotations": 63,
         "transform": [
           65536,
           0,
@@ -93,7 +120,8 @@
           0,
           0,
           65536
-        ]
+        ],
+        "transforms": true
       }
     ],
     "modes": [

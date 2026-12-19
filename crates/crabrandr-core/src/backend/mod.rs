@@ -30,6 +30,10 @@ pub trait DisplayBackend: Send {
 
     /// Applies `layout`. Outputs the layout does not list are turned off.
     ///
+    /// Every backend rejects, with [`ApplyError::Rejected`] and before changing anything, a
+    /// layout that fails [`ResolvedLayout::validate`] (several primary outputs, a negative
+    /// position): the check holds for every display system, so backends must agree on it.
+    ///
     /// All-or-nothing as far as the display system allows (R-X11-3); the error says which
     /// case happened:
     ///
