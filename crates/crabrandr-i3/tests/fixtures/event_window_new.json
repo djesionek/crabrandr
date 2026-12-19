@@ -1,0 +1,4 @@
+{"change": "new",
+ "container": {"id": 35569536, "name": "xterm", "type": "con", "layout": "splith", "focused": true, "urgent": false,
+   "window": 20971526, "nodes": [], "floating_nodes": [], "focus": [],
+   "window_properties": {"class": "XTerm", "instance": "xterm", "title": "xterm", "transient_for": null}}}

@@ -1,0 +1,46 @@
+{
+  "id": 6875648, "name": "root", "type": "root", "layout": "splith", "urgent": false, "focused": false,
+  "rect": {"x": 0, "y": 0, "width": 1280, "height": 800}, "window_rect": {"x": 0, "y": 0, "width": 0, "height": 0},
+  "window": null, "focus": [8695632], "floating_nodes": [],
+  "nodes": [
+    {
+      "id": 8695632, "name": "eDP-1", "type": "output", "layout": "output", "urgent": false, "focused": false,
+      "rect": {"x": 0, "y": 0, "width": 1280, "height": 800}, "window_rect": {"x": 0, "y": 0, "width": 0, "height": 0},
+      "window": null, "focus": [8695700], "floating_nodes": [],
+      "nodes": [
+        {
+          "id": 8695700, "name": "1: www", "type": "workspace", "layout": "splith", "output": "eDP-1",
+          "urgent": false, "focused": false,
+          "rect": {"x": 0, "y": 0, "width": 1280, "height": 780}, "window_rect": {"x": 0, "y": 0, "width": 0, "height": 0},
+          "window": null, "focus": [8695800, 8695900],
+          "nodes": [
+            {
+              "id": 8695800, "name": "Mozilla Firefox", "type": "con", "layout": "splith", "urgent": false, "focused": true,
+              "border": "pixel", "current_border_width": 2, "percent": 0.5, "orientation": "none",
+              "rect": {"x": 0, "y": 0, "width": 640, "height": 780}, "window_rect": {"x": 2, "y": 0, "width": 636, "height": 778},
+              "deco_rect": {"x": 0, "y": 0, "width": 0, "height": 0},
+              "geometry": {"x": 0, "y": 0, "width": 640, "height": 780},
+              "window": 4194311, "focus": [], "nodes": [], "floating_nodes": [],
+              "window_properties": {"class": "Firefox", "instance": "Navigator", "title": "Mozilla Firefox", "transient_for": null}
+            }
+          ],
+          "floating_nodes": [
+            {
+              "id": 8695900, "name": null, "type": "floating_con", "layout": "splith", "urgent": false, "focused": false,
+              "rect": {"x": 100, "y": 100, "width": 400, "height": 300}, "window_rect": {"x": 0, "y": 0, "width": 0, "height": 0},
+              "window": null, "focus": [8696000], "floating_nodes": [],
+              "nodes": [
+                {
+                  "id": 8696000, "name": "urxvt", "type": "con", "layout": "splith", "urgent": false, "focused": false,
+                  "rect": {"x": 100, "y": 100, "width": 400, "height": 300}, "window_rect": {"x": 0, "y": 0, "width": 400, "height": 300},
+                  "window": 4194400, "focus": [], "nodes": [], "floating_nodes": [],
+                  "window_properties": {"class": "URxvt", "instance": "urxvt", "title": "urxvt", "transient_for": 4194311}
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
