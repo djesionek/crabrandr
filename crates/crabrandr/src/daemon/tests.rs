@@ -814,10 +814,7 @@ fn answers_are_written_when_the_end_of_the_stream_is_already_there() {
             .unwrap();
         let served = tokio::spawn(connection(
             server_end,
-            Shared {
-                events: Events::default(),
-                pause: PauseFlag::default(),
-            },
+            detached_shared(),
             Duration::from_secs(60),
             permit,
         ));
@@ -829,6 +826,15 @@ fn answers_are_written_when_the_end_of_the_stream_is_already_there() {
         assert_eq!(answers.lines().count(), 2, "answers lost: {answers:?}");
         served.await.unwrap();
     });
+}
+
+/// Shared state that is not kept in a file.
+fn detached_shared() -> Shared {
+    let events = Events::default();
+    Shared {
+        pause: PauseState::in_memory(events.clone()),
+        events,
+    }
 }
 
 /// Runs `scenario` on a runtime whose clock is paused: time moves only when every task is
@@ -851,10 +857,7 @@ fn in_virtual_time<F: std::future::Future>(
         // The deadline starts at accept, which is now.
         let served = tokio::spawn(connection(
             server_end,
-            Shared {
-                events: Events::default(),
-                pause: PauseFlag::default(),
-            },
+            detached_shared(),
             IDLE_TIMEOUT,
             permit,
         ));
@@ -1084,18 +1087,134 @@ fn pause_and_resume_refuse_params_and_need_hello() {
 }
 
 #[test]
-fn a_new_daemon_starts_active() {
+fn a_restarted_daemon_is_still_paused_and_says_since_when() {
     let tmp = TempDir::new();
     let daemon = TestDaemon::start(&tmp.socket()).unwrap();
     let mut raw = Raw::connect(&tmp.socket());
     raw.hello();
-    call(&mut raw, 2, "pause");
+    assert!(raw.ask(json!({"id": 2, "method": "status"}))["result"]["paused_since"].is_null());
+    call(&mut raw, 3, "pause");
+    let since = raw.ask(json!({"id": 4, "method": "status"}))["result"]["paused_since"].clone();
+    assert!(since.as_u64().is_some_and(|s| s > 0), "{since}");
     daemon.stop();
+
     let daemon = TestDaemon::start(&tmp.socket()).unwrap();
-    assert!(!daemon.pause.is_paused());
+    assert!(daemon.pause.is_paused());
+    assert!(daemon.pause.permit().is_none());
     let mut raw = Raw::connect(&tmp.socket());
     raw.hello();
-    assert!(!status_paused(&mut raw, 2));
+    let status = raw.ask(json!({"id": 2, "method": "status"}));
+    assert_eq!(status["result"]["paused"], true);
+    assert_eq!(status["result"]["paused_since"], since);
+
+    call(&mut raw, 3, "resume");
+    daemon.stop();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    assert!(
+        !daemon.pause.is_paused(),
+        "a resumed daemon restarts active"
+    );
+    assert!(daemon.pause.permit().is_some());
+    daemon.stop();
+}
+
+#[test]
+fn a_restart_after_a_crash_stays_paused() {
+    // A crash leaves the file and a stale socket behind; the lock is gone with the process.
+    let tmp = TempDir::new();
+    fs::write(tmp.path().join("crabrandr.paused"), "1700000000\n").unwrap();
+    stale_socket(&tmp.socket());
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    assert_eq!(daemon.pause.since(), Some(1_700_000_000));
+    daemon.stop();
+}
+
+#[test]
+fn an_unreadable_pause_file_means_paused() {
+    let tmp = TempDir::new();
+    fs::write(tmp.path().join("crabrandr.paused"), "garbage").unwrap();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    assert!(daemon.pause.is_paused());
+    daemon.stop();
+}
+
+#[test]
+fn resume_that_cannot_be_saved_leaves_the_state_alone() {
+    let tmp = TempDir::new();
+    // A directory where the state file goes: it cannot be replaced by a file.
+    fs::create_dir(tmp.path().join("crabrandr.paused")).unwrap();
+    let daemon = TestDaemon::start(&tmp.socket());
+    // Starting treats the unreadable path as paused; resuming then cannot remove it.
+    let daemon = daemon.unwrap();
+    assert!(daemon.pause.is_paused());
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    let answer = call(&mut raw, 2, "resume");
+    assert_eq!(error_code(&answer), "internal");
+    assert!(status_paused(&mut raw, 3), "the state did not change");
+    daemon.stop();
+}
+
+#[test]
+fn concurrent_pauses_and_resumes_leave_every_subscriber_with_the_final_state() {
+    const CLIENTS: usize = 6;
+    const ROUNDS: u64 = 25;
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut watchers: Vec<Raw> = (0..3)
+        .map(|_| {
+            let mut raw = Raw::connect(&tmp.socket());
+            raw.hello();
+            raw.send_line(&json!({"id": 2, "method": "subscribe"}).to_string());
+            assert_eq!(raw.recv().unwrap(), json!({"id": 2, "result": {}}));
+            raw
+        })
+        .collect();
+    let socket = tmp.socket();
+    let workers: Vec<_> = (0..CLIENTS)
+        .map(|n| {
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                let mut raw = Raw::connect(&socket);
+                raw.hello();
+                for round in 0..ROUNDS {
+                    let method = if (n as u64 + round).is_multiple_of(2) {
+                        "pause"
+                    } else {
+                        "resume"
+                    };
+                    let answer = call(&mut raw, 10 + round, method);
+                    assert!(answer["result"].is_object(), "{answer}");
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let final_paused = daemon.pause.is_paused();
+    // Every change is queued before its answer, so all events are in each queue now; the
+    // marker ends the read.
+    daemon
+        .events
+        .publish(&Event::TrialStarted { timeout_secs: 1 });
+    for watcher in &mut watchers {
+        let mut last = None;
+        let mut previous = None;
+        loop {
+            let event = watcher.recv().expect("connection closed");
+            match event["event"].as_str().unwrap() {
+                "trial_started" => break,
+                name @ ("paused" | "resumed") => {
+                    assert_ne!(previous, Some(name.to_owned()), "an event repeated: {name}");
+                    previous = Some(name.to_owned());
+                    last = Some(name == "paused");
+                }
+                other => panic!("unexpected event {other}"),
+            }
+        }
+        assert_eq!(last.unwrap_or(false), final_paused);
+    }
     daemon.stop();
 }
 
@@ -1109,5 +1228,75 @@ fn the_client_pauses_and_resumes() {
     assert!(client.status().unwrap().paused);
     client.resume().unwrap();
     assert!(!client.status().unwrap().paused);
+    daemon.stop();
+}
+
+fn virtual_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_permit_is_refused_while_paused_and_pause_waits_for_a_running_apply() {
+    virtual_runtime().block_on(async {
+        let state = PauseState::in_memory(Events::default());
+        let permit = state.permit().expect("active: leave to apply");
+        let pausing = tokio::spawn({
+            let state = state.clone();
+            async move { state.pause(Duration::from_secs(30)).await }
+        });
+        // The state is in force for applies that have not started, at once.
+        tokio::task::yield_now().await;
+        assert!(state.is_paused());
+        assert!(state.permit().is_none());
+        // The answer waits for the running apply.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(
+            !pausing.is_finished(),
+            "answered while an apply was running"
+        );
+        drop(permit);
+        pausing.await.unwrap().unwrap();
+        assert!(state.permit().is_none());
+        state.resume().unwrap();
+        assert!(state.permit().is_some());
+    });
+}
+
+#[test]
+fn pause_gives_up_waiting_for_an_apply_that_does_not_end() {
+    virtual_runtime().block_on(async {
+        let state = PauseState::in_memory(Events::default());
+        let _stuck = state.permit().unwrap();
+        let result = state.pause(Duration::from_secs(30)).await;
+        assert!(matches!(result, Err(PauseError::ApplyStillRunning)));
+        assert!(state.is_paused(), "paused all the same");
+        assert!(state.permit().is_none());
+    });
+}
+
+#[test]
+fn the_answer_to_pause_waits_for_the_running_apply() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let permit = daemon.pause.permit().unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    raw.send_line(&json!({"id": 2, "method": "pause"}).to_string());
+    // Paused for new applies as soon as the request is taken up.
+    let paused_at = std::time::Instant::now();
+    while daemon.pause.permit().is_some() {
+        assert!(paused_at.elapsed() < HANG_GUARD, "pause never took effect");
+        std::thread::yield_now();
+    }
+    // A second connection answers meanwhile, and shows paused.
+    let mut other = Raw::connect(&tmp.socket());
+    other.hello();
+    assert!(status_paused(&mut other, 2));
+    drop(permit);
+    assert_eq!(raw.recv().unwrap(), json!({"id": 2, "result": {}}));
     daemon.stop();
 }

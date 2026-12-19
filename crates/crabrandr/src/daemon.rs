@@ -4,7 +4,8 @@
 //! a time through a lock file, a stale socket is replaced, the file is removed on exit),
 //! reads request lines, answers `hello`, `status`, `subscribe`, `pause` and `resume`, and
 //! answers every other method of the protocol with `not_implemented`. The apply path comes
-//! with M2-04, the match-and-apply loop with M2-05; that loop consults [`PauseFlag`].
+//! with M2-04, the match-and-apply loop with M2-05; that loop takes
+//! its permits from [`PauseState`].
 //!
 //! No client can stall the loop: every connection has its own task and a bounded queue of
 //! outgoing lines, and a connection whose queue is full is disconnected.
@@ -36,7 +37,7 @@ use tokio::{
 
 mod pause;
 
-pub use pause::PauseFlag;
+pub use pause::{ApplyPermit, PauseError, PauseState};
 
 use crate::{
     paths::{self, RuntimeDirError},
@@ -186,7 +187,7 @@ impl Events {
 pub struct Server {
     listener: UnixListener,
     events: Events,
-    pause: PauseFlag,
+    pause: PauseState,
     // Field order is drop order: the socket closes, its file goes, then the lock is let go.
     _file: SocketFile,
     _lock: File,
@@ -246,10 +247,12 @@ impl Server {
         std_listener.set_nonblocking(true).map_err(io_error)?;
         let listener = UnixListener::from_std(std_listener).map_err(io_error)?;
         tracing::info!(path = %path.display(), "listening");
+        let events = Events::default();
+        let pause = PauseState::new(events.clone(), Some(path.with_extension("paused")));
         Ok(Self {
             listener,
-            events: Events::default(),
-            pause: PauseFlag::default(),
+            events,
+            pause,
             _file: file,
             _lock: lock,
         })
@@ -260,8 +263,8 @@ impl Server {
         self.events.clone()
     }
 
-    /// The paused state of this server; the match-and-apply loop consults it.
-    pub fn pause_flag(&self) -> PauseFlag {
+    /// The pause state of this server; the match-and-apply loop takes its permits from it.
+    pub fn pause_state(&self) -> PauseState {
         self.pause.clone()
     }
 
@@ -330,7 +333,7 @@ fn refuse(stream: &UnixStream) {
 #[derive(Clone)]
 struct Shared {
     events: Events,
-    pause: PauseFlag,
+    pause: PauseState,
 }
 
 /// What one connection has done so far.
@@ -347,7 +350,7 @@ struct Reply {
 }
 
 /// Answers one parsed line.
-fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
+async fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
     let plain = |response| Reply {
         response,
         subscribe: false,
@@ -397,11 +400,12 @@ fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
             &StatusResult {
                 setup: None,
                 paused: shared.pause.is_paused(),
+                paused_since: shared.pause.since(),
                 trial: false,
             },
         ),
-        Call::Pause(_) => set_paused(id, true, shared),
-        Call::Resume(_) => set_paused(id, false, shared),
+        Call::Pause(_) => pause_answer(id, shared.pause.pause(pause::DRAIN_TIMEOUT).await),
+        Call::Resume(_) => pause_answer(id, shared.pause.resume()),
         Call::Subscribe(_) => {
             let subscribe = !state.subscribed;
             state.subscribed = true;
@@ -418,18 +422,23 @@ fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
     })
 }
 
-/// Pauses or resumes. Asking for the state the daemon is in is not an error and sends no
-/// event: `paused` and `resumed` mean the state changed.
-fn set_paused(id: u64, paused: bool, shared: &Shared) -> Response {
-    if shared.pause.set(paused) {
-        tracing::info!(paused, "automatic applying switched");
-        shared.events.publish(&if paused {
-            Event::Paused
-        } else {
-            Event::Resumed
-        });
+fn pause_answer(id: u64, result: Result<(), PauseError>) -> Response {
+    match result {
+        Ok(()) => Response::ok(id, &crate::protocol::Empty {}),
+        Err(PauseError::Persist(error)) => {
+            tracing::error!(%error, "cannot keep the pause state in its file");
+            Response::error(
+                Some(id),
+                ErrorCode::Internal,
+                format!("cannot save the pause state: {error}; the state did not change"),
+            )
+        }
+        Err(PauseError::ApplyStillRunning) => Response::error(
+            Some(id),
+            ErrorCode::Internal,
+            "paused, but an apply is still running; nothing new will start",
+        ),
     }
-    Response::ok(id, &crate::protocol::Empty {})
 }
 
 fn method_name(call: &Call) -> &'static str {
@@ -574,7 +583,7 @@ async fn read_requests(
             continue;
         }
         let reply = match std::str::from_utf8(buf.trim_ascii_end()) {
-            Ok(line) => respond(line, &mut state, shared),
+            Ok(line) => respond(line, &mut state, shared).await,
             Err(_) => Reply {
                 response: Response::error(None, ErrorCode::BadRequest, "not UTF-8"),
                 subscribe: false,

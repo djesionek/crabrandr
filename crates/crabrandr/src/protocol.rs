@@ -154,6 +154,9 @@ pub struct StatusResult {
     /// `None` until the daemon has read the display.
     pub setup: Option<SetupStatus>,
     pub paused: bool,
+    /// Unix seconds since when the daemon is paused; absent while it is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_since: Option<u64>,
     /// A trial apply is waiting for `confirm` or `revert`.
     pub trial: bool,
 }

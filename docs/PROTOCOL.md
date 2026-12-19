@@ -59,7 +59,7 @@ the range the daemon speaks. Both are 1 today.
 | Method | Params | Result |
 |---|---|---|
 | `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>"}` |
-| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "trial": bool}` |
+| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool}` |
 | `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | `{"saved": bool}` |
 | `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}` |
 | `confirm`, `revert` | `{}` | `{}` |
@@ -68,6 +68,13 @@ the range the daemon speaks. Both are 1 today.
 
 A target is `{"kind": "profile", "name": "..."}`, `{"kind": "preset", "name": "..."}` or
 `{"kind": "layout", "layout": <a layout object, the JSON form of core's `Layout`>}`.
+
+`pause` answers once the paused state is in force: new applies are refused from then on and
+an apply already running has finished, or after 30 seconds with an `internal` error (the
+daemon is paused all the same). Pausing a paused daemon, or resuming an active one, is not an
+error. The paused state is kept in a file next to the socket and survives a daemon restart
+within the login session. If the file cannot be written or removed, the answer is an
+`internal` error and the state is unchanged.
 
 `setup` in `status` is the setup the daemon last read; it is `null` while the daemon has not
 read the display. `profile` is null when no saved profile matches.

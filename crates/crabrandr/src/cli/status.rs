@@ -39,6 +39,9 @@ struct DaemonJson {
     version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     paused: Option<bool>,
+    /// Unix seconds since when the daemon is paused; only while it is paused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paused_since: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trial: Option<bool>,
 }
@@ -54,6 +57,7 @@ impl From<&DaemonReport> for DaemonJson {
             error: report.as_ref().err().cloned(),
             version: daemon.as_ref().map(|d| d.version.clone()),
             paused: daemon.as_ref().map(|d| d.status.paused),
+            paused_since: daemon.as_ref().and_then(|d| d.status.paused_since),
             trial: daemon.as_ref().map(|d| d.status.trial),
         }
     }
@@ -65,6 +69,27 @@ struct MonitorJson {
     monitor: String,
     model: Option<String>,
     output: OutputJson,
+}
+
+/// Unix seconds as `2026-12-19 14:03:22 UTC`.
+pub(super) fn utc(secs: u64) -> String {
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Civil date from a day count (proleptic Gregorian), shifted to start in March.
+    let z = days as i64 + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 pub(super) fn lid_word(lid: Option<LidReading>) -> &'static str {
@@ -167,7 +192,11 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
             out,
             "Daemon: running (version {}), {}{}",
             d.version,
-            if d.status.paused { "paused" } else { "active" },
+            match d.status.paused_since {
+                Some(since) => format!("paused since {}", utc(since)),
+                None if d.status.paused => "paused".to_owned(),
+                None => "active".to_owned(),
+            },
             if d.status.trial {
                 ", trial apply pending"
             } else {

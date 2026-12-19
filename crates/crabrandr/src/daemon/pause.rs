@@ -1,27 +1,179 @@
-//! The paused flag (R-DMN-5).
+//! The pause state (R-DMN-5) and the permit the match-and-apply loop takes from it.
 //!
-//! While paused, the daemon still notices display changes but applies nothing on its own.
-//! The match-and-apply loop (M2-05) asks [`PauseFlag::is_paused`] before it applies; this
-//! module only owns the state. It is not saved: a restarted daemon starts active (SPEC
-//! R-DMN-5).
+//! # Contract for the match-and-apply loop (M2-05, issue #30)
+//!
+//! - Immediately before each apply it calls [`PauseState::permit`]. `None` means paused:
+//!   it applies nothing. `Some(permit)` means it may apply, and it holds the permit until
+//!   the apply has finished (success, failure or rollback), then drops it.
+//! - Pause takes effect for every apply that has not started: once [`PauseState::pause`]
+//!   has set the state, `permit` answers `None`. An apply that already holds a permit runs
+//!   to its end.
+//! - The answer to `pause` is sent only after the paused state is in force: `pause` waits
+//!   until every outstanding permit is back, at most [`DRAIN_TIMEOUT`] (the bound that
+//!   stands for the apply's own timeout). Reading a flag and applying afterwards would race
+//!   with `pause`; the permit makes check and apply one step.
+//!
+//! A change of state and its event are one step under one lock, so subscribers see events
+//! in the order the states were set, however many clients pause and resume at once.
+//!
+//! The state is kept in a small file next to the socket, so a restarted daemon is still
+//! paused. That file lives in the runtime directory, which the system clears at logout.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    fs, io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// A shared handle to the paused state. Cloning gives another handle to the same state.
-#[derive(Clone, Default)]
-pub struct PauseFlag(Arc<AtomicBool>);
+use tokio::sync::watch;
 
-impl PauseFlag {
-    /// Whether automatic applying is switched off.
+use crate::protocol::Event;
+
+use super::Events;
+
+/// The longest `pause` waits for a running apply to finish.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why pausing or resuming did not complete.
+#[derive(Debug)]
+pub enum PauseError {
+    /// The state file could not be written or removed; the state did not change.
+    Persist(io::Error),
+    /// The state is paused (and stays so), but an apply was still running after the wait.
+    ApplyStillRunning,
+}
+
+struct Inner {
+    /// Unix seconds since when the daemon is paused, or `None` while active.
+    since: Option<u64>,
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    /// How many permits are out.
+    running: watch::Sender<usize>,
+    events: Events,
+    /// Where the state is kept; `None` keeps it in memory only.
+    file: Option<PathBuf>,
+}
+
+/// A shared handle to the pause state. Cloning gives another handle to the same state.
+#[derive(Clone)]
+pub struct PauseState(Arc<Shared>);
+
+/// Leave to apply, held for the duration of one apply. Dropping it tells `pause`.
+#[must_use = "hold the permit until the apply has finished"]
+pub struct ApplyPermit(Arc<Shared>);
+
+impl Drop for ApplyPermit {
+    fn drop(&mut self) {
+        self.0.running.send_modify(|n| *n -= 1);
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl PauseState {
+    /// Loads the state from `file` when given: a file that exists means paused. A file
+    /// that cannot be read still means paused (a crash must not silently resume applying),
+    /// with the time it was last written, or now.
+    pub fn new(events: Events, file: Option<PathBuf>) -> Self {
+        let since = file.as_deref().and_then(|path| match fs::read_to_string(path) {
+            Ok(text) => Some(text.trim().parse().unwrap_or_else(|_| {
+                tracing::warn!(path = %path.display(), "unreadable pause file; staying paused");
+                now()
+            })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "cannot read the pause file; staying paused");
+                Some(now())
+            }
+        });
+        if since.is_some() {
+            tracing::info!("starting paused, as before the restart");
+        }
+        Self(Arc::new(Shared {
+            inner: Mutex::new(Inner { since }),
+            running: watch::channel(0).0,
+            events,
+            file,
+        }))
+    }
+
+    /// A state that is not kept in a file.
+    pub fn in_memory(events: Events) -> Self {
+        Self::new(events, None)
+    }
+
     pub fn is_paused(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.since().is_some()
     }
 
-    /// Sets the state and says whether it changed.
-    pub(super) fn set(&self, paused: bool) -> bool {
-        self.0.swap(paused, Ordering::SeqCst) != paused
+    /// Unix seconds since when the daemon is paused.
+    pub fn since(&self) -> Option<u64> {
+        self.0.inner.lock().unwrap().since
     }
+
+    /// Leave to apply now, or `None` while paused. See the contract in the module docs.
+    pub fn permit(&self) -> Option<ApplyPermit> {
+        let inner = self.0.inner.lock().unwrap();
+        if inner.since.is_some() {
+            return None;
+        }
+        // Counted while the lock is held, so `pause` sees every permit it did not stop.
+        self.0.running.send_modify(|n| *n += 1);
+        Some(ApplyPermit(self.0.clone()))
+    }
+
+    /// Pauses, publishes `paused` when that changed the state, and waits up to `wait` for
+    /// running applies to finish. Pausing a paused daemon only waits.
+    pub async fn pause(&self, wait: Duration) -> Result<(), PauseError> {
+        {
+            let mut inner = self.0.inner.lock().unwrap();
+            if inner.since.is_none() {
+                let since = now();
+                if let Some(path) = &self.0.file {
+                    write_file(path, since).map_err(PauseError::Persist)?;
+                }
+                inner.since = Some(since);
+                tracing::info!("paused");
+                self.0.events.publish(&Event::Paused);
+            }
+        }
+        let mut running = self.0.running.subscribe();
+        match tokio::time::timeout(wait, running.wait_for(|n| *n == 0)).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(PauseError::ApplyStillRunning),
+        }
+    }
+
+    /// Resumes and publishes `resumed` when that changed the state.
+    pub fn resume(&self) -> Result<(), PauseError> {
+        let mut inner = self.0.inner.lock().unwrap();
+        if inner.since.is_some() {
+            if let Some(path) = &self.0.file {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(PauseError::Persist(error)),
+                }
+            }
+            inner.since = None;
+            tracing::info!("resumed");
+            self.0.events.publish(&Event::Resumed);
+        }
+        Ok(())
+    }
+}
+
+/// Writes the file whole or not at all.
+fn write_file(path: &std::path::Path, since: u64) -> io::Result<()> {
+    let temp = path.with_extension("paused.tmp");
+    fs::write(&temp, format!("{since}\n"))?;
+    fs::rename(&temp, path)
 }

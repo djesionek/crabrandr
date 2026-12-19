@@ -152,7 +152,14 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   apply of a profile, whether the daemon, the CLI or the GUI started it.
 - **R-DMN-5** The daemon can be paused and resumed (`crabrandr pause|resume`), so manual
   experiments are not overridden. While paused the daemon still detects
-  changes but applies nothing. The state is not saved: a restarted daemon starts active.
+  changes but applies nothing. Pause takes effect for every apply that has not started; an
+  apply already running finishes; the answer to `pause` is sent only after the paused state
+  is in force (no apply running). The loop asks for a permit immediately before each apply
+  and holds it until the apply ends, so no apply can slip in between the check and the
+  pause. The paused state is kept in a small file in the runtime directory next to the
+  socket: it survives a daemon restart or crash within the login session (a restart must not
+  silently resume applying) and ends with the session, because the runtime directory is
+  cleared at logout. `status` shows since when the daemon is paused.
 - **R-DMN-6** Runs as a systemd user service or from the WM's autostart; a unit file ships
   with the project.
 - **R-DMN-7** While a daemon runs, CLI and GUI apply layouts through it instead of talking to

@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use crate::daemon::{Events, PauseFlag, Server, StartError};
+use crate::daemon::{Events, PauseState, Server, StartError};
 
 /// Longest a test waits for the daemon thread. Only a hang guard: a healthy run takes
 /// milliseconds, a starved machine may take far longer.
@@ -53,7 +53,7 @@ impl Drop for TempDir {
 /// clients can connect at once.
 pub struct TestDaemon {
     pub events: Events,
-    pub pause: PauseFlag,
+    pub pause: PauseState,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     done: mpsc::Receiver<std::io::Result<()>>,
 }
@@ -77,7 +77,7 @@ impl TestDaemon {
                         return;
                     }
                 };
-                let _ = ready_tx.send(Ok((server.events(), server.pause_flag())));
+                let _ = ready_tx.send(Ok((server.events(), server.pause_state())));
                 let result = server
                     .serve(async {
                         let _ = stop_rx.await;

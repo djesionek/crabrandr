@@ -58,7 +58,7 @@ fails `status` and never hides the rest of the output: when the daemon cannot be
 example because it does not answer within 5 seconds, it speaks another protocol version, or
 the runtime directory is owned by someone else or open to others (it must be mode 700),
 `running` is false and `error` says why. The text output ends with a `Daemon:` line:
-`not running`, `running (version …), active|paused`, or `unknown (<reason>)`. The exit code
+`not running`, `running (version …), active|paused since <time>`, or `unknown (<reason>)`. The exit code
 stays 0 unless the display part fails.
 
 | Field | Type | Meaning |
@@ -67,6 +67,7 @@ stays 0 unless the display part fails.
 | `error` | string | Only when the daemon could not be asked: why. Absent otherwise. |
 | `version` | string | The crabrandr version of the daemon. |
 | `paused` | bool | The daemon is paused (R-DMN-5). |
+| `paused_since` | number | Only while paused: Unix time in seconds when it was paused. The text output shows it in UTC. |
 | `trial` | bool | A trial apply waits for `confirm` or `revert`. |
 
 ## `daemon`
@@ -87,8 +88,12 @@ still the one this daemon created. The daemon serves at most 64 clients at once.
 overridden (R-DMN-5); `crabrandr resume` lets it go on. The daemon still notices display
 changes while paused, it just does not act on them. Both talk to the daemon only, so they
 need no X display. Pausing a paused daemon (or resuming an active one) is not an error. The
-state lasts until `resume` or until the daemon exits: a restarted daemon is active. `status`
-shows it (`daemon.paused`).
+state is kept in a small file next to the daemon's socket in the runtime directory, so it
+survives a daemon restart or crash within the login session (a restart never silently resumes
+applying) and ends with the session, when the system clears that directory. `status` shows it
+(`daemon.paused`, and since when in `daemon.paused_since`). `pause` returns once the paused
+state is in force: an apply that is already running finishes first. If it does not finish
+within 30 seconds, `pause` fails with an error, but the daemon starts no new apply.
 
 With no daemon running, they exit with 1 and `crabrandr: no daemon is running`. Output is one
 line of text, or with `--json`:

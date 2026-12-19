@@ -671,7 +671,15 @@ fn pause_and_resume_drive_the_daemon_and_status_shows_it() {
     assert!(daemon.pause.is_paused());
     let (result, out) = run(&["status"]);
     result.unwrap();
-    assert!(out.contains("paused"), "{out}");
+    assert!(
+        out.contains("Daemon: running") && out.contains("paused since 20"),
+        "{out}"
+    );
+    let (result, out) = run(&["status", "--json"]);
+    result.unwrap();
+    let status: Value = serde_json::from_str(&out).unwrap();
+    assert!(status["daemon"]["paused_since"].as_u64().is_some());
+    assert_documented_subset(&status["daemon"], "## `status`", 3);
 
     let (result, out) = run(&["resume", "--json"]);
     result.unwrap();
@@ -711,4 +719,12 @@ fn pause_and_resume_need_no_display() {
     }
     let cli = Cli::try_parse_from(["crabrandr", "status"]).unwrap();
     assert!(cli.command.needs_display());
+}
+
+#[test]
+fn unix_seconds_read_as_utc() {
+    assert_eq!(super::status::utc(0), "1970-01-01 00:00:00 UTC");
+    assert_eq!(super::status::utc(1_700_000_000), "2023-11-14 22:13:20 UTC");
+    // A leap day.
+    assert_eq!(super::status::utc(1_709_164_800), "2024-02-29 00:00:00 UTC");
 }

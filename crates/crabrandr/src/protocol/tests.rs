@@ -236,6 +236,7 @@ fn ok_response_shapes() {
                         connectors: vec!["DP-1".into()],
                     }),
                     paused: false,
+                    paused_since: None,
                     trial: true,
                 },
             ),
@@ -249,10 +250,11 @@ fn ok_response_shapes() {
                 &StatusResult {
                     setup: None,
                     paused: true,
+                    paused_since: Some(1_700_000_000),
                     trial: false,
                 },
             ),
-            json!({"id": 3, "result": {"setup": null, "paused": true, "trial": false}}),
+            json!({"id": 3, "result": {"setup": null, "paused": true, "paused_since": 1_700_000_000, "trial": false}}),
         ),
         (
             Response::ok(4, &ApplyResult { saved: true }),
