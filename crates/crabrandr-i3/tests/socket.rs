@@ -6,7 +6,14 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::Duration;
 
-use crabrandr_i3::{Client, Error, Event, EventKind, Subscription};
+use crabrandr_i3::{Client, DEFAULT_TIMEOUT, Error, Event, EventKind, Subscription};
+
+/// How long a test waits for something that must happen. It only stops a broken run from
+/// hanging: a passing run returns as soon as the event arrives and never approaches it.
+/// The scenarios need a few milliseconds of work, but on a machine under heavy load the
+/// scheduler alone can delay a thread or a spawned `i3` stand-in by seconds, so a tight
+/// bound would measure the load, not the code.
+const HANG_GUARD: Duration = Duration::from_secs(60);
 
 // The same framing as i3, written out independently of the crate's own code.
 fn send(s: &mut UnixStream, kind: u32, payload: &str) {
@@ -158,7 +165,7 @@ fn subscription_delivers_events_and_reconnects() {
     let sub =
         Subscription::subscribe_at(&path, &[EventKind::Workspace, EventKind::Shutdown]).unwrap();
     let rx = sub.events();
-    let wait = Duration::from_secs(5);
+    let wait = HANG_GUARD;
     assert!(matches!(
         rx.recv_timeout(wait).unwrap(),
         Event::Workspace { .. }
@@ -253,26 +260,30 @@ fn drop_returns_promptly_while_handshake_hangs() {
     let dir = tempdir::Dir::new("hang");
     let path = sock_path(&dir);
     let listener = UnixListener::bind(&path).unwrap();
-    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
         subscribe_reply(&mut s);
         drop(s);
-        // The reconnect is accepted but never answered.
-        let (s2, _) = listener.accept().unwrap();
-        accepted_tx.send(()).unwrap();
+        // The reconnect is accepted but never answered. Once its request has arrived, the
+        // worker has sent it and is blocked waiting for the reply.
+        let (mut s2, _) = listener.accept().unwrap();
+        assert_eq!(recv(&mut s2).unwrap().0, 2);
+        blocked_tx.send(()).unwrap();
         let _ = done_rx.recv();
         drop(s2);
     });
     let sub =
         Subscription::subscribe_at(&path, &[EventKind::Workspace, EventKind::Shutdown]).unwrap();
-    accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    thread::sleep(Duration::from_millis(100)); // let the worker block in the handshake
+    blocked_rx.recv_timeout(HANG_GUARD).unwrap();
     let start = std::time::Instant::now();
     drop(sub);
+    // Without the interrupt, drop waits for the handshake read to time out, which takes
+    // DEFAULT_TIMEOUT. With it, drop needs only a shutdown and a thread wake-up, so half
+    // of DEFAULT_TIMEOUT separates the two cases and leaves load room on the fast side.
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < DEFAULT_TIMEOUT / 2,
         "drop took {:?}",
         start.elapsed()
     );
@@ -365,7 +376,7 @@ fn unparsable_event_asks_for_resync() {
     let sub =
         Subscription::subscribe_at(&path, &[EventKind::Workspace, EventKind::Shutdown]).unwrap();
     assert_eq!(
-        sub.events().recv_timeout(Duration::from_secs(5)).unwrap(),
+        sub.events().recv_timeout(HANG_GUARD).unwrap(),
         Event::Unparsed { kind: 3 }
     );
     drop(sub);
@@ -401,7 +412,7 @@ fn discovered_path_is_looked_up_again_on_reconnect() {
         });
         let sub = Subscription::subscribe(&[EventKind::Workspace, EventKind::Shutdown]).unwrap();
         assert_eq!(
-            sub.events().recv_timeout(Duration::from_secs(5)).unwrap(),
+            sub.events().recv_timeout(HANG_GUARD).unwrap(),
             Event::Reconnected
         );
         drop(sub);
