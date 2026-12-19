@@ -61,6 +61,46 @@ fn wm_error(error: Error) -> WmError {
     }
 }
 
+/// Every workspace of the tree. The tree holds what `GET_WORKSPACES` reports: the output a
+/// workspace is under, whether it is the one its output shows (first in the focus order of
+/// its parent) and whether the input focus is inside it. Taking all of it from one reply is
+/// what keeps workspaces and windows from describing two different moments. The internal
+/// `__i3` output and its workspaces are left out, as `GET_WORKSPACES` leaves them out.
+fn workspaces(root: &Node) -> Vec<WorkspaceState> {
+    let mut out = Vec::new();
+    collect_workspaces(root, None, None, &mut out);
+    out
+}
+
+fn collect_workspaces(
+    node: &Node,
+    output: Option<&str>,
+    parent: Option<&Node>,
+    out: &mut Vec<WorkspaceState>,
+) {
+    let output = if node.kind == "output" {
+        node.name.as_deref()
+    } else {
+        output
+    };
+    if node.kind == "workspace" {
+        if let (Some(name), Some(output)) = (node.name.as_deref(), output)
+            && !name.starts_with("__i3")
+        {
+            out.push(WorkspaceState {
+                name: name.to_owned(),
+                output: ConnectorName::new(output),
+                visible: parent.is_some_and(|p| p.focus.first() == Some(&node.id)),
+                focused: node.descendants().iter().any(|n| n.focused),
+            });
+        }
+        return;
+    }
+    for child in &node.nodes {
+        collect_workspaces(child, output, Some(node), out);
+    }
+}
+
 /// Every window of the tree with the workspace it is on. Containers without an X11 window
 /// (splits, workspaces) and windows outside a workspace (bars) are left out, and so are
 /// the internal `__i3` workspaces such as the scratchpad.
@@ -109,26 +149,34 @@ fn quote(text: &str) -> String {
     out
 }
 
+/// Shows and focuses a workspace. `--no-auto-back-and-forth` keeps i3 from jumping to the
+/// previous workspace when the target is already focused and `workspace_auto_back_and_forth`
+/// is on. A workspace that does not exist is created (empty); the planner only names
+/// workspaces that exist.
 fn focus_workspace(workspace: &str) -> String {
-    format!("workspace {}", quote(workspace))
+    format!("workspace --no-auto-back-and-forth {}", quote(workspace))
 }
 
 impl I3Wm {
     /// Runs one i3 command string and folds its per-command results into one outcome.
     fn run(&mut self, command: &str) -> Result<CommandOutcome, WmError> {
         let results = self.client.run_command(command).map_err(wm_error)?;
-        let failure = results.iter().find(|r| !r.success);
-        Ok(match (results.is_empty(), failure) {
-            (true, _) => CommandOutcome::Failed {
+        if results.is_empty() {
+            return Ok(CommandOutcome::Failed {
                 reason: "i3 returned no result".into(),
-            },
-            (false, Some(r)) => CommandOutcome::Failed {
-                reason: r
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "i3 reported a failure".into()),
-            },
-            (false, None) => CommandOutcome::Succeeded,
+            });
+        }
+        let reasons: Vec<&str> = results
+            .iter()
+            .filter(|r| !r.success)
+            .map(|r| r.error.as_deref().unwrap_or("i3 reported a failure"))
+            .collect();
+        Ok(if reasons.is_empty() {
+            CommandOutcome::Succeeded
+        } else {
+            CommandOutcome::Failed {
+                reason: reasons.join("; "),
+            }
         })
     }
 
@@ -160,6 +208,9 @@ impl I3Wm {
 }
 
 impl WmIntegration for I3Wm {
+    /// `GET_OUTPUTS`: the tree does not say whether an output is active. This is a separate
+    /// request from [`state`](Self::state), so the two can differ by an event in between;
+    /// callers re-query on events.
     fn outputs(&mut self) -> Result<Vec<WmOutput>, WmError> {
         let outputs = self.client.get_outputs().map_err(wm_error)?;
         Ok(outputs
@@ -172,22 +223,17 @@ impl WmIntegration for I3Wm {
     }
 
     fn state(&mut self) -> Result<WmState, WmError> {
-        let workspaces = self.client.get_workspaces().map_err(wm_error)?;
+        // One `GET_TREE` reply for both parts, so they describe the same moment.
         let tree = self.client.get_tree().map_err(wm_error)?;
         Ok(WmState {
-            workspaces: workspaces
-                .into_iter()
-                .map(|w| WorkspaceState {
-                    name: w.name,
-                    output: ConnectorName::new(w.output),
-                    visible: w.visible,
-                    focused: w.focused,
-                })
-                .collect(),
+            workspaces: workspaces(&tree),
             windows: windows(&tree),
         })
     }
 
+    /// Focusing a workspace that does not exist creates it in i3, so a command naming a
+    /// missing workspace leaves an empty one behind; the planner only names workspaces
+    /// that exist. A command i3 refuses is reported, not retried.
     fn execute(&mut self, commands: &[WmCommand]) -> Result<Vec<CommandOutcome>, WmError> {
         commands.iter().map(|c| self.execute_one(c)).collect()
     }

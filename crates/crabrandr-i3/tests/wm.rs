@@ -111,20 +111,12 @@ fn state_has_every_r_wm_1_field() {
     let state = wm.state().unwrap();
     assert_eq!(
         state.workspaces,
-        [
-            WorkspaceState {
-                name: "1: www".into(),
-                output: connector("eDP-1"),
-                visible: true,
-                focused: true,
-            },
-            WorkspaceState {
-                name: "scratch".into(),
-                output: connector("HDMI-1"),
-                visible: false,
-                focused: false,
-            },
-        ]
+        [WorkspaceState {
+            name: "1: www".into(),
+            output: connector("eDP-1"),
+            visible: true,
+            focused: true,
+        }]
     );
     // Tiled and floating windows; the workspace itself is not a window.
     assert_eq!(
@@ -155,7 +147,6 @@ fn state_skips_bars_scratchpad_and_split_containers() {
               {"id":16,"type":"con","window":1600}]}]}]}]}]}"#;
     let dir = Dir::new("tree");
     let server = serve(&dir, move |kind, _| match kind {
-        1 => "[]".into(),
         4 => tree.into(),
         _ => panic!("unexpected request {kind}"),
     });
@@ -168,6 +159,67 @@ fn state_skips_bars_scratchpad_and_split_containers() {
     assert_eq!(w.id.x11, X11WindowId::new(1600));
     assert_eq!((w.class.as_deref(), w.instance.as_deref()), (None, None));
     assert_eq!(w.workspace, "2");
+    drop(wm);
+    server.join().unwrap();
+}
+
+#[test]
+fn workspaces_come_from_the_tree_with_visibility_and_focus() {
+    // Two outputs; each shows the first workspace of its focus order. The focus is inside
+    // workspace "3" (an empty, focused workspace); "__i3_scratch" is internal.
+    let tree = r#"{"id":1,"type":"root","focus":[20,2],"nodes":[
+      {"id":2,"type":"output","name":"__i3","focus":[3],"nodes":[
+        {"id":3,"type":"con","name":"content","focus":[4],"nodes":[
+          {"id":4,"type":"workspace","name":"__i3_scratch"}]}]},
+      {"id":10,"type":"output","name":"eDP-1","focus":[11],"nodes":[
+        {"id":11,"type":"con","name":"content","focus":[12,13],"nodes":[
+          {"id":12,"type":"workspace","name":"1"},
+          {"id":13,"type":"workspace","name":"2"}]}]},
+      {"id":20,"type":"output","name":"HDMI-1","focus":[21],"nodes":[
+        {"id":21,"type":"con","name":"content","focus":[22],"nodes":[
+          {"id":22,"type":"workspace","name":"3","focused":true}]}]}]}"#;
+    let dir = Dir::new("ws-tree");
+    let server = serve(&dir, move |kind, _| match kind {
+        4 => tree.into(),
+        _ => panic!("unexpected request {kind}"),
+    });
+    let mut wm = I3Wm::connect_to(dir.socket()).unwrap();
+
+    let ws = |name: &str, output: &str, visible, focused| WorkspaceState {
+        name: name.into(),
+        output: connector(output),
+        visible,
+        focused,
+    };
+    assert_eq!(
+        wm.state().unwrap().workspaces,
+        [
+            ws("1", "eDP-1", true, false),
+            ws("2", "eDP-1", false, false),
+            ws("3", "HDMI-1", true, true),
+        ]
+    );
+    drop(wm);
+    server.join().unwrap();
+}
+
+#[test]
+fn every_failure_message_of_a_command_is_reported() {
+    let dir = Dir::new("failures");
+    let server = serve(&dir, |_, _| {
+        r#"[{"success":false,"error":"first"},{"success":true},{"success":false}]"#.into()
+    });
+    let mut wm = I3Wm::connect_to(dir.socket()).unwrap();
+
+    assert_eq!(
+        wm.execute(&[WmCommand::FocusOutput {
+            output: connector("eDP-1")
+        }])
+        .unwrap(),
+        [CommandOutcome::Failed {
+            reason: "first; i3 reported a failure".into()
+        }]
+    );
     drop(wm);
     server.join().unwrap();
 }
@@ -246,11 +298,11 @@ fn commands_run_in_order_and_a_failure_does_not_stop_the_rest() {
     assert_eq!(
         sent,
         [
-            r#"workspace "1: \"www\"""#,
+            r#"workspace --no-auto-back-and-forth "1: \"www\"""#,
             r#"move workspace to output "HDMI-1""#,
             r#"[con_id="7"] move container to workspace "2""#,
             r#"[con_id="8"] move container to workspace "a\\b""#,
-            r#"workspace "2""#,
+            r#"workspace --no-auto-back-and-forth "2""#,
             r#"focus output "eDP-1""#,
         ]
     );
@@ -262,7 +314,7 @@ fn a_workspace_that_cannot_be_focused_is_not_moved() {
     let (log_tx, log_rx) = mpsc::channel();
     let server = serve(&dir, move |_, payload| {
         log_tx.send(payload.to_owned()).unwrap();
-        if payload.starts_with("workspace") {
+        if payload.starts_with("workspace ") {
             r#"[{"success":false,"error":"nope"}]"#.into()
         } else {
             r#"[{"success":true}]"#.into()
@@ -294,7 +346,13 @@ fn a_workspace_that_cannot_be_focused_is_not_moved() {
     server.join().unwrap();
     // The failed focus left the focused workspace alone: no `move workspace` was sent.
     let sent: Vec<String> = log_rx.try_iter().collect();
-    assert_eq!(sent, [r#"workspace "9""#, r#"focus output "eDP-1""#]);
+    assert_eq!(
+        sent,
+        [
+            r#"workspace --no-auto-back-and-forth "9""#,
+            r#"focus output "eDP-1""#
+        ]
+    );
 }
 
 #[test]
