@@ -90,7 +90,7 @@ impl From<RefreshRate> for f64 {
     }
 }
 
-/// A video mode: resolution and refresh rate.
+/// A video mode an output offers: resolution, refresh rate and scan type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Mode {
     /// Width in pixels, before rotation.
@@ -98,6 +98,42 @@ pub struct Mode {
     /// Height in pixels, before rotation.
     pub height: u32,
     pub refresh: RefreshRate,
+    /// Whether the mode is interlaced, so that 1920x1080i and 1920x1080 at the same rate
+    /// are different modes. `false` when left out.
+    #[serde(default)]
+    pub interlaced: bool,
+}
+
+/// The mode a layout asks for. Unlike [`Mode`], the refresh rate may be left open.
+///
+/// ARandR scripts usually name only the resolution (`--mode 1920x1080` without `--rate`),
+/// and a layout imported without a setup at hand has no output to take a rate from
+/// (R-MIG-1, R-MIG-3). Which of the output's [`Mode`]s a request selects is decided when
+/// the layout is applied, against the modes the output offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RequestedMode {
+    /// Width in pixels, before rotation.
+    pub width: u32,
+    /// Height in pixels, before rotation.
+    pub height: u32,
+    /// The refresh rate asked for, or `None` if any rate the output offers will do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<RefreshRate>,
+    /// Whether an interlaced mode is asked for. `false` when left out.
+    #[serde(default)]
+    pub interlaced: bool,
+}
+
+impl From<Mode> for RequestedMode {
+    /// Asks for exactly `mode`, refresh rate included.
+    fn from(mode: Mode) -> Self {
+        Self {
+            width: mode.width,
+            height: mode.height,
+            refresh: Some(mode.refresh),
+            interlaced: mode.interlaced,
+        }
+    }
 }
 
 /// Position of an output's top-left corner on the screen, in pixels.
@@ -135,49 +171,101 @@ pub enum Reflection {
     Xy,
 }
 
-/// The RandR scale factor of an output, as `xrandr --scale <x>x<y>` sets it (SPEC §1).
+/// One factor of a [`Scale`], stored like RandR's transform entries: as a 16.16 fixed-point
+/// number, so a factor read back from RandR, a file or a message compares equal to the one
+/// written (R-DMN-3).
 ///
-/// A factor above 1 shows more of the screen on the output, so `2.0` on a 1920×1080 mode
-/// covers 3840×2160 screen pixels. Both factors are positive and finite.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "ScaleFactors")]
-pub struct Scale {
-    x: f64,
-    y: f64,
+/// In JSON and TOML it is written as a decimal number, for example `1.5`. A decimal value
+/// is rounded to the nearest 1/65536.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct ScaleFactor(u32);
+
+/// A scale factor that is not positive, not finite or beyond RandR's fixed-point range.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error("invalid scale factor {0}: must be a positive number below 32768")]
+pub struct InvalidScaleFactor(pub f64);
+
+impl ScaleFactor {
+    /// The factor 1, no scaling.
+    pub const ONE: Self = Self(Self::FIXED_ONE);
+
+    const FIXED_ONE: u32 = 1 << 16;
+    /// RandR's fixed-point values are signed 32-bit numbers.
+    const FIXED_MAX: u32 = i32::MAX as u32;
+
+    /// A factor from its 16.16 fixed-point form. Returns `None` for zero and for values
+    /// outside RandR's signed 32-bit range.
+    pub fn from_fixed(fixed: u32) -> Option<Self> {
+        (1..=Self::FIXED_MAX)
+            .contains(&fixed)
+            .then_some(Self(fixed))
+    }
+
+    /// The factor closest to `factor`, to 1/65536.
+    pub fn from_f64(factor: f64) -> Result<Self, InvalidScaleFactor> {
+        let fixed = (factor * f64::from(Self::FIXED_ONE)).round();
+        if fixed.is_finite() && fixed >= 1.0 && fixed <= f64::from(Self::FIXED_MAX) {
+            // The range check above makes the cast exact.
+            Ok(Self(fixed as u32))
+        } else {
+            Err(InvalidScaleFactor(factor))
+        }
+    }
+
+    /// The 16.16 fixed-point form, as RandR transforms carry it.
+    pub fn to_fixed(self) -> u32 {
+        self.0
+    }
+
+    /// The factor as a decimal number. Exact: every 16.16 value fits an `f64`.
+    pub fn to_f64(self) -> f64 {
+        f64::from(self.0) / f64::from(Self::FIXED_ONE)
+    }
 }
 
-/// A scale factor that is zero, negative or not finite.
-#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
-#[error("invalid scale {x}x{y}: both factors must be positive, finite numbers")]
-pub struct InvalidScale {
-    pub x: f64,
-    pub y: f64,
+impl TryFrom<f64> for ScaleFactor {
+    type Error = InvalidScaleFactor;
+
+    fn try_from(factor: f64) -> Result<Self, Self::Error> {
+        Self::from_f64(factor)
+    }
+}
+
+impl From<ScaleFactor> for f64 {
+    fn from(factor: ScaleFactor) -> Self {
+        factor.to_f64()
+    }
+}
+
+/// The RandR scale factor of an output, as `xrandr --scale <x>x<y>` sets it (SPEC §1).
+///
+/// A factor above 1 shows more of the screen on the output, so `2` on a 1920×1080 mode
+/// covers 3840×2160 screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Scale {
+    pub x: ScaleFactor,
+    pub y: ScaleFactor,
 }
 
 impl Scale {
     /// No scaling.
-    pub const ONE: Self = Self { x: 1.0, y: 1.0 };
+    pub const ONE: Self = Self {
+        x: ScaleFactor::ONE,
+        y: ScaleFactor::ONE,
+    };
 
-    pub fn new(x: f64, y: f64) -> Result<Self, InvalidScale> {
-        let valid = |f: f64| f.is_finite() && f > 0.0;
-        if valid(x) && valid(y) {
-            Ok(Self { x, y })
-        } else {
-            Err(InvalidScale { x, y })
-        }
+    /// A scale of `x` horizontally and `y` vertically, each rounded to 1/65536.
+    pub fn new(x: f64, y: f64) -> Result<Self, InvalidScaleFactor> {
+        Ok(Self {
+            x: ScaleFactor::from_f64(x)?,
+            y: ScaleFactor::from_f64(y)?,
+        })
     }
 
     /// The same factor in both directions.
-    pub fn uniform(factor: f64) -> Result<Self, InvalidScale> {
+    pub fn uniform(factor: f64) -> Result<Self, InvalidScaleFactor> {
         Self::new(factor, factor)
-    }
-
-    pub fn x(self) -> f64 {
-        self.x
-    }
-
-    pub fn y(self) -> f64 {
-        self.y
     }
 }
 
@@ -187,29 +275,14 @@ impl Default for Scale {
     }
 }
 
-/// Unchecked form of [`Scale`], used only to validate deserialised values.
-#[derive(Deserialize)]
-struct ScaleFactors {
-    x: f64,
-    y: f64,
-}
-
-impl TryFrom<ScaleFactors> for Scale {
-    type Error = InvalidScale;
-
-    fn try_from(factors: ScaleFactors) -> Result<Self, Self::Error> {
-        Self::new(factors.x, factors.y)
-    }
-}
-
 /// How one enabled output is configured (SPEC §2 "Layout").
 ///
 /// When deserialising, the fields with an obvious default may be left out: rotation and
 /// reflection `normal`, scale 1, not primary.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OutputSettings {
-    /// Resolution and refresh rate.
-    pub mode: Mode,
+    /// Resolution and, if the layout names one, refresh rate.
+    pub mode: RequestedMode,
     pub position: Position,
     #[serde(default)]
     pub rotation: Rotation,
@@ -226,7 +299,7 @@ pub struct OutputSettings {
 ///
 /// Serialised with a `state` field, so it fits a TOML table as well as a JSON object:
 /// `{ "state": "disabled" }` or `{ "state": "enabled", "mode": …, "position": … }`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum OutputConfig {
     Disabled,
@@ -291,7 +364,7 @@ impl TryFrom<String> for Edid {
 }
 
 /// One output as the display backend reports it (R-X11-1).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     pub connector: ConnectorName,
     pub connection: Connection,
@@ -300,7 +373,7 @@ pub struct Output {
     /// The mode the monitor prefers, if it names one. It is one of [`Output::modes`].
     pub preferred_mode: Option<Mode>,
     /// What the output shows right now: mode, position, rotation, reflection, scale and
-    /// primary flag, or disabled.
+    /// primary flag, or disabled. A backend reports the current mode with its refresh rate.
     pub current: OutputConfig,
     /// The raw EDID, if the monitor provides a readable one.
     pub edid: Option<Edid>,
@@ -315,6 +388,7 @@ mod tests {
             width,
             height,
             refresh: RefreshRate::from_millihertz(millihertz).unwrap(),
+            interlaced: false,
         }
     }
 
@@ -328,10 +402,14 @@ mod tests {
                 preferred,
                 mode(2560, 1440, 143_912),
                 mode(1920, 1080, 60_000),
+                Mode {
+                    interlaced: true,
+                    ..mode(1920, 1080, 60_000)
+                },
             ],
             preferred_mode: Some(preferred),
             current: OutputConfig::Enabled(OutputSettings {
-                mode: mode(2560, 1440, 143_912),
+                mode: mode(2560, 1440, 143_912).into(),
                 position: Position { x: 1920, y: -120 },
                 rotation: Rotation::Left,
                 reflection: Reflection::Xy,
@@ -348,8 +426,10 @@ mod tests {
 
         assert_eq!(json["connection"], "connected");
         // Available modes, each with its refresh rate.
-        assert_eq!(json["modes"].as_array().unwrap().len(), 3);
+        assert_eq!(json["modes"].as_array().unwrap().len(), 4);
         assert_eq!(json["modes"][1]["refresh"], 143.912);
+        assert_eq!(json["modes"][2]["interlaced"], false);
+        assert_eq!(json["modes"][3]["interlaced"], true);
         assert_eq!(json["preferred_mode"]["width"], 2560);
         // Current mode, position, rotation, reflection, scale and primary flag.
         let current = &json["current"];
@@ -413,13 +493,94 @@ mod tests {
     }
 
     #[test]
+    fn interlaced_and_progressive_modes_differ() {
+        let progressive = mode(1920, 1080, 60_000);
+        let interlaced = Mode {
+            interlaced: true,
+            ..progressive
+        };
+        assert_ne!(progressive, interlaced);
+        assert_ne!(
+            RequestedMode::from(progressive),
+            RequestedMode::from(interlaced)
+        );
+        // Left out, the flag means progressive.
+        let read: Mode =
+            serde_json::from_str(r#"{"width": 1920, "height": 1080, "refresh": 60}"#).unwrap();
+        assert_eq!(read, progressive);
+    }
+
+    #[test]
+    fn requested_mode_may_leave_the_refresh_rate_open() {
+        // `--mode 1920x1080` without `--rate`, as ARandR writes it.
+        let settings: OutputSettings =
+            toml::from_str("position = { x = 0, y = 0 }\nmode = { width = 1920, height = 1080 }")
+                .unwrap();
+        assert_eq!(
+            settings.mode,
+            RequestedMode {
+                width: 1920,
+                height: 1080,
+                refresh: None,
+                interlaced: false,
+            }
+        );
+        let text = toml::to_string(&settings).unwrap();
+        assert!(!text.contains("refresh"), "{text}");
+        assert_eq!(toml::from_str::<OutputSettings>(&text).unwrap(), settings);
+    }
+
+    #[test]
+    fn requested_mode_from_a_mode_keeps_its_rate() {
+        let requested = RequestedMode::from(mode(2560, 1440, 143_912));
+        assert_eq!(requested.refresh.unwrap().millihertz(), 143_912);
+        assert_eq!((requested.width, requested.height), (2560, 1440));
+        assert!(!requested.interlaced);
+    }
+
+    #[test]
     fn scale_rejects_invalid_factors() {
         assert!(Scale::new(0.0, 1.0).is_err());
         assert!(Scale::new(1.0, -2.0).is_err());
         assert!(Scale::uniform(f64::NAN).is_err());
+        // Rounds to zero at 1/65536.
+        assert!(Scale::uniform(0.000_007).is_err());
+        // Beyond RandR's signed 16.16 range.
+        assert!(Scale::uniform(32_768.0).is_err());
+        assert_eq!(ScaleFactor::from_fixed(0), None);
+        assert_eq!(ScaleFactor::from_fixed(1 << 31), None);
         assert!(serde_json::from_str::<Scale>(r#"{"x": 0, "y": 1}"#).is_err());
-        let scale = Scale::uniform(2.0).unwrap();
-        assert_eq!((scale.x(), scale.y()), (2.0, 2.0));
+    }
+
+    #[test]
+    fn scale_is_stored_in_randr_fixed_point() {
+        let scale = Scale::new(2.0, 1.5).unwrap();
+        assert_eq!(scale.x.to_fixed(), 0x0002_0000);
+        assert_eq!(scale.y.to_fixed(), 0x0001_8000);
+        assert_eq!(Scale::ONE.x, ScaleFactor::from_fixed(0x0001_0000).unwrap());
+        // Values closer together than 1/65536 are the same factor.
+        assert_eq!(
+            ScaleFactor::from_f64(1.1).unwrap(),
+            ScaleFactor::from_f64(1.100_001).unwrap()
+        );
+    }
+
+    #[test]
+    fn scale_equality_survives_a_round_trip() {
+        // 1.1 has no exact 16.16 form; what is read back must still compare equal.
+        let scale = Scale::new(1.1, 1.0 / 3.0).unwrap();
+        let json = serde_json::to_string(&scale).unwrap();
+        assert_eq!(serde_json::from_str::<Scale>(&json).unwrap(), scale);
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Doc {
+            scale: Scale,
+        }
+        let text = toml::to_string(&Doc { scale }).unwrap();
+        assert_eq!(toml::from_str::<Doc>(&text).unwrap().scale, scale);
+        // A factor from RandR's fixed point gives the same value.
+        let from_randr = ScaleFactor::from_fixed(scale.x.to_fixed()).unwrap();
+        assert_eq!(from_randr, scale.x);
+        assert_eq!(ScaleFactor::from_f64(from_randr.to_f64()).unwrap(), scale.x);
     }
 
     #[test]

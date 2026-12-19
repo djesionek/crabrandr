@@ -20,8 +20,9 @@ mod setup;
 pub use layout::{Layout, ResolveError, ResolvedLayout};
 pub use monitor::{EdidHash, MonitorId, ParseMonitorIdError};
 pub use output::{
-    Connection, ConnectorName, Edid, InvalidRefreshRate, InvalidScale, Mode, Output, OutputConfig,
-    OutputSettings, Position, Reflection, RefreshRate, Rotation, Scale,
+    Connection, ConnectorName, Edid, InvalidRefreshRate, InvalidScaleFactor, Mode, Output,
+    OutputConfig, OutputSettings, Position, Reflection, RefreshRate, RequestedMode, Rotation,
+    Scale, ScaleFactor,
 };
 pub use profile::{Fingerprint, Hooks, Profile};
 pub use setup::{LidState, Setup, SetupError};

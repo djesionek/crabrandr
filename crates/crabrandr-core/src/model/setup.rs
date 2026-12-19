@@ -67,6 +67,13 @@ impl Setup {
         self.monitors.get(monitor)
     }
 
+    /// The monitor on `connector`, or `None` if no monitor of this setup is on it.
+    pub fn monitor_of(&self, connector: &ConnectorName) -> Option<&MonitorId> {
+        self.monitors
+            .iter()
+            .find_map(|(monitor, c)| (c == connector).then_some(monitor))
+    }
+
     pub fn lid(&self) -> Option<LidState> {
         self.lid
     }
@@ -117,6 +124,12 @@ mod tests {
             Some(&connector("eDP-1"))
         );
         assert_eq!(setup.connector_of(&edid_id('b')), None);
+        assert_eq!(setup.monitor_of(&connector("DP-2")), Some(&edid_id('a')));
+        assert_eq!(
+            setup.monitor_of(&connector("eDP-1")),
+            Some(&MonitorId::Internal)
+        );
+        assert_eq!(setup.monitor_of(&connector("HDMI-1")), None);
         assert_eq!(setup.monitors().count(), 2);
         assert_eq!(setup.lid(), Some(LidState::Open));
     }

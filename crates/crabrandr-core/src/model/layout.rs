@@ -10,14 +10,18 @@ use super::{ConnectorName, MonitorId, OutputConfig, Setup};
 ///
 /// A layout does not mention connectors, so it still fits when a monitor moves to another
 /// port. [`Layout::resolve`] turns it into a [`ResolvedLayout`] for the setup at hand.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
     pub outputs: BTreeMap<MonitorId, OutputConfig>,
 }
 
 /// A layout for one concrete setup, keyed by connector name: what a display backend
 /// applies.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+///
+/// It lists the outputs it configures. A backend applying it turns every output it does
+/// not list off. That includes disconnected outputs that still hold a CRTC, so nothing
+/// keeps scanning out to a connector without a monitor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedLayout {
     pub outputs: BTreeMap<ConnectorName, OutputConfig>,
 }
@@ -57,7 +61,7 @@ impl Layout {
 mod tests {
     use super::*;
     use crate::model::{
-        LidState, Mode, OutputSettings, Position, Reflection, RefreshRate, Rotation, Scale,
+        LidState, OutputSettings, Position, Reflection, RefreshRate, RequestedMode, Rotation, Scale,
     };
 
     fn edid_id(digit: char) -> MonitorId {
@@ -72,10 +76,11 @@ mod tests {
 
     fn enabled(x: i32, primary: bool) -> OutputConfig {
         OutputConfig::Enabled(OutputSettings {
-            mode: Mode {
+            mode: RequestedMode {
                 width: 1920,
                 height: 1080,
-                refresh: RefreshRate::from_millihertz(60_000).unwrap(),
+                refresh: RefreshRate::from_millihertz(60_000),
+                interlaced: false,
             },
             position: Position { x, y: 0 },
             rotation: Rotation::Normal,

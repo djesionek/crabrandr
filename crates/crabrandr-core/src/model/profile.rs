@@ -43,7 +43,7 @@ pub struct Hooks {
 ///
 /// The saved window-manager state that SPEC §2 also lists for a profile is defined with
 /// the i3 restore, not here.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     /// Name shown to the user and used for the profile file (R-PROF-6).
     pub name: String,
@@ -56,14 +56,15 @@ pub struct Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Mode, MonitorId, OutputConfig, OutputSettings, Position, RefreshRate};
+    use crate::model::{MonitorId, OutputConfig, OutputSettings, Position, RequestedMode};
 
     fn profile() -> Profile {
         let panel = OutputConfig::Enabled(OutputSettings {
-            mode: Mode {
+            mode: RequestedMode {
                 width: 2880,
                 height: 1800,
-                refresh: RefreshRate::from_hz(90.0).unwrap(),
+                refresh: None,
+                interlaced: false,
             },
             position: Position::default(),
             rotation: Default::default(),
@@ -102,7 +103,7 @@ mod tests {
             [layout.outputs.internal]
             state = "enabled"
             position = { x = 0, y = 0 }
-            mode = { width = 2880, height = 1800, refresh = 90 }
+            mode = { width = 2880, height = 1800 }
             primary = true
         "#;
         let read: Profile = toml::from_str(text).unwrap();
