@@ -54,7 +54,13 @@ pub fn parse_script(text: &str) -> ImportedScript {
             .first()
             .is_some_and(|w| w.text.rsplit('/').next() == Some("xrandr"));
         if is_xrandr {
+            let before = warnings.len();
             parse_xrandr(command, &mut outputs, &mut warnings);
+            if command.truncated {
+                // The words after the open quote are garbage; the unterminated-quote
+                // warning already says so, and more would only mislead.
+                warnings.truncate(before);
+            }
         } else {
             let first = &command.words[0];
             warnings.push(ImportWarning {
@@ -131,6 +137,8 @@ impl Pending {
                 primary: self.primary,
             })
         } else {
+            // A skipped output also replaces whatever an earlier call set for it.
+            outputs.remove(&self.name);
             if !self.mode_given {
                 warnings.push(ImportWarning {
                     line: self.line,
@@ -193,6 +201,8 @@ fn parse_xrandr(
                 | "--reflect"
                 | "--primary"
                 | "--off"
+                | "--auto"
+                | "--preferred"
         );
         if !per_output {
             while value(&mut i).is_some() {}
@@ -208,6 +218,17 @@ fn parse_xrandr(
         match name {
             "--primary" => pending.primary = true,
             "--off" => pending.off = true,
+            "--auto" | "--preferred" => {
+                pending.mode = None;
+                pending.mode_given = true;
+                warn(
+                    line,
+                    format!(
+                        "{name} needs the live screen to pick a mode; output {} is skipped",
+                        pending.name
+                    ),
+                );
+            }
             _ => {
                 let Some(text) = value(&mut i) else {
                     warn(line, format!("{name} without a value"));

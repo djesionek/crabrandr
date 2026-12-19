@@ -16,6 +16,9 @@ pub(super) struct Word {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Command {
     pub words: Vec<Word>,
+    /// An unterminated quote swallowed the rest of the script into this command, so it
+    /// may be incomplete.
+    pub truncated: bool,
 }
 
 /// Splits `text` into commands at unquoted newlines, `;`, `&` and `|`. Handles single and
@@ -26,6 +29,7 @@ pub(super) fn split_commands(text: &str) -> (Vec<Command>, Vec<ImportWarning>) {
         line: 1,
         current: None,
         words: Vec::new(),
+        truncated: false,
         commands: Vec::new(),
         warnings: Vec::new(),
     };
@@ -39,6 +43,7 @@ struct Lexer<'a> {
     /// The word being built; it exists even when empty (`''`).
     current: Option<Word>,
     words: Vec<Word>,
+    truncated: bool,
     commands: Vec<Command>,
     warnings: Vec<ImportWarning>,
 }
@@ -99,6 +104,7 @@ impl Lexer<'_> {
         if !self.words.is_empty() {
             self.commands.push(Command {
                 words: std::mem::take(&mut self.words),
+                truncated: std::mem::take(&mut self.truncated),
             });
         }
     }
@@ -144,6 +150,7 @@ impl Lexer<'_> {
     }
 
     fn unterminated(&mut self, line: usize, quote: char) {
+        self.truncated = true;
         self.warnings.push(ImportWarning {
             line,
             message: format!(

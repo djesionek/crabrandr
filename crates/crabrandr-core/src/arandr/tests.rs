@@ -163,11 +163,9 @@ fn uninterpretable_lines_become_warnings_with_line_numbers() {
             (2, "not an xrandr command: sleep"),
             (3, "unsupported xrandr option --gamma ignored"),
             (3, "cannot interpret --rotate sideways"),
-            (4, "unsupported xrandr option --auto ignored"),
             (
                 4,
-                "output HDMI-1 has no --mode, so it is skipped; xrandr would pick a mode from \
-                 the live screen"
+                "--auto needs the live screen to pick a mode; output HDMI-1 is skipped"
             ),
             (4, "unsupported xrandr option --frobnicate ignored"),
             (5, "cannot interpret --rate fast"),
@@ -202,4 +200,32 @@ fn option_without_value_or_output_is_reported() {
 fn comments_blank_lines_and_shebang_are_not_warnings() {
     let script = parse_script("#!/bin/sh\n\n# nothing here\n");
     assert_eq!(script, ImportedScript::default());
+}
+
+#[test]
+fn a_later_skipped_output_removes_the_earlier_entry() {
+    for later in ["--auto", "--preferred", "--pos 1x1", "--mode bogus"] {
+        let script = parse_script(&format!(
+            "xrandr --output A --mode 800x600 --pos 5x5 --output A {later}\n"
+        ));
+        assert!(
+            !script.layout.outputs.contains_key(&connector("A")),
+            "{later}"
+        );
+        assert_eq!(script.warnings.len(), 1, "{later}: {:?}", script.warnings);
+    }
+}
+
+#[test]
+fn auto_gives_one_warning() {
+    let script = parse_script("xrandr --output A --auto\n");
+    assert_eq!(script.warnings.len(), 1);
+    assert!(script.warnings[0].message.contains("live screen"));
+}
+
+#[test]
+fn an_unterminated_quote_adds_no_missing_mode_warning() {
+    let script = parse_script("xrandr --output A --mode \"1920x1080 --pos 0x0\n");
+    assert_eq!(script.warnings.len(), 1, "{:?}", script.warnings);
+    assert!(script.warnings[0].message.contains("unterminated"));
 }
