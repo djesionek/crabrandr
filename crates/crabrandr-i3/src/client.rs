@@ -106,7 +106,8 @@ impl Client {
         })
     }
 
-    /// Bounds every connect, write and read; exceeding it yields [`Error::Timeout`].
+    /// Bounds every write and read; exceeding it yields [`Error::Timeout`]. Connecting is
+    /// not bounded by this.
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
         if let Some(stream) = &self.stream {

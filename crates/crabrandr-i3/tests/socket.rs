@@ -184,6 +184,64 @@ fn subscription_delivers_events_and_reconnects() {
     server.join().unwrap();
 }
 
+/// `Client::connect` has no `I3SOCK` to fall back on, so it must look the path up again
+/// on reconnect, as the subscription test above does. Runs in a child process like
+/// `discovered_path_is_looked_up_again_on_reconnect`.
+#[test]
+fn client_path_is_looked_up_again_on_reconnect() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    if let Some(dir) = std::env::var_os("CRABRANDR_I3_TEST_DIR") {
+        let dir = PathBuf::from(dir);
+        let path_file = dir.join("socket-path");
+        let a = dir.join("a.sock");
+        let b = dir.join("b.sock");
+        std::fs::write(&path_file, a.to_str().unwrap()).unwrap();
+        let la = UnixListener::bind(&a).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = la.accept().unwrap();
+            let (kind, payload) = recv(&mut s).unwrap();
+            send(&mut s, kind, &answer(kind, &payload));
+            // i3 restarted with a different socket path. The new path is published before
+            // the old connection closes, so the retry cannot read the stale one.
+            let lb = UnixListener::bind(&b).unwrap();
+            std::fs::write(&path_file, b.to_str().unwrap()).unwrap();
+            drop(s);
+            drop(la);
+            let (mut s, _) = lb.accept().unwrap();
+            let (kind, payload) = recv(&mut s).unwrap();
+            send(&mut s, kind, &answer(kind, &payload));
+            let _ = recv(&mut s);
+        });
+        let mut c = Client::connect().unwrap();
+        assert_eq!(c.get_workspaces().unwrap().len(), 2);
+        // The old connection is dead; the retry connects to the newly discovered socket.
+        assert_eq!(c.get_workspaces().unwrap().len(), 2);
+        drop(c);
+        server.join().unwrap();
+        return;
+    }
+
+    let dir = tempdir::Dir::new("client-discover");
+    let script = dir.0.join("i3");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ncat \"$CRABRANDR_I3_TEST_DIR/socket-path\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "client_path_is_looked_up_again_on_reconnect"])
+        .env_remove("I3SOCK")
+        .env("PATH", format!("{}:{old_path}", dir.0.display()))
+        .env("CRABRANDR_I3_TEST_DIR", &dir.0)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[test]
 fn subscribe_fails_without_i3() {
     let dir = tempdir::Dir::new("none");
