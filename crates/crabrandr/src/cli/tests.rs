@@ -1,0 +1,310 @@
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use crabrandr_core::{
+    backend::fake::FakeDisplay,
+    lid::{LidReading, LidState},
+    model::{
+        Connection, ConnectorName, Edid, Fingerprint, Hooks, Layout, Mode, MonitorId, Output,
+        OutputConfig, OutputSettings, Position, Profile, RefreshRate,
+    },
+    store::{ProfileStore, UnboundLayout},
+};
+use serde_json::Value;
+
+use super::*;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crabrandr-cli-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A valid EDID base block whose bytes differ per `seed`.
+fn edid(seed: u8) -> Edid {
+    let mut b = vec![0u8; 128];
+    b[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+    // Manufacturer "DEL".
+    b[8] = 0x10;
+    b[9] = 0xac;
+    b[12] = seed;
+    Edid::new(b)
+}
+
+const OPEN: Option<LidReading> = Some(LidReading::Lid(LidState::Open));
+
+fn mode() -> Mode {
+    Mode {
+        width: 1920,
+        height: 1080,
+        refresh: RefreshRate::from_millihertz(60_000),
+        interlaced: false,
+    }
+}
+
+fn output(connector: &str, edid: Option<Edid>, x: i32, primary: bool) -> Output {
+    Output {
+        connector: ConnectorName::new(connector),
+        connection: Connection::Connected,
+        modes: vec![mode()],
+        preferred_mode: Some(mode()),
+        current: OutputConfig::Enabled(OutputSettings {
+            mode: mode().into(),
+            position: Position { x, y: 0 },
+            rotation: Default::default(),
+            reflection: Default::default(),
+            scale: Default::default(),
+            primary,
+        }),
+        edid,
+    }
+}
+
+fn desk() -> FakeDisplay {
+    FakeDisplay::new([
+        output("eDP-1", Some(edid(1)), 0, true),
+        output("DP-2", Some(edid(2)), 1920, false),
+        Output {
+            connection: Connection::Disconnected,
+            current: OutputConfig::Disabled,
+            edid: None,
+            ..output("HDMI-1", None, 0, false)
+        },
+    ])
+}
+
+fn run_cli(
+    args: &[&str],
+    display: &FakeDisplay,
+    root: &std::path::Path,
+    lid: Option<LidReading>,
+) -> (anyhow::Result<()>, String) {
+    let cli =
+        Cli::try_parse_from(std::iter::once("crabrandr").chain(args.iter().copied())).unwrap();
+    let backend = display.backend();
+    let env = Env {
+        backend: &backend,
+        store_root: root,
+        lid,
+        lid_aware: true,
+    };
+    let mut out = Vec::new();
+    let result = run(&cli, &env, &mut out);
+    (result, String::from_utf8(out).unwrap())
+}
+
+fn json(args: &[&str], display: &FakeDisplay, root: &std::path::Path) -> Value {
+    let (result, out) = run_cli(args, display, root, OPEN);
+    result.unwrap();
+    serde_json::from_str(&out).unwrap()
+}
+
+fn layout_of(ids: &[MonitorId]) -> Layout {
+    Layout {
+        outputs: ids
+            .iter()
+            .map(|id| (id.clone(), OutputConfig::Disabled))
+            .collect(),
+    }
+}
+
+/// The fingerprint of the current setup, as `status --json` reports it.
+fn current_fingerprint(display: &FakeDisplay, root: &std::path::Path) -> String {
+    json(&["status", "--json"], display, root)["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn save_profile(root: &std::path::Path, name: &str, fingerprint: &str) {
+    let store = ProfileStore::new(root);
+    store
+        .profiles()
+        .create(Profile {
+            name: name.to_owned(),
+            fingerprint: Fingerprint::new(fingerprint),
+            layout: layout_of(&[MonitorId::Internal]),
+            hooks: Hooks::default(),
+        })
+        .unwrap();
+}
+
+#[test]
+fn status_reports_the_setup_without_a_profile() {
+    let tmp = TempDir::new();
+    let v = json(&["status", "--json"], &desk(), &tmp.0);
+    assert_eq!(v["fingerprint"].as_str().unwrap().len(), 64);
+    assert_eq!(v["lid"], "open");
+    assert_eq!(v["profile"], Value::Null);
+    assert_eq!(v["connector_dependent"], false);
+    let monitors = v["monitors"].as_array().unwrap();
+    // The disconnected output is not a monitor.
+    assert_eq!(monitors.len(), 2);
+    assert_eq!(monitors[0]["connector"], "DP-2");
+    assert!(
+        monitors[0]["monitor"]
+            .as_str()
+            .unwrap()
+            .starts_with("edid:")
+    );
+    assert_eq!(monitors[0]["model"], Value::Null);
+    assert_eq!(monitors[1]["connector"], "eDP-1");
+    assert_eq!(monitors[1]["monitor"], "internal");
+    assert_eq!(monitors[1]["current"]["state"], "enabled");
+    assert_eq!(monitors[1]["current"]["position"]["x"], 0);
+}
+
+#[test]
+fn status_names_the_matching_profile() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let fp = current_fingerprint(&display, &tmp.0);
+    save_profile(&tmp.0, "desk", &fp);
+    let v = json(&["status", "--json"], &display, &tmp.0);
+    assert_eq!(v["profile"], "desk");
+
+    let (result, text) = run_cli(&["status"], &display, &tmp.0, OPEN);
+    result.unwrap();
+    assert!(text.contains("Profile: desk"), "{text}");
+    assert!(text.contains("eDP-1"), "{text}");
+    assert!(text.contains("1920x1080@60.00 +1920+0"), "{text}");
+}
+
+#[test]
+fn unknown_lid_is_reported_and_not_an_error() {
+    let tmp = TempDir::new();
+    let (result, text) = run_cli(&["status", "--json"], &desk(), &tmp.0, None);
+    result.unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["lid"], "unknown");
+    // Unknown counts as no lid for the fingerprint.
+    let (_, none) = run_cli(
+        &["status", "--json"],
+        &desk(),
+        &tmp.0,
+        Some(LidReading::NoLid),
+    );
+    let none: Value = serde_json::from_str(&none).unwrap();
+    assert_eq!(v["fingerprint"], none["fingerprint"]);
+}
+
+#[test]
+fn list_marks_the_current_profile_and_separates_layouts() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let fp = current_fingerprint(&display, &tmp.0);
+    save_profile(&tmp.0, "desk", &fp);
+    save_profile(&tmp.0, "away", &"0".repeat(64));
+    ProfileStore::new(&tmp.0)
+        .layouts()
+        .create(UnboundLayout {
+            name: "imported".to_owned(),
+            layout: layout_of(&[MonitorId::Internal]),
+        })
+        .unwrap();
+
+    let v = json(&["list", "--json"], &display, &tmp.0);
+    assert_eq!(v["current_fingerprint"], fp.as_str());
+    let profiles = v["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles[0]["name"], "away");
+    assert_eq!(profiles[0]["current"], false);
+    assert_eq!(profiles[1]["name"], "desk");
+    assert_eq!(profiles[1]["current"], true);
+    assert_eq!(profiles[1]["monitors"][0], "internal");
+    let layouts = v["layouts"].as_array().unwrap();
+    assert_eq!(layouts.len(), 1);
+    assert_eq!(layouts[0]["name"], "imported");
+    assert!(v["problems"].as_array().unwrap().is_empty());
+
+    let (result, text) = run_cli(&["list"], &display, &tmp.0, OPEN);
+    result.unwrap();
+    assert!(text.contains("* desk"), "{text}");
+    assert!(text.contains("  away"), "{text}");
+    let (profiles, layouts) = text.split_once("Unbound layouts:").unwrap();
+    assert!(!profiles.contains("imported"), "{text}");
+    assert!(layouts.contains("imported"), "{text}");
+}
+
+#[test]
+fn list_with_an_empty_store_is_not_an_error() {
+    let tmp = TempDir::new();
+    let v = json(&["list", "--json"], &desk(), &tmp.0);
+    assert_eq!(v["profiles"], Value::Array(vec![]));
+    assert_eq!(v["layouts"], Value::Array(vec![]));
+}
+
+#[test]
+fn a_broken_profile_is_reported_and_hides_nothing() {
+    let tmp = TempDir::new();
+    save_profile(&tmp.0, "good", &"1".repeat(64));
+    fs::write(tmp.0.join("profiles/bad.toml"), "this is not [valid").unwrap();
+    let v = json(&["list", "--json"], &desk(), &tmp.0);
+    assert_eq!(v["profiles"].as_array().unwrap().len(), 1);
+    let problems = v["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0]["kind"], "profile");
+    assert_eq!(problems[0]["name"], "bad");
+    assert!(!problems[0]["error"].as_str().unwrap().contains('\n'));
+}
+
+#[test]
+fn a_backend_failure_is_a_one_line_error() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let backend = display.backend();
+    display.drop_connection();
+    let cli = Cli::try_parse_from(["crabrandr", "status", "--json"]).unwrap();
+    let env = Env {
+        backend: &backend,
+        store_root: &tmp.0,
+        lid: None,
+        lid_aware: true,
+    };
+    let mut out = Vec::new();
+    let error = run(&cli, &env, &mut out).unwrap_err();
+    assert!(out.is_empty());
+    let line = error_line(&error);
+    assert!(line.starts_with("crabrandr: "), "{line}");
+    assert!(!line.contains('\n'));
+}
+
+#[test]
+fn internal_panels_are_recognised_by_connector_type() {
+    let is = |name: &str| is_internal_connector(&ConnectorName::new(name));
+    assert!(is("eDP-1") && is("eDP1") && is("LVDS-1") && is("DSI-1"));
+    assert!(!is("DP-1") && !is("HDMI-A-1") && !is("eDPX"));
+}
+
+#[test]
+fn json_flag_works_before_and_after_the_command() {
+    assert!(
+        Cli::try_parse_from(["crabrandr", "--json", "list"])
+            .unwrap()
+            .json
+    );
+    assert!(
+        Cli::try_parse_from(["crabrandr", "list", "--json"])
+            .unwrap()
+            .json
+    );
+    assert!(Cli::try_parse_from(["crabrandr", "frobnicate"]).is_err());
+}
