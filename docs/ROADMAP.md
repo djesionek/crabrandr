@@ -14,8 +14,8 @@ they come before the editor, where ARandR is already good enough to keep using m
 
 - Cargo workspace with the five crates from SPEC §3 (empty shells)
 - CI: fmt, clippy, tests, licence check; issue and PR templates
-- Resolve the open questions that shape the data model and the daemon: Q4 (scaling),
-  Q5 (profile portability), Q6 (daemon protocol)
+- Decisions that shape the data model and the daemon: scaling, profile portability, daemon
+  protocol (decided, see SPEC §1)
 
 Done when: `cargo test` passes in CI on an empty workspace.
 
@@ -50,7 +50,7 @@ user action, on at least two different setups.
 
 - State tracking and snapshots (R-WM-1, -2)
 - Restore sequence (R-WM-3, -4), switches (R-WM-5), no-i3 fallback (R-WM-6)
-- Edge cases 8 and 9; resolve open question Q3
+- Edge cases 8 and 9
 - Integration test under Xvfb + i3
 
 Done when: undock → re-dock returns every workspace to its monitor and every still-open
@@ -59,7 +59,7 @@ window to its workspace, with the same workspaces visible as before.
 ## M4 — Chooser
 
 - GUI application shell (R-GUI-6)
-- Chooser popup in iced (R-CHO-2…4); resolve open question Q2
+- Chooser popup in iced (R-CHO-2…4)
 - `on_unknown_setup = chooser` wired into the daemon (R-DMN-2); edge case 5
 
 Done when: plugging an unknown monitor opens the chooser, and the choice is applied and

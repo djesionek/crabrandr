@@ -1,6 +1,6 @@
 # crabrandr — Implementation plan
 
-Status: **draft 0.2** (2026-12-19). How the [specification](SPEC.md) gets built, in the
+Status: **draft 0.3** (2026-12-19). How the [specification](SPEC.md) gets built, in the
 order of the [roadmap](ROADMAP.md). Every row in §5 is a GitHub issue with the same ID at
 the start of its title; the milestones are GitHub milestones.
 
@@ -25,7 +25,7 @@ Versions and licences were checked on crates.io on 2026-12-19. All are compatibl
 | Notifications | `notify-rust` | R-Q-6. |
 | GUI | `iced` with its canvas widget | Decided in SPEC §1. |
 | Tray | open — spike M6-01 | i3bar shows XEmbed icons only; see SPEC §8 Q1. |
-| Daemon protocol | JSON lines over a Unix socket (proposal; decided in M0-04) | SPEC §8 Q6. |
+| Daemon protocol | JSON lines over a Unix socket | Decided (SPEC §1): small, no extra dependency, scriptable and easy to test. |
 | Dependency policy | `cargo-deny` in CI | Enforces the licence rule and flags advisories. |
 
 ## 2. Architecture
@@ -88,6 +88,32 @@ fn update_snapshot(prev: &WmSnapshot, state: &WmState, profile_outputs: &OutputS
 fn plan_restore(snapshot: &WmSnapshot, state: &WmState, switches: &RestoreSwitches) -> RestorePlan;
 ```
 
+### Daemon protocol
+
+One JSON object per line over the socket named in SPEC §3. A client sends requests
+`{"id": n, "method": "...", "params": {...}}` and receives `{"id": n, "result": ...}` or
+`{"id": n, "error": {"code": "...", "message": "..."}}`. After `subscribe`, the daemon also
+sends events `{"event": "...", ...}` on that connection. M2-03 and M2-04 fix the exact
+schemas; this is the message set they have to cover:
+
+| Method | Purpose |
+|---|---|
+| `hello` | Exchange protocol version; the daemon refuses versions it does not speak |
+| `status` | Setup, fingerprint, matching profile, paused or not, trial in progress or not |
+| `apply` | Apply a profile, preset or given layout; `save` flag per R-PROF-7 |
+| `trial_apply` | Apply without saving and start the revert timer (R-GUI-3) |
+| `confirm` / `revert` | End a trial: keep and save, or restore the previous layout |
+| `pause` / `resume` | R-DMN-5 |
+| `subscribe` | Receive events on this connection |
+
+| Event | Sent when |
+|---|---|
+| `setup_changed` | A debounced setup change was detected |
+| `applied` | A layout was applied (by whom: daemon, client, external) |
+| `apply_failed` | An apply failed; output and step as in R-X11-3 |
+| `trial_started` / `trial_ended` | A trial began, or was confirmed, reverted or timed out |
+| `paused` / `resumed` | The daemon state changed |
+
 ## 3. How work flows
 
 1. An issue is workable when everything under "Depends on" is closed. Workable issues get
@@ -98,8 +124,8 @@ fn plan_restore(snapshot: &WmSnapshot, state: &WmState, switches: &RestoreSwitch
 3. A PR is mergeable when CI is green, every "Done when" box of the issue is ticked with
    evidence, and the spec was updated in the same PR if behaviour deviates from it.
 4. Review is done by someone (or something) other than the author. The maintainer merges.
-5. Decision issues (`needs-decision`) are answered by the maintainer and closed by a PR that
-   edits SPEC §8 and whatever the decision affects, not by a comment.
+5. Decision issues (`needs-decision`) are answered by the maintainer and closed by a change
+   to the spec and whatever the decision affects, not by a comment alone.
 6. Hardware acceptance issues (`needs-hardware`) are the maintainer's: they tick the
    milestone's "Done when" on real monitors. Agents do not close them.
 
@@ -138,10 +164,10 @@ that name them.
 | M0-01 | Create Cargo workspace with five crate shells | ci | S | SPEC §3, R-Q-5 | — |
 | M0-02 | CI: fmt, clippy and tests on GitHub Actions | ci | S | R-Q-4 | M0-01 |
 | M0-03 | Licence and advisory check with cargo-deny | ci | S | AGENTS.md licence hygiene | M0-01 |
-| M0-04 | Decide the daemon protocol (open question Q6) *(decision)* | daemon | S | SPEC §8 Q6, R-DMN-7 | — |
+| M0-04 | Decide the daemon protocol *(decision — done: JSON lines over a Unix socket)* | daemon | S | SPEC §1, R-DMN-7 | — |
 | M0-05 | Issue and PR templates, CONTRIBUTING | docs | S | AGENTS.md | — |
-| M0-06 | Decide profile portability (open question Q5) *(decision)* | core | S | SPEC §8 Q5 | — |
-| M0-07 | Decide the scaling scope (open question Q4) *(decision)* | core | S | SPEC §8 Q4 | — |
+| M0-06 | Decide profile portability *(decision — done: generic `internal` marker)* | core | S | SPEC §1, R-PROF-1 | — |
+| M0-07 | Decide the scaling scope *(decision — done: RandR scale only)* | core | S | SPEC §1 | — |
 
 ### M1 — Core, X11 backend, CLI
 
@@ -190,7 +216,7 @@ that name them.
 
 | ID | Issue | Area | Size | Spec | Depends on |
 |---|---|---|---|---|---|
-| M3-01 | Decide the default for window restore (open question Q3) *(decision)* | i3 | S | SPEC §8 Q3 | — |
+| M3-01 | Decide the default for window restore *(decision — done: on by default)* | i3 | S | SPEC §1 | — |
 | M3-02 | i3 IPC client | i3 | M | SPEC §3 | M0-01 |
 | M3-03 | WmIntegration trait, snapshot types and fake | core | S | SPEC §3, R-WM-1 | M1-01 |
 | M3-04 | Snapshot tracking with the output guard | core | M | R-WM-1, R-WM-2 | M3-03 |
@@ -207,7 +233,7 @@ that name them.
 
 | ID | Issue | Area | Size | Spec | Depends on |
 |---|---|---|---|---|---|
-| M4-01 | Decide the chooser form (open question Q2) *(decision)* | gui | S | SPEC §8 Q2 | — |
+| M4-01 | Decide the chooser form *(decision — done: own window only)* | gui | S | SPEC §1 | — |
 | M4-02 | GUI application shell | gui | M | SPEC §3, R-GUI-6 | M2-04 |
 | M4-03 | Chooser popup | gui | M | R-CHO-2, R-CHO-4 | M2-07, M4-01, M4-02 |
 | M4-04 | Chooser triggers: command, unknown setup, failed apply | daemon | S | R-CHO-3, R-DMN-2, SPEC §7 case 5 | M2-08, M2-12, M4-03 |
@@ -242,9 +268,9 @@ applies its layout:
 
 `M0-01 → M1-01 → M1-06 → M1-07 → M1-11 → M1-12 → M1-13 → M1-14 → M1-15 → M2-04 → M2-05`
 
-Three decisions sit in front of it and need the maintainer, not code: **M0-07** (scaling)
-blocks the data model, **M0-06** (portability) blocks monitor identity, fingerprint and profile store, **M0-04** (protocol)
-blocks the daemon. M3-01 and M4-01 can wait until their milestone.
+All five decision issues (M0-04, M0-06, M0-07, M3-01, M4-01) were answered on 2026-12-19, so
+nothing but M0-01 stands in front of the critical path. The one open question left is the
+tray (spike M6-01).
 
 Off the critical path, these can proceed in parallel:
 
@@ -270,5 +296,4 @@ Off the critical path, these can proceed in parallel:
 ## 8. Before starting
 
 - A Rust toolchain (`rustup default stable`) on every machine that builds.
-- M0-04, M0-06 and M0-07 answered.
 - Branch protection on `master` once the repository is public.

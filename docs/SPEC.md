@@ -28,6 +28,11 @@ the things ARandR users bolt on with scripts today:
 | i3 restore depth | Workspace → output, and window → workspace. Not the layout inside a workspace. |
 | GUI toolkit | iced |
 | Migration | Import and export ARandR scripts (`~/.screenlayout/*.sh`). autorandr import is on the roadmap, not in v1. |
+| Daemon protocol (was Q6) | Newline-delimited JSON over a Unix socket. No D-Bus service; the daemon is started by systemd or the window manager. |
+| Internal panel identity (was Q5) | A laptop's internal panel is identified by a generic `internal` marker, not by its EDID, so profiles are portable between laptops (R-PROF-1). |
+| Scaling (was Q4) | v1 supports the RandR scale factor per output, as `xrandr --scale` does. DPI settings (`Xft.dpi`) are not managed; this is documented as a limitation. |
+| Window restore default (was Q3) | `restore.windows = true`. Each profile keeps its own window arrangement: windows re-sorted while another profile was active return to their remembered workspaces. Users can switch it off. |
+| Chooser form (was Q2) | An own iced window in v1. A `crabrandr chooser --dmenu` mode for rofi/dmenu is a later item. |
 | Language | English for spec, docs, issues |
 | License | `MIT OR Apache-2.0`. Clean reimplementation: no code is taken from ARandR (GPL-3) or autorandr (GPL-3). |
 
@@ -66,7 +71,8 @@ The two traits are the seam for later backends (`crabrandr-sway`, other window m
 The core must not contain X11 or i3 types.
 
 Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr.sock`
-(protocol: see open question Q6).
+(protocol: newline-delimited JSON, see §1; the message set is listed in
+[IMPLEMENTATION.md](IMPLEMENTATION.md) §2).
 
 ## 4. Functional requirements
 
@@ -86,7 +92,10 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 
 - **R-PROF-1** A monitor is identified by its EDID (manufacturer, product code, serial
   number; hash of the full EDID as the stored value). The connector name is not part of the
-  identity, so the same monitor on another dock port is still the same monitor.
+  identity, so the same monitor on another dock port is still the same monitor. The internal
+  panel of a laptop (R-PROF-8) is the exception: its identity is the generic marker
+  `internal`, whatever its EDID, so a profile works on any laptop. If the stored mode is not
+  offered by the panel at hand, its preferred mode is used.
 - **R-PROF-2** If two connected monitors have identical EDIDs (same model, no serial), they
   are disambiguated by connector name, and the profile records that it depends on connector
   names.
@@ -259,7 +268,8 @@ hook_timeout_s = 10
 7. Last external monitor unplugged while internal is disabled → never zero outputs
    (R-X11-5): enable the internal panel with its preferred mode.
 8. i3 restarts in place → container ids change; fall back to X11 window ids (R-WM-4).
-9. User moved windows deliberately while another profile was active → see open question Q3.
+9. User moved windows deliberately while another profile was active → they return to the
+   workspaces remembered for the profile being applied, unless `restore.windows = false`.
 10. Daemon and manual `xrandr`/ARandR use at the same time → daemon detects a layout it did
     not apply and, with `auto_save`, treats it as a user change for the current setup.
 
@@ -268,23 +278,9 @@ hook_timeout_s = 10
 - **Q1 — Tray under i3bar.** i3bar only shows XEmbed tray icons; current Rust tray crates
   speak StatusNotifierItem. Needs a spike: XEmbed directly, or require a bridge such as
   `snixembed`. Blocks R-TRAY-1 only.
-- **Q2 — Chooser window.** Own iced window (floating, centred, no decorations) or
-  additionally a `rofi`/`dmenu` mode for users who already have a launcher? Proposal: iced
-  window in v1, `crabrandr chooser --dmenu` later.
-- **Q3 — Meaning of window restore.** i3 moves whole workspaces when an output disappears;
-  it does not move windows between workspaces. So R-WM-3's window step effectively gives
-  each profile its own window arrangement: windows the user re-sorted while undocked go back
-  to their docked workspaces on re-dock. That is the chosen behaviour, but it will surprise
-  some users — keep the default `restore.windows = true`, or make it opt-in?
-- **Q4 — Scale.** RandR scaling (`--scale`) vs. per-monitor DPI hints (Xft.dpi can only be
-  global). v1 proposal: expose RandR scale only, document the limitation. Decide before M1:
-  it shapes the layout model.
-- **Q5 — Identical-EDID laptops in a fleet.** Should profiles be portable between machines
-  (shared dotfiles)? Affects whether the internal panel's EDID or a generic "internal" marker
-  is used in fingerprints. Decide before M1: it fixes the fingerprint format, and changing
-  that later invalidates stored profiles.
-- **Q6 — Daemon ↔ GUI protocol.** JSON over a Unix socket is assumed; D-Bus would allow
-  activation and integration with other tools. Decide before M2.
+
+Q2–Q6 were decided on 2026-12-19 and are recorded in §1 ("Decisions already made") and in
+the requirements they affect.
 
 ## 9. Later (not v1)
 
