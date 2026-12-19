@@ -27,6 +27,7 @@ error; for the fingerprint it counts as "no lid" (SPEC R-PROF-3).
 | `profile` | string or null | Name of the saved profile with this fingerprint; null if none. |
 | `unreadable_profiles` | number | Count of files in `profiles/` that could not be read. `list` names them. |
 | `monitors` | array | Connected monitors, sorted by connector. Disconnected outputs are not listed. |
+| `daemon` | object | Whether a daemon answers on its socket, and its state. |
 
 Each monitor:
 
@@ -50,6 +51,35 @@ Each monitor:
 | `reflection` | string | `normal`, `x`, `y` or `xy`. |
 | `scale_x`, `scale_y` | number | Scale factors; 1 is no scaling. |
 | `primary` | bool | The primary output. |
+
+`daemon` says whether a daemon answers on `$XDG_RUNTIME_DIR/crabrandr.sock`. No socket, a
+stale socket or an unset `XDG_RUNTIME_DIR` all count as not running. A daemon problem never
+fails `status` and never hides the rest of the output: when the daemon cannot be asked, for
+example because it does not answer within 5 seconds, it speaks another protocol version, or
+the runtime directory is owned by someone else or open to others (it must be mode 700),
+`running` is false and `error` says why. The text output ends with a `Daemon:` line:
+`not running`, `running (version …), active|paused`, or `unknown (<reason>)`. The exit code
+stays 0 unless the display part fails.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `running` | bool | A daemon answers. When false, `version`, `paused` and `trial` are absent. |
+| `error` | string | Only when the daemon could not be asked: why. Absent otherwise. |
+| `version` | string | The crabrandr version of the daemon. |
+| `paused` | bool | The daemon is paused (R-DMN-5). |
+| `trial` | bool | A trial apply waits for `confirm` or `revert`. |
+
+## `daemon`
+
+`crabrandr daemon [--log-level <level>]` runs the daemon in the foreground until SIGINT or
+SIGTERM and serves the protocol in [PROTOCOL.md](PROTOCOL.md) on
+`$XDG_RUNTIME_DIR/crabrandr.sock`. It logs to stderr (default level `info`). It exits with 1
+and one line on stderr when `XDG_RUNTIME_DIR` is not an absolute path, when that directory is
+not owned by you or is accessible to group or others (it must be mode 700), when another
+daemon is running, or when the socket path holds something that is not a socket. Only one
+daemon runs at a time: it holds an exclusive lock on `crabrandr.lock` next to the socket for
+its whole life. A stale socket is replaced; the socket is removed on exit, and only if it is
+still the one this daemon created. The daemon serves at most 64 clients at once.
 
 ## `list`
 

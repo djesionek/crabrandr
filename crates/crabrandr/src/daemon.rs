@@ -1,0 +1,584 @@
+//! The daemon: a Unix socket server for the protocol in [`crate::protocol`] (R-DMN-6).
+//!
+//! This is the skeleton. It owns the socket (mode 0600 in a private directory, one daemon at
+//! a time through a lock file, a stale socket is replaced, the file is removed on exit),
+//! reads request lines, answers `hello`, `status` and `subscribe`, and answers every other
+//! method of the protocol with `not_implemented`. The apply path comes with M2-04, the
+//! match-and-apply loop with M2-05, pause and resume with M2-11.
+//!
+//! No client can stall the loop: every connection has its own task and a bounded queue of
+//! outgoing lines, and a connection whose queue is full is disconnected.
+//!
+//! It runs on one tokio current-thread runtime (IMPLEMENTATION §1). [`Server::bind`] is
+//! separate from [`Server::serve`]: once `bind` returns, clients can connect, so tests need
+//! no sleeping to wait for the daemon.
+
+use std::{
+    fmt,
+    fs::{self, File, OpenOptions, Permissions},
+    future::Future,
+    io,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::UnixListener as StdUnixListener,
+    },
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
+    task::JoinSet,
+};
+
+use crate::{
+    paths::{self, RuntimeDirError},
+    protocol::{
+        Call, DRAIN_TIMEOUT, ErrorCode, Event, HelloResult, IDLE_TIMEOUT, MAX_CONNECTIONS,
+        MAX_LINE_BYTES, OUTBOUND_QUEUE, Response, StatusResult, SupportedVersions, parse_request,
+    },
+};
+
+/// How long the accept loop waits after a failed `accept` (typically out of file
+/// descriptors) before it tries again.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Why the daemon could not take its socket.
+#[derive(Debug)]
+pub enum StartError {
+    /// Another daemon holds the lock next to the socket.
+    AlreadyRunning(PathBuf),
+    /// The directory of the socket is not private to the user.
+    RuntimeDir(RuntimeDirError),
+    /// The path exists and is not a socket; it is left alone.
+    NotASocket(PathBuf),
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning(path) => {
+                write!(f, "another daemon is already running on {}", path.display())
+            }
+            Self::RuntimeDir(error) => error.fmt(f),
+            Self::NotASocket(path) => write!(
+                f,
+                "{} exists and is not a socket; remove it to start the daemon",
+                path.display()
+            ),
+            // The cause is the error's source; `{:#}` appends it.
+            Self::Io { path, .. } => write!(f, "cannot use {}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for StartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::RuntimeDir(error) => error.source(),
+            _ => None,
+        }
+    }
+}
+
+/// The socket file this daemon created. It is removed on drop, but only while the path
+/// still holds that very file: a socket another daemon put there later is not ours.
+struct SocketFile {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.dev() == self.dev && meta.ino() == self.ino => {
+                if let Err(error) = fs::remove_file(&self.path) {
+                    tracing::warn!(path = %self.path.display(), %error, "cannot remove the socket");
+                }
+            }
+            Ok(_) => tracing::warn!(
+                path = %self.path.display(),
+                "the socket was replaced; leaving it alone"
+            ),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Where subscribers hear about events. Cloneable; the daemon's loops publish through it.
+#[derive(Clone, Default)]
+pub struct Events(Arc<Mutex<Subscribers>>);
+
+#[derive(Default)]
+struct Subscribers {
+    next_id: u64,
+    list: Vec<Subscriber>,
+}
+
+struct Subscriber {
+    id: u64,
+    queue: mpsc::Sender<Arc<[u8]>>,
+    /// Wakes the connection so it closes.
+    kick: Arc<Notify>,
+}
+
+impl Events {
+    /// Queues `event` for every subscriber without waiting. A subscriber whose queue is full
+    /// has fallen behind: it is dropped and its connection closed; it reconnects and calls
+    /// `status`.
+    pub fn publish(&self, event: &Event) {
+        let mut line = match serde_json::to_vec(event) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::error!(%error, "cannot serialise an event");
+                return;
+            }
+        };
+        line.push(b'\n');
+        let line: Arc<[u8]> = line.into();
+        let mut subscribers = self.0.lock().unwrap();
+        subscribers
+            .list
+            .retain(|subscriber| match subscriber.queue.try_send(line.clone()) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!("a subscriber fell behind; disconnecting it");
+                    subscriber.kick.notify_one();
+                    false
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            });
+    }
+
+    fn subscribe(&self, queue: mpsc::Sender<Arc<[u8]>>, kick: Arc<Notify>) -> u64 {
+        let mut subscribers = self.0.lock().unwrap();
+        subscribers.next_id += 1;
+        let id = subscribers.next_id;
+        subscribers.list.push(Subscriber { id, queue, kick });
+        id
+    }
+
+    fn unsubscribe(&self, id: u64) {
+        self.0.lock().unwrap().list.retain(|s| s.id != id);
+    }
+
+    /// Number of subscribers, for tests.
+    #[cfg(test)]
+    pub(crate) fn subscribers(&self) -> usize {
+        self.0.lock().unwrap().list.len()
+    }
+}
+
+/// A bound, listening socket.
+pub struct Server {
+    listener: UnixListener,
+    events: Events,
+    // Field order is drop order: the socket closes, its file goes, then the lock is let go.
+    _file: SocketFile,
+    _lock: File,
+}
+
+/// Takes the lock that makes this the only daemon on `socket`.
+fn take_lock(socket: &Path) -> Result<File, StartError> {
+    let path = socket.with_extension("lock");
+    let io_error = |source| StartError::Io {
+        path: path.clone(),
+        source,
+    };
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(io_error)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(StartError::AlreadyRunning(socket.to_owned())),
+        Err(fs::TryLockError::Error(error)) => Err(io_error(error)),
+    }
+}
+
+impl Server {
+    /// Takes the socket at `path`. The directory must be private to the user. The lock file
+    /// next to the socket is taken first, for the daemon's whole life; whoever holds it is
+    /// the only daemon, so a socket found afterwards is stale and is replaced. Sets mode
+    /// 0600. Must run inside the tokio runtime.
+    pub fn bind(path: &Path) -> Result<Self, StartError> {
+        let io_error = |source| StartError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        paths::check_socket_dir(path).map_err(StartError::RuntimeDir)?;
+        let lock = take_lock(path)?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_socket() => {
+                tracing::info!(path = %path.display(), "removing a stale socket");
+                fs::remove_file(path).map_err(io_error)?;
+            }
+            Ok(_) => return Err(StartError::NotASocket(path.to_owned())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(error)),
+        }
+        let std_listener = StdUnixListener::bind(path).map_err(io_error)?;
+        let meta = fs::symlink_metadata(path).map_err(io_error)?;
+        // From here on the file is ours and goes away with `file`.
+        let file = SocketFile {
+            path: path.to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(io_error)?;
+        std_listener.set_nonblocking(true).map_err(io_error)?;
+        let listener = UnixListener::from_std(std_listener).map_err(io_error)?;
+        tracing::info!(path = %path.display(), "listening");
+        Ok(Self {
+            listener,
+            events: Events::default(),
+            _file: file,
+            _lock: lock,
+        })
+    }
+
+    /// The event hub of this server.
+    pub fn events(&self) -> Events {
+        self.events.clone()
+    }
+
+    /// Serves clients until `shutdown` completes, then drops the connections and removes
+    /// the socket file. At most [`MAX_CONNECTIONS`] clients are served at once; one more
+    /// gets a `too_many_connections` error and is closed. A failing `accept` is logged and
+    /// retried after a pause.
+    pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+        let mut connections = JoinSet::new();
+        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                accepted = self.listener.accept() => match accepted {
+                    Ok((stream, _)) => match limit.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            connections.spawn(connection(
+                                stream,
+                                self.events.clone(),
+                                IDLE_TIMEOUT,
+                                permit,
+                            ));
+                        }
+                        Err(_) => refuse(&stream),
+                    },
+                    Err(error) if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                    ) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "accept failed; backing off");
+                        tokio::select! {
+                            () = &mut shutdown => break,
+                            () = tokio::time::sleep(ACCEPT_BACKOFF) => {}
+                        }
+                    }
+                },
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+        tracing::info!("shutting down");
+        Ok(())
+    }
+}
+
+/// Tells a client over the limit so, without waiting for it: a fresh socket has room for
+/// one short line.
+fn refuse(stream: &UnixStream) {
+    tracing::warn!("too many connections; refusing one");
+    let response = Response::error(
+        None,
+        ErrorCode::TooManyConnections,
+        format!("the daemon serves at most {MAX_CONNECTIONS} clients at once"),
+    );
+    if let Ok(mut line) = serde_json::to_vec(&response) {
+        line.push(b'\n');
+        let _ = stream.try_write(&line);
+    }
+}
+
+/// What one connection has done so far.
+#[derive(Default)]
+struct ConnState {
+    greeted: bool,
+    subscribed: bool,
+}
+
+/// An answer, and whether the connection becomes a subscriber after it.
+struct Reply {
+    response: Response,
+    subscribe: bool,
+}
+
+/// Answers one parsed line.
+fn respond(line: &str, state: &mut ConnState) -> Reply {
+    let plain = |response| Reply {
+        response,
+        subscribe: false,
+    };
+    let request = match parse_request(line) {
+        Ok(request) => request,
+        Err(error) => return plain(error.into_response()),
+    };
+    let id = request.id;
+    plain(match request.call {
+        Call::Hello(params) if params.min_version > params.max_version => Response::error(
+            Some(id),
+            ErrorCode::InvalidParams,
+            "`min_version` is above `max_version`",
+        ),
+        Call::Hello(params) => match SupportedVersions::CURRENT.negotiate(&params) {
+            Some(version) => {
+                state.greeted = true;
+                Response::ok(
+                    id,
+                    &HelloResult {
+                        version,
+                        daemon: env!("CARGO_PKG_VERSION").to_owned(),
+                    },
+                )
+            }
+            None => Response::error_with(
+                Some(id),
+                ErrorCode::UnsupportedVersion,
+                format!(
+                    "this daemon speaks protocol versions {} to {}; the client {} to {}",
+                    SupportedVersions::CURRENT.min,
+                    SupportedVersions::CURRENT.max,
+                    params.min_version,
+                    params.max_version
+                ),
+                &SupportedVersions::CURRENT,
+            ),
+        },
+        _ if !state.greeted => Response::error(
+            Some(id),
+            ErrorCode::HelloRequired,
+            "send `hello` before any other method",
+        ),
+        Call::Status(_) => Response::ok(
+            id,
+            &StatusResult {
+                setup: None,
+                paused: false,
+                trial: false,
+            },
+        ),
+        Call::Subscribe(_) => {
+            let subscribe = !state.subscribed;
+            state.subscribed = true;
+            return Reply {
+                response: Response::ok(id, &crate::protocol::Empty {}),
+                subscribe,
+            };
+        }
+        other => Response::error(
+            Some(id),
+            ErrorCode::NotImplemented,
+            format!("`{}` is not implemented yet", method_name(&other)),
+        ),
+    })
+}
+
+fn method_name(call: &Call) -> &'static str {
+    match call {
+        Call::Hello(_) => "hello",
+        Call::Status(_) => "status",
+        Call::Apply(_) => "apply",
+        Call::TrialApply(_) => "trial_apply",
+        Call::Confirm(_) => "confirm",
+        Call::Revert(_) => "revert",
+        Call::Pause(_) => "pause",
+        Call::Resume(_) => "resume",
+        Call::Subscribe(_) => "subscribe",
+    }
+}
+
+/// Why a connection ended.
+enum Ended {
+    /// The client closed it, or reading failed.
+    Closed,
+    /// The client does not read its answers.
+    QueueFull,
+}
+
+fn enqueue(queue: &mpsc::Sender<Arc<[u8]>>, response: &Response) -> Result<(), Ended> {
+    let mut line = serde_json::to_vec(response).map_err(|_| Ended::Closed)?;
+    line.push(b'\n');
+    queue.try_send(line.into()).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => Ended::QueueFull,
+        mpsc::error::TrySendError::Closed(_) => Ended::Closed,
+    })
+}
+
+async fn connection(
+    stream: UnixStream,
+    events: Events,
+    idle_timeout: Duration,
+    _permit: OwnedSemaphorePermit,
+) {
+    tracing::debug!("client connected");
+    let (reader, mut writer) = stream.into_split();
+    let (queue, mut outgoing) = mpsc::channel::<Arc<[u8]>>(OUTBOUND_QUEUE);
+    let kick = Arc::new(Notify::new());
+    // The writer may block on a client that does not read; only this connection waits.
+    let mut writer = tokio::spawn(async move {
+        while let Some(line) = outgoing.recv().await {
+            if writer.write_all(&line).await.is_err() {
+                break;
+            }
+        }
+    });
+    // One deadline for the whole connection, from accept to the first good `hello`.
+    let hello_deadline = tokio::time::Instant::now() + idle_timeout;
+    let mut subscription = None;
+    let mut drain = false;
+    tokio::select! {
+        ended = read_requests(reader, &queue, &events, &kick, hello_deadline, &mut subscription) => {
+            match ended {
+                // The client closed its sending side, perhaps right after a request: what
+                // is queued for it is still written.
+                Ended::Closed => drain = true,
+                Ended::QueueFull => {
+                    tracing::warn!("a client does not read its answers; disconnecting it");
+                }
+            }
+        }
+        () = kick.notified() => {}
+        _ = &mut writer => {}
+    }
+    if let Some(id) = subscription {
+        events.unsubscribe(id);
+    }
+    if drain {
+        // With every sender gone the writer ends once the queue is empty.
+        drop(queue);
+        if tokio::time::timeout(DRAIN_TIMEOUT, &mut writer)
+            .await
+            .is_err()
+        {
+            tracing::debug!("a client that closed its side does not read; giving up on it");
+        }
+    }
+    writer.abort();
+    tracing::debug!("client disconnected");
+}
+
+async fn read_requests(
+    reader: tokio::net::unix::OwnedReadHalf,
+    queue: &mpsc::Sender<Arc<[u8]>>,
+    events: &Events,
+    kick: &Arc<Notify>,
+    hello_deadline: tokio::time::Instant,
+    subscription: &mut Option<u64>,
+) -> Ended {
+    let mut reader = BufReader::new(reader);
+    let mut state = ConnState::default();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        // One byte more than the longest line, so a line without its newline within the
+        // limit is told apart from one that ends exactly at it.
+        let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64 + 1);
+        let line = limited.read_until(b'\n', &mut buf);
+        // The deadline is not moved by requests: a client that never says hello is closed
+        // however often it writes.
+        let read = if state.greeted {
+            line.await
+        } else {
+            match tokio::time::timeout_at(hello_deadline, line).await {
+                Ok(read) => read,
+                Err(_) => {
+                    tracing::debug!("closing a connection that did not say hello in time");
+                    return Ended::Closed;
+                }
+            }
+        };
+        if matches!(read, Ok(0) | Err(_)) {
+            return Ended::Closed;
+        }
+        if buf.last() != Some(&b'\n') && buf.len() > MAX_LINE_BYTES {
+            // Too long: say so, throw away the rest of the line, and carry on.
+            let response = Response::error(
+                None,
+                ErrorCode::LineTooLong,
+                format!("a request line is at most {MAX_LINE_BYTES} bytes"),
+            );
+            if let Err(ended) = enqueue(queue, &response) {
+                return ended;
+            }
+            loop {
+                buf.clear();
+                match (&mut reader)
+                    .take(MAX_LINE_BYTES as u64)
+                    .read_until(b'\n', &mut buf)
+                    .await
+                {
+                    Ok(0) | Err(_) => return Ended::Closed,
+                    Ok(_) if buf.last() == Some(&b'\n') => break,
+                    Ok(_) => {}
+                }
+            }
+            continue;
+        }
+        let reply = match std::str::from_utf8(buf.trim_ascii_end()) {
+            Ok(line) => respond(line, &mut state),
+            Err(_) => Reply {
+                response: Response::error(None, ErrorCode::BadRequest, "not UTF-8"),
+                subscribe: false,
+            },
+        };
+        // The answer is queued before the connection is registered, so it precedes every
+        // event.
+        if let Err(ended) = enqueue(queue, &reply.response) {
+            return ended;
+        }
+        if reply.subscribe {
+            *subscription = Some(events.subscribe(queue.clone(), kick.clone()));
+        }
+    }
+}
+
+/// Installs the SIGINT and SIGTERM handlers; the future resolves when one arrives.
+fn termination() -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => tracing::info!("interrupted"),
+            _ = terminate.recv() => tracing::info!("terminated"),
+        }
+    })
+}
+
+/// `crabrandr daemon`: serves on `socket` in the foreground until SIGINT or SIGTERM.
+pub fn run(socket: &Path) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let shutdown = termination()?;
+        let server = Server::bind(socket)?;
+        server.serve(shutdown).await?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests;

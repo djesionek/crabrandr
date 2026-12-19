@@ -3,9 +3,15 @@
 //! and daemon (`crabrandr daemon`).
 
 pub mod cli;
+pub mod client;
+pub mod daemon;
 pub mod debug_dump;
 pub mod lid;
 pub mod paths;
+pub mod protocol;
+
+#[cfg(test)]
+pub(crate) mod testutil;
 
 #[cfg(test)]
 mod tests {

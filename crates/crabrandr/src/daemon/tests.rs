@@ -1,0 +1,990 @@
+use std::{
+    fs,
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+
+use crate::{
+    client::{Client, daemon_state},
+    protocol::{
+        ApplyFailure, ErrorCode, Event, IDLE_TIMEOUT, MAX_CONNECTIONS, MAX_LINE_BYTES,
+        MIN_PROTOCOL_VERSION, OUTBOUND_QUEUE, PROTOCOL_VERSION, Rollback,
+    },
+    testutil::{HANG_GUARD, TempDir, TestDaemon},
+};
+
+use super::*;
+
+/// A raw connection: lines out, lines in, with a hang guard on every read.
+struct Raw {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+impl Raw {
+    fn connect(socket: &Path) -> Self {
+        let stream = UnixStream::connect(socket).expect("connect to the daemon");
+        stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        Self {
+            reader: BufReader::new(stream.try_clone().unwrap()),
+            writer: stream,
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).unwrap();
+    }
+
+    fn send_line(&mut self, line: &str) {
+        self.send(format!("{line}\n").as_bytes());
+    }
+
+    /// The next line, or `None` at end of stream.
+    fn recv(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(serde_json::from_str(&line).expect("daemon sent invalid JSON")),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                panic!("no answer from the daemon within the hang guard")
+            }
+            Err(e) => panic!("read failed: {e}"),
+        }
+    }
+
+    /// Like `recv`, for a line that may not be JSON-shaped as an answer; at the end of the
+    /// stream (or a reset) `None`.
+    fn recv_raw(&mut self) -> Option<String> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(line),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                panic!("no answer from the daemon within the hang guard")
+            }
+            // A reset after the daemon dropped the connection counts as its end.
+            Err(_) => None,
+        }
+    }
+
+    /// Sends `hello` and reads the first line, which is the refusal for a client over
+    /// the limit.
+    fn recv_or_hello(&mut self) -> Option<Value> {
+        let hello = json!({"id": 1, "method": "hello",
+            "params": {"min_version": MIN_PROTOCOL_VERSION, "max_version": PROTOCOL_VERSION}});
+        // The daemon may have closed already; the refusal is still waiting to be read.
+        let _ = self.writer.write_all(format!("{hello}\n").as_bytes());
+        self.recv()
+    }
+
+    fn ask(&mut self, request: Value) -> Value {
+        self.send_line(&request.to_string());
+        self.recv().expect("the daemon closed the connection")
+    }
+
+    fn hello(&mut self) -> Value {
+        self.ask(json!({"id": 1, "method": "hello",
+            "params": {"min_version": MIN_PROTOCOL_VERSION, "max_version": PROTOCOL_VERSION}}))
+    }
+}
+
+fn error_code(answer: &Value) -> &str {
+    answer["error"]["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not an error: {answer}"))
+}
+
+#[test]
+fn hello_then_status() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    let answer = raw.hello();
+    assert_eq!(answer["id"], 1);
+    assert_eq!(answer["result"]["version"], PROTOCOL_VERSION);
+    assert_eq!(answer["result"]["daemon"], env!("CARGO_PKG_VERSION"));
+    let answer = raw.ask(json!({"id": 2, "method": "status"}));
+    assert_eq!(
+        answer,
+        json!({"id": 2, "result": {"setup": null, "paused": false, "trial": false}})
+    );
+    daemon.stop();
+}
+
+#[test]
+fn other_methods_need_hello_first() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    let answer = raw.ask(json!({"id": 4, "method": "status"}));
+    assert_eq!(answer["id"], 4);
+    assert_eq!(error_code(&answer), "hello_required");
+    raw.hello();
+    assert!(raw.ask(json!({"id": 5, "method": "status"}))["result"].is_object());
+    daemon.stop();
+}
+
+#[test]
+fn hello_refuses_a_version_it_does_not_speak() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    let answer = raw
+        .ask(json!({"id": 1, "method": "hello", "params": {"min_version": 7, "max_version": 9}}));
+    assert_eq!(error_code(&answer), "unsupported_version");
+    // The error says what the daemon speaks.
+    assert_eq!(
+        answer["error"]["data"],
+        json!({"min": MIN_PROTOCOL_VERSION, "max": PROTOCOL_VERSION})
+    );
+    let answer = raw.ask(json!({"id": 2, "method": "hello",
+                                "params": {"min_version": 3, "max_version": 2}}));
+    assert_eq!(error_code(&answer), "invalid_params");
+    // The refusal does not count as a greeting.
+    let answer = raw.ask(json!({"id": 3, "method": "status"}));
+    assert_eq!(error_code(&answer), "hello_required");
+    daemon.stop();
+}
+
+#[test]
+fn hello_picks_the_highest_common_version() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    let answer = raw.ask(json!({"id": 1, "method": "hello",
+                                "params": {"min_version": 0, "max_version": 99}}));
+    assert_eq!(answer["result"]["version"], PROTOCOL_VERSION);
+    daemon.stop();
+}
+
+#[test]
+fn unknown_params_are_refused_even_after_hello() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    let answer = raw.ask(json!({"id": 2, "method": "status", "params": {"verbose": true}}));
+    assert_eq!(error_code(&answer), "invalid_params");
+    let answer = raw.ask(json!({"id": 3, "method": "from_the_future"}));
+    assert_eq!(error_code(&answer), "unknown_method");
+    daemon.stop();
+}
+
+#[test]
+fn methods_the_skeleton_lacks_answer_not_implemented() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    let target = json!({"kind": "profile", "name": "desk"});
+    for (method, params) in [
+        ("apply", json!({"target": target, "save": true})),
+        ("trial_apply", json!({"target": target, "timeout_secs": 10})),
+        ("confirm", json!({})),
+        ("revert", json!({})),
+        ("pause", json!({})),
+        ("resume", json!({})),
+    ] {
+        let answer = raw.ask(json!({"id": 9, "method": method, "params": params}));
+        assert_eq!(answer["id"], 9, "{method}");
+        assert_eq!(error_code(&answer), "not_implemented", "{method}");
+    }
+    daemon.stop();
+}
+
+#[test]
+fn bad_lines_get_errors_and_the_connection_survives() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+
+    raw.send_line("this is not json");
+    let answer = raw.recv().unwrap();
+    assert_eq!(error_code(&answer), "bad_request");
+    assert_eq!(answer["id"], Value::Null);
+
+    let answer = raw.ask(json!({"id": 3, "method": "reboot"}));
+    assert_eq!(
+        (answer["id"].clone(), error_code(&answer)),
+        (json!(3), "unknown_method")
+    );
+
+    let answer = raw.ask(json!({"id": 4, "method": "apply", "params": {"target": 1}}));
+    assert_eq!(
+        (answer["id"].clone(), error_code(&answer)),
+        (json!(4), "invalid_params")
+    );
+
+    raw.send(&[0xff, 0xfe, b'\n']);
+    assert_eq!(error_code(&raw.recv().unwrap()), "bad_request");
+
+    // Still usable, and CRLF line ends are fine.
+    raw.send(b"{\"id\": 6, \"method\": \"status\"}\r\n");
+    assert_eq!(raw.recv().unwrap()["id"], 6);
+    daemon.stop();
+}
+
+#[test]
+fn a_line_over_the_limit_is_refused_and_skipped() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    let mut long = vec![b'a'; MAX_LINE_BYTES * 2 + 17];
+    long.push(b'\n');
+    raw.send(&long);
+    let answer = raw.recv().unwrap();
+    assert_eq!(error_code(&answer), "line_too_long");
+    // The next request is read as a fresh line.
+    assert_eq!(raw.ask(json!({"id": 8, "method": "status"}))["id"], 8);
+
+    // A line of exactly the limit is not too long.
+    let mut exact = vec![b' '; MAX_LINE_BYTES - 2];
+    exact.extend_from_slice(b"{}");
+    exact.push(b'\n');
+    raw.send(&exact);
+    assert_eq!(error_code(&raw.recv().unwrap()), "bad_request");
+    daemon.stop();
+}
+
+#[test]
+fn clients_are_served_side_by_side() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut first = Raw::connect(&tmp.socket());
+    let mut second = Raw::connect(&tmp.socket());
+    // The first client is greeted, the second is not.
+    first.hello();
+    assert_eq!(
+        error_code(&second.ask(json!({"id": 1, "method": "status"}))),
+        "hello_required"
+    );
+    assert!(first.ask(json!({"id": 2, "method": "status"}))["result"].is_object());
+    daemon.stop();
+}
+
+#[test]
+fn the_socket_is_private() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mode = fs::metadata(tmp.socket()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "mode is {mode:o}");
+    daemon.stop();
+}
+
+#[test]
+fn a_second_daemon_refuses_to_start_and_the_first_keeps_serving() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    match TestDaemon::start(&tmp.socket()) {
+        Err(StartError::AlreadyRunning(path)) => assert_eq!(path, tmp.socket()),
+        Err(other) => panic!("wrong error: {other}"),
+        Ok(_) => panic!("a second daemon started"),
+    }
+    assert!(
+        tmp.socket().exists(),
+        "the refusal removed the first daemon's socket"
+    );
+    let mut raw = Raw::connect(&tmp.socket());
+    assert!(raw.hello()["result"].is_object());
+    daemon.stop();
+}
+
+#[test]
+fn a_stale_socket_is_replaced() {
+    let tmp = TempDir::new();
+    // A socket file nobody listens on, as a crashed daemon leaves it.
+    drop(UnixListener::bind(tmp.socket()).unwrap());
+    assert!(tmp.socket().exists());
+    let daemon = TestDaemon::start(&tmp.socket()).expect("a stale socket must not block the start");
+    let mut raw = Raw::connect(&tmp.socket());
+    assert!(raw.hello()["result"].is_object());
+    daemon.stop();
+}
+
+#[test]
+fn a_file_that_is_not_a_socket_is_left_alone() {
+    let tmp = TempDir::new();
+    fs::write(tmp.socket(), "precious").unwrap();
+    match TestDaemon::start(&tmp.socket()) {
+        Err(StartError::NotASocket(_)) => {}
+        Err(other) => panic!("wrong error: {other}"),
+        Ok(_) => panic!("started over a regular file"),
+    }
+    assert_eq!(fs::read_to_string(tmp.socket()).unwrap(), "precious");
+}
+
+#[test]
+fn a_missing_directory_is_refused() {
+    let tmp = TempDir::new();
+    let socket = tmp.path().join("missing").join("crabrandr.sock");
+    assert!(matches!(
+        TestDaemon::start(&socket),
+        Err(StartError::RuntimeDir(_))
+    ));
+}
+
+#[test]
+fn a_clean_exit_removes_the_socket_and_closes_clients() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    daemon.stop();
+    assert!(!tmp.socket().exists(), "the socket file is still there");
+    assert!(raw.recv().is_none(), "the client connection stayed open");
+    // And a new daemon can start in its place.
+    TestDaemon::start(&tmp.socket()).unwrap().stop();
+}
+
+#[test]
+fn the_client_reports_a_running_daemon() {
+    let tmp = TempDir::new();
+    assert_eq!(
+        daemon_state(&tmp.socket()).unwrap(),
+        None,
+        "no socket, no daemon"
+    );
+
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let state = daemon_state(&tmp.socket()).unwrap().expect("a daemon runs");
+    assert_eq!(state.version, env!("CARGO_PKG_VERSION"));
+    assert!(!state.status.paused && !state.status.trial);
+    daemon.stop();
+
+    assert_eq!(daemon_state(&tmp.socket()).unwrap(), None, "stopped again");
+}
+
+#[test]
+fn a_stale_socket_counts_as_no_daemon_for_the_client() {
+    let tmp = TempDir::new();
+    drop(UnixListener::bind(tmp.socket()).unwrap());
+    assert_eq!(daemon_state(&tmp.socket()).unwrap(), None);
+}
+
+#[test]
+fn the_client_turns_an_error_answer_into_an_error() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut client = Client::connect(&tmp.socket()).unwrap().unwrap();
+    // No hello yet.
+    let error = client.status().unwrap_err().to_string();
+    assert!(error.contains("hello"), "{error}");
+    client.hello().unwrap();
+    assert!(!client.status().unwrap().paused);
+    daemon.stop();
+}
+
+#[test]
+fn error_codes_in_answers_match_the_protocol() {
+    // The strings the daemon sends are the serialised `ErrorCode`s.
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    let answer = raw.ask(json!({"id": 1, "method": "status"}));
+    assert_eq!(
+        answer["error"]["code"],
+        serde_json::to_value(ErrorCode::HelloRequired).unwrap()
+    );
+    daemon.stop();
+}
+
+fn stale_socket(path: &Path) {
+    drop(UnixListener::bind(path).unwrap());
+}
+
+#[test]
+fn simultaneous_starts_over_a_stale_socket_leave_exactly_one_daemon() {
+    const STARTERS: usize = 8;
+    for round in 0..25 {
+        let tmp = TempDir::new();
+        stale_socket(&tmp.socket());
+        let barrier = Arc::new(std::sync::Barrier::new(STARTERS));
+        let starters: Vec<_> = (0..STARTERS)
+            .map(|_| {
+                let (socket, barrier) = (tmp.socket(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    TestDaemon::start(&socket)
+                })
+            })
+            .collect();
+        let results: Vec<_> = starters.into_iter().map(|t| t.join().unwrap()).collect();
+        let (started, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+        assert_eq!(
+            started.len(),
+            1,
+            "round {round}: {} daemons started",
+            started.len()
+        );
+        for refusal in refused {
+            assert!(
+                matches!(refusal, Err(StartError::AlreadyRunning(_))),
+                "round {round}: {}",
+                refusal.err().unwrap()
+            );
+        }
+        // Losing the race must not have touched the winner's socket.
+        let mut raw = Raw::connect(&tmp.socket());
+        assert!(raw.hello()["result"].is_object(), "round {round}");
+        started.into_iter().next().unwrap().ok().unwrap().stop();
+        assert!(!tmp.socket().exists(), "round {round}: socket left behind");
+    }
+}
+
+#[test]
+fn the_lock_alone_keeps_a_second_daemon_out() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    // Even with the socket file gone, the first daemon still holds the lock.
+    fs::remove_file(tmp.socket()).unwrap();
+    assert!(matches!(
+        TestDaemon::start(&tmp.socket()),
+        Err(StartError::AlreadyRunning(_))
+    ));
+    daemon.stop();
+    // The lock goes with the daemon.
+    TestDaemon::start(&tmp.socket()).unwrap().stop();
+}
+
+#[test]
+fn a_daemon_removes_only_the_socket_it_created() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    fs::remove_file(tmp.socket()).unwrap();
+    let foreign = UnixListener::bind(tmp.socket()).unwrap();
+    daemon.stop();
+    let meta = fs::symlink_metadata(tmp.socket()).expect("the foreign socket was removed");
+    assert!(std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()));
+    drop(foreign);
+}
+
+#[test]
+fn a_directory_open_to_others_is_refused_by_daemon_and_client() {
+    let tmp = TempDir::new();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    match TestDaemon::start(&tmp.socket()) {
+        Err(StartError::RuntimeDir(error)) => assert!(error.to_string().contains("must be 700")),
+        Err(other) => panic!("wrong error: {other}"),
+        Ok(_) => panic!("started in an open directory"),
+    }
+    assert!(!tmp.socket().exists());
+    // A socket that is there anyway is not connected to.
+    let listener = UnixListener::bind(tmp.socket()).unwrap();
+    let error = Client::connect(&tmp.socket())
+        .err()
+        .expect("connected")
+        .to_string();
+    assert!(error.contains("must be 700"), "{error}");
+    let error = daemon_state(&tmp.socket()).unwrap_err().to_string();
+    assert!(error.contains("must be 700"), "{error}");
+    drop(listener);
+}
+
+#[test]
+fn a_client_over_the_connection_limit_is_refused_cleanly() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut held: Vec<Raw> = (0..MAX_CONNECTIONS)
+        .map(|_| {
+            let mut raw = Raw::connect(&tmp.socket());
+            // The answer proves the daemon has taken the connection.
+            assert!(raw.hello()["result"].is_object());
+            raw
+        })
+        .collect();
+
+    let mut extra = Raw::connect(&tmp.socket());
+    let answer = extra.recv().expect("no refusal sent");
+    assert_eq!(error_code(&answer), "too_many_connections");
+    assert!(extra.recv().is_none(), "the refused connection stayed open");
+
+    // A freed slot is reused. The daemon notices the close asynchronously, so a client
+    // that arrives too early is refused again and tries once more.
+    held.pop();
+    loop {
+        let mut raw = Raw::connect(&tmp.socket());
+        let Some(answer) = raw.recv_or_hello() else {
+            continue;
+        };
+        if answer["result"].is_object() {
+            break;
+        }
+        assert_eq!(error_code(&answer), "too_many_connections");
+        std::thread::yield_now();
+    }
+    daemon.stop();
+}
+
+#[test]
+fn subscribe_answers_before_events_and_requests_stay_allowed() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let events = daemon.events.clone();
+    let publisher = std::thread::spawn(move || {
+        for _ in 0..40 {
+            events.publish(&Event::Paused);
+            std::thread::yield_now();
+        }
+    });
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    raw.send_line(&json!({"id": 2, "method": "subscribe"}).to_string());
+    let first = raw.recv().unwrap();
+    assert_eq!(
+        first,
+        json!({"id": 2, "result": {}}),
+        "an event came before the answer"
+    );
+
+    // A request on the subscribed connection; events may come before its answer.
+    raw.send_line(&json!({"id": 3, "method": "status"}).to_string());
+    loop {
+        let line = raw.recv().expect("connection closed");
+        if line.get("id").is_some() {
+            assert_eq!(line["id"], 3);
+            assert_eq!(line["result"]["paused"], false);
+            break;
+        }
+        assert_eq!(line, json!({"event": "paused"}));
+    }
+    publisher.join().unwrap();
+    daemon.stop();
+}
+
+#[test]
+fn events_go_to_subscribers_only() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut subscriber = Raw::connect(&tmp.socket());
+    let mut bystander = Raw::connect(&tmp.socket());
+    subscriber.hello();
+    bystander.hello();
+    assert!(subscriber.ask(json!({"id": 2, "method": "subscribe"}))["result"].is_object());
+    // A second subscribe changes nothing: one event, not two.
+    assert!(subscriber.ask(json!({"id": 3, "method": "subscribe"}))["result"].is_object());
+    assert_eq!(daemon.events.subscribers(), 1);
+
+    daemon
+        .events
+        .publish(&Event::TrialStarted { timeout_secs: 9 });
+    assert_eq!(
+        subscriber.recv().unwrap(),
+        json!({"event": "trial_started", "timeout_secs": 9})
+    );
+    // The bystander's next line is its own answer.
+    assert_eq!(bystander.ask(json!({"id": 4, "method": "status"}))["id"], 4);
+    daemon.events.publish(&Event::Resumed);
+    assert_eq!(subscriber.recv().unwrap(), json!({"event": "resumed"}));
+    daemon.stop();
+}
+
+#[test]
+fn a_subscriber_that_falls_behind_is_disconnected_and_nobody_else_waits() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut stuck = Raw::connect(&tmp.socket());
+    stuck.hello();
+    assert!(stuck.ask(json!({"id": 2, "method": "subscribe"}))["result"].is_object());
+
+    // Big events, and the client reads none of them: its socket buffer and then its queue
+    // fill up.
+    let big = Event::ApplyFailed {
+        message: "x".repeat(64 * 1024),
+        failure: ApplyFailure {
+            output: None,
+            step: None,
+            rollback: Rollback::NotNeeded,
+        },
+    };
+    let mut published = 0;
+    while daemon.events.subscribers() > 0 {
+        assert!(
+            published < 100_000,
+            "the stuck subscriber was never dropped"
+        );
+        daemon.events.publish(&big);
+        published += 1;
+    }
+    assert!(
+        published > OUTBOUND_QUEUE,
+        "dropped after only {published} events"
+    );
+
+    // Another client is served as if nothing happened.
+    let mut other = Raw::connect(&tmp.socket());
+    assert!(other.hello()["result"].is_object());
+
+    // The stuck client sees what was buffered, then the end of the connection.
+    let mut lines = 0;
+    while stuck.recv_raw().is_some() {
+        lines += 1;
+    }
+    assert!(lines > 0);
+    daemon.stop();
+}
+
+#[test]
+fn a_client_that_never_reads_answers_is_disconnected() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut mute = Raw::connect(&tmp.socket());
+    // A block of requests, each answered with a short error.
+    let request = b"{\"id\": 1, \"method\": \"status\"}\n";
+    let block: Vec<u8> = request
+        .iter()
+        .copied()
+        .cycle()
+        .take(request.len() * 2000)
+        .collect();
+    let mut writes = 0;
+    loop {
+        assert!(
+            writes < 100_000,
+            "the daemon kept a client that never reads"
+        );
+        if mute.writer.write_all(&block).is_err() {
+            break;
+        }
+        writes += 1;
+        // Each round trip of a second client shows the loop is not stuck on the first.
+        if writes % 16 == 0 {
+            let mut other = Raw::connect(&tmp.socket());
+            assert!(other.hello()["result"].is_object());
+        }
+    }
+    let mut other = Raw::connect(&tmp.socket());
+    assert!(other.hello()["result"].is_object());
+    daemon.stop();
+}
+
+#[test]
+fn the_client_reads_events_and_tells_unknown_ones_apart() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut client = Client::connect(&tmp.socket()).unwrap().unwrap();
+    client.hello().unwrap();
+    client.subscribe().unwrap();
+    daemon.events.publish(&Event::Paused);
+    daemon.events.publish(&Event::Unknown);
+    // An event that arrives while the client waits for an answer is kept for later.
+    assert!(!client.status().unwrap().trial);
+    assert_eq!(client.next_event().unwrap(), Event::Paused);
+    assert_eq!(client.next_event().unwrap(), Event::Unknown);
+    daemon.stop();
+}
+
+/// A one-connection stand-in for a daemon: it reads one line, then runs `reply`.
+fn stub_daemon(
+    socket: &Path,
+    reply: impl FnOnce(&mut UnixStream) + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let listener = UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        reply(&mut stream);
+    })
+}
+
+#[test]
+fn the_client_checks_the_id_of_error_answers() {
+    let tmp = TempDir::new();
+    let stub = stub_daemon(&tmp.socket(), |stream| {
+        let answer = json!({"id": 99, "error": {"code": "internal", "message": "not yours"}});
+        writeln!(stream, "{answer}").unwrap();
+    });
+    let mut client = Client::connect(&tmp.socket()).unwrap().unwrap();
+    let error = client.hello().unwrap_err().to_string();
+    assert!(error.contains("different request"), "{error}");
+    stub.join().unwrap();
+}
+
+#[test]
+fn the_client_survives_error_codes_it_does_not_know() {
+    let tmp = TempDir::new();
+    let stub = stub_daemon(&tmp.socket(), |stream| {
+        let answer = json!({"id": 1, "error": {"code": "from_the_future", "message": "new"}});
+        writeln!(stream, "{answer}").unwrap();
+    });
+    let mut client = Client::connect(&tmp.socket()).unwrap().unwrap();
+    let error = client.hello().unwrap_err().to_string();
+    assert!(error.contains("new"), "{error}");
+    stub.join().unwrap();
+}
+
+#[test]
+fn the_client_gives_up_on_a_daemon_that_never_answers() {
+    let tmp = TempDir::new();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let stub = stub_daemon(&tmp.socket(), move |_stream| {
+        // Keep the connection open and silent until the test is done.
+        let _ = hold.recv_timeout(HANG_GUARD);
+    });
+    let error = crate::client::daemon_state_with_timeout(&tmp.socket(), Duration::from_millis(200))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("did not answer"), "{error}");
+    release.send(()).unwrap();
+    stub.join().unwrap();
+}
+
+#[test]
+fn an_answer_survives_a_client_that_closes_its_sending_side() {
+    const CLIENTS: usize = 8;
+    const ROUNDS: usize = 100;
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let hello = json!({"id": 1, "method": "hello",
+        "params": {"min_version": MIN_PROTOCOL_VERSION, "max_version": PROTOCOL_VERSION}});
+    let status = json!({"id": 2, "method": "status"});
+    let workers: Vec<_> = (0..CLIENTS)
+        .map(|worker| {
+            let (socket, hello, status) = (tmp.socket(), hello.clone(), status.clone());
+            std::thread::spawn(move || {
+                for round in 0..ROUNDS {
+                    let mut stream = UnixStream::connect(&socket).unwrap();
+                    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+                    write!(stream, "{hello}\n{status}\n").unwrap();
+                    stream.shutdown(std::net::Shutdown::Write).unwrap();
+                    let mut answers = String::new();
+                    stream
+                        .read_to_string(&mut answers)
+                        .unwrap_or_else(|e| panic!("worker {worker} round {round}: {e}"));
+                    assert_eq!(
+                        answers.lines().count(),
+                        2,
+                        "worker {worker} round {round} lost an answer: {answers:?}"
+                    );
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    daemon.stop();
+}
+
+#[test]
+fn a_request_without_a_newline_before_the_close_is_still_answered() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut stream = UnixStream::connect(tmp.socket()).unwrap();
+    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    write!(stream, r#"{{"id": 5, "method": "status"}}"#).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut answers = String::new();
+    stream.read_to_string(&mut answers).unwrap();
+    assert!(answers.contains("hello_required"), "{answers:?}");
+    daemon.stop();
+}
+
+/// The request and the end of the stream are both there before the daemon first reads, so
+/// the outcome does not depend on timing: the answers must still be written.
+#[test]
+fn answers_are_written_when_the_end_of_the_stream_is_already_there() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (mut client, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let hello = json!({"id": 1, "method": "hello",
+            "params": {"min_version": MIN_PROTOCOL_VERSION, "max_version": PROTOCOL_VERSION}});
+        client
+            .write_all(format!("{hello}\n{}\n", json!({"id": 2, "method": "status"})).as_bytes())
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap();
+        let served = tokio::spawn(connection(
+            server_end,
+            Events::default(),
+            Duration::from_secs(60),
+            permit,
+        ));
+        let mut answers = String::new();
+        tokio::time::timeout(HANG_GUARD, client.read_to_string(&mut answers))
+            .await
+            .expect("no end of stream within the hang guard")
+            .unwrap();
+        assert_eq!(answers.lines().count(), 2, "answers lost: {answers:?}");
+        served.await.unwrap();
+    });
+}
+
+/// Runs `scenario` on a runtime whose clock is paused: time moves only when every task is
+/// waiting, by exactly as much as the next timer needs. The client is a task of the same
+/// runtime, so it cannot be slow in real time; no machine load changes the outcome.
+fn in_virtual_time<F: std::future::Future>(
+    scenario: impl FnOnce(UnixStreamPair) -> F,
+) -> F::Output {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (client, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap();
+        // The deadline starts at accept, which is now.
+        let served = tokio::spawn(connection(
+            server_end,
+            Events::default(),
+            IDLE_TIMEOUT,
+            permit,
+        ));
+        // A bound in virtual time, so a daemon that never closes fails the test instead of
+        // hanging it. The longest scenario sleeps 100 deadlines.
+        let limit = IDLE_TIMEOUT * 1000;
+        tokio::time::timeout(limit, async {
+            let out = scenario(UnixStreamPair { client }).await;
+            served.await.unwrap();
+            out
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the scenario did not finish within {limit:?} of virtual time: the daemon kept a connection it should have closed")
+        })
+    })
+}
+
+struct UnixStreamPair {
+    client: tokio::net::UnixStream,
+}
+
+impl UnixStreamPair {
+    async fn send(&mut self, request: Value) {
+        use tokio::io::AsyncWriteExt;
+        self.client
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    /// One answer line, or `None` at the end of the stream.
+    async fn answer(&mut self) -> Option<Value> {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        match tokio::io::BufReader::new(&mut self.client)
+            .read_line(&mut line)
+            .await
+        {
+            Ok(read) if read > 0 => Some(serde_json::from_str(&line).unwrap()),
+            // The end of the stream, or a reset by the daemon closing it.
+            _ => None,
+        }
+    }
+}
+
+fn hello_request() -> Value {
+    json!({"id": 1, "method": "hello",
+        "params": {"min_version": MIN_PROTOCOL_VERSION, "max_version": PROTOCOL_VERSION}})
+}
+
+#[test]
+fn a_connection_that_stays_silent_before_hello_is_closed_at_the_deadline() {
+    in_virtual_time(|mut conn| async move {
+        let start = tokio::time::Instant::now();
+        assert!(
+            conn.answer().await.is_none(),
+            "the silent connection stayed open"
+        );
+        assert_eq!(start.elapsed(), IDLE_TIMEOUT);
+    });
+}
+
+#[test]
+fn requests_without_hello_do_not_move_the_deadline() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    in_virtual_time(|conn| async move {
+        let start = tokio::time::Instant::now();
+        let (reader, mut writer) = conn.client.into_split();
+        // One request every 20 seconds, none of them a hello, for as long as the daemon
+        // lets it.
+        let sender = tokio::spawn(async move {
+            loop {
+                let line = format!("{}\n", json!({"id": 3, "method": "status"}));
+                if writer.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+        });
+        let mut reader = tokio::io::BufReader::new(reader);
+        let mut answers = 0;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line).await {
+                Ok(read) if read > 0 => {
+                    assert_eq!(
+                        error_code(&serde_json::from_str(&line).unwrap()),
+                        "hello_required"
+                    );
+                    answers += 1;
+                }
+                _ => break,
+            }
+        }
+        // Requests at 0 s and 20 s were answered; the 40 s one never was.
+        assert_eq!(answers, 2);
+        assert_eq!(
+            start.elapsed(),
+            IDLE_TIMEOUT,
+            "closed at the deadline from accept"
+        );
+        sender.abort();
+    });
+}
+
+#[test]
+fn a_refused_hello_does_not_end_the_deadline() {
+    in_virtual_time(|mut conn| async move {
+        let start = tokio::time::Instant::now();
+        conn.send(json!({"id": 1, "method": "hello",
+            "params": {"min_version": 7, "max_version": 9}}))
+            .await;
+        assert_eq!(
+            error_code(&conn.answer().await.unwrap()),
+            "unsupported_version"
+        );
+        assert!(conn.answer().await.is_none());
+        assert_eq!(start.elapsed(), IDLE_TIMEOUT);
+    });
+}
+
+#[test]
+fn a_good_hello_ends_the_deadline_for_good() {
+    in_virtual_time(|mut conn| async move {
+        // Late, but before the deadline.
+        tokio::time::sleep(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        conn.send(hello_request()).await;
+        assert!(conn.answer().await.unwrap()["result"].is_object());
+        // Far past the deadline the connection is still served.
+        tokio::time::sleep(IDLE_TIMEOUT * 100).await;
+        conn.send(json!({"id": 2, "method": "status"})).await;
+        assert_eq!(conn.answer().await.unwrap()["id"], 2);
+        // Dropping the client ends the connection.
+        drop(conn);
+    });
+}

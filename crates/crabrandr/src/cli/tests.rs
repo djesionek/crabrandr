@@ -97,6 +97,16 @@ fn run_cli(
     root: &std::path::Path,
     lid: Option<LidReading>,
 ) -> (anyhow::Result<()>, String) {
+    run_cli_with_socket(args, display, root, lid, None)
+}
+
+fn run_cli_with_socket(
+    args: &[&str],
+    display: &FakeDisplay,
+    root: &std::path::Path,
+    lid: Option<LidReading>,
+    socket: Option<&std::path::Path>,
+) -> (anyhow::Result<()>, String) {
     let cli =
         Cli::try_parse_from(std::iter::once("crabrandr").chain(args.iter().copied())).unwrap();
     let backend = display.backend();
@@ -105,6 +115,7 @@ fn run_cli(
         store_root: root,
         lid,
         lid_aware: true,
+        socket,
     };
     let mut out = Vec::new();
     let result = run(&cli, &env, &mut out);
@@ -278,6 +289,7 @@ fn a_backend_failure_is_a_one_line_error() {
         store_root: &tmp.0,
         lid: None,
         lid_aware: true,
+        socket: None,
     };
     let mut out = Vec::new();
     let error = run(&cli, &env, &mut out).unwrap_err();
@@ -448,6 +460,17 @@ fn assert_documented(value: &Value, heading: &str, table: usize) {
     assert_eq!(keys(value), documented_keys(heading, table), "{heading}");
 }
 
+/// Every key of `value` is in the documented table (a table may list optional keys).
+fn assert_documented_subset(value: &Value, heading: &str, table: usize) {
+    let documented = documented_keys(heading, table);
+    for key in keys(value) {
+        assert!(
+            documented.iter().any(|d| d == key),
+            "{heading}: `{key}` is not documented"
+        );
+    }
+}
+
 #[test]
 fn json_keys_are_exactly_the_documented_ones() {
     let tmp = TempDir::new();
@@ -480,4 +503,156 @@ fn json_keys_are_exactly_the_documented_ones() {
     assert_documented(&list["profiles"][0], "## `list`", 1);
     assert_documented(&list["layouts"][0], "## `list`", 2);
     assert_documented(&list["problems"][0], "## `list`", 3);
+}
+
+fn status_with_socket(socket: &std::path::Path, extra: &[&str]) -> (anyhow::Result<()>, String) {
+    let tmp = TempDir::new();
+    let args: Vec<&str> = ["status"]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .collect();
+    run_cli_with_socket(&args, &desk(), &tmp.0, OPEN, Some(socket))
+}
+
+#[test]
+fn status_says_no_daemon_runs() {
+    let sockets = crate::testutil::TempDir::new();
+    // No socket file, no socket path at all, and a stale socket all read the same.
+    let stale = sockets.path().join("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    for socket in [Some(sockets.socket()), Some(stale), None] {
+        let tmp = TempDir::new();
+        let (result, text) =
+            run_cli_with_socket(&["status"], &desk(), &tmp.0, OPEN, socket.as_deref());
+        result.unwrap();
+        assert!(text.ends_with("Daemon: not running\n"), "{text}");
+        let (result, out) = run_cli_with_socket(
+            &["status", "--json"],
+            &desk(),
+            &tmp.0,
+            OPEN,
+            socket.as_deref(),
+        );
+        result.unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["daemon"], serde_json::json!({"running": false}));
+    }
+}
+
+#[test]
+fn status_reports_a_running_daemon() {
+    let sockets = crate::testutil::TempDir::new();
+    let daemon = crate::testutil::TestDaemon::start(&sockets.socket()).unwrap();
+
+    let (result, text) = status_with_socket(&sockets.socket(), &[]);
+    result.unwrap();
+    let expected = format!(
+        "Daemon: running (version {}), active\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(text.ends_with(&expected), "{text}");
+
+    let (result, out) = status_with_socket(&sockets.socket(), &["--json"]);
+    result.unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["daemon"],
+        serde_json::json!({
+            "running": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "paused": false,
+            "trial": false,
+        })
+    );
+    assert_documented_subset(&v["daemon"], "## `status`", 3);
+    daemon.stop();
+
+    let (result, out) = status_with_socket(&sockets.socket(), &["--json"]);
+    result.unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["daemon"]["running"], false);
+}
+
+/// Runs `status` against a daemon problem and checks that the display part is still there
+/// and the command still succeeds. Returns the text and the `daemon` JSON object.
+fn status_despite(socket: &std::path::Path) -> (String, Value) {
+    let tmp = TempDir::new();
+    let (result, text) = run_cli_with_socket(&["status"], &desk(), &tmp.0, OPEN, Some(socket));
+    result.expect("a daemon problem failed `status`");
+    assert!(
+        text.contains("Fingerprint:") && text.contains("Monitors: 2"),
+        "{text}"
+    );
+    let (result, out) =
+        run_cli_with_socket(&["status", "--json"], &desk(), &tmp.0, OPEN, Some(socket));
+    result.unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["fingerprint"].is_string());
+    assert_documented_subset(&v["daemon"], "## `status`", 3);
+    (text, v["daemon"].clone())
+}
+
+#[test]
+fn status_reports_a_refused_runtime_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let sockets = crate::testutil::TempDir::new();
+    fs::set_permissions(sockets.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(sockets.socket()).unwrap());
+    let (text, daemon) = status_despite(&sockets.socket());
+    assert!(
+        text.contains("Daemon: unknown (") && text.contains("must be 700"),
+        "{text}"
+    );
+    assert_eq!(daemon["running"], false);
+    assert!(daemon["error"].as_str().unwrap().contains("must be 700"));
+}
+
+/// A stand-in daemon that answers the first line of each of two connections (`status_despite`
+/// runs the command twice) with `reply`.
+fn answering(socket: &std::path::Path, reply: &'static str) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, Write};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            writeln!(stream, "{reply}").unwrap();
+        }
+    })
+}
+
+#[test]
+fn status_reports_a_version_mismatch() {
+    let sockets = crate::testutil::TempDir::new();
+    let stub = answering(
+        &sockets.socket(),
+        r#"{"id":1,"error":{"code":"unsupported_version","message":"this daemon speaks protocol versions 7 to 9","data":{"min":7,"max":9}}}"#,
+    );
+    let (text, daemon) = status_despite(&sockets.socket());
+    assert!(
+        text.contains("Daemon: unknown (") && text.contains("versions 7 to 9"),
+        "{text}"
+    );
+    assert_eq!(daemon["running"], false);
+    assert!(
+        daemon["error"]
+            .as_str()
+            .unwrap()
+            .contains("versions 7 to 9")
+    );
+    stub.join().unwrap();
+}
+
+#[test]
+fn status_reports_a_daemon_that_answers_nonsense() {
+    let sockets = crate::testutil::TempDir::new();
+    let stub = answering(&sockets.socket(), "this is not json");
+    let (text, daemon) = status_despite(&sockets.socket());
+    assert!(text.contains("Daemon: unknown ("), "{text}");
+    assert_eq!(daemon["running"], false);
+    assert!(daemon["error"].is_string());
+    stub.join().unwrap();
 }

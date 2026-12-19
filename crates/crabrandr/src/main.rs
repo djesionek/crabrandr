@@ -5,7 +5,8 @@ use std::{io::Write, process::ExitCode};
 use anyhow::Context;
 use clap::Parser;
 use crabrandr::{
-    cli::{self, Cli, Env},
+    cli::{self, Cli, Command, DaemonArgs, Env},
+    daemon,
     lid::LogindLidSource,
     paths,
 };
@@ -39,13 +40,30 @@ fn main() -> ExitCode {
         return code;
     }
     let cli = Cli::parse();
-    match real_main(&cli) {
+    if let Command::Daemon(daemon_args) = &cli.command {
+        return finish(run_daemon(daemon_args));
+    }
+    finish(real_main(&cli))
+}
+
+fn finish(result: anyhow::Result<()>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{}", cli::error_line(&error));
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_daemon(args: &DaemonArgs) -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_max_level(args.log_level)
+        .with_writer(std::io::stderr)
+        .init();
+    let socket = paths::socket_path_from_env()
+        .context("cannot place the daemon socket: set XDG_RUNTIME_DIR to an absolute path")?;
+    daemon::run(&socket)
 }
 
 fn real_main(cli: &Cli) -> anyhow::Result<()> {
@@ -57,11 +75,13 @@ fn real_main(cli: &Cli) -> anyhow::Result<()> {
     let lid: Option<LidReading> = LogindLidSource::connect()
         .and_then(|source| source.current())
         .ok();
+    let socket = paths::socket_path_from_env();
     let env = Env {
         backend: &backend,
         store_root: &root,
         lid,
         lid_aware: config.lid_aware,
+        socket: socket.as_deref(),
     };
     let mut stdout = std::io::stdout().lock();
     cli::run(cli, &env, &mut stdout)?;

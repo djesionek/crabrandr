@@ -1,0 +1,129 @@
+# Daemon protocol
+
+One JSON object per line (UTF-8, `\n`-terminated, at most 1 MiB without the newline) over
+the Unix socket `$XDG_RUNTIME_DIR/crabrandr.sock`, mode 0600. The Rust types are in
+`crabrandr::protocol`; the tests there fix every shape below. The message set comes from
+IMPLEMENTATION §2.
+
+## Where the socket lives
+
+`$XDG_RUNTIME_DIR` must be an absolute path to a directory owned by the current user and
+inaccessible to group and others (mode 700). The daemon and every client check this and
+refuse otherwise, with an error that names the directory. The daemon takes an exclusive lock
+on `crabrandr.lock` next to the socket for its whole life (so only one daemon runs), replaces
+a stale socket, and removes the socket on exit only while it is still the file it created.
+
+## Requests and answers
+
+A client sends `{"id": n, "method": "...", "params": {...}}` with an unsigned integer `id`
+and receives `{"id": n, "result": ...}` or
+`{"id": n, "error": {"code": "...", "message": "...", "data": ...}}` (`data` only for the
+codes below that have it). Every method has a params object; one without parameters takes
+`{}` (a missing `params` is read as `{}`). The daemon answers the requests of one connection
+in order. An error to a line whose id could not be read has `"id": null`. A line over the
+limit is answered with `line_too_long` and skipped; the connection stays open.
+
+`params` must be a JSON object; anything else (an array, a string, `null`) fails with
+`invalid_params`. A request with the same key twice in one object, anywhere in it, fails with
+`bad_request`.
+
+A client may close its sending side after its requests (a half-close). The daemon still
+writes the answers to every request it read, for up to 5 seconds (`DRAIN_TIMEOUT`), then
+closes the connection.
+
+The first request on a connection must be `hello`; every other method before a successful
+`hello` fails with `hello_required`.
+
+## Compatibility rules
+
+These hold for every version of the protocol:
+
+1. **Unknown params are rejected.** A request with a field the daemon does not know, in the
+   request itself or in `params` (also inside a target), fails with `invalid_params`. An
+   old daemon therefore never ignores a new safety flag.
+2. **Unknown methods** answer `unknown_method`.
+3. **Clients tolerate the unknown**: an error code they do not know is read as a generic
+   failure (`unknown` in the Rust type), an event type they do not know is skipped, and
+   fields they do not know in events and results are ignored.
+4. **Results may gain fields.** Existing fields keep name, type and meaning.
+5. **Anything else needs a version bump**, negotiated in `hello`: removing or changing a
+   field, a new required param, a changed meaning.
+
+`hello` carries the range of versions the client speaks, `{"min_version": a, "max_version":
+b}`. The daemon picks the highest version in both ranges and returns it as `version`. If the
+ranges do not meet, the error is `unsupported_version` with `data` `{"min": x, "max": y}`,
+the range the daemon speaks. Both are 1 today.
+
+## Methods
+
+| Method | Params | Result |
+|---|---|---|
+| `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>"}` |
+| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "trial": bool}` |
+| `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | `{"saved": bool}` |
+| `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}` |
+| `confirm`, `revert` | `{}` | `{}` |
+| `pause`, `resume` | `{}` | `{}` |
+| `subscribe` | `{}` | `{}`, then events on this connection |
+
+A target is `{"kind": "profile", "name": "..."}`, `{"kind": "preset", "name": "..."}` or
+`{"kind": "layout", "layout": <a layout object, the JSON form of core's `Layout`>}`.
+
+`setup` in `status` is the setup the daemon last read; it is `null` while the daemon has not
+read the display. `profile` is null when no saved profile matches.
+
+## Subscriptions
+
+`subscribe` turns the connection into a subscriber. Its answer is sent before the first
+event. Events carry no `id` (they have an `event` field instead), so a client tells them
+from answers by that, and they can arrive between a request and its answer. Requests stay
+allowed on a subscribed connection. A second `subscribe` on the connection changes nothing.
+
+Events, `{"event": "<name>", ...}`:
+
+| Event | Fields | Sent when |
+|---|---|---|
+| `setup_changed` | `setup` (as in `status`) | A debounced setup change was detected |
+| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null) | A layout was applied |
+| `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed |
+| `trial_started` | `timeout_secs` | A trial began |
+| `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`) | A trial ended |
+| `paused`, `resumed` | none | The daemon state changed |
+
+**Apply failures (R-X11-3).** The `data` of an `apply_failed` error and the fields of an
+`apply_failed` event: `output` (connector, or null when the failure belongs to no output),
+`step` (the step that failed, or null for a layout refused before any step) and `rollback`:
+`not_needed` (refused before anything changed), `succeeded` (a step failed, the previous
+layout is back), `failed` (restoring failed too, the layout may be partly applied) or
+`unknown` (the connection to the display was lost during the apply).
+
+## Slow clients
+
+One client can never block the daemon or another client. Every connection has a queue of
+64 outgoing lines (answers and events). When it is full, because the client does not read,
+the daemon disconnects that client: for a subscriber it is dropped from the subscribers and
+its connection closed. A client that was disconnected for falling behind reconnects, sends
+`hello` and calls `status` to learn the current state; events it missed are not replayed.
+
+A connection that has not completed a successful `hello` within 30 seconds of being
+accepted (`IDLE_TIMEOUT`) is closed, however many requests it sends meanwhile and even if
+they are refused `hello`s; this keeps such connections from holding every slot. The one
+deadline runs from accept to the first good `hello`; after that a connection may stay idle,
+for example to wait for events.
+
+The daemon serves at most 64 connections at once. One more gets a single
+`too_many_connections` error (id `null`) and is closed. When the daemon runs out of file
+descriptors while accepting, it logs the failure, waits 100 ms and keeps serving.
+
+## Error codes
+
+`bad_request`, `line_too_long`, `unknown_method`, `invalid_params`, `unsupported_version`
+(`data`: supported range), `hello_required`, `not_implemented`, `invalid_state`,
+`apply_failed` (`data`: apply failure), `too_many_connections`, `internal`.
+
+## What the daemon does today
+
+The skeleton (M2-03) answers `hello`, `status` (always `setup: null`, not paused, no trial)
+and `subscribe`; nothing publishes events yet. The other methods are defined but answer
+`not_implemented` until their issues land: `apply`, `trial_apply`, `confirm`, `revert`
+(M2-04), `pause`, `resume` (M2-11). Events come with M2-05 onwards.
