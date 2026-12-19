@@ -92,10 +92,11 @@ pub struct CrtcInfo {
     /// The current transform, row by row, in 16.16 fixed point.
     pub transform: [i32; 9],
     /// The Render filter of the current transform, such as `bilinear`; empty when no
-    /// client has set one.
-    #[serde(with = "text")]
+    /// client has set one. Empty too in a format-3 dump written before the field existed.
+    #[serde(default, with = "text")]
     pub filter: Vec<u8>,
     /// The filter's parameters, in 16.16 fixed point; most filters take none.
+    #[serde(default)]
     pub filter_params: Vec<i32>,
     /// Whether the CRTC supports transforms; one that does not refuses even the identity.
     pub transforms: bool,

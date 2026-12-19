@@ -196,9 +196,9 @@ impl X11Backend {
                 None => self.read_physical()?,
             };
             self.physical = Some(physical);
-            let grab = ServerGrab::new(&self.connection)?;
-            let outcome = self.apply_grabbed(layout, physical);
-            grab.release()?;
+            let outcome = under_grab(&self.connection, &self.lost, || {
+                self.apply_grabbed(layout, physical)
+            })?;
             match outcome {
                 Grabbed::Stale => self.physical = None,
                 Grabbed::Done(result, physical) => {
@@ -521,6 +521,30 @@ impl<C: Grab> Drop for ServerGrab<'_, C> {
             // Nothing to report to: the connection is lost if this fails.
             let _ = self.connection.ungrab();
         }
+    }
+}
+
+/// Runs `work` under the server grab of `connection`, then ends the grab.
+///
+/// When `work` failed, its error is the result even if ending the grab fails too: it names
+/// the failed step and output, which a bare lost connection would not. A connection lost
+/// on the way is recorded in `lost` either way, so the backend is finished afterwards.
+/// Ending the grab fails the call only when `work` succeeded or found the screen stale.
+fn under_grab<C: Grab>(
+    connection: &C,
+    lost: &OnceLock<BackendError>,
+    work: impl FnOnce() -> Grabbed,
+) -> Result<Grabbed, ApplyError> {
+    let grab = ServerGrab::new(connection)?;
+    let outcome = work();
+    let released = grab.release();
+    if let Err(error @ BackendError::ConnectionLost(_)) = &released {
+        let _ = lost.set(error.clone());
+    }
+    match (outcome, released) {
+        (outcome @ Grabbed::Done(Err(_), _), _) => Ok(outcome),
+        (_, Err(error)) => Err(error.into()),
+        (outcome, Ok(())) => Ok(outcome),
     }
 }
 
@@ -870,27 +894,162 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
-    /// Records grabs and ungrabs.
+    /// Records grabs and ungrabs; with `lost`, ungrabbing finds the connection gone.
     #[derive(Default)]
-    struct Grabs(std::cell::RefCell<Vec<&'static str>>);
+    struct Grabs {
+        calls: std::cell::RefCell<Vec<&'static str>>,
+        lost: bool,
+    }
 
     impl Grab for Grabs {
         fn grab(&self) -> Result<(), ConnectionError> {
-            self.0.borrow_mut().push("grab");
+            self.calls.borrow_mut().push("grab");
             Ok(())
         }
 
         fn ungrab(&self) -> Result<(), ConnectionError> {
-            self.0.borrow_mut().push("ungrab");
+            self.calls.borrow_mut().push("ungrab");
+            if self.lost {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+            }
             Ok(())
         }
+    }
+
+    /// Answers the requests from a script; a request beyond it is a test failure.
+    struct Scripted(std::vec::IntoIter<Result<(), SendError>>);
+
+    impl Sender for Scripted {
+        fn send(&mut self, _: &Request) -> Result<(), SendError> {
+            self.0.next().expect("sent once too often")
+        }
+    }
+
+    /// A plan of two steps on DP-1: turn its CRTC off, then make it primary.
+    fn two_steps() -> (RandrState, ScreenInfo, Vec<plan::PlannedRequest>) {
+        use crabrandr_core::backend::ApplyStep;
+        use crabrandr_core::model::ConnectorName;
+        let mut state = state(false);
+        state.outputs[0].crtcs = vec![0x30];
+        state.outputs[0].crtc = 0x30;
+        state.crtcs = vec![CrtcInfo {
+            id: 0x30,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            mode: 1,
+            rotation: 1,
+            rotations: 1,
+            transform: CrtcInfo::IDENTITY,
+            filter: Vec::new(),
+            filter_params: Vec::new(),
+            transforms: false,
+        }];
+        let screen = ScreenInfo {
+            width: 1920,
+            height: 1080,
+            width_mm: 480,
+            height_mm: 270,
+            min_width: 8,
+            min_height: 8,
+            max_width: 4096,
+            max_height: 4096,
+        };
+        let dp1 = Some(ConnectorName::new("DP-1"));
+        let requests = vec![
+            plan::PlannedRequest {
+                step: ApplyStep::Disable,
+                output: dp1.clone(),
+                request: Request::SetCrtcConfig(plan::CrtcConfig {
+                    crtc: 0x30,
+                    x: 0,
+                    y: 0,
+                    mode: 0,
+                    rotation: 1,
+                    outputs: Vec::new(),
+                }),
+            },
+            plan::PlannedRequest {
+                step: ApplyStep::Primary,
+                output: dp1,
+                request: Request::SetOutputPrimary { output: 1 },
+            },
+        ];
+        (state, screen, requests)
+    }
+
+    #[test]
+    fn connection_lost_while_undoing_keeps_the_failed_step_through_the_ungrab() {
+        use crabrandr_core::backend::ApplyStep;
+        use crabrandr_core::model::ConnectorName;
+        // The second step is refused; the connection is gone before the first undo, so
+        // ending the grab fails as well.
+        let (state, screen, requests) = two_steps();
+        let mut sender = Scripted(
+            vec![
+                Ok(()),
+                Err(SendError::Refused("X11 error Value".into())),
+                Err(SendError::ConnectionLost("broken pipe".into())),
+            ]
+            .into_iter(),
+        );
+        let grabs = Grabs {
+            lost: true,
+            ..Grabs::default()
+        };
+        let lost = OnceLock::new();
+        let outcome = under_grab(&grabs, &lost, || {
+            Grabbed::Done(exec::execute(&mut sender, &state, &screen, &requests), None)
+        });
+        let Ok(Grabbed::Done(result, _)) = outcome else {
+            panic!("the apply's own error is lost");
+        };
+        assert_eq!(
+            result,
+            Err(ApplyError::RollbackFailed {
+                output: Some(ConnectorName::new("DP-1")),
+                step: ApplyStep::Primary,
+                reason: "X11 error Value".into(),
+                rollback_reason: "undoing step 'configure' on DP-1: connection lost: broken pipe"
+                    .into(),
+            })
+        );
+        assert_eq!(*grabs.calls.borrow(), ["grab", "ungrab"]);
+        assert!(
+            matches!(lost.get(), Some(BackendError::ConnectionLost(_))),
+            "the backend is finished"
+        );
+    }
+
+    #[test]
+    fn failed_ungrab_after_a_successful_apply_is_reported() {
+        let (state, screen, requests) = two_steps();
+        let mut sender = Scripted(vec![Ok(()), Ok(())].into_iter());
+        let grabs = Grabs {
+            lost: true,
+            ..Grabs::default()
+        };
+        let lost = OnceLock::new();
+        let outcome = under_grab(&grabs, &lost, || {
+            Grabbed::Done(exec::execute(&mut sender, &state, &screen, &requests), None)
+        });
+        assert!(
+            matches!(
+                outcome,
+                Err(ApplyError::Backend(BackendError::ConnectionLost(_)))
+            ),
+            "{:?}",
+            outcome.err()
+        );
+        assert!(lost.get().is_some());
     }
 
     #[test]
     fn released_grab_is_ended_once() {
         let grabs = Grabs::default();
         ServerGrab::new(&grabs).unwrap().release().unwrap();
-        assert_eq!(*grabs.0.borrow(), ["grab", "ungrab"]);
+        assert_eq!(*grabs.calls.borrow(), ["grab", "ungrab"]);
     }
 
     #[test]
@@ -901,7 +1060,7 @@ mod tests {
             panic!("a bug between grab and ungrab");
         }));
         assert!(caught.is_err());
-        assert_eq!(*grabs.0.borrow(), ["grab", "ungrab"]);
+        assert_eq!(*grabs.calls.borrow(), ["grab", "ungrab"]);
     }
 
     #[test]
@@ -914,7 +1073,7 @@ mod tests {
         }
         let grabs = Grabs::default();
         assert!(apply(&grabs).is_err());
-        assert_eq!(*grabs.0.borrow(), ["grab", "ungrab"]);
+        assert_eq!(*grabs.calls.borrow(), ["grab", "ungrab"]);
     }
 
     /// Tests against a live X server, opt-in: they change its configuration, so they run

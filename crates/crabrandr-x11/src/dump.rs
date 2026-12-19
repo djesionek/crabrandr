@@ -3,7 +3,8 @@
 //!
 //! The dump holds the raw state exactly as [`translate`](crate::translate) takes it, with
 //! each CRTC's transform filter and its parameters (which an apply needs to restore a
-//! transform as it was), plus the screen size and its range, a format number and the
+//! transform as it was; a format-3 dump written before they were added reads as no
+//! filter), plus the screen size and its range, a format number and the
 //! crabrandr version. It holds nothing about the machine: no host
 //! name, user name, display name or path. What it does hold, the EDID of each monitor,
 //! contains the monitor's serial number; [`redact`] removes that (and, with it, the match
@@ -385,6 +386,26 @@ mod tests {
         assert_eq!(dump.state, state);
         assert_eq!(dump.screen, SCREEN);
         assert_eq!(dump.format, FORMAT);
+    }
+
+    #[test]
+    fn a_format_3_dump_without_filters_reads_as_no_filter() {
+        // As `debug dump` wrote format 3 before the filter fields were added.
+        let early = r#"{
+            "format": 3,
+            "screen": {"width": 1920, "height": 1080, "width_mm": 508, "height_mm": 286,
+                       "min_width": 8, "min_height": 8, "max_width": 16384, "max_height": 16384},
+            "state": {"outputs": [], "modes": [], "primary": 0, "crtcs": [{
+                "id": 50, "x": 0, "y": 0, "width": 0, "height": 0, "mode": 0,
+                "rotation": 1, "rotations": 15,
+                "transform": [65536, 0, 0, 0, 65536, 0, 0, 0, 65536],
+                "transforms": true
+            }]}
+        }"#;
+        let dump = parse(early).unwrap();
+        let crtc = &dump.state.crtcs[0];
+        assert!(crtc.filter.is_empty() && crtc.filter_params.is_empty());
+        assert_eq!(dump.screen, SCREEN);
     }
 
     #[test]
