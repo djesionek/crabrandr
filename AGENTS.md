@@ -1,0 +1,78 @@
+# Working on crabrandr
+
+Instructions for coding agents and human contributors. Read this first, then
+[docs/SPEC.md](docs/SPEC.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## What this is
+
+crabrandr is a display layout manager for X11 in Rust: ARandR's editor plus automatic
+per-monitor-setup profiles, i3 workspace/window restore and a quick chooser.
+
+**Status:** specification only. No code exists yet. The next step is milestone M0 in the
+roadmap.
+
+## The spec is the source of truth
+
+- `docs/SPEC.md` defines what gets built. Every requirement has an ID (`R-X11-1`, `R-WM-3`, …).
+- Reference the IDs in commits, issues and PRs (`R-PROF-2: disambiguate identical EDIDs`).
+- If an implementation needs to deviate from the spec, change the spec in the same PR and
+  say why. Do not let code and spec drift apart.
+- "Decisions already made" (SPEC §1) are settled. Do not reopen them without being asked.
+- "Open questions" (SPEC §8) are not settled. Do not pick an answer silently: raise it, or
+  propose one in a PR that also updates §8.
+- Work in roadmap order (M0 → M6). Do not start a later milestone's feature because it looks
+  easy.
+
+## Hard rules
+
+- **Licence hygiene.** The project is `MIT OR Apache-2.0`. ARandR and autorandr are GPL-3:
+  never copy or port their code. Reimplement from documented behaviour (xrandr man page,
+  RandR protocol, i3 IPC docs) only.
+- **Dependencies** must be compatible with `MIT OR Apache-2.0`. No GPL/LGPL crates without
+  asking first.
+- **No `unsafe`** in this workspace's own code (R-Q-5).
+- **Core stays pure.** `crabrandr-core` has no X11, i3 or GUI types and does no I/O against
+  them. Backends implement the core's traits (SPEC §3).
+- **Never leave the user without a screen.** Anything that applies a layout must respect
+  R-X11-3 and R-X11-5. When testing on a real machine, keep a way back (revert timer, or a
+  known-good `xrandr` command ready).
+- English for code, comments, docs, commits, issues.
+
+## Layout (planned, SPEC §3)
+
+```
+crates/
+  crabrandr-core/   model, fingerprints, profiles, presets, ARandR script parse/emit
+  crabrandr-x11/    RandR backend
+  crabrandr-i3/     i3 IPC integration
+  crabrandr/        CLI + daemon binary
+  crabrandr-gui/    iced editor, chooser, tray
+docs/               SPEC.md, ROADMAP.md
+```
+
+One repository, one Cargo workspace.
+
+## Commands
+
+None work until M0 creates the workspace. From then on, before every commit:
+
+```
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## Testing
+
+- Core logic: unit tests, including round-trip tests for ARandR import/export (R-Q-3).
+- Backend and i3 integration: recorded fixtures (RandR state dumps, i3 tree dumps), so tests
+  need no X server (R-Q-4).
+- One integration job under Xvfb + i3.
+- A change is not done until its tests pass. Do not mark work complete with skipped tests,
+  stubs or TODO placeholders.
+
+## Commits and PRs
+
+- Small commits, imperative subject, requirement ID where one applies.
+- One milestone item per PR where possible.
+- Update `docs/ROADMAP.md` when a milestone item is finished.
