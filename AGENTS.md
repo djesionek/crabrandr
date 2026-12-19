@@ -9,7 +9,7 @@ Instructions for coding agents and human contributors. Read this first, then
 crabrandr is a display layout manager for X11 in Rust: ARandR's editor plus automatic
 per-monitor-setup profiles, i3 workspace/window restore and a quick chooser.
 
-**Status:** specification and plan only. No code exists yet. Work is tracked as GitHub
+**Status:** specification and plan only. The Cargo workspace exists with empty crate shells; no features yet. Work is tracked as GitHub
 issues whose titles start with a plan ID (`M0-01`, …); the next step is milestone M0.
 
 ## The spec is the source of truth
