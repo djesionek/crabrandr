@@ -144,18 +144,25 @@ pub struct Applied {
     /// The layout as applied, by connector.
     pub layout: ResolvedLayout,
     pub saved: SaveResult,
-    /// A problem that did not stop the apply, for the caller to report.
-    pub warning: Option<Warning>,
+    /// A problem with the record of the apply that did not make it fail, for the caller
+    /// to report as a warning.
+    pub record_problem: Option<RecordProblem>,
 }
 
-/// A problem after a successful apply that did not make it fail.
+/// A problem with the record of an apply under way (the [`ApplyJournal`]) that the engine
+/// reports next to what it did, instead of letting it stop the work: the screen comes
+/// first.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Warning {
-    /// The record of the apply could not be removed. The next [`Engine::recover`] finds
-    /// it; with this layout still on screen it drops it, but after a change made outside
-    /// crabrandr it would take the screen back to the layout before this apply.
-    #[error("the record of the apply could not be removed: {0}")]
-    RecordNotRemoved(String),
+pub enum RecordProblem {
+    /// The record could not be read at start: whether an apply was cut short is unknown,
+    /// so no layout was taken back; only the check for a dark screen ran.
+    #[error("the apply record could not be read: {0}")]
+    NotRead(String),
+    /// The record could not be removed. The next [`Engine::recover`] finds it; with the
+    /// same layout still on screen it drops it, but after a change made outside crabrandr
+    /// it would take the screen back to the layout the record names as the one before.
+    #[error("the apply record could not be removed: {0}")]
+    NotRemoved(String),
 }
 
 /// A trial that is running: applied, not saved.
@@ -194,6 +201,8 @@ pub struct RecoveryReport {
     pub record: Option<RecordOutcome>,
     /// The output switched on because no connected output was (SPEC §7 case 7), if any.
     pub rescue: Option<Rescue>,
+    /// A problem reading or removing the record, reported after the rescue ran.
+    pub record_problem: Option<RecordProblem>,
 }
 
 /// What a record left by an apply that did not finish led to.
@@ -241,19 +250,23 @@ pub enum EngineError {
     /// The layout was not applied; [`ApplyError`] says what state the screen is in. After
     /// [`ApplyError::RollbackFailed`] the engine ran [`Engine::recover`], and after a
     /// revert that failed otherwise it ran the check for a dark screen (SPEC §7 case 7);
-    /// `recovery` is the result.
+    /// `recovery` is the result. `record_problem` is set when the record could not be
+    /// removed afterwards; it never hides the apply error.
     #[error("{error}")]
     Apply {
         error: ApplyError,
         recovery: Option<Box<Result<RecoveryReport, EngineError>>>,
+        record_problem: Option<RecordProblem>,
     },
     /// The layout is on screen but could not be saved.
     #[error("the layout was applied but not saved: {0}")]
     Save(StoreError),
     /// The record of the apply under way could not be written (nothing was applied then),
-    /// read or removed. When removing it failed on [`Engine::confirm`], the trial keeps
-    /// running and nothing was saved, so a crash cannot take back a layout reported as
-    /// confirmed. (After a successful apply this is a [`Warning`] instead.)
+    /// or could not be removed after a confirm or a successful revert. On
+    /// [`Engine::confirm`] the trial then keeps running and nothing was saved, so a crash
+    /// cannot take back a layout reported as confirmed; after a revert the layout before
+    /// the trial is on screen. Everywhere else a problem with the record is a
+    /// [`RecordProblem`] reported next to the result.
     #[error("apply record: {0}")]
     Journal(JournalError),
 }
@@ -263,6 +276,7 @@ impl EngineError {
         Self::Apply {
             error: error.into(),
             recovery: None,
+            record_problem: None,
         }
     }
 }
@@ -347,17 +361,13 @@ impl Engine {
         }
         let prepared = self.prepare(&*backend, request)?;
         self.execute(backend, RecordKind::Apply, &prepared, request.lid)?;
-        let warning = self
-            .journal
-            .remove()
-            .err()
-            .map(|error| Warning::RecordNotRemoved(error.to_string()));
+        let record_problem = self.try_forget();
         let saved = self.save(&prepared.save).map_err(EngineError::Save)?;
         Ok(Applied {
             fingerprint: prepared.save.fingerprint,
             layout: prepared.target,
             saved,
-            warning,
+            record_problem,
         })
     }
 
@@ -482,24 +492,25 @@ impl Engine {
     ) -> Result<RecoveryReport, EngineError> {
         self.trial = Trial::new();
         let outputs = backend.query().map_err(EngineError::Query)?;
+        // Problems with the record never stop the rescue below: they are reported with it.
+        let mut record_problem = None;
         let record = match self.journal.read() {
-            Ok(record) => record.map(Ok),
-            Err(JournalError::Invalid(message)) => Some(Err(message)),
-            Err(error) => return Err(EngineError::Journal(error)),
-        };
-        let record = match record {
-            None => None,
-            Some(Err(message)) => {
-                self.forget()?;
+            Ok(None) => None,
+            Err(JournalError::Invalid(message)) => {
+                record_problem = self.try_forget();
                 Some(RecordOutcome::Unreadable(message))
             }
-            Some(Ok(record)) => Some(match recovery::decide(&record, &outputs) {
+            Err(error) => {
+                record_problem = Some(RecordProblem::NotRead(error.to_string()));
+                None
+            }
+            Ok(Some(record)) => Some(match recovery::decide(&record, &outputs) {
                 Decision::TargetShown => {
-                    self.forget()?;
+                    record_problem = self.try_forget();
                     RecordOutcome::TargetShown
                 }
                 Decision::PreviousShown => {
-                    self.forget()?;
+                    record_problem = self.try_forget();
                     RecordOutcome::PreviousShown
                 }
                 Decision::ReapplyPrevious => {
@@ -511,14 +522,18 @@ impl Engine {
                         return Err(EngineError::apply(error.clone()));
                     }
                     if !result.as_ref().is_err_and(recovery::keeps_record) {
-                        self.forget()?;
+                        record_problem = self.try_forget();
                     }
                     RecordOutcome::Reapplied(result)
                 }
             }),
         };
         let rescue = self.rescue(backend, lid)?;
-        Ok(RecoveryReport { record, rescue })
+        Ok(RecoveryReport {
+            record,
+            rescue,
+            record_problem,
+        })
     }
 
     /// Queries, and switches one output on if no connected output is (SPEC §7 case 7).
@@ -623,8 +638,9 @@ impl Engine {
     }
 
     /// Handles a failed apply while its record is in place. When the screen is in a known
-    /// state ([`recovery::keeps_record`] is false) the record is removed and, with
-    /// [`AfterFailure::Rescue`], a dark screen is lit. Otherwise the record stays: after a
+    /// state ([`recovery::keeps_record`] is false), with [`AfterFailure::Rescue`] a dark
+    /// screen is lit first, then the record is removed; a removal that fails is reported
+    /// with the apply error, never instead of it. Otherwise the record stays: after a
     /// failed rollback the engine recovers at once; after a lost connection the backend is
     /// finished and the record waits for [`Engine::recover`] with a new one.
     fn settle(
@@ -637,31 +653,42 @@ impl Engine {
         let Err(error) = result else {
             return Ok(());
         };
-        let recovery = if !recovery::keeps_record(&error) {
-            self.forget()?;
-            match after {
+        let (recovery, record_problem) = if !recovery::keeps_record(&error) {
+            let recovery = match after {
                 AfterFailure::LeaveAsIs => None,
                 AfterFailure::Rescue => {
                     Some(self.rescue(backend, lid).map(|rescue| RecoveryReport {
                         record: None,
                         rescue,
+                        record_problem: None,
                     }))
                 }
-            }
+            };
+            (recovery, self.try_forget())
         } else if matches!(error, ApplyError::RollbackFailed { .. }) {
-            Some(self.recover(backend, lid))
+            (Some(self.recover(backend, lid)), None)
         } else {
-            None
+            (None, None)
         };
         Err(EngineError::Apply {
             error,
             recovery: recovery.map(Box::new),
+            record_problem,
         })
     }
 
     /// Removes the record of the apply under way.
     fn forget(&self) -> Result<(), EngineError> {
         self.journal.remove().map_err(EngineError::Journal)
+    }
+
+    /// Removes the record of the apply under way, giving back what went wrong instead of
+    /// failing.
+    fn try_forget(&self) -> Option<RecordProblem> {
+        self.journal
+            .remove()
+            .err()
+            .map(|error| RecordProblem::NotRemoved(error.to_string()))
     }
 
     /// Saves `pending.layout` as the profile for its fingerprint (R-PROF-7): into the

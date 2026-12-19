@@ -246,7 +246,7 @@ fn an_ad_hoc_layout_is_resolved_applied_and_saved_as_a_new_profile() {
     assert_eq!(profiles[0].fingerprint, f.fingerprint());
     assert_eq!(profiles[0].layout, extended());
     assert!(!f.journal_exists());
-    assert_eq!(applied.warning, None);
+    assert_eq!(applied.record_problem, None);
 }
 
 #[test]
@@ -497,6 +497,7 @@ fn a_failed_rollback_is_recovered_at_once() {
     let EngineError::Apply {
         error: ApplyError::RollbackFailed { .. },
         recovery: Some(recovery),
+        record_problem: None,
     } = error
     else {
         panic!("expected a failed rollback with recovery, got {error:?}");
@@ -878,6 +879,7 @@ fn rescue_of(error: EngineError) -> (ApplyError, Option<Rescue>) {
     let EngineError::Apply {
         error,
         recovery: Some(recovery),
+        record_problem: None,
     } = error
     else {
         panic!("expected an apply error with a recovery report, got {error:?}");
@@ -1041,10 +1043,330 @@ fn a_record_that_cannot_be_removed_after_an_apply_is_a_warning_and_the_layout_is
         .apply(&mut blocker, &request(LayoutSource::Layout(extended())))
         .unwrap();
     assert!(
-        matches!(applied.warning, Some(Warning::RecordNotRemoved(_))),
+        matches!(applied.record_problem, Some(RecordProblem::NotRemoved(_))),
         "{applied:?}"
     );
     assert_eq!(applied.saved, SaveResult::Created("laptop+del-0000".into()));
     assert_eq!(f.profiles()[0].layout, extended());
     assert!(f.shows(&extended_resolved()));
+}
+
+// --- Second review: record problems never skip the rescue; a panel behind a closed lid --
+
+/// Puts a directory where the record file is, so it can be neither read nor removed.
+fn block_record(f: &Fixture) {
+    let record = f.dir.path().join("state").join(JOURNAL_FILE);
+    let _ = fs::remove_file(&record);
+    fs::create_dir_all(record.join("blocked")).unwrap();
+}
+
+/// Panel connected and off, DP-1 lit and primary, HDMI-1 connected and off.
+fn two_externals_display() -> FakeDisplay {
+    FakeDisplay::new([
+        output("eDP-1", None, OutputConfig::Disabled),
+        output("DP-1", Some(edid(1)), settings(0, true)),
+        output("HDMI-1", Some(edid(2)), OutputConfig::Disabled),
+    ])
+}
+
+/// The panel alone; every other connected monitor off.
+fn panel_only() -> Layout {
+    Layout {
+        outputs: [(MonitorId::Internal, settings(0, true))].into(),
+    }
+}
+
+/// Whether someone can see a lit output: an enabled connected output, but not a panel
+/// behind a closed lid while an external output could be lit instead. Written apart from
+/// the rescue rule on purpose.
+fn lit_for_user(outputs: &[Output], lid: Option<LidReading>) -> bool {
+    let closed = lid == CLOSED;
+    let connected: Vec<&Output> = outputs
+        .iter()
+        .filter(|o| o.connection == Connection::Connected)
+        .collect();
+    let external = connected
+        .iter()
+        .any(|o| !o.connector.is_internal() && !o.modes.is_empty());
+    connected
+        .iter()
+        .any(|o| o.current.is_enabled() && !(closed && external && o.connector.is_internal()))
+}
+
+#[test]
+fn a_failed_revert_whose_record_cannot_be_removed_still_lights_an_output() {
+    let mut f = Fixture::new(external_only_display());
+    let mut small = settings(0, true);
+    if let OutputConfig::Enabled(s) = &mut small {
+        s.mode = mode(1280, 720).into();
+    }
+    let trial = Layout {
+        outputs: [
+            (MonitorId::Internal, OutputConfig::Disabled),
+            (monitor(1), small),
+        ]
+        .into(),
+    };
+    f.trial(LayoutSource::Layout(trial)).unwrap();
+    f.display.disconnect(&connector("DP-1"));
+    block_record(&f);
+
+    let error = f.engine.revert(&mut f.backend, OPEN).unwrap_err();
+    let EngineError::Apply {
+        error,
+        recovery: Some(recovery),
+        record_problem,
+    } = error
+    else {
+        panic!("expected an apply error with a recovery report, got {error:?}");
+    };
+    assert!(matches!(error, ApplyError::Rejected { .. }), "{error:?}");
+    assert!(matches!(record_problem, Some(RecordProblem::NotRemoved(_))));
+    let rescue = (*recovery).unwrap().rescue;
+    assert_eq!(rescue.map(|r| r.output), Some(connector("eDP-1")));
+    assert!(f.shows(&lit_panel()));
+    assert_eq!(f.engine.trial_deadline(), None);
+}
+
+#[test]
+fn a_record_that_cannot_be_read_at_start_does_not_stop_the_rescue() {
+    let display = FakeDisplay::new([
+        output("eDP-1", None, OutputConfig::Disabled),
+        output("DP-1", Some(edid(1)), OutputConfig::Disabled),
+    ]);
+    let mut f = Fixture::new(display);
+    block_record(&f);
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
+    assert_eq!(report.record, None);
+    assert!(
+        matches!(report.record_problem, Some(RecordProblem::NotRead(_))),
+        "{report:?}"
+    );
+    assert_eq!(report.rescue.map(|r| r.output), Some(connector("eDP-1")));
+    assert!(f.shows(&lit_panel()));
+}
+
+#[test]
+fn a_record_that_cannot_be_removed_does_not_hide_the_apply_error() {
+    let f = Fixture::new(laptop_only());
+    f.display.fail_apply_at(
+        Step::on(connector("DP-1"), ApplyStep::Configure),
+        "bad match",
+    );
+    let mut blocker = RecordBlocker {
+        inner: f.display.backend(),
+        record: f.dir.path().join("state").join(JOURNAL_FILE),
+    };
+    let mut engine = Engine::new(
+        f.dir.path().join("config"),
+        f.dir.path().join("state"),
+        Settings::default(),
+        Box::new(f.clock.clone()),
+    );
+    let error = engine
+        .apply(&mut blocker, &request(LayoutSource::Layout(extended())))
+        .unwrap_err();
+    let EngineError::Apply {
+        error,
+        recovery: None,
+        record_problem: Some(RecordProblem::NotRemoved(_)),
+    } = error
+    else {
+        panic!("expected the apply error with the record problem, got {error:?}");
+    };
+    assert!(matches!(error, ApplyError::StepFailed { .. }), "{error:?}");
+    assert!(f.shows(&laptop_resolved()));
+    assert!(f.profiles().is_empty());
+}
+
+#[test]
+fn with_the_lid_closed_a_panel_left_lit_by_a_trial_does_not_hide_a_dark_external() {
+    let lit_hdmi = ResolvedLayout {
+        outputs: [(connector("HDMI-1"), settings(0, true))].into(),
+    };
+
+    // Revert: the layout before needs DP-1, which is gone; only the closed panel is on.
+    let mut f = Fixture::new(two_externals_display());
+    f.trial(LayoutSource::Layout(panel_only())).unwrap();
+    f.display.disconnect(&connector("DP-1"));
+    let (error, rescue) = rescue_of(f.engine.revert(&mut f.backend, CLOSED).unwrap_err());
+    assert!(matches!(error, ApplyError::Rejected { .. }), "{error:?}");
+    assert_eq!(rescue.map(|r| r.output), Some(connector("HDMI-1")));
+    assert!(f.shows(&lit_hdmi));
+
+    // Crash: the same, found at the next start.
+    let mut f = Fixture::new(two_externals_display());
+    f.trial(LayoutSource::Layout(panel_only())).unwrap();
+    f.display.disconnect(&connector("DP-1"));
+    f.restart();
+    let report = f.engine.recover(&mut f.backend, CLOSED).unwrap();
+    assert!(matches!(
+        report.record,
+        Some(RecordOutcome::Reapplied(Err(ApplyError::Rejected { .. })))
+    ));
+    assert_eq!(report.rescue.map(|r| r.output), Some(connector("HDMI-1")));
+    assert!(f.shows(&lit_hdmi));
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Op {
+    Apply,
+    TrialApply,
+    Revert,
+}
+
+struct CrashCase {
+    name: &'static str,
+    display: fn() -> FakeDisplay,
+    op: Op,
+    target: fn() -> Layout,
+    lid: Option<LidReading>,
+    /// A connector unplugged after the crash, before the next start.
+    unplug: Option<&'static str>,
+    /// Whether the record can be neither read nor removed at the next start.
+    block_record: bool,
+}
+
+/// The steps the apply of `case` runs: of the target for an apply or a trial, of the
+/// layout before the trial for a revert.
+fn steps_of(case: &CrashCase) -> Vec<Step> {
+    let mut f = Fixture::new((case.display)());
+    let outputs = f.backend.query().unwrap();
+    match case.op {
+        Op::Apply | Op::TrialApply => {
+            let (setup, _) = fingerprint(&outputs, OPEN, true).unwrap();
+            let target = (case.target)().resolve(&setup.setup).unwrap();
+            f.display.steps(&target)
+        }
+        Op::Revert => {
+            let previous = recovery::current_layout(&outputs);
+            f.trial(LayoutSource::Layout((case.target)())).unwrap();
+            f.display.steps(&previous)
+        }
+    }
+}
+
+/// The process dies (the connection drops) at every step of every apply, trial and revert
+/// below; the next start must leave an output lit that someone can see. The cases cover a
+/// record that cannot be read at that start, and a panel behind a closed lid.
+#[test]
+fn a_crash_at_every_step_ends_with_a_lit_output() {
+    let cases = [
+        CrashCase {
+            name: "apply that turns the only lit output off first",
+            display: external_only_display,
+            op: Op::Apply,
+            target: panel_only,
+            lid: OPEN,
+            unplug: None,
+            block_record: false,
+        },
+        CrashCase {
+            name: "the same with a record that cannot be read",
+            display: external_only_display,
+            op: Op::Apply,
+            target: panel_only,
+            lid: OPEN,
+            unplug: None,
+            block_record: true,
+        },
+        CrashCase {
+            name: "trial to the closed panel, its external unplugged",
+            display: two_externals_display,
+            op: Op::TrialApply,
+            target: panel_only,
+            lid: CLOSED,
+            unplug: Some("DP-1"),
+            block_record: false,
+        },
+        CrashCase {
+            name: "the same with a record that cannot be read",
+            display: two_externals_display,
+            op: Op::TrialApply,
+            target: panel_only,
+            lid: CLOSED,
+            unplug: Some("DP-1"),
+            block_record: true,
+        },
+        CrashCase {
+            name: "revert from the closed panel, the external unplugged",
+            display: two_externals_display,
+            op: Op::Revert,
+            target: panel_only,
+            lid: CLOSED,
+            unplug: Some("DP-1"),
+            block_record: false,
+        },
+        CrashCase {
+            name: "apply on an open laptop",
+            display: laptop_only,
+            op: Op::Apply,
+            target: extended,
+            lid: OPEN,
+            unplug: None,
+            block_record: false,
+        },
+        CrashCase {
+            name: "revert on an open laptop",
+            display: laptop_only,
+            op: Op::Revert,
+            target: extended,
+            lid: OPEN,
+            unplug: None,
+            block_record: false,
+        },
+    ];
+    for case in &cases {
+        let steps = steps_of(case);
+        assert!(!steps.is_empty(), "{}: no steps", case.name);
+        for step in steps {
+            let at = format!("{} (crash at {step:?})", case.name);
+            let mut f = Fixture::new((case.display)());
+            let source = LayoutSource::Layout((case.target)());
+            if let Op::Revert = case.op {
+                f.trial(source.clone()).unwrap();
+            }
+            f.display.drop_connection_at(step);
+            let error = match case.op {
+                Op::Apply => f.apply(source).map(drop),
+                Op::TrialApply => f.trial(source).map(drop),
+                Op::Revert => f.engine.revert(&mut f.backend, case.lid).map(drop),
+            }
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    EngineError::Apply {
+                        error: ApplyError::Backend(BackendError::ConnectionLost(_)),
+                        ..
+                    }
+                ),
+                "{at}: {error:?}"
+            );
+            if let Some(name) = case.unplug {
+                f.display.disconnect(&connector(name));
+            }
+            f.restart();
+            if case.block_record {
+                block_record(&f);
+            }
+            let report = f
+                .engine
+                .recover(&mut f.backend, case.lid)
+                .unwrap_or_else(|e| panic!("{at}: recovery failed: {e:?}"));
+            assert!(
+                lit_for_user(&f.backend.query().unwrap(), case.lid),
+                "{at}: nothing lit after {report:?}"
+            );
+            if case.block_record {
+                assert!(
+                    matches!(report.record_problem, Some(RecordProblem::NotRead(_))),
+                    "{at}: {report:?}"
+                );
+            } else {
+                assert_eq!(report.record_problem, None, "{at}");
+                assert!(!f.journal_exists(), "{at}: record left behind");
+            }
+        }
+    }
 }

@@ -329,6 +329,9 @@ naming the key); `debounce_ms = 0` is valid and means no debounce.
    without a panel, enable the first connected external output by connector name instead
    at its preferred mode (its first mode if it names none); a panel behind a closed lid is
    enabled only when nothing else is connected. The output becomes the only, primary one.
+   With the lid closed, a lit panel does not count as a lit output while a connected
+   external output offers a mode: nobody sees it, so the external output is enabled and
+   the panel turned off.
    An unknown lid state (no logind) counts as open here, unlike in the fingerprint
    (R-PROF-3), so a laptop never stays dark for want of logind. The same check runs at
    every start whatever else case 11 found, and after every failed revert of a trial
@@ -356,7 +359,9 @@ naming the key); `debounce_ms = 0` is valid and means no debounce.
     the failure is reported and the record is dropped when that left the screen as it was
     (the previous layout cannot be had, such as when its monitor is gone); it is kept, for
     the next start, when restoring failed too or the connection was lost. Either way case
-    7 applies next.
+    7 applies next. A record that cannot be read or removed never keeps case 7 from
+    running: the problem is reported together with what case 7 did. After a failed apply
+    it is reported together with the apply's own error, never instead of it.
 
 ## 8. Open questions
 

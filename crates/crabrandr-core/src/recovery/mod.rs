@@ -14,7 +14,8 @@
 //!   before is, or neither, and the layout before is applied again. A trial that was never
 //!   confirmed is always taken back.
 //! - [`rescue_layout`], whatever the record says, gives the layout that switches one output
-//!   on when no connected output is enabled: the internal panel at its preferred mode
+//!   on when no connected output is lit (a panel behind a closed lid does not count while
+//!   an external output could be lit instead): the internal panel at its preferred mode
 //!   unless its lid is closed, or else the first connected external output.
 //!
 //! [`keeps_record`] is the one rule for when an apply's record stays after an error: when
@@ -143,8 +144,12 @@ pub fn keeps_record(error: &ApplyError) -> bool {
     }
 }
 
-/// The layout that switches one output on when no connected output is enabled (R-X11-5,
+/// The layout that switches one output on when no connected output is lit (R-X11-5,
 /// SPEC §7 case 7), or `None` when one is, or when no connected output offers a mode.
+///
+/// An enabled output counts as lit, except an internal panel behind a closed lid while a
+/// connected external output offers a mode: nobody sees that panel, so the external output
+/// is switched on and the panel off.
 ///
 /// The output is the internal panel (R-PROF-8), unless `lid` says the lid is closed;
 /// otherwise the first connected external output by connector name; a panel behind a
@@ -158,7 +163,16 @@ pub fn rescue_layout(outputs: &[Output], lid: Option<LidReading>) -> Option<Reso
         .iter()
         .filter(|output| output.connection == Connection::Connected)
         .collect();
-    if connected.iter().any(|output| output.current.is_enabled()) {
+    let has_mode = |output: &Output| output.preferred_mode.is_some() || !output.modes.is_empty();
+    let external_available = connected
+        .iter()
+        .any(|output| !output.connector.is_internal() && has_mode(output));
+    let hidden =
+        |output: &Output| lid_closed && external_available && output.connector.is_internal();
+    if connected
+        .iter()
+        .any(|output| output.current.is_enabled() && !hidden(output))
+    {
         return None;
     }
     let (connector, mode) = connected

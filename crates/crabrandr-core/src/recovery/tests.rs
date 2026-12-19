@@ -306,6 +306,33 @@ fn rescue_with_the_lid_closed_and_nothing_else_lights_the_panel() {
 }
 
 #[test]
+fn a_panel_behind_a_closed_lid_does_not_count_as_lit() {
+    let outputs = vec![
+        output("eDP-1", enabled(0, true)),
+        output("DP-1", OutputConfig::Disabled),
+    ];
+    assert_eq!(
+        rescue_layout(&outputs, CLOSED),
+        Some(rescued("DP-1", mode(1920, 1080)))
+    );
+    assert_eq!(rescue_layout(&outputs, OPEN), None);
+    assert_eq!(rescue_layout(&outputs, None), None);
+
+    // With no external output that offers a mode, the closed panel is all there is.
+    let mut no_modes = output("DP-1", OutputConfig::Disabled);
+    no_modes.modes.clear();
+    no_modes.preferred_mode = None;
+    let alone = vec![output("eDP-1", enabled(0, true)), no_modes];
+    assert_eq!(rescue_layout(&alone, CLOSED), None);
+    // An enabled external output is lit whatever the lid.
+    let both = vec![
+        output("eDP-1", enabled(0, false)),
+        output("DP-1", enabled(1920, true)),
+    ];
+    assert_eq!(rescue_layout(&both, CLOSED), None);
+}
+
+#[test]
 fn only_an_unknown_screen_keeps_the_record() {
     let rollback_failed = ApplyError::RollbackFailed {
         output: None,
