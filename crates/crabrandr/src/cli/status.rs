@@ -5,12 +5,12 @@ use std::io::Write;
 use anyhow::Context;
 use crabrandr_core::{
     lid::{LidReading, LidState},
-    model::{ConnectorName, MonitorId, OutputConfig},
+    model::OutputConfig,
     store::{ProfileStore, match_profile},
 };
 use serde::Serialize;
 
-use super::{Current, Env};
+use super::{Current, Env, json::OutputJson};
 
 #[derive(Serialize)]
 struct StatusJson {
@@ -20,16 +20,17 @@ struct StatusJson {
     connector_dependent: bool,
     /// Name of the saved profile for this setup, or null.
     profile: Option<String>,
+    /// Number of files in `profiles/` that could not be read (see `list`).
+    unreadable_profiles: usize,
     monitors: Vec<MonitorJson>,
 }
 
 #[derive(Serialize)]
 struct MonitorJson {
-    connector: ConnectorName,
-    monitor: MonitorId,
+    connector: String,
+    monitor: String,
     model: Option<String>,
-    /// `{"state": "disabled"}` or `{"state": "enabled", "mode": …, "position": …, …}`.
-    current: OutputConfig,
+    output: OutputJson,
 }
 
 pub(super) fn lid_word(lid: Option<LidReading>) -> &'static str {
@@ -77,14 +78,15 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
             lid,
             connector_dependent: current.fingerprint.connector_dependent,
             profile,
+            unreadable_profiles: listing.problems.len(),
             monitors: current
                 .monitors
                 .iter()
                 .map(|m| MonitorJson {
-                    connector: m.connector.clone(),
-                    monitor: m.monitor.clone(),
+                    connector: m.connector.as_str().to_owned(),
+                    monitor: m.monitor.to_string(),
                     model: m.model.clone(),
-                    current: m.current,
+                    output: (&m.current).into(),
                 })
                 .collect(),
         };
@@ -101,6 +103,13 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
     match &profile {
         Some(name) => writeln!(out, "Profile: {name}")?,
         None => writeln!(out, "Profile: none (this setup is not saved)")?,
+    }
+    if !listing.problems.is_empty() {
+        writeln!(
+            out,
+            "Warning: {} unreadable profile file(s); see `crabrandr list`",
+            listing.problems.len()
+        )?;
     }
     writeln!(out, "Monitors: {}", current.monitors.len())?;
     for m in &current.monitors {

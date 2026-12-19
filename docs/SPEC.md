@@ -123,7 +123,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   The fingerprint is the lowercase hex SHA-256 of `crabrandr-fingerprint-v1`, a zero byte,
   `lid=` plus `open`, `closed` or `none` and a zero byte, then each identity as written
   followed by a zero byte, sorted by bytes. `none` is used without a lid or with
-  `lid_aware = false`.
+  `lid_aware = false`. When the lid state cannot be read (no logind), it is treated as
+  "no lid", so the fingerprint uses `none`; tools report the lid as `unknown`.
   Lid state is not RandR data; it is read from logind, and a lid change counts as a setup
   change even when no RandR event accompanies it.
 - **R-PROF-4** A profile stores its layout by monitor identity, not connector name, and is

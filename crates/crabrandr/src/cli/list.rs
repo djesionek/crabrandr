@@ -3,10 +3,7 @@
 use std::io::Write;
 
 use anyhow::Context;
-use crabrandr_core::{
-    model::{Layout, MonitorId},
-    store::ProfileStore,
-};
+use crabrandr_core::{model::Layout, store::ProfileStore};
 use serde::Serialize;
 
 use super::{Current, Env};
@@ -27,13 +24,13 @@ struct ProfileJson {
     fingerprint: String,
     /// Whether this profile matches the setup connected now.
     current: bool,
-    monitors: Vec<MonitorId>,
+    monitors: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct LayoutJson {
     name: String,
-    monitors: Vec<MonitorId>,
+    monitors: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -44,8 +41,8 @@ struct ProblemJson {
     error: String,
 }
 
-fn monitors(layout: &Layout) -> Vec<MonitorId> {
-    layout.outputs.keys().cloned().collect()
+fn monitors(layout: &Layout) -> Vec<String> {
+    layout.outputs.keys().map(ToString::to_string).collect()
 }
 
 fn problem(kind: &'static str, (name, error): &(String, impl std::fmt::Display)) -> ProblemJson {

@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod debug_dump;
 pub mod lid;
+pub mod paths;
 
 #[cfg(test)]
 mod tests {

@@ -1,53 +1,68 @@
 # Command line
 
-`crabrandr <command> [--json]`. Commands work without a daemon (R-CLI-1, R-CLI-2).
+`crabrandr <command> [--json]`. Commands work without a daemon (R-CLI-1, R-CLI-2). Both
+`status` and `list` need a reachable X display: they read the connected monitors to compute
+the current fingerprint.
 
 **Exit codes.** 0 on success. 1 on failure, with one line on stderr, `crabrandr: <message>`;
 stdout stays empty. 2 for a usage error (clap's own message).
 
 **`--json`.** Valid before or after the command. Output is one pretty-printed JSON object on
-stdout. Existing keys keep their meaning and type; new keys may be added. Monitor identities
-are written as in profile files (`internal`, `edid:<hash>`, `fallback:<hash>`).
+stdout. The shapes below are owned by the CLI and do not follow the profile file format.
+Existing fields keep their name, type and meaning; new fields may be added.
 
-The lid reading comes from logind. Without logind it is `unknown`, which is not an error and
-counts as "no lid" for the fingerprint.
+**Monitor identities** are strings as in profile files: `internal`, `edid:<64 hex digits>` or
+`fallback:<64 hex digits>`. Identical monitors are told apart as the fingerprint does.
+
+**Lid.** The reading comes from logind. Without logind it is `unknown`, which is not an
+error; for the fingerprint it counts as "no lid" (SPEC R-PROF-3).
 
 ## `status`
 
-```json
-{
-  "fingerprint": "<64 hex digits>",
-  "lid": "open | closed | none | unknown",
-  "connector_dependent": false,
-  "profile": "<name of the matching profile>" ,
-  "monitors": [
-    {
-      "connector": "DP-2",
-      "monitor": "edid:…",
-      "model": "<EDID model name or null>",
-      "current": { "state": "enabled", "mode": {…}, "position": {"x": 0, "y": 0}, … }
-    }
-  ]
-}
-```
+| Field | Type | Meaning |
+|---|---|---|
+| `fingerprint` | string | Fingerprint of the connected setup, 64 lowercase hex digits. |
+| `lid` | string | `open`, `closed`, `none` (no lid) or `unknown` (could not be read). |
+| `connector_dependent` | bool | The fingerprint depends on connector names (identical or fallback-identified monitors). |
+| `profile` | string or null | Name of the saved profile with this fingerprint; null if none. |
+| `unreadable_profiles` | number | Count of files in `profiles/` that could not be read. `list` names them. |
+| `monitors` | array | Connected monitors, sorted by connector. Disconnected outputs are not listed. |
 
-`profile` is `null` when no saved profile has this fingerprint. `current` is
-`{"state": "disabled"}` for a connected monitor that is switched off. Monitors are sorted by
-connector; disconnected outputs are not listed.
+Each monitor:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `connector` | string | Connector name, for example `DP-2`. |
+| `monitor` | string | Monitor identity. |
+| `model` | string or null | Model name from the EDID, if it has one. |
+| `output` | object | Current configuration, below. |
+
+`output` always has `enabled` (bool). When `enabled` is true it also has:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `width`, `height` | number | Mode size in pixels, before rotation. |
+| `refresh_hz` | number or null | Refresh rate in hertz; null if the mode reports none. |
+| `interlaced` | bool | Interlaced mode. |
+| `x`, `y` | number | Position of the top-left corner in pixels. |
+| `rotation` | string | `normal`, `left`, `inverted` or `right`. |
+| `reflection` | string | `normal`, `x`, `y` or `xy`. |
+| `scale_x`, `scale_y` | number | Scale factors; 1 is no scaling. |
+| `primary` | bool | The primary output. |
 
 ## `list`
 
-```json
-{
-  "current_fingerprint": "<64 hex digits>",
-  "profiles": [
-    { "name": "desk", "fingerprint": "…", "current": true, "monitors": ["internal", "edid:…"] }
-  ],
-  "layouts": [ { "name": "imported", "monitors": ["internal"] } ],
-  "problems": [ { "kind": "profile | layout", "name": "bad", "error": "…" } ]
-}
-```
+| Field | Type | Meaning |
+|---|---|---|
+| `current_fingerprint` | string | Fingerprint of the connected setup. |
+| `profiles` | array | Saved profiles, sorted by name. |
+| `layouts` | array | Unbound layouts (R-MIG-3), sorted by name. |
+| `problems` | array | Files that could not be read. They hide nothing else; the exit code stays 0. |
 
-`current` marks the profile matching the connected setup. `layouts` are unbound layouts
-(R-MIG-3), listed apart from profiles. A file that cannot be read goes to `problems` and
-hides nothing else; the exit code stays 0. Lists are sorted by name.
+Each profile: `name` (string), `fingerprint` (string), `current` (bool, true for the profile
+matching the connected setup) and `monitors` (array of monitor identities in its layout).
+
+Each layout: `name` (string) and `monitors` (array of monitor identities).
+
+Each problem: `kind` (`profile` or `layout`), `name` (string, the file name without
+extension) and `error` (string, one line).

@@ -9,7 +9,7 @@ use crabrandr_core::{
     lid::{LidReading, LidState},
     model::{
         Connection, ConnectorName, Edid, Fingerprint, Hooks, Layout, Mode, MonitorId, Output,
-        OutputConfig, OutputSettings, Position, Profile, RefreshRate,
+        OutputConfig, OutputSettings, Position, Profile, Reflection, RefreshRate, Rotation, Scale,
     },
     store::{ProfileStore, UnboundLayout},
 };
@@ -168,8 +168,8 @@ fn status_reports_the_setup_without_a_profile() {
     assert_eq!(monitors[0]["model"], Value::Null);
     assert_eq!(monitors[1]["connector"], "eDP-1");
     assert_eq!(monitors[1]["monitor"], "internal");
-    assert_eq!(monitors[1]["current"]["state"], "enabled");
-    assert_eq!(monitors[1]["current"]["position"]["x"], 0);
+    assert_eq!(monitors[1]["output"]["enabled"], true);
+    assert_eq!(monitors[1]["output"]["x"], 0);
 }
 
 #[test]
@@ -288,10 +288,82 @@ fn a_backend_failure_is_a_one_line_error() {
 }
 
 #[test]
-fn internal_panels_are_recognised_by_connector_type() {
-    let is = |name: &str| is_internal_connector(&ConnectorName::new(name));
-    assert!(is("eDP-1") && is("eDP1") && is("LVDS-1") && is("DSI-1"));
-    assert!(!is("DP-1") && !is("HDMI-A-1") && !is("eDPX"));
+fn status_recognises_the_internal_panel_by_connector_type() {
+    let tmp = TempDir::new();
+    let display = FakeDisplay::new([
+        output("LVDS1", Some(edid(1)), 0, true),
+        output("HDMI-A-1", Some(edid(2)), 1920, false),
+        output("DSIX-1", Some(edid(3)), 3840, false),
+    ]);
+    let v = json(&["status", "--json"], &display, &tmp.0);
+    let id = |connector: &str| {
+        v["monitors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["connector"] == connector)
+            .unwrap()["monitor"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(id("LVDS1"), "internal");
+    assert!(id("HDMI-A-1").starts_with("edid:"));
+    assert!(id("DSIX-1").starts_with("edid:"));
+}
+
+#[test]
+fn status_counts_unreadable_profile_files() {
+    let tmp = TempDir::new();
+    save_profile(&tmp.0, "good", &"1".repeat(64));
+    fs::write(tmp.0.join("profiles/bad.toml"), "not [valid").unwrap();
+    let v = json(&["status", "--json"], &desk(), &tmp.0);
+    assert_eq!(v["unreadable_profiles"], 1);
+    let (result, text) = run_cli(&["status"], &desk(), &tmp.0, OPEN);
+    result.unwrap();
+    assert!(text.contains("1 unreadable profile file(s)"), "{text}");
+    let clean = TempDir::new();
+    let v = json(&["status", "--json"], &desk(), &clean.0);
+    assert_eq!(v["unreadable_profiles"], 0);
+}
+
+#[test]
+fn json_describes_an_output_with_cli_owned_fields() {
+    let tmp = TempDir::new();
+    let display = FakeDisplay::new([Output {
+        current: OutputConfig::Enabled(OutputSettings {
+            mode: Mode {
+                interlaced: true,
+                ..mode()
+            }
+            .into(),
+            position: Position { x: -10, y: 20 },
+            rotation: Rotation::Left,
+            reflection: Reflection::Xy,
+            scale: Scale::new(1.5, 2.0).unwrap(),
+            primary: true,
+        }),
+        ..output("DP-1", Some(edid(1)), 0, true)
+    }]);
+    let v = json(&["status", "--json"], &display, &tmp.0);
+    assert_eq!(
+        v["monitors"][0]["output"],
+        serde_json::json!({
+            "enabled": true, "width": 1920, "height": 1080, "refresh_hz": 60.0,
+            "interlaced": true, "x": -10, "y": 20, "rotation": "left",
+            "reflection": "xy", "scale_x": 1.5, "scale_y": 2.0, "primary": true
+        })
+    );
+    // A disabled output has only `enabled`.
+    let off = FakeDisplay::new([Output {
+        current: OutputConfig::Disabled,
+        ..output("DP-1", Some(edid(1)), 0, false)
+    }]);
+    let v = json(&["status", "--json"], &off, &tmp.0);
+    assert_eq!(
+        v["monitors"][0]["output"],
+        serde_json::json!({"enabled": false})
+    );
 }
 
 #[test]

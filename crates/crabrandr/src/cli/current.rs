@@ -8,17 +8,6 @@ use crabrandr_core::{
     model::{Connection, ConnectorName, MonitorId, OutputConfig},
 };
 
-/// Whether `connector` is a laptop's internal panel, by connector type: eDP, LVDS or DSI
-/// (R-PROF-8). RandR names look like `eDP-1` or, with older drivers, `eDP1`.
-pub fn is_internal_connector(connector: &ConnectorName) -> bool {
-    let name = connector.as_str().to_ascii_lowercase();
-    ["edp", "lvds", "dsi"].iter().any(|kind| {
-        name.strip_prefix(kind).is_some_and(|rest| {
-            rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_digit() || c == '-')
-        })
-    })
-}
-
 /// One connected monitor.
 #[derive(Debug, Clone)]
 pub struct Connected {
@@ -53,7 +42,7 @@ impl Current {
                 &output.connector,
                 output.edid.as_ref(),
                 output.preferred_mode.as_ref(),
-                is_internal_connector(&output.connector),
+                output.connector.is_internal(),
             );
             let model = identity.info.and_then(|info| info.model_name);
             found.push((identity.id, output, model));
@@ -62,7 +51,7 @@ impl Current {
             found
                 .iter()
                 .map(|(id, o, _)| (id.clone(), o.connector.clone())),
-            lid.unwrap_or(LidReading::NoLid),
+            LidReading::or_unavailable(lid),
             lid_aware,
         )?;
         let mut monitors: Vec<_> = found

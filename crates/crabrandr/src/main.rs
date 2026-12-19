@@ -1,12 +1,13 @@
 //! Command-line interface and daemon entry point.
 
-use std::{io::Write, path::PathBuf, process::ExitCode};
+use std::{io::Write, process::ExitCode};
 
 use anyhow::Context;
 use clap::Parser;
 use crabrandr::{
     cli::{self, Cli, Env},
     lid::LogindLidSource,
+    paths,
 };
 use crabrandr_core::{
     config::Config,
@@ -48,7 +49,8 @@ fn main() -> ExitCode {
 }
 
 fn real_main(cli: &Cli) -> anyhow::Result<()> {
-    let root = config_dir().context("cannot find the config directory: set HOME")?;
+    let root =
+        paths::config_dir_from_env().context("cannot find the config directory: set HOME")?;
     let config = Config::load(&root.join("config.toml")).context("cannot load config.toml")?;
     let backend = X11Backend::connect(None).context("cannot connect to the X server")?;
     // Without logind the lid state is unknown, which is not an error.
@@ -65,17 +67,4 @@ fn real_main(cli: &Cli) -> anyhow::Result<()> {
     cli::run(cli, &env, &mut stdout)?;
     stdout.flush()?;
     Ok(())
-}
-
-/// `$XDG_CONFIG_HOME/crabrandr`, or `~/.config/crabrandr`. Relative values are ignored, as
-/// the XDG specification says.
-fn config_dir() -> Option<PathBuf> {
-    let absolute = |name| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let base =
-        absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|h| h.join(".config")))?;
-    Some(base.join("crabrandr"))
 }

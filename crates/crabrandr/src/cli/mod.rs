@@ -10,6 +10,7 @@
 //! The JSON output of each command is documented in `docs/CLI.md`.
 
 mod current;
+mod json;
 mod list;
 mod status;
 
@@ -18,7 +19,7 @@ use std::{io::Write, path::Path};
 use clap::{Parser, Subcommand};
 use crabrandr_core::{backend::DisplayBackend, lid::LidReading};
 
-pub use current::{Connected, Current, is_internal_connector};
+pub use current::{Connected, Current};
 
 /// Everything a command may touch.
 pub struct Env<'a> {
