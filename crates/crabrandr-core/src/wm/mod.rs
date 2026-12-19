@@ -12,6 +12,7 @@
 //! [`fake::FakeWm`] is a scriptable backend for tests.
 
 pub mod fake;
+pub mod restore;
 
 use std::fmt;
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, TryRecvError};
@@ -19,10 +20,12 @@ use std::time::Duration;
 
 use crate::model::{ConnectorName, MonitorId};
 
-/// The id the window manager gives a window's container (i3: `con_id`).
+/// The id the window manager gives a window's container (i3: `con_id`). Commands name
+/// windows by it.
 ///
-/// Stable while the window manager runs; it changes when the window manager restarts
-/// in place (SPEC §7 case 8).
+/// It changes when the window manager restarts in place (SPEC §7 case 8), and the window
+/// manager can give the id of a closed window's container to a new one. It therefore does
+/// not identify a window from a snapshot (R-WM-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContainerId(i64);
 
@@ -36,7 +39,8 @@ impl ContainerId {
     }
 }
 
-/// The X11 window id of a window. Survives a window manager restart.
+/// The X11 window id of a window. Survives a window manager restart, and no two live
+/// windows share one: windows are matched by it (R-WM-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct X11WindowId(u32);
 
@@ -50,8 +54,9 @@ impl X11WindowId {
     }
 }
 
-/// Both ids of a window. Windows are matched by container id first and by X11 window id
-/// when the container id is gone (R-WM-4).
+/// Both ids of a window. Windows are matched by X11 window id, with the window class
+/// checked against a reused id; commands name the window by its current container id
+/// (R-WM-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId {
     pub container: ContainerId,
