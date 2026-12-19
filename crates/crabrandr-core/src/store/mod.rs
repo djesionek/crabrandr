@@ -55,12 +55,18 @@ pub enum StoreError {
     AlreadyExists(String),
     #[error("`{0}` does not exist")]
     NotFound(String),
+    #[error("`{0}` has no outputs; a layout needs at least one")]
+    NoOutputs(String),
+    #[error("`{0}` was changed on disk since it was read; read it again")]
+    Changed(String),
 }
 
 /// Something with a name that the store keeps in a file of that name.
 pub trait Record: Serialize + DeserializeOwned {
     fn name(&self) -> &str;
     fn set_name(&mut self, name: String);
+    /// Whether the layout configures no output at all. Such a value is never written.
+    fn has_no_outputs(&self) -> bool;
 }
 
 impl Record for Profile {
@@ -69,6 +75,9 @@ impl Record for Profile {
     }
     fn set_name(&mut self, name: String) {
         self.name = name;
+    }
+    fn has_no_outputs(&self) -> bool {
+        self.layout.outputs.is_empty()
     }
 }
 
@@ -87,14 +96,21 @@ impl Record for UnboundLayout {
     fn set_name(&mut self, name: String) {
         self.name = name;
     }
+    fn has_no_outputs(&self) -> bool {
+        self.layout.outputs.is_empty()
+    }
 }
 
 /// A value read from a file, with the document it came from. Change [`Stored::value`] and
-/// hand the whole thing to [`Collection::save`] to keep everything else in the file.
+/// hand the whole thing to [`Collection::save`] to keep everything else in the file. A save
+/// refreshes the document, and fails if the file changed on disk since it was read.
 #[derive(Debug, Clone)]
 pub struct Stored<T> {
     pub value: T,
     doc: DocumentMut,
+    /// The file's text as last read or written, and the name of that file. `None` for a
+    /// value that has no file yet.
+    on_disk: Option<(String, String)>,
 }
 
 impl<T> Stored<T> {
@@ -103,6 +119,7 @@ impl<T> Stored<T> {
         Self {
             value,
             doc: DocumentMut::new(),
+            on_disk: None,
         }
     }
 }
@@ -157,15 +174,14 @@ impl<T: Record> Collection<T> {
         let mut files = Vec::new();
         for entry in entries {
             let path = entry.map_err(|e| io_error(&self.dir, e))?.path();
-            if path.extension().is_some_and(|e| e == EXTENSION) && path.is_file() {
-                files.push(path);
+            let is_item = path.extension().is_some_and(|e| e == EXTENSION) && path.is_file();
+            if let (true, Some(name)) = (is_item, path.file_stem()) {
+                files.push((name.to_string_lossy().into_owned(), path.clone()));
             }
         }
+        // By name, not by path: the extension must not take part in the order.
         files.sort();
-        for path in files {
-            let Some(name) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
-                continue;
-            };
+        for (name, path) in files {
             match self.read(&name, &path) {
                 Ok(stored) => listing.items.push(stored),
                 Err(e) => listing.problems.push((name, e)),
@@ -199,51 +215,94 @@ impl<T: Record> Collection<T> {
         let mut value: T =
             toml_edit::de::from_document(doc.clone()).map_err(|e| invalid(e.to_string()))?;
         value.set_name(name.to_owned());
-        Ok(Stored { value, doc })
+        Ok(Stored {
+            value,
+            doc,
+            on_disk: Some((name.to_owned(), text)),
+        })
     }
 
     /// Writes a new item. Fails if one of that name exists.
     pub fn create(&self, value: T) -> Result<(), StoreError> {
-        let name = value.name().to_owned();
-        if self.contains(&name)? {
-            return Err(StoreError::AlreadyExists(name));
-        }
-        self.save(&Stored::new(value))
+        self.save(&mut Stored::new(value))
     }
 
     /// Writes `stored` to the file named by its value, replacing the file's content but
-    /// keeping the comments and unknown keys it was read with. Writing a value under a new
-    /// name makes a copy; use [`Collection::rename`] to move one.
-    pub fn save(&self, stored: &Stored<T>) -> Result<(), StoreError> {
+    /// keeping the comments and unknown keys it was read with. A symlink is written
+    /// through to its target, and the file's mode is kept.
+    ///
+    /// Fails with [`StoreError::Changed`] if the file is no longer what was read, with
+    /// [`StoreError::AlreadyExists`] if the value has no file yet (or was read under
+    /// another name) and one of that name exists, and with [`StoreError::NoOutputs`] if
+    /// the layout has no outputs. On success `stored` matches the file again.
+    pub fn save(&self, stored: &mut Stored<T>) -> Result<(), StoreError> {
         let name = stored.value.name();
-        let path = self.path_of(name)?;
+        let expected = match &stored.on_disk {
+            Some((read_as, text)) if read_as == name => Some(text.clone()),
+            _ => None,
+        };
+        self.write(stored, expected.as_deref())
+    }
+
+    fn write(&self, stored: &mut Stored<T>, expected: Option<&str>) -> Result<(), StoreError> {
+        let name = stored.value.name().to_owned();
+        let path = self.path_of(&name)?;
+        if stored.value.has_no_outputs() {
+            return Err(StoreError::NoOutputs(name));
+        }
         let text =
             merge::render(&stored.value, &stored.doc).map_err(|message| StoreError::Invalid {
-                name: name.to_owned(),
+                name: name.clone(),
                 message,
             })?;
-        write_atomic(&self.dir, &path, &text).map_err(|e| io_error(&path, e))
+        let current = match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io_error(&path, e)),
+        };
+        match (expected, current.as_deref()) {
+            (None, None) => {}
+            (None, Some(_)) => return Err(StoreError::AlreadyExists(name)),
+            (Some(a), Some(b)) if a == b => {}
+            _ => return Err(StoreError::Changed(name)),
+        }
+        write_atomic(&path, &text).map_err(|e| io_error(&path, e))?;
+        stored.doc = text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| StoreError::Invalid {
+                name: name.clone(),
+                message: e.to_string(),
+            })?;
+        stored.on_disk = Some((name, text));
+        Ok(())
     }
 
     /// Gives the item `from` the name `to`. Fails if `to` exists.
+    ///
+    /// The file is renamed in one step, so the item is never in both places. Its `name`
+    /// key is rewritten afterwards; until then the file name already decides the name.
     pub fn rename(&self, from: &str, to: &str) -> Result<(), StoreError> {
+        let mut item = self.load(from)?;
         if from == to {
-            self.load(from)?;
             return Ok(());
         }
-        self.duplicate(from, to)?;
-        self.delete(from)
+        let (from_path, to_path) = (self.path_of(from)?, self.path_of(to)?);
+        if self.contains(to)? {
+            return Err(StoreError::AlreadyExists(to.to_owned()));
+        }
+        fs::rename(&from_path, &to_path).map_err(|e| io_error(&from_path, e))?;
+        item.value.set_name(to.to_owned());
+        let text = item.on_disk.as_ref().map(|(_, text)| text.clone());
+        self.write(&mut item, text.as_deref())
     }
 
     /// Copies the item `from` under the name `to`, comments and unknown keys included.
     /// Fails if `to` exists.
     pub fn duplicate(&self, from: &str, to: &str) -> Result<Stored<T>, StoreError> {
         let mut copy = self.load(from)?;
-        if self.contains(to)? {
-            return Err(StoreError::AlreadyExists(to.to_owned()));
-        }
         copy.value.set_name(to.to_owned());
-        self.save(&copy)?;
+        copy.on_disk = None;
+        self.save(&mut copy)?;
         Ok(copy)
     }
 
@@ -322,12 +381,19 @@ fn io_error(path: &Path, source: io::Error) -> StoreError {
     }
 }
 
-/// Writes `text` to `target` through a temporary file in `dir`, so a reader sees the old
-/// file or the new one, never half of it.
-fn write_atomic(dir: &Path, target: &Path, text: &str) -> io::Result<()> {
+/// Writes `text` to `target` through a temporary file next to it, so a reader sees the old
+/// file or the new one, never half of it. A symlink is followed and its target replaced;
+/// the mode of an existing file is kept.
+fn write_atomic(target: &Path, text: &str) -> io::Result<()> {
     use io::Write;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    let target = match fs::canonicalize(target) {
+        Ok(real) => real,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => target.to_owned(),
+        Err(e) => return Err(e),
+    };
+    let dir = target.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(
         ".write-{}-{}.tmp",
@@ -340,8 +406,11 @@ fn write_atomic(dir: &Path, target: &Path, text: &str) -> io::Result<()> {
             .create_new(true)
             .open(&tmp)?;
         file.write_all(text.as_bytes())?;
+        if let Ok(meta) = fs::metadata(&target) {
+            file.set_permissions(meta.permissions())?;
+        }
         file.sync_all()?;
-        fs::rename(&tmp, target)
+        fs::rename(&tmp, &target)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);

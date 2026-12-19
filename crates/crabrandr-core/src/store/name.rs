@@ -84,11 +84,10 @@ pub(super) fn validate(name: &str) -> Result<(), StoreError> {
         "it starts or ends with whitespace"
     } else if name.starts_with('.') {
         "it starts with a dot"
-    } else if name
-        .chars()
-        .any(|c| c.is_control() || c == '/' || c == '\\')
-    {
-        "it contains a path separator or a control character"
+    } else if name.chars().any(|c| c == '/' || c == '\\') {
+        "it contains a path separator"
+    } else if name.chars().any(is_invisible) {
+        "it contains a control, zero-width or text-direction character"
     } else {
         return Ok(());
     };
@@ -96,4 +95,20 @@ pub(super) fn validate(name: &str) -> Result<(), StoreError> {
         name: name.to_owned(),
         reason,
     })
+}
+
+/// Characters that change how a name looks without being visible: control characters,
+/// zero-width characters, line and paragraph separators and bidirectional controls.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{061c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+        )
 }

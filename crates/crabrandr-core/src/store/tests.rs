@@ -143,7 +143,7 @@ fn writes_leave_no_temporary_files() {
     store.profiles().create(profile("desk", "fp")).unwrap();
     let mut stored = store.profiles().load("desk").unwrap();
     stored.value.hooks.post_apply = vec!["true".to_owned()];
-    store.profiles().save(&stored).unwrap();
+    store.profiles().save(&mut stored).unwrap();
     assert_eq!(files_in(&tmp.0.join("profiles")), ["desk.toml"]);
 }
 
@@ -199,7 +199,7 @@ fn comments_and_unknown_keys_survive_load_modify_save() {
     {
         s.position.x = 5;
     }
-    store.profiles().save(&stored).unwrap();
+    store.profiles().save(&mut stored).unwrap();
 
     let text = read_profile_file(&tmp, "desk");
     for kept in [
@@ -230,8 +230,8 @@ fn saving_an_unchanged_value_keeps_the_file_as_it_was() {
     let tmp = TempDir::new();
     write_profile_file(&tmp, "desk", HAND_EDITED);
     let store = tmp.store();
-    let stored = store.profiles().load("desk").unwrap();
-    store.profiles().save(&stored).unwrap();
+    let mut stored = store.profiles().load("desk").unwrap();
+    store.profiles().save(&mut stored).unwrap();
     assert_eq!(read_profile_file(&tmp, "desk"), HAND_EDITED);
 }
 
@@ -252,7 +252,7 @@ fn removing_an_optional_known_key_removes_it() {
         .outputs
         .insert(edid_id('b'), enabled(1280, 0));
     stored.value.layout.outputs.remove(&MonitorId::Internal);
-    store.profiles().save(&stored).unwrap();
+    store.profiles().save(&mut stored).unwrap();
     let text = read_profile_file(&tmp, "desk");
     assert!(
         !text.contains("internal") && !text.contains("note"),
@@ -270,10 +270,194 @@ fn a_value_that_would_not_read_back_is_not_written() {
     let mut stored = store.profiles().load("desk").unwrap();
     stored.value.layout.outputs.clear();
     assert!(matches!(
-        store.profiles().save(&stored),
-        Err(StoreError::Invalid { .. })
+        store.profiles().save(&mut stored),
+        Err(StoreError::NoOutputs(n)) if n == "desk"
     ));
     assert_eq!(read_profile_file(&tmp, "desk"), HAND_EDITED);
+}
+
+#[test]
+fn a_layout_without_outputs_is_rejected_on_create_too() {
+    let tmp = TempDir::new();
+    let store = tmp.store();
+    let mut empty = profile("empty", "fp");
+    empty.layout.outputs.clear();
+    assert!(matches!(
+        store.profiles().create(empty),
+        Err(StoreError::NoOutputs(_))
+    ));
+    let unbound = UnboundLayout {
+        name: "empty".to_owned(),
+        layout: Layout::default(),
+    };
+    assert!(matches!(
+        store.layouts().create(unbound),
+        Err(StoreError::NoOutputs(_))
+    ));
+    assert!(!tmp.0.join("profiles").join("empty.toml").exists());
+    assert!(!tmp.0.join("layouts").join("empty.toml").exists());
+
+    let mut stored = Stored::new(UnboundLayout {
+        name: "ok".to_owned(),
+        layout: profile("x", "y").layout,
+    });
+    store.layouts().save(&mut stored).unwrap();
+    stored.value.layout.outputs.clear();
+    assert!(matches!(
+        store.layouts().save(&mut stored),
+        Err(StoreError::NoOutputs(_))
+    ));
+}
+
+#[test]
+fn listing_is_sorted_by_name_not_by_file_name() {
+    let tmp = TempDir::new();
+    let store = tmp.store();
+    for name in ["laptop-2", "laptop+x", "laptop", "laptop a"] {
+        store.profiles().create(profile(name, "fp")).unwrap();
+    }
+    let listing = store.profiles().list().unwrap();
+    assert_eq!(
+        names(&listing),
+        ["laptop", "laptop a", "laptop+x", "laptop-2"]
+    );
+    let found = match_profile(
+        listing.items.iter().map(|s| &s.value),
+        &Fingerprint::new("fp"),
+    );
+    assert_eq!(found.unwrap().name, "laptop");
+}
+
+#[test]
+fn a_save_refreshes_the_document() {
+    let tmp = TempDir::new();
+    write_profile_file(&tmp, "desk", HAND_EDITED);
+    let store = tmp.store();
+    let mut stored = store.profiles().load("desk").unwrap();
+    let panel = stored
+        .value
+        .layout
+        .outputs
+        .remove(&MonitorId::Internal)
+        .unwrap();
+    store.profiles().save(&mut stored).unwrap();
+    assert!(!read_profile_file(&tmp, "desk").contains("vendor_note"));
+    stored
+        .value
+        .layout
+        .outputs
+        .insert(MonitorId::Internal, panel);
+    store.profiles().save(&mut stored).unwrap();
+    let text = read_profile_file(&tmp, "desk");
+    assert!(!text.contains("vendor_note"), "{text}");
+    assert!(text.contains("answer = 42"));
+}
+
+#[test]
+fn a_file_changed_since_it_was_read_is_not_overwritten() {
+    let tmp = TempDir::new();
+    write_profile_file(&tmp, "desk", HAND_EDITED);
+    let store = tmp.store();
+    let mut stored = store.profiles().load("desk").unwrap();
+    let edited = HAND_EDITED.replace("answer = 42", "answer = 43");
+    write_profile_file(&tmp, "desk", &edited);
+    stored.value.hooks.pre_apply = vec!["x".to_owned()];
+    assert!(matches!(
+        store.profiles().save(&mut stored),
+        Err(StoreError::Changed(n)) if n == "desk"
+    ));
+    assert_eq!(read_profile_file(&tmp, "desk"), edited);
+
+    let mut fresh = store.profiles().load("desk").unwrap();
+    store.profiles().save(&mut fresh).unwrap();
+    // A value with no file yet never replaces one that appeared.
+    let mut new = Stored::new(profile("desk", "fp"));
+    assert!(matches!(
+        store.profiles().save(&mut new),
+        Err(StoreError::AlreadyExists(_))
+    ));
+    // A file deleted since it was read is a change too.
+    fs::remove_file(tmp.0.join("profiles/desk.toml")).unwrap();
+    assert!(matches!(
+        store.profiles().save(&mut fresh),
+        Err(StoreError::Changed(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_writes_through_a_symlink_and_keeps_the_mode() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new();
+    let real = tmp.0.join("elsewhere");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("desk.toml"), HAND_EDITED).unwrap();
+    fs::set_permissions(real.join("desk.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::create_dir_all(tmp.0.join("profiles")).unwrap();
+    let link = tmp.0.join("profiles/desk.toml");
+    symlink(real.join("desk.toml"), &link).unwrap();
+
+    let store = tmp.store();
+    let mut stored = store.profiles().load("desk").unwrap();
+    stored.value.hooks.post_apply = vec!["true".to_owned()];
+    store.profiles().save(&mut stored).unwrap();
+
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let target = fs::read_to_string(real.join("desk.toml")).unwrap();
+    assert!(target.contains("post_apply = [\"true\"]") && target.contains("answer = 42"));
+    let mode = fs::metadata(real.join("desk.toml"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(files_in(&real), ["desk.toml"]);
+}
+
+#[test]
+fn rename_moves_the_file_and_never_leaves_both() {
+    let tmp = TempDir::new();
+    write_profile_file(&tmp, "desk", HAND_EDITED);
+    let store = tmp.store();
+    store.profiles().rename("desk", "home").unwrap();
+    assert_eq!(files_in(&tmp.0.join("profiles")), ["home.toml"]);
+    let text = read_profile_file(&tmp, "home");
+    assert!(text.contains("name = \"home\"") && text.contains("# My desk at work"));
+    assert!(store.profiles().rename("home", "home").is_ok());
+    assert!(matches!(
+        store.profiles().rename("nope", "nope"),
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[test]
+fn rejects_invisible_and_direction_characters_in_names() {
+    let tmp = TempDir::new();
+    let profiles = tmp.store().profiles().clone();
+    for bad in [
+        "a\u{202e}b",
+        "a\u{200b}b",
+        "a\u{2066}b",
+        "a\u{feff}b",
+        "a\u{200f}b",
+        "a\u{2028}b",
+        "a\u{0085}b",
+        "a\nb",
+    ] {
+        assert!(
+            matches!(
+                profiles.create(profile(bad, "fp")),
+                Err(StoreError::InvalidName { .. })
+            ),
+            "accepted {bad:?}"
+        );
+    }
+    profiles.create(profile("büro", "fp")).unwrap();
 }
 
 #[test]
