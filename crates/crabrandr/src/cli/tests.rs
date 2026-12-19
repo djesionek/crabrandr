@@ -456,6 +456,38 @@ fn documented_keys(heading: &str, table: usize) -> Vec<String> {
     keys
 }
 
+/// The exit codes CLI.md promises must match the code: 0, 1, 2, and the daemon's 3.
+#[test]
+fn cli_doc_states_the_exit_codes_the_code_uses() {
+    // Line wrapping does not matter: compare the text with single spaces.
+    let doc = include_str!("../../../../docs/CLI.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let start = doc
+        .find("**Exit codes.**")
+        .expect("CLI.md has an exit code paragraph");
+    let codes = &doc[start
+        ..doc[start..]
+            .find("**`--json`")
+            .map_or(doc.len(), |i| start + i)];
+    for code in ["0 on success", "1 on failure", "2 for a usage error"] {
+        assert!(codes.contains(code), "CLI.md exit codes lack `{code}`");
+    }
+    let daemon_code = crate::daemon::EXIT_ALREADY_RUNNING;
+    assert_eq!(daemon_code, 3);
+    assert!(
+        codes.contains(&format!("{daemon_code} only from `crabrandr daemon`")),
+        "CLI.md exit codes do not list {daemon_code} for the daemon"
+    );
+    assert!(
+        doc.contains(&format!(
+            "with {daemon_code} and one line on stderr, `another daemon is already running`"
+        )),
+        "CLI.md daemon section does not state exit status {daemon_code}"
+    );
+}
+
 fn assert_documented(value: &Value, heading: &str, table: usize) {
     assert_eq!(keys(value), documented_keys(heading, table), "{heading}");
 }

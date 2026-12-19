@@ -5,7 +5,8 @@
 the current fingerprint.
 
 **Exit codes.** 0 on success. 1 on failure, with one line on stderr, `crabrandr: <message>`;
-stdout stays empty. 2 for a usage error (clap's own message).
+stdout stays empty. 2 for a usage error (clap's own message). 3 only from `crabrandr daemon`,
+when another daemon is already running (see `daemon`).
 
 **`--json`.** Valid before or after the command. Output is one pretty-printed JSON object on
 stdout. The shapes below are owned by the CLI and do not follow the profile file format.
@@ -75,8 +76,10 @@ stays 0 unless the display part fails.
 SIGTERM and serves the protocol in [PROTOCOL.md](PROTOCOL.md) on
 `$XDG_RUNTIME_DIR/crabrandr.sock`. It logs to stderr (default level `info`). It exits with 1
 and one line on stderr when `XDG_RUNTIME_DIR` is not an absolute path, when that directory is
-not owned by you or is accessible to group or others (it must be mode 700), when another
-daemon is running, or when the socket path holds something that is not a socket. Only one
+not owned by you or is accessible to group or others (it must be mode 700), or when the socket
+path holds something that is not a socket. When another daemon is already running it exits
+with 3 and one line on stderr, `another daemon is already running`; the first daemon is not
+affected. The systemd unit does not restart on status 3. Only one
 daemon runs at a time: it holds an exclusive lock on `crabrandr.lock` next to the socket for
 its whole life. A stale socket is replaced; the socket is removed on exit, and only if it is
 still the one this daemon created. The daemon serves at most 64 clients at once.
