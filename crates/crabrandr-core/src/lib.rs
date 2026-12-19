@@ -5,6 +5,7 @@
 //! contains no X11 or i3 types.
 
 pub mod config;
+pub mod debounce;
 pub mod model;
 
 #[cfg(test)]
