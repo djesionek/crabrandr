@@ -42,14 +42,15 @@ pub trait DisplayBackend: Send {
     /// - [`ApplyError::NoEnabledOutput`] (R-X11-5) and [`ApplyError::Rejected`]: refused
     ///   before anything changed.
     /// - [`ApplyError::StepFailed`]: a step failed and the previous layout was restored.
-    /// - [`ApplyError::RollbackFailed`]: a step failed and restoring failed too; the screen
-    ///   state is unknown until the next query.
+    /// - [`ApplyError::RollbackFailed`]: a step failed and restoring failed too, or the
+    ///   connection was lost while restoring; the screen state is unknown until the next
+    ///   query. After a lost connection the backend is finished, as below.
     /// - [`ApplyError::Backend`] with [`BackendError::Request`]: a request outside the
     ///   steps failed, such as reading the current state before the first step; nothing was
     ///   changed. A request that fails during a step is reported as
     ///   [`ApplyError::StepFailed`] or [`ApplyError::RollbackFailed`] instead.
-    /// - [`ApplyError::Backend`] with [`BackendError::ConnectionLost`]: the layout may be
-    ///   partly applied.
+    /// - [`ApplyError::Backend`] with [`BackendError::ConnectionLost`]: the connection was
+    ///   lost before any step failed; the layout may be partly applied.
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError>;
 
     /// Starts delivering change events (R-X11-4).
@@ -203,8 +204,9 @@ pub enum ApplyError {
         step: ApplyStep,
         reason: String,
     },
-    /// A step failed and restoring the previous layout failed too. The layout may be partly
-    /// applied: query to learn the screen state.
+    /// A step failed and restoring the previous layout failed too, or the connection was
+    /// lost while restoring. The layout may be partly applied: query to learn the screen
+    /// state.
     #[error(
         "step '{step}' failed{}: {reason}; restoring the previous layout failed too: \
          {rollback_reason}",

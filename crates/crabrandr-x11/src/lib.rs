@@ -4,6 +4,7 @@
 mod backend;
 pub mod dump;
 pub mod events;
+pub mod exec;
 pub mod plan;
 pub mod state;
 mod subscription;

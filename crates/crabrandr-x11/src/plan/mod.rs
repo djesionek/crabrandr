@@ -2,7 +2,7 @@
 //! [`ScreenInfo`] and a [`ResolvedLayout`] in, the ordered RandR requests out.
 //!
 //! Pure: no connection involved. Sending the requests, and restoring the previous layout
-//! when one fails, is the executor's job. Every check that can be made without the server
+//! when one fails, is the job of [`exec`](crate::exec). Every check that can be made without the server
 //! is made here, so a layout the server cannot take is refused before anything changes
 //! (R-X11-3).
 //!
@@ -87,6 +87,8 @@
 //!
 //! # What the executor must do
 //!
+//! [`X11Backend::apply`](crate::X11Backend) does both:
+//!
 //! - Grab the server for the whole sequence, so no other client sees the intermediate
 //!   states or changes the configuration between two requests.
 //! - Read the current physical size for [`ScreenInfo`] from the connection setup (the
@@ -107,7 +109,7 @@ use crate::state::{CrtcInfo, ModeInfo, OutputInfo, RandrState, ScreenInfo};
 use crate::translate::{TranslateError, core_mode};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// One request of a plan, with the step and output a failure of it is reported for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,21 +158,37 @@ pub struct CrtcConfig {
     pub outputs: Vec<u32>,
 }
 
-/// The Render filter of a CRTC transform.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Filter {
-    /// For the identity transform, which needs no filtering.
-    Nearest,
-    /// For a scaled output.
-    Bilinear,
+/// The Render filter of a CRTC transform, as the request carries it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// The filter name, such as `bilinear`; empty for none.
+    pub name: Vec<u8>,
+    /// Its parameters, in 16.16 fixed point.
+    pub params: Vec<i32>,
 }
 
 impl Filter {
-    /// The filter name as the request carries it.
-    pub fn name(self) -> &'static [u8] {
-        match self {
-            Self::Nearest => b"nearest",
-            Self::Bilinear => b"bilinear",
+    /// `nearest`, the plan's filter for the identity transform, which needs no filtering.
+    pub fn nearest() -> Self {
+        Self {
+            name: b"nearest".to_vec(),
+            params: Vec::new(),
+        }
+    }
+
+    /// `bilinear`, the plan's filter for a scaled output.
+    pub fn bilinear() -> Self {
+        Self {
+            name: b"bilinear".to_vec(),
+            params: Vec::new(),
+        }
+    }
+
+    /// The filter `crtc` shows its current transform with.
+    pub fn of(crtc: &CrtcInfo) -> Self {
+        Self {
+            name: crtc.filter.clone(),
+            params: crtc.filter_params.clone(),
         }
     }
 }
@@ -1098,7 +1116,7 @@ fn screen_size(targets: &[Target], screen: &ScreenInfo) -> Result<(u64, u64), Pl
 
 /// The physical size for `pixels`, keeping the DPI of `current_pixels` over `current_mm`,
 /// or 96 DPI when either is 0. At least 1, since RandR refuses 0.
-fn millimetres(pixels: u64, current_pixels: u16, current_mm: u32) -> u32 {
+pub(crate) fn millimetres(pixels: u64, current_pixels: u16, current_mm: u32) -> u32 {
     let (numerator, denominator) = if current_pixels > 0 && current_mm > 0 {
         (u64::from(current_mm), u64::from(current_pixels))
     } else {
@@ -1259,9 +1277,9 @@ fn configure(
     // output, so it needs none.
     if state.crtcs[index].transforms {
         let filter = if then.transform == CrtcInfo::IDENTITY {
-            Filter::Nearest
+            Filter::nearest()
         } else {
-            Filter::Bilinear
+            Filter::bilinear()
         };
         requests.push(PlannedRequest {
             step: ApplyStep::Scale,
