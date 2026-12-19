@@ -1,8 +1,8 @@
 //! Monitor identity from EDID (R-PROF-1, SPEC §7 case 4).
 //!
 //! [`parse_edid`] reads the fields we need from the 128-byte EDID base block. [`identify`]
-//! turns an output into a [`MonitorIdentity`]: the stored [`MonitorId`] plus how far it can
-//! be trusted.
+//! turns an output into a [`MonitorIdentity`]: the stored [`MonitorId`] plus the parsed
+//! fields. Low confidence is part of the id itself ([`MonitorId::Fallback`]).
 //!
 //! Whether an output is the internal panel is decided elsewhere and passed in.
 
@@ -24,8 +24,6 @@ pub enum EdidError {
     TooShort(usize),
     #[error("EDID does not start with the fixed header")]
     BadHeader,
-    #[error("EDID base block checksum is wrong")]
-    BadChecksum,
     #[error("EDID manufacturer id is not three letters")]
     BadManufacturer,
 }
@@ -43,6 +41,11 @@ pub struct EdidInfo {
     pub serial_text: Option<String>,
     /// The model name from its descriptor, if the monitor has one.
     pub model_name: Option<String>,
+    /// Whether the base block checksum is correct. A wrong checksum does not make the EDID
+    /// unreadable, because some monitors ship a bad one. It may also come from a transient
+    /// read error, so a backend should re-read the EDID once when this is `false`; hashing
+    /// a corrupted read would create a new identity for a known monitor.
+    pub checksum_ok: bool,
 }
 
 impl EdidInfo {
@@ -62,9 +65,7 @@ pub fn parse_edid(edid: &Edid) -> Result<EdidInfo, EdidError> {
     if block[..8] != HEADER {
         return Err(EdidError::BadHeader);
     }
-    if block.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) != 0 {
-        return Err(EdidError::BadChecksum);
-    }
+    let checksum_ok = block.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) == 0;
 
     let id = u16::from_be_bytes([block[8], block[9]]);
     let letter = |shift: u32| {
@@ -95,6 +96,7 @@ pub fn parse_edid(edid: &Edid) -> Result<EdidInfo, EdidError> {
         serial: (serial != 0).then_some(serial),
         serial_text: descriptor_text(TAG_SERIAL_TEXT),
         model_name: descriptor_text(TAG_MODEL_NAME),
+        checksum_ok,
     })
 }
 
@@ -118,22 +120,11 @@ fn descriptor_string(bytes: &[u8]) -> String {
         .to_owned()
 }
 
-/// How far a [`MonitorId`] can be trusted to tell the same monitor again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Confidence {
-    /// The internal marker, or the hash of a readable EDID.
-    High,
-    /// There was no readable EDID: the identity comes from the connector name and the
-    /// preferred mode, so it changes if the monitor moves to another connector. Profiles
-    /// using it are flagged as low-confidence (SPEC §7 case 4).
-    Low,
-}
-
-/// The identity of one output and how much to trust it.
+/// The identity of one output. Whether it is low-confidence follows from the id
+/// ([`MonitorId::is_low_confidence`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorIdentity {
     pub id: MonitorId,
-    pub confidence: Confidence,
     /// The parsed EDID fields, when the EDID was readable.
     pub info: Option<EdidInfo>,
 }
@@ -143,8 +134,11 @@ pub struct MonitorIdentity {
 /// - The internal panel is [`MonitorId::Internal`] whatever its EDID.
 /// - Any other monitor with a readable EDID is the hash of the full EDID, extensions
 ///   included.
-/// - Otherwise the identity is a hash of the connector name and preferred mode, with
-///   [`Confidence::Low`].
+/// - Otherwise (missing, too short, bad header or manufacturer) the identity is
+///   [`MonitorId::Fallback`], a hash of the connector name and preferred mode.
+///
+/// A bad checksum does not stop the EDID being used; the raw bytes are hashed as they are.
+/// A backend should re-read once on a bad checksum (see [`EdidInfo::checksum_ok`]).
 pub fn identify(
     connector: &ConnectorName,
     edid: Option<&Edid>,
@@ -155,22 +149,19 @@ pub fn identify(
     if is_internal {
         return MonitorIdentity {
             id: MonitorId::Internal,
-            confidence: Confidence::High,
             info: parsed.map(|(_, info)| info),
         };
     }
     match parsed {
         Some((edid, info)) => MonitorIdentity {
             id: MonitorId::Edid(hash(b"edid\0", edid.as_bytes())),
-            confidence: Confidence::High,
             info: Some(info),
         },
         None => MonitorIdentity {
-            id: MonitorId::Edid(hash(
+            id: MonitorId::Fallback(hash(
                 b"fallback\0",
                 fallback_key(connector, preferred_mode).as_bytes(),
             )),
-            confidence: Confidence::Low,
             info: None,
         },
     }
@@ -262,6 +253,21 @@ mod tests {
         fn edid(&self) -> Edid {
             Edid::new(self.bytes())
         }
+    }
+
+    fn with_checksum(mut b: Vec<u8>) -> Vec<u8> {
+        let sum = b[..127].iter().fold(0u8, |s, v| s.wrapping_add(*v));
+        b[127] = sum.wrapping_neg();
+        b
+    }
+
+    /// Writes a text descriptor into descriptor slot `slot`, space-padded to 13 bytes.
+    fn put_text(b: &mut [u8], slot: usize, tag: u8, text: &[u8]) {
+        let at = DESCRIPTORS[slot];
+        b[at..at + DESCRIPTOR_LEN].fill(0);
+        b[at + 3] = tag;
+        b[at + 5..at + 18].fill(b' ');
+        b[at + 5..at + 5 + text.len()].copy_from_slice(text);
     }
 
     const FIXTURES: [Fixture; 6] = [
@@ -381,6 +387,51 @@ mod tests {
     }
 
     #[test]
+    fn checksum_ok_reflects_the_block() {
+        assert!(parse_edid(&FIXTURES[0].edid()).unwrap().checksum_ok);
+    }
+
+    #[test]
+    fn bad_checksum_still_hashes_the_raw_bytes() {
+        let c = ConnectorName::new("DP-1");
+        let good = FIXTURES[0].bytes();
+        let mut bad = good.clone();
+        bad[127] = bad[127].wrapping_add(1);
+        let from_bad = identify(&c, Some(&Edid::new(bad)), None, false);
+        let from_good = identify(&c, Some(&Edid::new(good)), None, false);
+        assert!(matches!(from_bad.id, MonitorId::Edid(_)));
+        assert!(!from_bad.id.is_low_confidence());
+        assert_ne!(from_bad.id, from_good.id);
+        assert!(!from_bad.info.unwrap().checksum_ok);
+    }
+
+    #[test]
+    fn text_descriptor_in_first_and_last_slot() {
+        let mut b = FIXTURES[2].bytes();
+        // Replace the timing placeholder in the first slot (offset 54) with a name.
+        put_text(&mut b, 0, TAG_MODEL_NAME, b"First\n");
+        // And put a serial text in the last slot (offset 108).
+        put_text(&mut b, 3, TAG_SERIAL_TEXT, b"Last\n");
+        let info = parse_edid(&Edid::new(with_checksum(b))).unwrap();
+        assert_eq!(info.model_name.as_deref(), Some("First"));
+        assert_eq!(info.serial_text.as_deref(), Some("Last"));
+        assert!(info.checksum_ok);
+    }
+
+    #[test]
+    fn non_ascii_descriptor_bytes_are_replaced() {
+        let mut b = FIXTURES[2].bytes();
+        put_text(
+            &mut b,
+            1,
+            TAG_MODEL_NAME,
+            &[b'A', 0xe9, 0xff, 0x01, b'Z', b'\n'],
+        );
+        let info = parse_edid(&Edid::new(with_checksum(b))).unwrap();
+        assert_eq!(info.model_name.as_deref(), Some("A???Z"));
+    }
+
+    #[test]
     fn rejects_unreadable_edids() {
         let good = FIXTURES[0].bytes();
         assert_eq!(parse_edid(&Edid::new([])), Err(EdidError::TooShort(0)));
@@ -393,7 +444,10 @@ mod tests {
         assert_eq!(parse_edid(&Edid::new(bad)), Err(EdidError::BadHeader));
         let mut bad = good.clone();
         bad[12] ^= 1;
-        assert_eq!(parse_edid(&Edid::new(bad)), Err(EdidError::BadChecksum));
+        // A bad checksum alone is not fatal.
+        let info = parse_edid(&Edid::new(bad)).unwrap();
+        assert!(!info.checksum_ok);
+        assert_eq!(info.product_code, 0x1234);
         // Manufacturer letter 0 is not a letter; fix the checksum so only that is wrong.
         let mut bad = good;
         bad[9] &= !0x1f;
@@ -414,7 +468,7 @@ mod tests {
         );
         let b = identify(&ConnectorName::new("HDMI-2"), Some(&edid), None, false);
         assert_eq!(a.id, b.id);
-        assert_eq!(a.confidence, Confidence::High);
+        assert!(!a.id.is_low_confidence());
         assert!(matches!(a.id, MonitorId::Edid(_)));
         assert_eq!(a.info.unwrap().model_name.as_deref(), Some("Quartz 27"));
     }
@@ -445,7 +499,7 @@ mod tests {
         let plain = identify(&c, Some(&Edid::new(base)), None, false);
         let ext = identify(&c, Some(&Edid::new(extended)), None, false);
         assert_ne!(plain.id, ext.id);
-        assert_eq!(ext.confidence, Confidence::High);
+        assert!(!ext.id.is_low_confidence());
     }
 
     #[test]
@@ -454,7 +508,7 @@ mod tests {
         for f in &FIXTURES[..2] {
             let identity = identify(&c, Some(&f.edid()), None, true);
             assert_eq!(identity.id, MonitorId::Internal);
-            assert_eq!(identity.confidence, Confidence::High);
+            assert!(!identity.id.is_low_confidence());
         }
         assert_eq!(identify(&c, None, None, true).id, MonitorId::Internal);
         let garbage = Edid::new([1, 2, 3]);
@@ -469,9 +523,9 @@ mod tests {
         let c = ConnectorName::new("DP-3");
         let m = mode();
         let missing = identify(&c, None, Some(&m), false);
-        assert_eq!(missing.confidence, Confidence::Low);
+        assert!(missing.id.is_low_confidence());
         assert_eq!(missing.info, None);
-        assert!(matches!(missing.id, MonitorId::Edid(_)));
+        assert!(matches!(missing.id, MonitorId::Fallback(_)));
 
         let garbage = Edid::new(vec![0xaa; 128]);
         let unreadable = identify(&c, Some(&garbage), Some(&m), false);
@@ -491,7 +545,7 @@ mod tests {
         };
         assert_ne!(identify(&c, None, Some(&other), false).id, missing.id);
         assert_ne!(identify(&c, None, None, false).id, missing.id);
-        assert_eq!(identify(&c, None, None, false).confidence, Confidence::Low);
+        assert!(identify(&c, None, None, false).id.is_low_confidence());
     }
 
     #[test]

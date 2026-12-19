@@ -42,16 +42,28 @@ impl EdidHash {
 /// - `internal` — the internal panel of a laptop (R-PROF-8), whatever its EDID, so that a
 ///   profile works on any laptop.
 /// - `edid:<hash>` — any other monitor, by the [`EdidHash`] of its EDID.
+/// - `fallback:<hash>` — a monitor without a usable EDID, by a hash of its connector name
+///   and preferred mode. It is the same 64-digit form as an EDID hash. Such an identity
+///   is low-confidence (SPEC §7 case 4): it changes when the monitor moves to another
+///   connector, see [`MonitorId::is_low_confidence`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum MonitorId {
     Internal,
     Edid(EdidHash),
+    Fallback(EdidHash),
 }
 
 impl MonitorId {
     const INTERNAL: &'static str = "internal";
     const EDID_PREFIX: &'static str = "edid:";
+    const FALLBACK_PREFIX: &'static str = "fallback:";
+
+    /// Whether this identity was not derived from an EDID, so profiles using it are flagged
+    /// as low-confidence (SPEC §7 case 4).
+    pub fn is_low_confidence(&self) -> bool {
+        matches!(self, Self::Fallback(_))
+    }
 }
 
 impl fmt::Display for MonitorId {
@@ -59,6 +71,7 @@ impl fmt::Display for MonitorId {
         match self {
             Self::Internal => f.write_str(Self::INTERNAL),
             Self::Edid(hash) => write!(f, "{}{}", Self::EDID_PREFIX, hash.as_hex()),
+            Self::Fallback(hash) => write!(f, "{}{}", Self::FALLBACK_PREFIX, hash.as_hex()),
         }
     }
 }
@@ -71,6 +84,8 @@ impl FromStr for MonitorId {
             Ok(Self::Internal)
         } else if let Some(hex) = s.strip_prefix(Self::EDID_PREFIX) {
             EdidHash::from_hex(hex).map(Self::Edid)
+        } else if let Some(hex) = s.strip_prefix(Self::FALLBACK_PREFIX) {
+            EdidHash::from_hex(hex).map(Self::Fallback)
         } else {
             Err(ParseMonitorIdError::UnknownForm(s.to_owned()))
         }
@@ -94,7 +109,9 @@ impl TryFrom<String> for MonitorId {
 /// A string that is not a valid [`MonitorId`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseMonitorIdError {
-    #[error("unknown monitor identity {0:?}: expected \"internal\" or \"edid:<hash>\"")]
+    #[error(
+        "unknown monitor identity {0:?}: expected \"internal\", \"edid:<hash>\" or \"fallback:<hash>\""
+    )]
     UnknownForm(String),
     #[error("invalid EDID hash {0:?}: expected 64 lowercase hex digits")]
     InvalidEdidHash(String),
@@ -108,7 +125,11 @@ mod tests {
 
     #[test]
     fn string_form_round_trips() {
-        for text in ["internal".to_owned(), format!("edid:{HASH}")] {
+        for text in [
+            "internal".to_owned(),
+            format!("edid:{HASH}"),
+            format!("fallback:{HASH}"),
+        ] {
             let id: MonitorId = text.parse().unwrap();
             assert_eq!(id.to_string(), text);
         }
@@ -127,11 +148,25 @@ mod tests {
             "Internal",
             "eDP-1",
             "edid:",
+            "fallback:",
+            "fallback:00",
             upper.as_str(),
             short.as_str(),
         ] {
             assert!(text.parse::<MonitorId>().is_err(), "{text:?} accepted");
         }
+    }
+
+    #[test]
+    fn fallback_is_low_confidence_and_distinct_from_edid() {
+        let hash = EdidHash::from_hex(HASH).unwrap();
+        let fallback = MonitorId::Fallback(hash.clone());
+        assert!(fallback.is_low_confidence());
+        assert!(!MonitorId::Edid(hash).is_low_confidence());
+        assert!(!MonitorId::Internal.is_low_confidence());
+        assert_ne!(fallback, format!("edid:{HASH}").parse().unwrap());
+        let json = serde_json::to_string(&fallback).unwrap();
+        assert_eq!(serde_json::from_str::<MonitorId>(&json).unwrap(), fallback);
     }
 
     #[test]
