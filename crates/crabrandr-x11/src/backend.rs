@@ -109,6 +109,25 @@ impl X11Backend {
         result
     }
 
+    /// The raw RandR state, as one consistent pass read it, without translating it.
+    ///
+    /// Reads again when the configuration changed under the pass, like
+    /// [`query`](DisplayBackend::query). For bug reports and test fixtures.
+    pub fn read_raw_state(&self) -> Result<RandrState, BackendError> {
+        self.guard(|| {
+            let mut reason = String::new();
+            for _ in 0..ATTEMPTS {
+                match self.read_state()? {
+                    Read::Done(state) => return Ok(state),
+                    Read::Changed(why) => reason = why,
+                }
+            }
+            Err(BackendError::Request(format!(
+                "the configuration kept changing while it was read: {reason}"
+            )))
+        })
+    }
+
     /// One pass: the screen resources, everything they list, and the screen resources once
     /// more to see that nothing changed in between. Within a step the requests are
     /// pipelined.

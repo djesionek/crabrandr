@@ -3,9 +3,14 @@
 //!
 //! The values keep their wire form (ids, bit masks, 16.16 fixed point), so a state can be
 //! built by hand in a test or recorded from a server without interpreting it first.
+//! [`dump`](crate::dump) writes and reads them as JSON.
+
+use serde::{Deserialize, Serialize};
+
+use crate::dump::{hex, text};
 
 /// Everything one query reads from the RandR extension of a screen.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RandrState {
     /// Every output of the screen, in the order the server lists them.
     pub outputs: Vec<OutputInfo>,
@@ -18,7 +23,7 @@ pub struct RandrState {
 }
 
 /// One mode from the screen resources, with the timings its refresh rate follows from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModeInfo {
     pub id: u32,
     pub width: u16,
@@ -34,10 +39,11 @@ pub struct ModeInfo {
 }
 
 /// One output, as `RRGetOutputInfo` and its EDID property describe it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputInfo {
     pub id: u32,
     /// The connector name, such as `DP-2`, as the server sends it.
+    #[serde(with = "text")]
     pub name: Vec<u8>,
     /// RandR connection state: 0 connected, 1 disconnected, 2 unknown.
     pub connection: u8,
@@ -52,18 +58,19 @@ pub struct OutputInfo {
 }
 
 /// The value of an output property.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Property {
     /// The atom of the value's type, such as `INTEGER`.
     pub type_atom: u32,
     /// Bits per item: 8, 16 or 32.
     pub format: u8,
     /// The value as the server sends it.
+    #[serde(with = "hex")]
     pub data: Vec<u8>,
 }
 
 /// One CRTC, as `RRGetCrtcInfo` and `RRGetCrtcTransform` describe it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrtcInfo {
     pub id: u32,
     pub x: i16,

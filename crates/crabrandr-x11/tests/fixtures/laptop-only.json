@@ -1,0 +1,103 @@
+{
+  "format": 1,
+  "crabrandr": "",
+  "redacted": true,
+  "note": "Synthetic fixture, built by hand: made-up vendor ids, serials and names; not a capture of any real monitor.",
+  "state": {
+    "outputs": [
+      {
+        "id": 70,
+        "name": "eDP-1",
+        "connection": 0,
+        "crtc": 50,
+        "modes": [
+          7,
+          1
+        ],
+        "num_preferred": 1,
+        "edid": {
+          "type_atom": 19,
+          "format": 8,
+          "data": "00ffffffffffff006b410110010000000000010400000000000000000000000000000000000000000000000000000000000000000000000000fc0050414e454c2031340a202020200000001000000000000000000000000000000000001000000000000000000000000000000000001000000000000000000000000000000098"
+        }
+      },
+      {
+        "id": 71,
+        "name": "HDMI-1",
+        "connection": 1,
+        "crtc": 0,
+        "modes": [],
+        "num_preferred": 0,
+        "edid": null
+      },
+      {
+        "id": 72,
+        "name": "DP-1",
+        "connection": 1,
+        "crtc": 0,
+        "modes": [],
+        "num_preferred": 0,
+        "edid": null
+      }
+    ],
+    "crtcs": [
+      {
+        "id": 50,
+        "x": 0,
+        "y": 0,
+        "mode": 7,
+        "rotation": 1,
+        "transform": [
+          65536,
+          0,
+          0,
+          0,
+          65536,
+          0,
+          0,
+          0,
+          65536
+        ]
+      },
+      {
+        "id": 51,
+        "x": 0,
+        "y": 0,
+        "mode": 0,
+        "rotation": 1,
+        "transform": [
+          65536,
+          0,
+          0,
+          0,
+          65536,
+          0,
+          0,
+          0,
+          65536
+        ]
+      }
+    ],
+    "modes": [
+      {
+        "id": 7,
+        "width": 1366,
+        "height": 768,
+        "dot_clock": 72000000,
+        "htotal": 1500,
+        "vtotal": 800,
+        "flags": 0
+      },
+      {
+        "id": 1,
+        "width": 1920,
+        "height": 1080,
+        "dot_clock": 148500000,
+        "htotal": 2200,
+        "vtotal": 1125,
+        "flags": 10
+      }
+    ],
+    "primary": 70
+  }
+}

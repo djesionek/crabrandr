@@ -2,6 +2,7 @@
 //! outputs, modes and EDID, applying a layout, and subscribing to hotplug events.
 
 mod backend;
+pub mod dump;
 pub mod state;
 pub mod translate;
 
