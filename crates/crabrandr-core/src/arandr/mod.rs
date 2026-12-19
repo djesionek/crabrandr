@@ -1,4 +1,5 @@
-//! Reads the `xrandr` call in an ARandR script into a layout (R-MIG-1).
+//! Reads the `xrandr` call in an ARandR script into a layout (R-MIG-1) and writes a layout
+//! back as such a script (R-MIG-2, see [`emit_script`]).
 //!
 //! A script names connectors, not monitors, so the result is a [`ResolvedLayout`] keyed by
 //! connector name. Binding it to a setup is a later step (R-MIG-3).
@@ -23,6 +24,7 @@
 //! - a later `--output` for the same connector replaces the earlier one;
 //! - `--primary` on an output clears it on all others.
 
+mod emit;
 mod shell;
 
 use std::collections::BTreeMap;
@@ -32,6 +34,7 @@ use crate::model::{
     ResolvedLayout, Rotation, Scale,
 };
 
+pub use emit::emit_script;
 use shell::{Command, split_commands};
 
 /// Something in the script that was not understood. Nothing is dropped without one.

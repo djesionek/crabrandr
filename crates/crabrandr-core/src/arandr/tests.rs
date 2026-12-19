@@ -276,3 +276,176 @@ fn a_quote_as_an_option_value_silences_only_that_outputs_missing_mode() {
     assert!(got[0].contains("unterminated"));
     assert!(got[1].contains("output A has no --mode"));
 }
+
+mod emit {
+    use super::*;
+
+    const PLAIN: &str = "xrandr --output DP-1 --mode 1920x1080 --pos 0x0 --rotate normal\n";
+
+    fn emitted(script: &str) -> String {
+        emit_script(&parse_script(script).layout)
+    }
+
+    #[test]
+    fn writes_the_shape_arandr_writes() {
+        assert_eq!(
+            emitted(DOCKED),
+            "#!/bin/sh\n\
+             xrandr --output DP-1 --primary --mode 2560x1440 --rate 59.95 --pos 1920x0 --rotate normal \\\n \
+             --output DP-2 --off \\\n \
+             --output HDMI-1 --mode 1080x1920 --pos 4480x0 --rotate left --reflect x --scale 1.5x1.5 \\\n \
+             --output eDP-1 --mode 1920x1080 --pos 0x1440 --rotate normal\n"
+        );
+    }
+
+    #[test]
+    fn defaults_and_a_missing_rate_are_left_out() {
+        let text = emitted(PLAIN);
+        assert_eq!(text, format!("#!/bin/sh\n{PLAIN}"));
+        assert!(!text.contains("--rate") && !text.contains("--scale"));
+        assert!(!text.contains("--reflect") && !text.contains("--primary"));
+    }
+
+    #[test]
+    fn quotes_connector_names_that_need_it() {
+        let script = "xrandr --output 'my out' --off --output \"it's\" --off --output '' --off\n";
+        let text = emitted(script);
+        assert!(text.contains("--output 'my out' --off"));
+        assert!(text.contains(r"--output 'it'\''s' --off"));
+        assert!(text.contains("--output '' --off"));
+        assert_eq!(parse_script(&text).layout, parse_script(script).layout);
+    }
+
+    #[test]
+    fn an_empty_layout_is_just_the_shebang() {
+        assert_eq!(emit_script(&ResolvedLayout::default()), "#!/bin/sh\n");
+    }
+
+    #[test]
+    fn rates_are_written_exactly() {
+        for (mhz, text) in [
+            (60_000, "60"),
+            (59_950, "59.95"),
+            (59_951, "59.951"),
+            (1, "0.001"),
+        ] {
+            let mut layout = parse_script(PLAIN).layout;
+            let Some(OutputConfig::Enabled(settings)) = layout.outputs.values_mut().next() else {
+                unreachable!("PLAIN has one enabled output");
+            };
+            settings.mode.refresh = RefreshRate::from_millihertz(mhz);
+            let emitted = emit_script(&layout);
+            assert!(emitted.contains(&format!(" --rate {text} ")), "{emitted}");
+        }
+    }
+
+    #[test]
+    fn every_fixture_round_trips() {
+        for fixture in [DOCKED, MESSY] {
+            let first = parse_script(fixture).layout;
+            let again = parse_script(&emit_script(&first));
+            assert_eq!(again.warnings, vec![]);
+            assert_eq!(again.layout, first);
+        }
+    }
+
+    /// A small deterministic generator, so the test needs no extra crate.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self, below: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % below
+        }
+
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[self.next(items.len() as u64) as usize]
+        }
+    }
+
+    fn generated(rng: &mut Rng) -> ResolvedLayout {
+        const NAMES: [&str; 8] = [
+            "eDP-1",
+            "DP-1",
+            "HDMI-A-1",
+            "DVI-I-1-1",
+            "my out",
+            "it's",
+            "a$b",
+            "x;y #z",
+        ];
+        const SCALES: [f64; 5] = [0.5, 1.0, 1.5, 1.0 / 3.0, 2.000015];
+        let mut layout = ResolvedLayout::default();
+        let mut primary_given = false;
+        for _ in 0..rng.next(6) + 1 {
+            let name = ConnectorName::new(format!(
+                "{}{}",
+                rng.pick(&NAMES),
+                if rng.next(2) == 0 { "" } else { "-2" }
+            ));
+            let config = if rng.next(4) == 0 {
+                OutputConfig::Disabled
+            } else {
+                let primary = !primary_given && rng.next(3) == 0;
+                primary_given |= primary;
+                OutputConfig::Enabled(OutputSettings {
+                    mode: RequestedMode {
+                        width: 1 + rng.next(8000) as u32,
+                        height: 1 + rng.next(5000) as u32,
+                        refresh: (rng.next(2) == 0)
+                            .then(|| RefreshRate::from_millihertz(1 + rng.next(400_000) as u32))
+                            .flatten(),
+                        interlaced: rng.next(2) == 0,
+                    },
+                    position: Position {
+                        x: rng.next(20_000) as i32 - 5_000,
+                        y: rng.next(20_000) as i32 - 5_000,
+                    },
+                    rotation: rng.pick(&[
+                        Rotation::Normal,
+                        Rotation::Left,
+                        Rotation::Right,
+                        Rotation::Inverted,
+                    ]),
+                    reflection: rng.pick(&[
+                        Reflection::Normal,
+                        Reflection::X,
+                        Reflection::Y,
+                        Reflection::Xy,
+                    ]),
+                    scale: Scale::new(rng.pick(&SCALES), rng.pick(&SCALES)).unwrap(),
+                    primary,
+                })
+            };
+            layout.outputs.insert(name, config);
+        }
+        // A replaced output may have held the only primary; that is fine for the property.
+        layout
+    }
+
+    #[test]
+    fn generated_layouts_round_trip() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut seen = [false; 6];
+        for _ in 0..2000 {
+            let layout = generated(&mut rng);
+            for config in layout.outputs.values() {
+                if let OutputConfig::Enabled(s) = config {
+                    seen[0] |= s.primary;
+                    seen[1] |= s.mode.interlaced;
+                    seen[2] |= s.mode.refresh.is_some();
+                    seen[3] |= s.rotation != Rotation::Normal;
+                    seen[4] |= s.reflection != Reflection::Normal;
+                    seen[5] |= s.scale != Scale::ONE;
+                }
+            }
+            let text = emit_script(&layout);
+            let back = parse_script(&text);
+            assert_eq!(back.warnings, vec![], "{text}");
+            assert_eq!(back.layout, layout, "{text}");
+        }
+        assert_eq!(seen, [true; 6], "the generator must cover every option");
+    }
+}
