@@ -14,7 +14,8 @@
 //! a restore has put the snapshot's arrangement back (R-WM-2, R-WM-3).
 //!
 //! Both are pure: the daemon queries the window manager and the display backend, hands the
-//! results in and keeps what comes back.
+//! results in and keeps what comes back. The tracker also states what the daemon must
+//! deliver before an update: see [Reading the state](SnapshotTracker#reading-the-state).
 
 use std::collections::BTreeSet;
 
@@ -38,6 +39,9 @@ pub enum IgnoreReason {
     /// The [`SnapshotTracker`] is suspended: the outputs, the setup or the layout changed
     /// and no restore has completed since.
     AwaitingRestore,
+    /// The tracker was suspended after the state was read (and has resumed since): the
+    /// state may show an output change the tracker had not yet heard of.
+    StaleRead,
     /// A monitor the profile turns on is not in the current setup: the setup has changed
     /// and the profile is no longer the one that fits it.
     ProfileMonitorNotConnected(MonitorId),
@@ -88,7 +92,8 @@ pub enum IgnoreReason {
 /// The guard only sees the moment it is called: a monitor that drops out and comes back
 /// before the caller looks leaves the outputs matching and the workspaces evacuated, and
 /// that arrangement passes. The daemon calls this through [`SnapshotTracker::update`],
-/// which holds updates back until a restore has run.
+/// which holds updates back until a restore has run and rejects states read before a
+/// suspension.
 pub fn update_snapshot(
     previous: &WmSnapshot,
     outputs: &[WmOutput],
@@ -128,12 +133,36 @@ pub fn update_snapshot(
 /// count either, so a half-restored arrangement is never recorded.
 ///
 /// A new tracker is suspended, so the daemon restores before it first tracks.
+///
+/// # Reading the state
+///
+/// i3 sends its workspace events for an evacuation before its output event, and the
+/// daemon reads the state when it handles an event, not as it was when the event was sent.
+/// After an output drops out and comes back, the first evacuation event can therefore meet
+/// a state that is already back to the profile's outputs, with the workspaces still
+/// evacuated, while the output events that will suspend the tracker are still queued. To
+/// keep that state out:
+///
+/// 1. take a [`ReadTicket`] with [`begin_read`](Self::begin_read) before reading the
+///    outputs and the state;
+/// 2. before passing them to [`update`](Self::update), hand every event the window manager
+///    sent before the read to [`on_wm_event`](Self::on_wm_event), and every display change
+///    received by then to [`on_setup_change`](Self::on_setup_change). For i3 this needs a
+///    barrier, such as a tick event sent after the read: once it arrives, every earlier
+///    event has been delivered;
+/// 3. pass the ticket to [`update`](Self::update). Any suspension since the ticket was
+///    issued invalidates it, and the state is ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnapshotTracker {
     /// Counts suspensions, so that a ticket tells whether one happened after it was issued.
     suspensions: u64,
     tracking: bool,
 }
+
+/// Taken before the window manager's state is read; see [`SnapshotTracker::begin_read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "pass the ticket to update with the state read after it"]
+pub struct ReadTicket(u64);
 
 /// Proof that a restore began at a given point; see [`SnapshotTracker::begin_restore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,20 +257,34 @@ impl SnapshotTracker {
         resumed
     }
 
-    /// [`update_snapshot`], while tracking; [`IgnoreReason::AwaitingRestore`] while
-    /// suspended.
+    /// Starts reading the window manager's outputs and state for [`update`](Self::update).
+    /// Take the ticket before the read; see [Reading the state](Self#reading-the-state).
+    pub fn begin_read(&self) -> ReadTicket {
+        ReadTicket(self.suspensions)
+    }
+
+    /// [`update_snapshot`] for outputs and a state read after `ticket` was issued.
+    ///
+    /// Ignored with [`IgnoreReason::AwaitingRestore`] while suspended, and with
+    /// [`IgnoreReason::StaleRead`] when the tracker was suspended after `ticket` was
+    /// issued. The caller must have handed every window manager event sent before the
+    /// read to [`on_wm_event`](Self::on_wm_event) first; see
+    /// [Reading the state](Self#reading-the-state).
     pub fn update(
         &self,
+        ticket: ReadTicket,
         previous: &WmSnapshot,
         outputs: &[WmOutput],
         state: &WmState,
         setup: &Setup,
         profile: &Layout,
     ) -> SnapshotUpdate {
-        if self.tracking {
-            update_snapshot(previous, outputs, state, setup, profile)
-        } else {
+        if !self.tracking {
             SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
+        } else if ticket.0 != self.suspensions {
+            SnapshotUpdate::Ignored(IgnoreReason::StaleRead)
+        } else {
+            update_snapshot(previous, outputs, state, setup, profile)
         }
     }
 
@@ -881,7 +924,9 @@ mod tests {
 
     /// The snapshot taken docked, before anything happened.
     fn docked_snapshot() -> WmSnapshot {
-        let SnapshotUpdate::Updated(snapshot) = tracking().update(
+        let tracker = tracking();
+        let SnapshotUpdate::Updated(snapshot) = tracker.update(
+            tracker.begin_read(),
             &WmSnapshot::default(),
             &outputs(&[PANEL, DOCK], &[]),
             &docked_state(),
@@ -899,6 +944,7 @@ mod tests {
         assert!(!tracker.is_tracking());
         let docked = |tracker: &SnapshotTracker| {
             tracker.update(
+                tracker.begin_read(),
                 &WmSnapshot::default(),
                 &outputs(&[PANEL, DOCK], &[]),
                 &docked_state(),
@@ -919,7 +965,9 @@ mod tests {
 
     #[test]
     fn tracker_still_applies_the_guard() {
-        let result = tracking().update(
+        let tracker = tracking();
+        let result = tracker.update(
+            tracker.begin_read(),
             &docked_snapshot(),
             &outputs(&[PANEL], &[DOCK]),
             &docked_state(),
@@ -978,45 +1026,59 @@ mod tests {
 
     #[test]
     fn quick_replug_keeps_the_snapshot() {
-        // The external monitor drops out and comes back on DP-1 within the debounce, and
-        // the daemon only looks afterwards. Setup and layout are as before, but i3 has
-        // moved 3 and 4 to the panel and opened workspace 5 on DP-1.
+        // The external monitor drops out and comes back on DP-1 within the debounce. i3
+        // sends, in this order: workspace events for moving 3 and 4 to the panel, the
+        // output event for DP-1 going, a workspace event for workspace 5 on DP-1 and the
+        // output event for DP-1 coming back. The daemon handles the first workspace event
+        // when all of this has already happened: the state it reads has the profile's
+        // outputs and the evacuated workspaces, and the output events are still queued.
         let mut workspaces = evacuated_workspaces();
         workspaces.push(ws("5", DOCK, "visible"));
         let replugged = state(workspaces);
         let docked_outputs = outputs(&[PANEL, DOCK], &[]);
         let snapshot = docked_snapshot();
+        let queued_behind_the_read = [
+            WmEvent::WorkspacesChanged,
+            WmEvent::OutputsChanged,
+            WmEvent::WorkspacesChanged,
+            WmEvent::OutputsChanged,
+        ];
 
-        // The guard alone would take it.
+        // The guard alone takes the state.
         assert!(matches!(
             update(&snapshot, &docked_outputs, &replugged),
             SnapshotUpdate::Updated(_)
         ));
 
         let mut tracker = tracking();
-        tracker.on_wm_event(WmEvent::OutputsChanged);
-        tracker.on_setup_change();
-        tracker.on_setup_change();
-        tracker.on_wm_event(WmEvent::OutputsChanged);
         tracker.on_wm_event(WmEvent::WorkspacesChanged);
-        let decision = tracker.update(
-            &snapshot,
-            &docked_outputs,
-            &replugged,
-            &docked_setup(),
-            &docked_profile(),
-        );
+        let read = tracker.begin_read();
+        // `replugged` is read here. The barrier then delivers the events i3 sent before the
+        // read, before the update is applied.
+        for event in queued_behind_the_read {
+            tracker.on_wm_event(event);
+        }
         assert_eq!(
-            decision,
+            tracker.update(
+                read,
+                &snapshot,
+                &docked_outputs,
+                &replugged,
+                &docked_setup(),
+                &docked_profile(),
+            ),
             SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
         );
 
         // The debounce settles on the setup it started from; the docked profile is still
         // active, so the daemon restores it, and only then tracks again.
+        tracker.on_setup_change();
+        tracker.on_setup_change();
         let ticket = tracker.begin_restore();
         assert!(tracker.finish_restore(ticket, &ran()));
         assert_eq!(
             tracker.update(
+                tracker.begin_read(),
                 &snapshot,
                 &docked_outputs,
                 &docked_state(),
@@ -1024,6 +1086,52 @@ mod tests {
                 &docked_profile()
             ),
             SnapshotUpdate::Unchanged
+        );
+    }
+
+    #[test]
+    fn without_the_barrier_the_evacuated_state_would_be_recorded() {
+        // The caller contract, shown by breaking it: applying the update before the queued
+        // output event has reached the tracker records the evacuated arrangement.
+        let mut workspaces = evacuated_workspaces();
+        workspaces.push(ws("5", DOCK, "visible"));
+        let mut tracker = tracking();
+        tracker.on_wm_event(WmEvent::WorkspacesChanged);
+        let read = tracker.begin_read();
+        let decision = tracker.update(
+            read,
+            &docked_snapshot(),
+            &outputs(&[PANEL, DOCK], &[]),
+            &state(workspaces),
+            &docked_setup(),
+            &docked_profile(),
+        );
+        assert!(
+            matches!(decision, SnapshotUpdate::Updated(_)),
+            "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn read_before_a_suspension_is_stale_even_after_a_restore() {
+        // The state is read, an output event suspends the tracker, and a restore finishes,
+        // all before the update is applied: the state predates the restore.
+        let mut tracker = tracking();
+        let read = tracker.begin_read();
+        tracker.on_wm_event(WmEvent::OutputsChanged);
+        let ticket = tracker.begin_restore();
+        assert!(tracker.finish_restore(ticket, &ran()));
+        assert!(tracker.is_tracking());
+        assert_eq!(
+            tracker.update(
+                read,
+                &WmSnapshot::default(),
+                &outputs(&[PANEL, DOCK], &[]),
+                &docked_state(),
+                &docked_setup(),
+                &docked_profile(),
+            ),
+            SnapshotUpdate::Ignored(IgnoreReason::StaleRead)
         );
     }
 
@@ -1054,7 +1162,14 @@ mod tests {
         tracker.on_setup_change();
         tracker.on_wm_event(WmEvent::OutputsChanged);
         assert_eq!(
-            tracker.update(&snapshot, &moved_outputs, &moved, &setup, &docked_profile()),
+            tracker.update(
+                tracker.begin_read(),
+                &snapshot,
+                &moved_outputs,
+                &moved,
+                &setup,
+                &docked_profile()
+            ),
             SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
         );
     }
@@ -1077,6 +1192,7 @@ mod tests {
         tracker.on_wm_event(WmEvent::WorkspacesChanged);
         assert_eq!(
             tracker.update(
+                tracker.begin_read(),
                 &snapshot,
                 &docked_outputs,
                 &before_restore,
@@ -1103,6 +1219,7 @@ mod tests {
                 Cause::SetupChange => tracker.on_setup_change(),
             }
             let decision = tracker.update(
+                tracker.begin_read(),
                 &snapshot,
                 &step.outputs,
                 &step.state,
@@ -1206,6 +1323,7 @@ mod tests {
         assert!(!due(&tracker, true, None));
         assert_eq!(
             tracker.update(
+                tracker.begin_read(),
                 &WmSnapshot::default(),
                 &outputs(&[PANEL, DOCK], &[]),
                 &docked_state(),
@@ -1269,6 +1387,7 @@ mod tests {
         ]);
         assert_eq!(
             tracker.update(
+                tracker.begin_read(),
                 &snapshot,
                 &docked,
                 &half_restored,

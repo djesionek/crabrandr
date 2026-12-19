@@ -104,9 +104,12 @@ pub trait WmIntegration {
 fn update_snapshot(previous: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout) -> SnapshotUpdate;
 // The latch over it (R-WM-2): suspended on an output change, a resync, a setup change or
 // an apply; `restore_due` says when to restore (R-WM-3); resumed by a restore that began
-// after the last suspension and ran to the end. The daemon calls
-// `SnapshotTracker::update`, which has the same parameters as `update_snapshot`.
-struct SnapshotTracker; // on_wm_event, on_setup_change, on_apply, restore_due, begin_restore, finish_restore, update
+// after the last suspension and ran to the end. The daemon calls `SnapshotTracker::update`
+// with a ticket taken before the state was read; before the update it hands every event
+// the WM sent before the read to `on_wm_event` (for i3 a barrier such as a tick event), so
+// a suspension the state already shows invalidates the ticket.
+struct SnapshotTracker; // on_wm_event, on_setup_change, on_apply, restore_due, begin_restore, finish_restore, begin_read, update
+fn update(&self, ticket: ReadTicket, previous: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout) -> SnapshotUpdate;
 fn restore_due(&self, display_settled: bool, setup: &Setup, profile: Option<&Layout>, wm_outputs: Option<&[WmOutput]>) -> bool;
 fn finish_restore(&mut self, ticket: RestoreTicket, executed: &Result<Vec<CommandOutcome>, WmError>) -> bool;
 fn plan_restore(snapshot: &WmSnapshot, state: &WmState, setup: &Setup, switches: &RestoreSwitches) -> RestorePlan;
