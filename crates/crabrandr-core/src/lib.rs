@@ -5,6 +5,7 @@
 //! contains no X11 or i3 types.
 
 pub mod config;
+pub mod model;
 
 #[cfg(test)]
 mod tests {

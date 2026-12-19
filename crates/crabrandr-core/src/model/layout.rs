@@ -1,0 +1,214 @@
+//! Layouts by monitor identity, and their resolution to connector names (R-PROF-4).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::{ConnectorName, MonitorId, OutputConfig, Setup};
+
+/// How each monitor is configured, stored by monitor identity (R-PROF-4).
+///
+/// A layout does not mention connectors, so it still fits when a monitor moves to another
+/// port. [`Layout::resolve`] turns it into a [`ResolvedLayout`] for the setup at hand.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Layout {
+    pub outputs: BTreeMap<MonitorId, OutputConfig>,
+}
+
+/// A layout for one concrete setup, keyed by connector name: what a display backend
+/// applies.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedLayout {
+    pub outputs: BTreeMap<ConnectorName, OutputConfig>,
+}
+
+/// Why a layout could not be resolved for a setup.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ResolveError {
+    #[error("monitor {0} is in the layout but not connected")]
+    MonitorNotConnected(MonitorId),
+}
+
+impl Layout {
+    /// Resolves this layout to connector names for `setup` (R-PROF-4).
+    ///
+    /// Each monitor in the layout gets the configuration the layout gives it, on the
+    /// connector it is on in `setup`. Connected monitors the layout does not mention are
+    /// disabled, so the result covers every connected output. A monitor in the layout
+    /// that is not connected is an error: the layout is not meant for this setup.
+    pub fn resolve(&self, setup: &Setup) -> Result<ResolvedLayout, ResolveError> {
+        let mut outputs = BTreeMap::new();
+        for (monitor, config) in &self.outputs {
+            let connector = setup
+                .connector_of(monitor)
+                .ok_or_else(|| ResolveError::MonitorNotConnected(monitor.clone()))?;
+            outputs.insert(connector.clone(), *config);
+        }
+        for (_, connector) in setup.monitors() {
+            outputs
+                .entry(connector.clone())
+                .or_insert(OutputConfig::Disabled);
+        }
+        Ok(ResolvedLayout { outputs })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        LidState, Mode, OutputSettings, Position, Reflection, RefreshRate, Rotation, Scale,
+    };
+
+    fn edid_id(digit: char) -> MonitorId {
+        format!("edid:{}", digit.to_string().repeat(64))
+            .parse()
+            .unwrap()
+    }
+
+    fn connector(name: &str) -> ConnectorName {
+        ConnectorName::new(name)
+    }
+
+    fn enabled(x: i32, primary: bool) -> OutputConfig {
+        OutputConfig::Enabled(OutputSettings {
+            mode: Mode {
+                width: 1920,
+                height: 1080,
+                refresh: RefreshRate::from_millihertz(60_000).unwrap(),
+            },
+            position: Position { x, y: 0 },
+            rotation: Rotation::Normal,
+            reflection: Reflection::Normal,
+            scale: Scale::ONE,
+            primary,
+        })
+    }
+
+    fn setup(monitors: &[(MonitorId, &str)]) -> Setup {
+        Setup::new(
+            monitors
+                .iter()
+                .map(|(id, name)| (id.clone(), connector(name))),
+            Some(LidState::Open),
+        )
+        .unwrap()
+    }
+
+    /// Laptop panel on the left, one external monitor on the right.
+    fn docked_layout() -> Layout {
+        Layout {
+            outputs: [
+                (MonitorId::Internal, enabled(0, false)),
+                (edid_id('a'), enabled(1920, true)),
+            ]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn resolves_monitors_to_their_current_connectors() {
+        let resolved = docked_layout()
+            .resolve(&setup(&[
+                (MonitorId::Internal, "eDP-1"),
+                (edid_id('a'), "DP-1"),
+            ]))
+            .unwrap();
+        assert_eq!(
+            resolved.outputs,
+            [
+                (connector("eDP-1"), enabled(0, false)),
+                (connector("DP-1"), enabled(1920, true)),
+            ]
+            .into()
+        );
+    }
+
+    #[test]
+    fn same_layout_follows_a_monitor_to_another_port() {
+        // The external monitor moved from DP-1 to DP-3, and the panel is eDP-2 on this laptop.
+        let resolved = docked_layout()
+            .resolve(&setup(&[
+                (MonitorId::Internal, "eDP-2"),
+                (edid_id('a'), "DP-3"),
+            ]))
+            .unwrap();
+        assert_eq!(
+            resolved.outputs,
+            [
+                (connector("eDP-2"), enabled(0, false)),
+                (connector("DP-3"), enabled(1920, true)),
+            ]
+            .into()
+        );
+    }
+
+    #[test]
+    fn disables_connected_monitors_the_layout_does_not_mention() {
+        let resolved = docked_layout()
+            .resolve(&setup(&[
+                (MonitorId::Internal, "eDP-1"),
+                (edid_id('a'), "DP-1"),
+                (edid_id('b'), "HDMI-1"),
+            ]))
+            .unwrap();
+        assert_eq!(resolved.outputs.len(), 3);
+        assert_eq!(
+            resolved.outputs[&connector("HDMI-1")],
+            OutputConfig::Disabled
+        );
+    }
+
+    #[test]
+    fn keeps_explicitly_disabled_monitors() {
+        let mut layout = docked_layout();
+        layout
+            .outputs
+            .insert(MonitorId::Internal, OutputConfig::Disabled);
+        let resolved = layout
+            .resolve(&setup(&[
+                (MonitorId::Internal, "eDP-1"),
+                (edid_id('a'), "DP-1"),
+            ]))
+            .unwrap();
+        assert_eq!(
+            resolved.outputs[&connector("eDP-1")],
+            OutputConfig::Disabled
+        );
+        assert_eq!(resolved.outputs[&connector("DP-1")], enabled(1920, true));
+    }
+
+    #[test]
+    fn fails_when_a_layout_monitor_is_not_connected() {
+        let result = docked_layout().resolve(&setup(&[(MonitorId::Internal, "eDP-1")]));
+        assert_eq!(result, Err(ResolveError::MonitorNotConnected(edid_id('a'))));
+    }
+
+    #[test]
+    fn layout_round_trips_through_toml_and_json() {
+        let mut layout = docked_layout();
+        layout.outputs.insert(edid_id('b'), OutputConfig::Disabled);
+
+        let text = toml::to_string(&layout).unwrap();
+        assert!(text.contains("[outputs.internal]"), "{text}");
+        assert_eq!(toml::from_str::<Layout>(&text).unwrap(), layout);
+
+        let json = serde_json::to_string(&layout).unwrap();
+        assert_eq!(serde_json::from_str::<Layout>(&json).unwrap(), layout);
+    }
+
+    #[test]
+    fn resolved_layout_round_trips_through_json() {
+        let resolved = docked_layout()
+            .resolve(&setup(&[
+                (MonitorId::Internal, "eDP-1"),
+                (edid_id('a'), "DP-1"),
+            ]))
+            .unwrap();
+        let json = serde_json::to_string(&resolved).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ResolvedLayout>(&json).unwrap(),
+            resolved
+        );
+    }
+}

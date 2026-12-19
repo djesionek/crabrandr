@@ -1,0 +1,145 @@
+//! Monitor identity (R-PROF-1).
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+/// The SHA-256 hash of a monitor's full EDID, as 64 lowercase hex digits.
+///
+/// This is the stored value of an EDID-based identity (R-PROF-1). Computing it from an
+/// [`Edid`](super::Edid) is part of the identity rules, not of this type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EdidHash(String);
+
+impl EdidHash {
+    /// Length of the hex form: 32 bytes of SHA-256, two digits each.
+    pub const HEX_LEN: usize = 64;
+
+    /// Accepts exactly [`Self::HEX_LEN`] lowercase hex digits.
+    pub fn from_hex(hex: &str) -> Result<Self, ParseMonitorIdError> {
+        let valid = hex.len() == Self::HEX_LEN
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if valid {
+            Ok(Self(hex.to_owned()))
+        } else {
+            Err(ParseMonitorIdError::InvalidEdidHash(hex.to_owned()))
+        }
+    }
+
+    pub fn as_hex(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Which physical monitor something is, independent of the connector it is plugged into
+/// (R-PROF-1). Layouts and profiles are stored by this identity (R-PROF-4).
+///
+/// Written as a string, which is also its JSON and TOML form:
+///
+/// - `internal` — the internal panel of a laptop (R-PROF-8), whatever its EDID, so that a
+///   profile works on any laptop.
+/// - `edid:<hash>` — any other monitor, by the [`EdidHash`] of its EDID.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum MonitorId {
+    Internal,
+    Edid(EdidHash),
+}
+
+impl MonitorId {
+    const INTERNAL: &'static str = "internal";
+    const EDID_PREFIX: &'static str = "edid:";
+}
+
+impl fmt::Display for MonitorId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Internal => f.write_str(Self::INTERNAL),
+            Self::Edid(hash) => write!(f, "{}{}", Self::EDID_PREFIX, hash.as_hex()),
+        }
+    }
+}
+
+impl FromStr for MonitorId {
+    type Err = ParseMonitorIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == Self::INTERNAL {
+            Ok(Self::Internal)
+        } else if let Some(hex) = s.strip_prefix(Self::EDID_PREFIX) {
+            EdidHash::from_hex(hex).map(Self::Edid)
+        } else {
+            Err(ParseMonitorIdError::UnknownForm(s.to_owned()))
+        }
+    }
+}
+
+impl From<MonitorId> for String {
+    fn from(id: MonitorId) -> Self {
+        id.to_string()
+    }
+}
+
+impl TryFrom<String> for MonitorId {
+    type Error = ParseMonitorIdError;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+/// A string that is not a valid [`MonitorId`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParseMonitorIdError {
+    #[error("unknown monitor identity {0:?}: expected \"internal\" or \"edid:<hash>\"")]
+    UnknownForm(String),
+    #[error("invalid EDID hash {0:?}: expected 64 lowercase hex digits")]
+    InvalidEdidHash(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH: &str = "3f2a5c0e9b1d47e8a6c2f0b9d8e7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9";
+
+    #[test]
+    fn string_form_round_trips() {
+        for text in ["internal".to_owned(), format!("edid:{HASH}")] {
+            let id: MonitorId = text.parse().unwrap();
+            assert_eq!(id.to_string(), text);
+        }
+        assert_eq!(
+            "internal".parse::<MonitorId>().unwrap(),
+            MonitorId::Internal
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_identities() {
+        let upper = format!("edid:{}", HASH.to_uppercase());
+        let short = format!("edid:{}", &HASH[1..]);
+        for text in [
+            "",
+            "Internal",
+            "eDP-1",
+            "edid:",
+            upper.as_str(),
+            short.as_str(),
+        ] {
+            assert!(text.parse::<MonitorId>().is_err(), "{text:?} accepted");
+        }
+    }
+
+    #[test]
+    fn serialises_as_its_string_form() {
+        let id = MonitorId::Edid(EdidHash::from_hex(HASH).unwrap());
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, format!("\"edid:{HASH}\""));
+        assert_eq!(serde_json::from_str::<MonitorId>(&json).unwrap(), id);
+        assert!(serde_json::from_str::<MonitorId>("\"edid:00\"").is_err());
+    }
+}
