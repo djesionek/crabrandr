@@ -1,10 +1,7 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use crabrandr_core::{
@@ -20,27 +17,7 @@ use crabrandr_core::{
 };
 
 use super::*;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "crabrandr-engine-test-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::testutil::TempDir;
 
 /// A clock the test moves by hand.
 #[derive(Clone)]
@@ -63,6 +40,7 @@ impl Clock for ManualClock {
 }
 
 const OPEN: Option<LidReading> = Some(LidReading::Lid(LidState::Open));
+const CLOSED: Option<LidReading> = Some(LidReading::Lid(LidState::Closed));
 
 /// A valid EDID base block whose bytes differ per `seed`; manufacturer `DEL`.
 fn edid(seed: u8) -> Edid {
@@ -176,8 +154,8 @@ impl Fixture {
         let dir = TempDir::new();
         let clock = ManualClock::new();
         let engine = Engine::new(
-            dir.0.join("config"),
-            dir.0.join("state"),
+            dir.path().join("config"),
+            dir.path().join("state"),
             settings,
             Box::new(clock.clone()),
         );
@@ -191,11 +169,11 @@ impl Fixture {
     }
 
     fn store(&self) -> ProfileStore {
-        ProfileStore::new(self.dir.0.join("config"))
+        ProfileStore::new(self.dir.path().join("config"))
     }
 
     fn journal_exists(&self) -> bool {
-        self.dir.0.join("state").join(JOURNAL_FILE).exists()
+        self.dir.path().join("state").join(JOURNAL_FILE).exists()
     }
 
     fn shows(&self, layout: &ResolvedLayout) -> bool {
@@ -227,8 +205,8 @@ impl Fixture {
     fn restart(&mut self) {
         self.backend = self.display.backend();
         self.engine = Engine::new(
-            self.dir.0.join("config"),
-            self.dir.0.join("state"),
+            self.dir.path().join("config"),
+            self.dir.path().join("state"),
             Settings::default(),
             Box::new(self.clock.clone()),
         );
@@ -268,6 +246,7 @@ fn an_ad_hoc_layout_is_resolved_applied_and_saved_as_a_new_profile() {
     assert_eq!(profiles[0].fingerprint, f.fingerprint());
     assert_eq!(profiles[0].layout, extended());
     assert!(!f.journal_exists());
+    assert_eq!(applied.warning, None);
 }
 
 #[test]
@@ -313,11 +292,11 @@ fn applying_the_profile_of_this_setup_writes_nothing() {
             hooks: Hooks::default(),
         })
         .unwrap();
-    let before = fs::read_to_string(f.dir.0.join("config/profiles/desk.toml")).unwrap();
+    let before = fs::read_to_string(f.dir.path().join("config/profiles/desk.toml")).unwrap();
 
     let applied = f.apply(LayoutSource::Profile("desk".into())).unwrap();
     assert_eq!(applied.saved, SaveResult::Unchanged("desk".into()));
-    let after = fs::read_to_string(f.dir.0.join("config/profiles/desk.toml")).unwrap();
+    let after = fs::read_to_string(f.dir.path().join("config/profiles/desk.toml")).unwrap();
     assert_eq!(before, after);
 }
 
@@ -341,7 +320,7 @@ fn an_apply_replaces_the_layout_of_the_profile_for_this_setup() {
         })
         .unwrap();
     // A comment in the file survives the rewrite (R-PROF-5).
-    let path = f.dir.0.join("config/profiles/desk.toml");
+    let path = f.dir.path().join("config/profiles/desk.toml");
     let text = fs::read_to_string(&path).unwrap();
     fs::write(&path, format!("# my desk\n{text}")).unwrap();
 
@@ -547,7 +526,7 @@ fn a_connection_lost_during_an_apply_is_recovered_with_a_new_backend() {
 
     f.restart();
     assert!(!f.shows(&laptop_resolved()));
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     assert_eq!(report.record, Some(RecordOutcome::Reapplied(Ok(()))));
     assert_eq!(report.rescue, None);
     assert!(f.shows(&laptop_resolved()));
@@ -567,7 +546,7 @@ fn a_query_failure_changes_nothing() {
 fn a_record_that_cannot_be_written_stops_the_apply() {
     let mut f = Fixture::new(laptop_only());
     // A file where the state directory should be.
-    fs::write(f.dir.0.join("state"), "").unwrap();
+    fs::write(f.dir.path().join("state"), "").unwrap();
     let error = f.apply(LayoutSource::Layout(extended())).unwrap_err();
     assert!(matches!(error, EngineError::Journal(_)), "{error:?}");
     assert!(f.display.applied().is_empty());
@@ -587,7 +566,7 @@ fn a_trial_is_saved_only_once_confirmed() {
     assert!(f.journal_exists(), "an unconfirmed trial keeps its record");
 
     f.clock.advance(14);
-    let end = f.engine.confirm(&mut f.backend).unwrap();
+    let end = f.engine.confirm(&mut f.backend, OPEN).unwrap();
     assert_eq!(
         end,
         TrialEnd::Confirmed(SaveResult::Created("laptop+del-0000".into()))
@@ -602,7 +581,7 @@ fn a_trial_is_saved_only_once_confirmed() {
 fn a_trial_can_be_reverted() {
     let mut f = Fixture::new(laptop_only());
     f.trial(LayoutSource::Layout(extended())).unwrap();
-    let end = f.engine.revert(&mut f.backend).unwrap();
+    let end = f.engine.revert(&mut f.backend, OPEN).unwrap();
     assert_eq!(end, TrialEnd::Reverted(RevertReason::Requested));
     assert!(f.shows(&laptop_resolved()));
     assert!(f.profiles().is_empty());
@@ -615,16 +594,16 @@ fn a_trial_is_reverted_when_the_timeout_passes() {
     let mut f = Fixture::new(laptop_only());
     f.trial(LayoutSource::Layout(extended())).unwrap();
     f.clock.advance(14);
-    assert_eq!(f.engine.poll(&mut f.backend).unwrap(), None);
+    assert_eq!(f.engine.poll(&mut f.backend, OPEN).unwrap(), None);
     assert!(f.shows(&extended_resolved()));
 
     f.clock.advance(1);
-    let end = f.engine.poll(&mut f.backend).unwrap();
+    let end = f.engine.poll(&mut f.backend, OPEN).unwrap();
     assert_eq!(end, Some(TrialEnd::Reverted(RevertReason::Expired)));
     assert!(f.shows(&laptop_resolved()));
     assert!(f.profiles().is_empty());
     assert!(!f.journal_exists());
-    assert_eq!(f.engine.poll(&mut f.backend).unwrap(), None);
+    assert_eq!(f.engine.poll(&mut f.backend, OPEN).unwrap(), None);
 }
 
 #[test]
@@ -632,7 +611,7 @@ fn a_late_confirmation_reverts() {
     let mut f = Fixture::new(laptop_only());
     f.trial(LayoutSource::Layout(extended())).unwrap();
     f.clock.advance(15);
-    let end = f.engine.confirm(&mut f.backend).unwrap();
+    let end = f.engine.confirm(&mut f.backend, OPEN).unwrap();
     assert_eq!(end, TrialEnd::Reverted(RevertReason::Expired));
     assert!(f.shows(&laptop_resolved()));
     assert!(f.profiles().is_empty());
@@ -676,14 +655,14 @@ fn only_one_trial_runs_and_no_apply_runs_beside_it() {
 fn ending_a_trial_that_is_not_running_is_refused() {
     let mut f = Fixture::new(laptop_only());
     assert!(matches!(
-        f.engine.confirm(&mut f.backend),
+        f.engine.confirm(&mut f.backend, OPEN),
         Err(EngineError::NoTrial)
     ));
     assert!(matches!(
-        f.engine.revert(&mut f.backend),
+        f.engine.revert(&mut f.backend, OPEN),
         Err(EngineError::NoTrial)
     ));
-    assert_eq!(f.engine.poll(&mut f.backend).unwrap(), None);
+    assert_eq!(f.engine.poll(&mut f.backend, OPEN).unwrap(), None);
 }
 
 #[test]
@@ -707,7 +686,7 @@ fn a_failed_revert_ends_the_trial_and_says_so() {
         Step::on(connector("eDP-1"), ApplyStep::Primary),
         "bad match",
     );
-    let error = apply_error(f.engine.revert(&mut f.backend));
+    let error = apply_error(f.engine.revert(&mut f.backend, OPEN));
     assert!(matches!(error, ApplyError::StepFailed { .. }));
     // The step failed and was rolled back: the trial layout is still on screen, unsaved.
     assert!(f.shows(&extended_resolved()));
@@ -722,7 +701,7 @@ fn a_trial_cut_short_by_a_crash_is_taken_back_at_the_next_start() {
     f.trial(LayoutSource::Layout(extended())).unwrap();
     // The process dies with the trial running.
     f.restart();
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     assert_eq!(report.record, Some(RecordOutcome::Reapplied(Ok(()))));
     assert!(f.shows(&laptop_resolved()));
     assert!(!f.journal_exists());
@@ -734,13 +713,13 @@ fn a_trial_cut_short_by_a_crash_is_taken_back_at_the_next_start() {
 #[test]
 fn recovery_without_a_record_on_a_lit_screen_does_nothing() {
     let mut f = Fixture::new(laptop_only());
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     assert_eq!(report, RecoveryReport::default());
     assert!(f.display.applied().is_empty());
 }
 
 fn leave_record(f: &Fixture, kind: RecordKind) {
-    ApplyJournal::new(f.dir.0.join("state"))
+    ApplyJournal::new(f.dir.path().join("state"))
         .write(&ApplyRecord {
             kind,
             previous: laptop_resolved(),
@@ -754,7 +733,7 @@ fn a_record_whose_target_is_on_screen_is_dropped() {
     let mut f = Fixture::new(laptop_only());
     f.backend.apply(&extended_resolved()).unwrap();
     leave_record(&f, RecordKind::Apply);
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     assert_eq!(report.record, Some(RecordOutcome::TargetShown));
     assert_eq!(f.display.applied().len(), 1);
     assert!(f.shows(&extended_resolved()));
@@ -765,7 +744,7 @@ fn a_record_whose_target_is_on_screen_is_dropped() {
 fn a_record_whose_previous_layout_is_on_screen_is_dropped() {
     let mut f = Fixture::new(laptop_only());
     leave_record(&f, RecordKind::Apply);
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     assert_eq!(report.record, Some(RecordOutcome::PreviousShown));
     assert!(f.display.applied().is_empty());
     assert!(!f.journal_exists());
@@ -774,9 +753,9 @@ fn a_record_whose_previous_layout_is_on_screen_is_dropped() {
 #[test]
 fn an_unreadable_record_is_removed_and_reported() {
     let mut f = Fixture::new(laptop_only());
-    fs::create_dir_all(f.dir.0.join("state")).unwrap();
-    fs::write(f.dir.0.join("state").join(JOURNAL_FILE), "garbage [").unwrap();
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    fs::create_dir_all(f.dir.path().join("state")).unwrap();
+    fs::write(f.dir.path().join("state").join(JOURNAL_FILE), "garbage [").unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     assert!(matches!(report.record, Some(RecordOutcome::Unreadable(_))));
     assert!(!f.journal_exists());
     assert!(f.display.applied().is_empty());
@@ -799,7 +778,7 @@ fn a_failed_reapply_keeps_the_record_only_when_the_screen_is_unknown() {
         "bad match",
     );
     f.display.fail_rollback("still bad");
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     assert!(matches!(
         report.record,
         Some(RecordOutcome::Reapplied(Err(
@@ -809,7 +788,7 @@ fn a_failed_reapply_keeps_the_record_only_when_the_screen_is_unknown() {
     assert!(f.journal_exists());
 
     // The next recovery gets through and removes it.
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     assert_eq!(report.record, Some(RecordOutcome::Reapplied(Ok(()))));
     assert!(f.shows(&laptop_resolved()));
     assert!(!f.journal_exists());
@@ -822,7 +801,7 @@ fn a_dark_screen_gets_the_internal_panel_back() {
         output("eDP-1", None, OutputConfig::Disabled),
     ]);
     let mut f = Fixture::new(display);
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     assert_eq!(report.record, None);
     assert_eq!(
         report.rescue,
@@ -844,7 +823,7 @@ fn a_dark_screen_without_a_panel_gets_the_first_connected_output() {
         output("DP-2", Some(edid(1)), OutputConfig::Disabled),
     ]);
     let mut f = Fixture::new(display);
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     assert_eq!(report.rescue.map(|r| r.output), Some(connector("DP-2")));
     assert!(f.shows(&ResolvedLayout {
         outputs: [(connector("DP-2"), settings(0, true))].into(),
@@ -859,7 +838,7 @@ fn a_reapplied_layout_that_leaves_the_screen_dark_is_rescued() {
         output("DP-1", Some(edid(1)), OutputConfig::Disabled),
     ]);
     let mut f = Fixture::new(display);
-    ApplyJournal::new(f.dir.0.join("state"))
+    ApplyJournal::new(f.dir.path().join("state"))
         .write(&ApplyRecord {
             kind: RecordKind::Apply,
             previous: ResolvedLayout {
@@ -872,9 +851,200 @@ fn a_reapplied_layout_that_leaves_the_screen_dark_is_rescued() {
             target: extended_resolved(),
         })
         .unwrap();
-    let report = f.engine.recover(&mut f.backend).unwrap();
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
     // The layout before is what the screen shows: dark. The rescue lights the panel.
     assert_eq!(report.record, Some(RecordOutcome::PreviousShown));
     assert_eq!(report.rescue.map(|r| r.output), Some(connector("eDP-1")));
     assert!(!f.journal_exists());
+}
+
+// --- Review follow-ups: failed reverts and re-applies, the lid, cleanup warnings --------
+
+/// External monitor alone on, panel connected but off.
+fn external_only_display() -> FakeDisplay {
+    FakeDisplay::new([
+        output("eDP-1", None, OutputConfig::Disabled),
+        output("DP-1", Some(edid(1)), settings(0, true)),
+    ])
+}
+
+fn lit_panel() -> ResolvedLayout {
+    ResolvedLayout {
+        outputs: [(connector("eDP-1"), settings(0, true))].into(),
+    }
+}
+
+fn rescue_of(error: EngineError) -> (ApplyError, Option<Rescue>) {
+    let EngineError::Apply {
+        error,
+        recovery: Some(recovery),
+    } = error
+    else {
+        panic!("expected an apply error with a recovery report, got {error:?}");
+    };
+    let report = (*recovery).unwrap();
+    assert_eq!(report.record, None);
+    (error, report.rescue)
+}
+
+#[test]
+fn a_monitor_unplugged_during_a_trial_leaves_a_lit_output_after_the_timeout() {
+    let mut f = Fixture::new(external_only_display());
+    // The trial keeps the panel off and gives the external monitor another mode.
+    let mut small = settings(0, true);
+    if let OutputConfig::Enabled(s) = &mut small {
+        s.mode = mode(1280, 720).into();
+    }
+    let trial = Layout {
+        outputs: [
+            (MonitorId::Internal, OutputConfig::Disabled),
+            (monitor(1), small),
+        ]
+        .into(),
+    };
+    f.trial(LayoutSource::Layout(trial)).unwrap();
+    // The only lit monitor goes away: no connected output is on.
+    f.display.disconnect(&connector("DP-1"));
+
+    f.clock.advance(15);
+    let error = f.engine.poll(&mut f.backend, OPEN).unwrap_err();
+    let (error, rescue) = rescue_of(error);
+    // The layout before needs DP-1, which is gone.
+    assert!(
+        matches!(error, ApplyError::Rejected { output: Some(ref o), .. } if *o == connector("DP-1")),
+        "{error:?}"
+    );
+    assert_eq!(
+        rescue,
+        Some(Rescue {
+            output: connector("eDP-1"),
+            result: Ok(()),
+        })
+    );
+    assert!(f.shows(&lit_panel()));
+    assert_eq!(f.engine.trial_deadline(), None);
+    assert!(!f.journal_exists());
+    assert!(f.profiles().is_empty());
+}
+
+#[test]
+fn a_failed_revert_on_a_lit_screen_switches_nothing_on() {
+    let mut f = Fixture::new(laptop_only());
+    f.trial(LayoutSource::Layout(extended())).unwrap();
+    f.display.fail_apply_at(
+        Step::on(connector("eDP-1"), ApplyStep::Primary),
+        "bad match",
+    );
+    let (error, rescue) = rescue_of(f.engine.revert(&mut f.backend, OPEN).unwrap_err());
+    assert!(matches!(error, ApplyError::StepFailed { .. }));
+    assert_eq!(rescue, None);
+    assert!(f.shows(&extended_resolved()));
+}
+
+#[test]
+fn a_failed_reapply_at_start_is_followed_by_the_rescue() {
+    // Cut short with the external monitor moved; then it was unplugged.
+    let display = FakeDisplay::new([
+        output("eDP-1", None, OutputConfig::Disabled),
+        output("DP-1", Some(edid(1)), settings(1920, true)),
+    ]);
+    let mut f = Fixture::new(display);
+    ApplyJournal::new(f.dir.path().join("state"))
+        .write(&ApplyRecord {
+            kind: RecordKind::Apply,
+            previous: ResolvedLayout {
+                outputs: [
+                    (connector("eDP-1"), OutputConfig::Disabled),
+                    (connector("DP-1"), settings(0, true)),
+                ]
+                .into(),
+            },
+            target: extended_resolved(),
+        })
+        .unwrap();
+    f.display.disconnect(&connector("DP-1"));
+
+    let report = f.engine.recover(&mut f.backend, OPEN).unwrap();
+    assert!(
+        matches!(
+            report.record,
+            Some(RecordOutcome::Reapplied(Err(ApplyError::Rejected { .. })))
+        ),
+        "{report:?}"
+    );
+    assert_eq!(report.rescue.map(|r| r.result), Some(Ok(())));
+    assert!(f.shows(&lit_panel()));
+    // Nothing changed by the failed re-apply: the screen is known, the record is gone.
+    assert!(!f.journal_exists());
+}
+
+#[test]
+fn a_dark_screen_with_the_lid_closed_gets_the_external_output() {
+    let display = FakeDisplay::new([
+        output("eDP-1", None, OutputConfig::Disabled),
+        output("DP-1", Some(edid(1)), OutputConfig::Disabled),
+    ]);
+    let mut f = Fixture::new(display);
+    let report = f.engine.recover(&mut f.backend, CLOSED).unwrap();
+    assert_eq!(report.rescue.map(|r| r.output), Some(connector("DP-1")));
+    assert!(f.shows(&ResolvedLayout {
+        outputs: [(connector("DP-1"), settings(0, true))].into(),
+    }));
+
+    // An unknown lid counts as open: the panel.
+    let display = FakeDisplay::new([
+        output("eDP-1", None, OutputConfig::Disabled),
+        output("DP-1", Some(edid(1)), OutputConfig::Disabled),
+    ]);
+    let mut f = Fixture::new(display);
+    let report = f.engine.recover(&mut f.backend, None).unwrap();
+    assert_eq!(report.rescue.map(|r| r.output), Some(connector("eDP-1")));
+}
+
+/// A backend that, while applying, puts a directory where the record file is, so the
+/// engine cannot remove the record afterwards.
+struct RecordBlocker {
+    inner: FakeBackend,
+    record: PathBuf,
+}
+
+impl DisplayBackend for RecordBlocker {
+    fn query(&self) -> Result<Vec<Output>, BackendError> {
+        self.inner.query()
+    }
+
+    fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        fs::remove_file(&self.record).unwrap();
+        fs::create_dir_all(self.record.join("blocked")).unwrap();
+        self.inner.apply(layout)
+    }
+
+    fn subscribe(&self) -> Result<crabrandr_core::backend::EventReceiver, BackendError> {
+        self.inner.subscribe()
+    }
+}
+
+#[test]
+fn a_record_that_cannot_be_removed_after_an_apply_is_a_warning_and_the_layout_is_saved() {
+    let f = Fixture::new(laptop_only());
+    let mut blocker = RecordBlocker {
+        inner: f.display.backend(),
+        record: f.dir.path().join("state").join(JOURNAL_FILE),
+    };
+    let mut engine = Engine::new(
+        f.dir.path().join("config"),
+        f.dir.path().join("state"),
+        Settings::default(),
+        Box::new(f.clock.clone()),
+    );
+    let applied = engine
+        .apply(&mut blocker, &request(LayoutSource::Layout(extended())))
+        .unwrap();
+    assert!(
+        matches!(applied.warning, Some(Warning::RecordNotRemoved(_))),
+        "{applied:?}"
+    );
+    assert_eq!(applied.saved, SaveResult::Created("laptop+del-0000".into()));
+    assert_eq!(f.profiles()[0].layout, extended());
+    assert!(f.shows(&extended_resolved()));
 }

@@ -160,7 +160,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   and can be reverted (used by R-GUI-3). One trial runs at a time, and no other apply runs
   beside it. It is reverted when `confirm_timeout_s` passes without a confirmation; a
   confirmation that arrives at or after the deadline is too late and reverts too. A trial
-  cut short by a crash is reverted at the next start (§7 case 11).
+  cut short by a crash is reverted at the next start (§7 case 11). If reverting fails (the
+  previous layout's monitor was unplugged during the trial, say), the trial ends unsaved,
+  the failure is reported, and the zero-outputs check of §7 case 7 runs.
 
 ### 4.4 Window manager integration (i3)
 
@@ -323,10 +325,14 @@ naming the key); `debounce_ms = 0` is valid and means no debounce.
 5. Profile wants a mode the monitor no longer offers → apply fails cleanly (R-X11-3), chooser opens.
 6. Lid closed while docked → own fingerprint (R-PROF-3); internal panel disabled by profile.
 7. Last external monitor unplugged while internal is disabled → never zero outputs
-   (R-X11-5): enable the internal panel with its preferred mode, or, without a panel, the
-   first connected output by connector name at its preferred mode (its first mode if it
-   names none), as the only, primary output. The same check runs at every start, whatever
-   else case 11 found.
+   (R-X11-5): enable the internal panel with its preferred mode. With the lid closed, or
+   without a panel, enable the first connected external output by connector name instead
+   at its preferred mode (its first mode if it names none); a panel behind a closed lid is
+   enabled only when nothing else is connected. The output becomes the only, primary one.
+   An unknown lid state (no logind) counts as open here, unlike in the fingerprint
+   (R-PROF-3), so a laptop never stays dark for want of logind. The same check runs at
+   every start whatever else case 11 found, and after every failed revert of a trial
+   (R-DMN-7) or failed re-apply of a previous layout (case 11).
 8. i3 restarts in place → container ids change; windows are matched by X11 window id
    (R-WM-4).
 9. User moved windows deliberately while another profile was active → they return to the
@@ -339,12 +345,18 @@ naming the key); `debounce_ms = 0` is valid and means no debounce.
     record to `$XDG_STATE_HOME/crabrandr/apply-journal.toml`: the layout the screen showed
     before and the layout being applied. It removes the record once the apply succeeded,
     or failed in a way that left the screen as it was or restored it (R-X11-3); a trial
-    apply (R-DMN-7) keeps it until it is confirmed or reverted. At the next start, and at
-    once when restoring fails during an apply, crabrandr queries the display. A record
-    whose target layout is fully on screen is dropped (the apply got through, but is not
-    saved); one whose previous layout is on screen is dropped; otherwise the previous
-    layout is applied again. A record of a trial counts as done only when the previous
-    layout is on screen. A record that cannot be read is dropped. Then case 7 applies.
+    apply (R-DMN-7) keeps it until it is confirmed or reverted. If the record cannot be
+    removed after a successful apply, the layout is still saved and the problem is reported
+    as a warning, not as a failed apply. At the next start, and at once when restoring
+    fails during an apply, crabrandr queries the display. A record whose target layout is
+    fully on screen is dropped (the apply got through, but is not saved); one whose
+    previous layout is on screen is dropped; otherwise the previous layout is applied
+    again. A record of a trial counts as done only when the previous layout is on screen.
+    A record that cannot be read is dropped. If applying the previous layout again fails,
+    the failure is reported and the record is dropped when that left the screen as it was
+    (the previous layout cannot be had, such as when its monitor is gone); it is kept, for
+    the next start, when restoring failed too or the connection was lost. Either way case
+    7 applies next.
 
 ## 8. Open questions
 

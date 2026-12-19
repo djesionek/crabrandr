@@ -5,6 +5,8 @@ use std::{
 };
 
 use super::*;
+use crate::backend::{ApplyStep, BackendError};
+use crate::lid::{LidReading, LidState};
 use crate::model::{ConnectorName, Mode, RefreshRate, RequestedMode};
 
 fn connector(name: &str) -> ConnectorName {
@@ -205,7 +207,7 @@ fn an_unconfirmed_trial_is_always_taken_back() {
 
 #[test]
 fn no_rescue_while_a_connected_output_is_on() {
-    assert_eq!(rescue_layout(&showing(&docked())), None);
+    assert_eq!(rescue_layout(&showing(&docked()), None), None);
 }
 
 fn rescued(connector_name: &str, mode: Mode) -> ResolvedLayout {
@@ -233,7 +235,7 @@ fn rescue_enables_the_internal_panel_at_its_preferred_mode() {
         disconnected("HDMI-1", enabled(0, false)),
     ];
     assert_eq!(
-        rescue_layout(&outputs),
+        rescue_layout(&outputs, None),
         Some(rescued("eDP-1", mode(1280, 720)))
     );
 }
@@ -249,7 +251,7 @@ fn rescue_without_a_panel_enables_the_first_connected_output() {
     ];
     // No preferred mode: the first mode it offers.
     assert_eq!(
-        rescue_layout(&outputs),
+        rescue_layout(&outputs, None),
         Some(rescued("DP-2", mode(1280, 720)))
     );
 }
@@ -261,13 +263,76 @@ fn rescue_skips_outputs_without_modes() {
     panel.preferred_mode = None;
     let outputs = vec![panel, output("DP-1", OutputConfig::Disabled)];
     assert_eq!(
-        rescue_layout(&outputs),
+        rescue_layout(&outputs, None),
         Some(rescued("DP-1", mode(1920, 1080)))
     );
     assert_eq!(
-        rescue_layout(&[disconnected("DP-1", OutputConfig::Disabled)]),
+        rescue_layout(&[disconnected("DP-1", OutputConfig::Disabled)], None),
         None
     );
+}
+
+const CLOSED: Option<LidReading> = Some(LidReading::Lid(LidState::Closed));
+const OPEN: Option<LidReading> = Some(LidReading::Lid(LidState::Open));
+
+#[test]
+fn rescue_with_the_lid_closed_lights_an_external_output() {
+    let outputs = vec![
+        output("eDP-1", OutputConfig::Disabled),
+        output("HDMI-1", OutputConfig::Disabled),
+        output("DP-1", OutputConfig::Disabled),
+    ];
+    let panel = Some(rescued("eDP-1", mode(1920, 1080)));
+    assert_eq!(rescue_layout(&outputs, OPEN), panel);
+    assert_eq!(rescue_layout(&outputs, Some(LidReading::NoLid)), panel);
+    // An unknown lid counts as open.
+    assert_eq!(rescue_layout(&outputs, None), panel);
+    assert_eq!(
+        rescue_layout(&outputs, CLOSED),
+        Some(rescued("DP-1", mode(1920, 1080)))
+    );
+}
+
+#[test]
+fn rescue_with_the_lid_closed_and_nothing_else_lights_the_panel() {
+    let outputs = vec![
+        output("eDP-1", OutputConfig::Disabled),
+        disconnected("DP-1", OutputConfig::Disabled),
+    ];
+    assert_eq!(
+        rescue_layout(&outputs, CLOSED),
+        Some(rescued("eDP-1", mode(1920, 1080)))
+    );
+}
+
+#[test]
+fn only_an_unknown_screen_keeps_the_record() {
+    let rollback_failed = ApplyError::RollbackFailed {
+        output: None,
+        step: ApplyStep::ScreenSize,
+        reason: "a".into(),
+        rollback_reason: "b".into(),
+    };
+    assert!(keeps_record(&rollback_failed));
+    assert!(keeps_record(&ApplyError::Backend(
+        BackendError::ConnectionLost("gone".into())
+    )));
+    let known = [
+        ApplyError::NoEnabledOutput,
+        ApplyError::Rejected {
+            output: None,
+            reason: "too big".into(),
+        },
+        ApplyError::StepFailed {
+            output: Some(connector("DP-1")),
+            step: ApplyStep::Configure,
+            reason: "bad match".into(),
+        },
+        ApplyError::Backend(BackendError::Request("refused".into())),
+    ];
+    for error in known {
+        assert!(!keeps_record(&error), "{error:?}");
+    }
 }
 
 struct TempDir(PathBuf);

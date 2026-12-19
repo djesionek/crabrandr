@@ -19,7 +19,8 @@
 //! to the [`ApplyJournal`] in the state directory, and removes it once the outcome leaves
 //! the screen in a known state: `Ok`, or an error after which nothing changed or the
 //! previous layout was restored. A trial keeps its record until it is confirmed or
-//! reverted. Two outcomes leave the screen unknown:
+//! reverted. Which errors keep the record is core's [`recovery::keeps_record`]. Two
+//! outcomes leave the screen unknown:
 //!
 //! - [`ApplyError::RollbackFailed`]: the engine runs [`Engine::recover`] at once with the
 //!   same backend, and reports what it did with the error.
@@ -28,7 +29,9 @@
 //!   [`Engine::recover`].
 //!
 //! [`Engine::recover`] is also what the caller runs at start: it handles a record left by
-//! a process that died during an apply, and switches an output on if none is.
+//! a process that died during an apply, and switches an output on if none is. The same
+//! check for a dark screen runs after a revert that fails: the layout before the trial may
+//! be gone, such as when its monitor was unplugged during the trial.
 
 use std::{
     path::Path,
@@ -141,6 +144,18 @@ pub struct Applied {
     /// The layout as applied, by connector.
     pub layout: ResolvedLayout,
     pub saved: SaveResult,
+    /// A problem that did not stop the apply, for the caller to report.
+    pub warning: Option<Warning>,
+}
+
+/// A problem after a successful apply that did not make it fail.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Warning {
+    /// The record of the apply could not be removed. The next [`Engine::recover`] finds
+    /// it; with this layout still on screen it drops it, but after a change made outside
+    /// crabrandr it would take the screen back to the layout before this apply.
+    #[error("the record of the apply could not be removed: {0}")]
+    RecordNotRemoved(String),
 }
 
 /// A trial that is running: applied, not saved.
@@ -170,10 +185,12 @@ pub enum TrialEnd {
     Reverted(RevertReason),
 }
 
-/// What [`Engine::recover`] found and did.
+/// What [`Engine::recover`] found and did, or, after a failed revert, what the check for a
+/// dark screen did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RecoveryReport {
-    /// What the record of an apply under way led to; `None` when there was none.
+    /// What the record of an apply under way led to; `None` when there was none, and after
+    /// a failed revert.
     pub record: Option<RecordOutcome>,
     /// The output switched on because no connected output was (SPEC §7 case 7), if any.
     pub rescue: Option<Rescue>,
@@ -188,8 +205,9 @@ pub enum RecordOutcome {
     TargetShown,
     /// The screen showed the layout before: nothing to do.
     PreviousShown,
-    /// The layout before was applied again, with this result. After
-    /// [`ApplyError::RollbackFailed`] the record stays, for the next recovery.
+    /// The layout before was applied again, with this result. The record stays when
+    /// [`recovery::keeps_record`] says so, for the next recovery; the check for a dark
+    /// screen runs either way.
     Reapplied(Result<(), ApplyError>),
 }
 
@@ -221,8 +239,9 @@ pub enum EngineError {
     #[error(transparent)]
     Resolve(ResolveError),
     /// The layout was not applied; [`ApplyError`] says what state the screen is in. After
-    /// [`ApplyError::RollbackFailed`] the engine ran [`Engine::recover`]; `recovery` is
-    /// its result.
+    /// [`ApplyError::RollbackFailed`] the engine ran [`Engine::recover`], and after a
+    /// revert that failed otherwise it ran the check for a dark screen (SPEC §7 case 7);
+    /// `recovery` is the result.
     #[error("{error}")]
     Apply {
         error: ApplyError,
@@ -232,8 +251,9 @@ pub enum EngineError {
     #[error("the layout was applied but not saved: {0}")]
     Save(StoreError),
     /// The record of the apply under way could not be written (nothing was applied then),
-    /// read or removed. When removing it failed after a successful apply or a confirmed
-    /// trial, the layout is on screen but was not saved, and the trial keeps running.
+    /// read or removed. When removing it failed on [`Engine::confirm`], the trial keeps
+    /// running and nothing was saved, so a crash cannot take back a layout reported as
+    /// confirmed. (After a successful apply this is a [`Warning`] instead.)
     #[error("apply record: {0}")]
     Journal(JournalError),
 }
@@ -276,6 +296,16 @@ struct Prepared {
     save: PendingSave,
 }
 
+/// What to do after an apply failed and left the screen in a known state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterFailure {
+    /// Nothing: the screen is as it was before the apply (an apply or a trial apply).
+    LeaveAsIs,
+    /// Light the screen if it is dark: the layout that failed was meant to replace one
+    /// that may be gone, such as when a revert fails.
+    Rescue,
+}
+
 /// What a running trial needs to end.
 #[derive(Debug, Clone)]
 struct PendingTrial {
@@ -316,13 +346,18 @@ impl Engine {
             return Err(EngineError::TrialInProgress);
         }
         let prepared = self.prepare(&*backend, request)?;
-        self.execute(backend, RecordKind::Apply, &prepared)?;
-        self.forget()?;
+        self.execute(backend, RecordKind::Apply, &prepared, request.lid)?;
+        let warning = self
+            .journal
+            .remove()
+            .err()
+            .map(|error| Warning::RecordNotRemoved(error.to_string()));
         let saved = self.save(&prepared.save).map_err(EngineError::Save)?;
         Ok(Applied {
             fingerprint: prepared.save.fingerprint,
             layout: prepared.target,
             saved,
+            warning,
         })
     }
 
@@ -342,7 +377,7 @@ impl Engine {
             return Err(EngineError::TrialInProgress);
         }
         let prepared = self.prepare(&*backend, request)?;
-        self.execute(backend, RecordKind::Trial, &prepared)?;
+        self.execute(backend, RecordKind::Trial, &prepared, request.lid)?;
         let timeout = self.settings.confirm_timeout.max(MIN_CONFIRM_TIMEOUT);
         let pending = PendingTrial {
             previous: prepared.previous,
@@ -365,7 +400,14 @@ impl Engine {
     ///
     /// If the record of the trial cannot be removed, the trial keeps running, so a crash
     /// cannot take back a layout reported as confirmed.
-    pub fn confirm(&mut self, backend: &mut dyn DisplayBackend) -> Result<TrialEnd, EngineError> {
+    ///
+    /// `lid` is what the lid source reports now, for the check for a dark screen after a
+    /// failed revert ([`revert`](Self::revert)).
+    pub fn confirm(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Result<TrialEnd, EngineError> {
         let now = self.clock.now();
         let Some(deadline) = self.trial.deadline() else {
             return Err(EngineError::NoTrial);
@@ -380,29 +422,40 @@ impl Engine {
             }
             Err(TrialError::Expired) => {
                 let pending = self.trial.poll(now).expect("an expired trial is due");
-                self.take_back(backend, pending, RevertReason::Expired)
+                self.take_back(backend, pending, RevertReason::Expired, lid)
             }
             Err(TrialError::NoTrial | TrialError::InProgress) => Err(EngineError::NoTrial),
         }
     }
 
     /// Takes the running trial back: applies the layout from before it again.
-    pub fn revert(&mut self, backend: &mut dyn DisplayBackend) -> Result<TrialEnd, EngineError> {
+    ///
+    /// The trial ends whatever happens. If the layout before cannot be applied (say its
+    /// monitor was unplugged during the trial), the error says so and the trial layout is
+    /// left unsaved; if that leaves no connected output lit, one is switched on as
+    /// [`recover`](Self::recover) does, given `lid`, what the lid source reports now.
+    pub fn revert(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Result<TrialEnd, EngineError> {
         let pending = self.trial.revert().map_err(|_| EngineError::NoTrial)?;
-        self.take_back(backend, pending, RevertReason::Requested)
+        self.take_back(backend, pending, RevertReason::Requested, lid)
     }
 
     /// Reverts the running trial if its deadline has passed. `Ok(None)` while it has time
     /// left or when none runs. The caller calls this when the timer it armed from
-    /// [`trial_deadline`](Self::trial_deadline) fires.
+    /// [`trial_deadline`](Self::trial_deadline) fires. A failed revert is handled as in
+    /// [`revert`](Self::revert).
     pub fn poll(
         &mut self,
         backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
     ) -> Result<Option<TrialEnd>, EngineError> {
         match self.trial.poll(self.clock.now()) {
             None => Ok(None),
             Some(pending) => self
-                .take_back(backend, pending, RevertReason::Expired)
+                .take_back(backend, pending, RevertReason::Expired, lid)
                 .map(Some),
         }
     }
@@ -413,18 +466,22 @@ impl Engine {
     /// 1. A record of an apply under way is settled by [`recovery::decide`]: an apply whose
     ///    target is on screen counts as done, the layout before on screen as nothing to
     ///    do; otherwise the layout before is applied again. A trial is always taken back.
-    ///    An unreadable record is removed.
-    /// 2. Whatever the record said, if no connected output is enabled, the internal panel
-    ///    is switched on at its preferred mode, or the first connected output if there is
-    ///    no panel ([`recovery::rescue_layout`]).
+    ///    An unreadable record is removed. If applying the layout before fails, the record
+    ///    stays only when [`recovery::keeps_record`] says the screen is now unknown.
+    /// 2. Whatever the record said or the re-apply did, if no connected output is
+    ///    enabled, one is switched on ([`recovery::rescue_layout`]): the internal panel at
+    ///    its preferred mode unless `lid` says it is closed, else the first connected
+    ///    external output. `lid` is what the lid source reports now; `None` (unknown)
+    ///    counts as open.
     ///
     /// A running trial ends: its record is taken back with the rest. Nothing is saved.
     pub fn recover(
         &mut self,
         backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
     ) -> Result<RecoveryReport, EngineError> {
         self.trial = Trial::new();
-        let mut outputs = backend.query().map_err(EngineError::Query)?;
+        let outputs = backend.query().map_err(EngineError::Query)?;
         let record = match self.journal.read() {
             Ok(record) => record.map(Ok),
             Err(JournalError::Invalid(message)) => Some(Err(message)),
@@ -447,19 +504,31 @@ impl Engine {
                 }
                 Decision::ReapplyPrevious => {
                     let result = backend.apply(&record.previous);
-                    match &result {
-                        Err(error @ ApplyError::Backend(BackendError::ConnectionLost(_))) => {
-                            return Err(EngineError::apply(error.clone()));
-                        }
-                        Err(ApplyError::RollbackFailed { .. }) => {}
-                        _ => self.forget()?,
+                    if let Err(error @ ApplyError::Backend(BackendError::ConnectionLost(_))) =
+                        &result
+                    {
+                        // The backend is finished: the record waits for a new one.
+                        return Err(EngineError::apply(error.clone()));
                     }
-                    outputs = backend.query().map_err(EngineError::Query)?;
+                    if !result.as_ref().is_err_and(recovery::keeps_record) {
+                        self.forget()?;
+                    }
                     RecordOutcome::Reapplied(result)
                 }
             }),
         };
-        let rescue = recovery::rescue_layout(&outputs).map(|layout| {
+        let rescue = self.rescue(backend, lid)?;
+        Ok(RecoveryReport { record, rescue })
+    }
+
+    /// Queries, and switches one output on if no connected output is (SPEC §7 case 7).
+    fn rescue(
+        &self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Result<Option<Rescue>, EngineError> {
+        let outputs = backend.query().map_err(EngineError::Query)?;
+        Ok(recovery::rescue_layout(&outputs, lid).map(|layout| {
             let output = layout
                 .outputs
                 .keys()
@@ -470,8 +539,7 @@ impl Engine {
                 output,
                 result: backend.apply(&layout),
             }
-        });
-        Ok(RecoveryReport { record, rescue })
+        }))
     }
 
     /// Reads the layout, queries the outputs and checks the layout against them.
@@ -528,6 +596,7 @@ impl Engine {
         backend: &mut dyn DisplayBackend,
         kind: RecordKind,
         prepared: &Prepared,
+        lid: Option<LidReading>,
     ) -> Result<(), EngineError> {
         let record = ApplyRecord {
             kind,
@@ -536,7 +605,7 @@ impl Engine {
         };
         self.journal.write(&record).map_err(EngineError::Journal)?;
         let result = backend.apply(&prepared.target);
-        self.settle(backend, result)
+        self.settle(backend, result, lid, AfterFailure::LeaveAsIs)
     }
 
     /// Applies the layout from before the trial again and removes the trial's record.
@@ -545,41 +614,49 @@ impl Engine {
         backend: &mut dyn DisplayBackend,
         pending: PendingTrial,
         reason: RevertReason,
+        lid: Option<LidReading>,
     ) -> Result<TrialEnd, EngineError> {
         let result = backend.apply(&pending.previous);
-        self.settle(backend, result)?;
+        self.settle(backend, result, lid, AfterFailure::Rescue)?;
         self.forget()?;
         Ok(TrialEnd::Reverted(reason))
     }
 
-    /// Handles a failed apply while its record is in place: removes the record when the
-    /// screen is in a known state, recovers after a failed rollback, and keeps the record
-    /// after a lost connection.
+    /// Handles a failed apply while its record is in place. When the screen is in a known
+    /// state ([`recovery::keeps_record`] is false) the record is removed and, with
+    /// [`AfterFailure::Rescue`], a dark screen is lit. Otherwise the record stays: after a
+    /// failed rollback the engine recovers at once; after a lost connection the backend is
+    /// finished and the record waits for [`Engine::recover`] with a new one.
     fn settle(
         &mut self,
         backend: &mut dyn DisplayBackend,
         result: Result<(), ApplyError>,
+        lid: Option<LidReading>,
+        after: AfterFailure,
     ) -> Result<(), EngineError> {
-        let error = match result {
-            Ok(()) => return Ok(()),
-            Err(error) => error,
+        let Err(error) = result else {
+            return Ok(());
         };
-        match error {
-            ApplyError::Backend(BackendError::ConnectionLost(_)) => {}
-            ApplyError::RollbackFailed { .. } => {
-                let recovery = self.recover(backend);
-                return Err(EngineError::Apply {
-                    error,
-                    recovery: Some(Box::new(recovery)),
-                });
+        let recovery = if !recovery::keeps_record(&error) {
+            self.forget()?;
+            match after {
+                AfterFailure::LeaveAsIs => None,
+                AfterFailure::Rescue => {
+                    Some(self.rescue(backend, lid).map(|rescue| RecoveryReport {
+                        record: None,
+                        rescue,
+                    }))
+                }
             }
-            // Nothing changed, or the previous layout was restored.
-            ApplyError::NoEnabledOutput
-            | ApplyError::Rejected { .. }
-            | ApplyError::StepFailed { .. }
-            | ApplyError::Backend(BackendError::Request(_)) => self.forget()?,
-        }
-        Err(EngineError::apply(error))
+        } else if matches!(error, ApplyError::RollbackFailed { .. }) {
+            Some(self.recover(backend, lid))
+        } else {
+            None
+        };
+        Err(EngineError::Apply {
+            error,
+            recovery: recovery.map(Box::new),
+        })
     }
 
     /// Removes the record of the apply under way.

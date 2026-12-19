@@ -14,8 +14,11 @@
 //!   before is, or neither, and the layout before is applied again. A trial that was never
 //!   confirmed is always taken back.
 //! - [`rescue_layout`], whatever the record says, gives the layout that switches one output
-//!   on when no connected output is enabled: the internal panel at its preferred mode, or,
-//!   without one, the first connected output.
+//!   on when no connected output is enabled: the internal panel at its preferred mode
+//!   unless its lid is closed, or else the first connected external output.
+//!
+//! [`keeps_record`] is the one rule for when an apply's record stays after an error: when
+//! the error leaves the screen in a state nobody knows.
 //!
 //! The decisions are pure functions over the queried [`Output`]s; [`ApplyJournal`] is the
 //! file.
@@ -24,6 +27,8 @@ mod journal;
 
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{ApplyError, BackendError};
+use crate::lid::{LidReading, LidState};
 use crate::model::{Connection, Output, OutputConfig, OutputSettings, Position, ResolvedLayout};
 
 pub use journal::{ApplyJournal, FORMAT_VERSION, JOURNAL_FILE, JournalError};
@@ -123,13 +128,32 @@ fn fits(current: &OutputConfig, wanted: &OutputConfig) -> bool {
     }
 }
 
+/// Whether an apply's record must stay after `error`, because the screen is now in a state
+/// nobody knows: partly applied after [`ApplyError::RollbackFailed`] or a connection lost
+/// during the apply (R-X11-3). After any other error nothing changed, or the layout before
+/// was restored, and the record is removed.
+pub fn keeps_record(error: &ApplyError) -> bool {
+    match error {
+        ApplyError::RollbackFailed { .. }
+        | ApplyError::Backend(BackendError::ConnectionLost(_)) => true,
+        ApplyError::NoEnabledOutput
+        | ApplyError::Rejected { .. }
+        | ApplyError::StepFailed { .. }
+        | ApplyError::Backend(BackendError::Request(_)) => false,
+    }
+}
+
 /// The layout that switches one output on when no connected output is enabled (R-X11-5,
 /// SPEC §7 case 7), or `None` when one is, or when no connected output offers a mode.
 ///
-/// The output is the internal panel (R-PROF-8), or, without one, the first connected
-/// output by connector name. It gets its preferred mode, or its first mode if it names
-/// none, at 0,0, unrotated, unscaled and primary. Every other output stays off.
-pub fn rescue_layout(outputs: &[Output]) -> Option<ResolvedLayout> {
+/// The output is the internal panel (R-PROF-8), unless `lid` says the lid is closed;
+/// otherwise the first connected external output by connector name; a panel behind a
+/// closed lid only when nothing else is connected. An unknown lid (`None`) counts as open
+/// here, so a laptop without logind still gets its panel. The output gets its preferred
+/// mode, or its first mode if it names none, at 0,0, unrotated, unscaled and primary.
+/// Every other output stays off.
+pub fn rescue_layout(outputs: &[Output], lid: Option<LidReading>) -> Option<ResolvedLayout> {
+    let lid_closed = lid == Some(LidReading::Lid(LidState::Closed));
     let connected: Vec<&Output> = outputs
         .iter()
         .filter(|output| output.connection == Connection::Connected)
@@ -145,7 +169,14 @@ pub fn rescue_layout(outputs: &[Output]) -> Option<ResolvedLayout> {
                 .or_else(|| output.modes.first().copied())?;
             Some((&output.connector, mode))
         })
-        .min_by_key(|(connector, _)| (!connector.is_internal(), *connector))?;
+        .min_by_key(|(connector, _)| {
+            let rank = match (connector.is_internal(), lid_closed) {
+                (true, false) => 0,
+                (false, _) => 1,
+                (true, true) => 2,
+            };
+            (rank, *connector)
+        })?;
     let settings = OutputSettings {
         mode: mode.into(),
         position: Position::default(),
