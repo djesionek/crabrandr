@@ -1,0 +1,203 @@
+//! `crabrandr daemon` as a real process: logging, signals, the socket's life cycle.
+//! No display, no i3, no network. Waits are readiness signals (a log line) and process
+//! exits; the timeouts are hang guards only.
+
+use std::{
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread,
+    time::Duration,
+};
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crabrandr-process-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn daemon_command(runtime_dir: Option<&Path>) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crabrandr"));
+    command
+        .arg("daemon")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(dir) = runtime_dir {
+        command.env("XDG_RUNTIME_DIR", dir);
+    }
+    command
+}
+
+/// A running daemon process, killed on drop if a test failed before it stopped it.
+struct Process {
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl Process {
+    fn spawn(runtime_dir: &Path) -> Self {
+        let mut child = daemon_command(Some(runtime_dir)).spawn().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, lines }
+    }
+
+    /// Blocks until a stderr line contains `needle`.
+    fn wait_for_log(&self, needle: &str) {
+        let mut seen = Vec::new();
+        loop {
+            match self.lines.recv_timeout(HANG_GUARD) {
+                Ok(line) if line.contains(needle) => return,
+                Ok(line) => seen.push(line),
+                Err(error) => panic!("no log line with `{needle}` ({error}); stderr: {seen:?}"),
+            }
+        }
+    }
+
+    fn terminate(&self) {
+        let status = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill failed");
+    }
+
+    /// Waits for the exit; the hang guard kills the process and fails the test.
+    fn wait(mut self) -> std::process::ExitStatus {
+        let (tx, rx) = mpsc::channel();
+        let pid = self.child.id();
+        thread::spawn(move || {
+            if rx.recv_timeout(HANG_GUARD).is_err() {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        });
+        let status = self.child.wait().unwrap();
+        let _ = tx.send(());
+        assert!(
+            status.code().is_some(),
+            "the daemon was killed by a signal: {status}"
+        );
+        status
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn serves_until_sigterm_then_removes_its_socket() {
+    let tmp = TempDir::new();
+    let socket = tmp.0.join("crabrandr.sock");
+    let daemon = Process::spawn(&tmp.0);
+    daemon.wait_for_log("listening");
+    assert!(socket.exists());
+    assert_eq!(
+        std::fs::metadata(&socket)
+            .unwrap()
+            .permissions()
+            .mode_bits()
+            & 0o777,
+        0o600
+    );
+
+    daemon.terminate();
+    let status = daemon.wait();
+    assert!(status.success(), "{status}");
+    assert!(!socket.exists(), "the socket outlived the daemon");
+}
+
+trait ModeBits {
+    fn mode_bits(&self) -> u32;
+}
+
+impl ModeBits for std::fs::Permissions {
+    fn mode_bits(&self) -> u32 {
+        std::os::unix::fs::PermissionsExt::mode(self)
+    }
+}
+
+#[test]
+fn a_second_daemon_exits_with_an_error_and_leaves_the_first_alone() {
+    let tmp = TempDir::new();
+    let socket = tmp.0.join("crabrandr.sock");
+    let first = Process::spawn(&tmp.0);
+    first.wait_for_log("listening");
+
+    let mut second = daemon_command(Some(&tmp.0)).spawn().unwrap();
+    let mut stderr = String::new();
+    second
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = second.wait().unwrap();
+    assert_eq!(status.code(), Some(1), "{status}");
+    assert!(stderr.contains("already running"), "{stderr}");
+    assert!(socket.exists(), "the refused daemon removed the socket");
+
+    first.terminate();
+    assert!(first.wait().success());
+}
+
+#[test]
+fn a_stale_socket_is_taken_over() {
+    let tmp = TempDir::new();
+    let socket = tmp.0.join("crabrandr.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let daemon = Process::spawn(&tmp.0);
+    daemon.wait_for_log("listening");
+    daemon.terminate();
+    assert!(daemon.wait().success());
+    assert!(!socket.exists());
+}
+
+#[test]
+fn without_a_runtime_directory_it_says_so() {
+    let mut daemon = daemon_command(None).spawn().unwrap();
+    let mut stderr = String::new();
+    daemon
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = daemon.wait().unwrap();
+    assert_eq!(status.code(), Some(1), "{status}");
+    assert!(stderr.contains("XDG_RUNTIME_DIR"), "{stderr}");
+}

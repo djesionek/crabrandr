@@ -123,8 +123,8 @@ fn plan_restore(snapshot: &WmSnapshot, state: &WmState, setup: &Setup, switches:
 One JSON object per line over the socket named in SPEC §3. A client sends requests
 `{"id": n, "method": "...", "params": {...}}` and receives `{"id": n, "result": ...}` or
 `{"id": n, "error": {"code": "...", "message": "..."}}`. After `subscribe`, the daemon also
-sends events `{"event": "...", ...}` on that connection. M2-03 and M2-04 fix the exact
-schemas; this is the message set they have to cover:
+sends events `{"event": "...", ...}` on that connection. M2-03 fixed the exact
+schemas, see [PROTOCOL.md](PROTOCOL.md); this is the message set they cover:
 
 | Method | Purpose |
 |---|---|

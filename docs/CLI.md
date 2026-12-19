@@ -27,6 +27,7 @@ error; for the fingerprint it counts as "no lid" (SPEC R-PROF-3).
 | `profile` | string or null | Name of the saved profile with this fingerprint; null if none. |
 | `unreadable_profiles` | number | Count of files in `profiles/` that could not be read. `list` names them. |
 | `monitors` | array | Connected monitors, sorted by connector. Disconnected outputs are not listed. |
+| `daemon` | object | Whether a daemon answers on its socket, and its state. |
 
 Each monitor:
 
@@ -50,6 +51,27 @@ Each monitor:
 | `reflection` | string | `normal`, `x`, `y` or `xy`. |
 | `scale_x`, `scale_y` | number | Scale factors; 1 is no scaling. |
 | `primary` | bool | The primary output. |
+
+`daemon` says whether a daemon answers on `$XDG_RUNTIME_DIR/crabrandr.sock`. No socket, a
+stale socket or an unset `XDG_RUNTIME_DIR` all count as not running. A daemon that answers
+wrongly (another protocol version, no reply within 5 seconds) makes `status` fail with one
+line on stderr. The text output ends with a `Daemon:` line.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `running` | bool | A daemon answers. When false, no other field is present. |
+| `version` | string | The crabrandr version of the daemon. |
+| `paused` | bool | The daemon is paused (R-DMN-5). |
+| `trial` | bool | A trial apply waits for `confirm` or `revert`. |
+
+## `daemon`
+
+`crabrandr daemon [--log-level <level>]` runs the daemon in the foreground until SIGINT or
+SIGTERM and serves the protocol in [PROTOCOL.md](PROTOCOL.md) on
+`$XDG_RUNTIME_DIR/crabrandr.sock`. It logs to stderr (default level `info`). It exits with 1
+and one line on stderr when `XDG_RUNTIME_DIR` is not an absolute path, when another daemon
+answers on the socket, or when the socket path holds something that is not a socket. A stale
+socket is replaced; the socket is removed on exit.
 
 ## `list`
 

@@ -24,6 +24,17 @@ pub fn config_dir_from_env() -> Option<PathBuf> {
     )
 }
 
+/// `$XDG_RUNTIME_DIR/crabrandr.sock`, the daemon's socket. A relative or empty value is
+/// ignored; `None` then, because there is no safe place for the socket.
+pub fn socket_path(xdg_runtime_dir: Option<OsString>) -> Option<PathBuf> {
+    Some(absolute(xdg_runtime_dir)?.join("crabrandr.sock"))
+}
+
+/// [`socket_path`] for the process environment.
+pub fn socket_path_from_env() -> Option<PathBuf> {
+    socket_path(std::env::var_os("XDG_RUNTIME_DIR"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -55,5 +66,16 @@ mod tests {
         assert_eq!(dir(None, None), None);
         assert_eq!(dir(Some("cfg"), None), None);
         assert_eq!(dir(None, Some("relative")), None);
+    }
+
+    #[test]
+    fn socket_lives_in_the_absolute_runtime_dir() {
+        assert_eq!(
+            socket_path(Some("/run/user/1000".into())),
+            Some(Path::new("/run/user/1000/crabrandr.sock").to_owned())
+        );
+        assert_eq!(socket_path(Some("run".into())), None);
+        assert_eq!(socket_path(Some("".into())), None);
+        assert_eq!(socket_path(None), None);
     }
 }

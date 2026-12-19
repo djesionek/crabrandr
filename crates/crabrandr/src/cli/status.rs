@@ -10,6 +10,8 @@ use crabrandr_core::{
 };
 use serde::Serialize;
 
+use crate::client::{RunningDaemon, daemon_state};
+
 use super::{Current, Env, current::matching_profile, json::OutputJson};
 
 #[derive(Serialize)]
@@ -23,6 +25,30 @@ struct StatusJson {
     /// Number of files in `profiles/` that could not be read (see `list`).
     unreadable_profiles: usize,
     monitors: Vec<MonitorJson>,
+    daemon: DaemonJson,
+}
+
+/// `running` is false when no daemon answers on the socket; the other fields are then absent.
+#[derive(Serialize)]
+struct DaemonJson {
+    running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trial: Option<bool>,
+}
+
+impl From<&Option<RunningDaemon>> for DaemonJson {
+    fn from(daemon: &Option<RunningDaemon>) -> Self {
+        Self {
+            running: daemon.is_some(),
+            version: daemon.as_ref().map(|d| d.version.clone()),
+            paused: daemon.as_ref().map(|d| d.status.paused),
+            trial: daemon.as_ref().map(|d| d.status.trial),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -68,6 +94,10 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
     let profile =
         matching_profile(&listing.items, &current.fingerprint.fingerprint).map(str::to_owned);
     let lid = lid_word(env.lid);
+    let daemon = match env.socket {
+        Some(socket) => daemon_state(socket)?,
+        None => None,
+    };
 
     if json {
         let status = StatusJson {
@@ -86,6 +116,7 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
                     output: (&m.current).into(),
                 })
                 .collect(),
+            daemon: (&daemon).into(),
         };
         serde_json::to_writer_pretty(&mut *out, &status)?;
         writeln!(out)?;
@@ -119,6 +150,20 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
             describe(&m.current),
             m.monitor
         )?;
+    }
+    match &daemon {
+        None => writeln!(out, "Daemon: not running")?,
+        Some(d) => writeln!(
+            out,
+            "Daemon: running (version {}), {}{}",
+            d.version,
+            if d.status.paused { "paused" } else { "active" },
+            if d.status.trial {
+                ", trial apply pending"
+            } else {
+                ""
+            },
+        )?,
     }
     Ok(())
 }

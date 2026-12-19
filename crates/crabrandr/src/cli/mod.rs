@@ -30,6 +30,8 @@ pub struct Env<'a> {
     /// unknown lid counts as no lid for the fingerprint.
     pub lid: Option<LidReading>,
     pub lid_aware: bool,
+    /// The daemon's socket; `None` when `XDG_RUNTIME_DIR` gives no place for it.
+    pub socket: Option<&'a Path>,
 }
 
 #[derive(Debug, Parser)]
@@ -48,13 +50,24 @@ pub enum Command {
     Status,
     /// List saved profiles and unbound layouts.
     List,
+    /// Run the daemon in the foreground until interrupted.
+    Daemon(DaemonArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct DaemonArgs {
+    /// Most detailed log level to print on stderr: error, warn, info, debug or trace.
+    #[arg(long, default_value = "info")]
+    pub log_level: tracing::Level,
 }
 
 /// Runs the command, writing its result to `out`. An error is for stderr, one line.
 pub fn run(cli: &Cli, env: &Env, out: &mut dyn Write) -> anyhow::Result<()> {
-    match cli.command {
+    match &cli.command {
         Command::Status => status::run(env, cli.json, out),
         Command::List => list::run(env, cli.json, out),
+        // Long-running, so `main` starts it before any display connection.
+        Command::Daemon(_) => anyhow::bail!("`daemon` is not run through the command runner"),
     }
 }
 
