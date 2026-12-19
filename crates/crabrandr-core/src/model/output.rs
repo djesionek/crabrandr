@@ -47,8 +47,21 @@ pub struct RefreshRate(u32);
 
 /// A refresh rate that is zero, negative, not finite or too large.
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
-#[error("invalid refresh rate {0} Hz: must be a positive, finite number")]
+#[error(
+    "invalid refresh rate {} Hz: must be a positive number of at most 4294967 Hz",
+    compact(*.0)
+)]
 pub struct InvalidRefreshRate(pub f64);
+
+/// A number for an error message: plain when short, scientific when it would run long.
+fn compact(value: f64) -> String {
+    let magnitude = value.abs();
+    if magnitude == 0.0 || (1e-3..1e7).contains(&magnitude) {
+        value.to_string()
+    } else {
+        format!("{value:e}")
+    }
+}
 
 impl RefreshRate {
     /// A rate of `millihertz` thousandths of a hertz. Returns `None` for zero.
@@ -175,10 +188,11 @@ pub enum Reflection {
 /// number, so a factor read back from RandR, a file or a message compares equal to the one
 /// written (R-DMN-3).
 ///
-/// In JSON and TOML it is written as a decimal number, for example `1.5`. A decimal value
-/// is rounded to the nearest 1/65536.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "f64", into = "f64")]
+/// In JSON and TOML it is written as the shortest decimal number (at most 6 places) that
+/// reads back to the same value, for example `0.8`. A decimal value is rounded to the
+/// nearest 1/65536.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(try_from = "f64")]
 pub struct ScaleFactor(u32);
 
 /// A scale factor that is not positive, not finite or beyond RandR's fixed-point range.
@@ -224,6 +238,23 @@ impl ScaleFactor {
     }
 }
 
+impl ScaleFactor {
+    /// The shortest decimal of at most 6 places that rounds back to this factor. Six places
+    /// always suffice: they are finer than half of 1/65536.
+    fn to_short_decimal(self) -> f64 {
+        (0..=6)
+            .filter_map(|places| format!("{:.places$}", self.to_f64()).parse::<f64>().ok())
+            .find(|decimal| Self::from_f64(*decimal) == Ok(self))
+            .unwrap_or_else(|| self.to_f64())
+    }
+}
+
+impl Serialize for ScaleFactor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.to_short_decimal())
+    }
+}
+
 impl TryFrom<f64> for ScaleFactor {
     type Error = InvalidScaleFactor;
 
@@ -242,10 +273,62 @@ impl From<ScaleFactor> for f64 {
 ///
 /// A factor above 1 shows more of the screen on the output, so `2` on a 1920×1080 mode
 /// covers 3840×2160 screen pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// In files it is written as `{ x, y }`; a single number is read as the same factor in
+/// both directions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct Scale {
     pub x: ScaleFactor,
     pub y: ScaleFactor,
+}
+
+impl<'de> Deserialize<'de> for Scale {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ScaleVisitor)
+    }
+}
+
+/// Reads a single number as a uniform scale, or a table with `x` and `y`. Both paths go
+/// through the validating constructors, so a bad factor names itself in the error.
+struct ScaleVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ScaleVisitor {
+    type Value = Scale;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a scale factor, or a table with `x` and `y` scale factors")
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, factor: f64) -> Result<Scale, E> {
+        Scale::uniform(factor).map_err(E::custom)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, factor: i64) -> Result<Scale, E> {
+        // Beyond 2^53 the cast rounds, but such a value is out of range either way.
+        self.visit_f64(factor as f64)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, factor: u64) -> Result<Scale, E> {
+        self.visit_f64(factor as f64)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Scale, A::Error> {
+        use serde::de::Error;
+        let (mut x, mut y) = (None, None);
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "x" if x.is_none() => x = Some(map.next_value::<ScaleFactor>()?),
+                "y" if y.is_none() => y = Some(map.next_value::<ScaleFactor>()?),
+                "x" => return Err(A::Error::duplicate_field("x")),
+                "y" => return Err(A::Error::duplicate_field("y")),
+                _ => return Err(A::Error::unknown_field(&key, &["x", "y"])),
+            }
+        }
+        Ok(Scale {
+            x: x.ok_or_else(|| A::Error::missing_field("x"))?,
+            y: y.ok_or_else(|| A::Error::missing_field("y"))?,
+        })
+    }
 }
 
 impl Scale {
@@ -581,6 +664,73 @@ mod tests {
         let from_randr = ScaleFactor::from_fixed(scale.x.to_fixed()).unwrap();
         assert_eq!(from_randr, scale.x);
         assert_eq!(ScaleFactor::from_f64(from_randr.to_f64()).unwrap(), scale.x);
+    }
+
+    #[test]
+    fn scale_is_written_as_the_shortest_decimal() {
+        let scale = Scale::new(0.8, 1.5).unwrap();
+        assert_eq!(
+            serde_json::to_string(&scale).unwrap(),
+            r#"{"x":0.8,"y":1.5}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ScaleFactor::from_f64(1.0 / 3.0).unwrap()).unwrap(),
+            "0.33333"
+        );
+        for fixed in (1..200_000).step_by(7) {
+            let factor = ScaleFactor::from_fixed(fixed).unwrap();
+            let text = serde_json::to_string(&factor).unwrap();
+            let places = text.split('.').nth(1).map_or(0, str::len);
+            assert!(places <= 6, "{text}");
+            assert_eq!(serde_json::from_str::<ScaleFactor>(&text).unwrap(), factor);
+        }
+    }
+
+    #[test]
+    fn scale_accepts_a_single_number() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Doc {
+            scale: Scale,
+        }
+        let doc: Doc = toml::from_str("scale = 1.5").unwrap();
+        assert_eq!(doc.scale, Scale::uniform(1.5).unwrap());
+        let doc: Doc = toml::from_str("scale = 2").unwrap();
+        assert_eq!(doc.scale, Scale::uniform(2.0).unwrap());
+        let doc: Doc = toml::from_str("scale = { x = 2, y = 1.5 }").unwrap();
+        assert_eq!(doc.scale, Scale::new(2.0, 1.5).unwrap());
+        for (text, value) in [
+            ("scale = 0", "0"),
+            ("scale = -1", "-1"),
+            ("scale = 0.0", "0"),
+            ("scale = 40000.5", "40000.5"),
+            ("scale = { x = 0, y = 1 }", "0"),
+            ("scale = { x = 1, y = -2 }", "-2"),
+        ] {
+            let error = toml::from_str::<Doc>(text).unwrap_err().to_string();
+            assert!(error.contains("invalid scale factor"), "{text}: {error}");
+            assert!(error.contains(value), "{text}: {error}");
+        }
+        assert!(toml::from_str::<Doc>("scale = { x = 1 }").is_err());
+        let json_error = serde_json::from_str::<Scale>("0").unwrap_err().to_string();
+        assert!(
+            json_error.contains("invalid scale factor 0"),
+            "{json_error}"
+        );
+    }
+
+    #[test]
+    fn refresh_rate_error_names_the_value_compactly() {
+        let text = RefreshRate::from_hz(5e9).unwrap_err().to_string();
+        assert_eq!(
+            text,
+            "invalid refresh rate 5e9 Hz: must be a positive number of at most 4294967 Hz"
+        );
+        assert!(
+            RefreshRate::from_hz(-60.0)
+                .unwrap_err()
+                .to_string()
+                .contains("rate -60 Hz")
+        );
     }
 
     #[test]
