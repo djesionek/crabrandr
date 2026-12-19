@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -739,4 +739,137 @@ fn the_client_gives_up_on_a_daemon_that_never_answers() {
     assert!(error.contains("did not answer"), "{error}");
     release.send(()).unwrap();
     stub.join().unwrap();
+}
+
+#[test]
+fn an_answer_survives_a_client_that_closes_its_sending_side() {
+    const CLIENTS: usize = 8;
+    const ROUNDS: usize = 100;
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let hello = json!({"id": 1, "method": "hello",
+        "params": {"min_version": MIN_PROTOCOL_VERSION, "max_version": PROTOCOL_VERSION}});
+    let status = json!({"id": 2, "method": "status"});
+    let workers: Vec<_> = (0..CLIENTS)
+        .map(|worker| {
+            let (socket, hello, status) = (tmp.socket(), hello.clone(), status.clone());
+            std::thread::spawn(move || {
+                for round in 0..ROUNDS {
+                    let mut stream = UnixStream::connect(&socket).unwrap();
+                    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+                    write!(stream, "{hello}\n{status}\n").unwrap();
+                    stream.shutdown(std::net::Shutdown::Write).unwrap();
+                    let mut answers = String::new();
+                    stream
+                        .read_to_string(&mut answers)
+                        .unwrap_or_else(|e| panic!("worker {worker} round {round}: {e}"));
+                    assert_eq!(
+                        answers.lines().count(),
+                        2,
+                        "worker {worker} round {round} lost an answer: {answers:?}"
+                    );
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    daemon.stop();
+}
+
+#[test]
+fn a_request_without_a_newline_before_the_close_is_still_answered() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut stream = UnixStream::connect(tmp.socket()).unwrap();
+    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    write!(stream, r#"{{"id": 5, "method": "status"}}"#).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut answers = String::new();
+    stream.read_to_string(&mut answers).unwrap();
+    assert!(answers.contains("hello_required"), "{answers:?}");
+    daemon.stop();
+}
+
+#[test]
+fn a_connection_that_stays_silent_before_hello_is_closed() {
+    let tmp = TempDir::new();
+    // A short limit stands in for the real 30 seconds.
+    let daemon =
+        TestDaemon::start_with_idle_timeout(&tmp.socket(), Duration::from_millis(50)).unwrap();
+    let mut silent = Raw::connect(&tmp.socket());
+    // The daemon closes it: the read ends instead of waiting for the hang guard.
+    assert!(silent.recv().is_none(), "the idle connection stayed open");
+    // The daemon is fine, and a client that says hello at once is served.
+    let mut raw = Raw::connect(&tmp.socket());
+    assert!(raw.hello()["result"].is_object());
+    daemon.stop();
+}
+
+#[test]
+fn idle_connections_free_their_slots() {
+    let tmp = TempDir::new();
+    let daemon =
+        TestDaemon::start_with_idle_timeout(&tmp.socket(), Duration::from_millis(50)).unwrap();
+    // Fill every slot with connections that never speak.
+    let mut idle: Vec<Raw> = (0..MAX_CONNECTIONS)
+        .map(|_| Raw::connect(&tmp.socket()))
+        .collect();
+    // They are all closed in time, so a real client gets in. One that arrives while the
+    // slots are still full is refused with an error line, and tries again.
+    for raw in &mut idle {
+        while let Some(line) = raw.recv() {
+            assert_eq!(error_code(&line), "too_many_connections");
+        }
+    }
+    loop {
+        let mut raw = Raw::connect(&tmp.socket());
+        let Some(answer) = raw.recv_or_hello() else {
+            continue;
+        };
+        if answer["result"].is_object() {
+            break;
+        }
+        assert_eq!(error_code(&answer), "too_many_connections");
+    }
+    daemon.stop();
+}
+
+/// The request and the end of the stream are both there before the daemon first reads, so
+/// the outcome does not depend on timing: the answers must still be written.
+#[test]
+fn answers_are_written_when_the_end_of_the_stream_is_already_there() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (mut client, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let hello = json!({"id": 1, "method": "hello",
+            "params": {"min_version": MIN_PROTOCOL_VERSION, "max_version": PROTOCOL_VERSION}});
+        client
+            .write_all(format!("{hello}\n{}\n", json!({"id": 2, "method": "status"})).as_bytes())
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap();
+        let served = tokio::spawn(connection(
+            server_end,
+            Events::default(),
+            Duration::from_secs(60),
+            permit,
+        ));
+        let mut answers = String::new();
+        tokio::time::timeout(HANG_GUARD, client.read_to_string(&mut answers))
+            .await
+            .expect("no end of stream within the hang guard")
+            .unwrap();
+        assert_eq!(answers.lines().count(), 2, "answers lost: {answers:?}");
+        served.await.unwrap();
+    });
 }

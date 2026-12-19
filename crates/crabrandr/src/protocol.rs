@@ -21,6 +21,14 @@ pub const MIN_PROTOCOL_VERSION: u32 = 1;
 /// `too_many_connections` error and is disconnected.
 pub const MAX_CONNECTIONS: usize = 64;
 
+/// How long a connection may stay silent before `hello` before the daemon closes it, so idle
+/// connections cannot hold every slot.
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the daemon keeps writing queued answers to a client that has closed its sending
+/// side (half-close) before it gives up on it.
+pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Lines (answers and events) the daemon queues for one connection. A connection whose queue
 /// is full, because the client does not read, is disconnected.
 pub const OUTBOUND_QUEUE: usize = 64;
@@ -373,9 +381,60 @@ impl ParseError {
     }
 }
 
+/// Fails on an object that has the same key twice, anywhere in the document: `serde_json`
+/// would silently keep the last one.
+struct NoDuplicateKeys;
+
+impl<'de> Deserialize<'de> for NoDuplicateKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        struct Walk;
+        impl<'de> Visitor<'de> for Walk {
+            type Value = NoDuplicateKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<NoDuplicateKeys>()?.is_some() {}
+                Ok(NoDuplicateKeys)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(A::Error::custom(format!("duplicate key `{key}`")));
+                    }
+                    map.next_value::<NoDuplicateKeys>()?;
+                }
+                Ok(NoDuplicateKeys)
+            }
+        }
+        deserializer.deserialize_any(Walk)
+    }
+}
+
 /// Parses one request line, telling a malformed line from an unknown method and from
 /// parameters that do not fit. Fields the protocol does not know, in the request or in its
-/// params, are refused as `invalid_params`.
+/// params, are refused as `invalid_params`; `params` that is not an object is too; an object
+/// with a duplicate key anywhere is a `bad_request`.
 pub fn parse_request(line: &str) -> Result<Request, ParseError> {
     let bad = |id, code, message: String| ParseError { id, code, message };
     let mut value: Value = serde_json::from_str(line)
@@ -401,6 +460,9 @@ pub fn parse_request(line: &str) -> Result<Request, ParseError> {
             "`method` must be a string".into(),
         ));
     };
+    if let Err(error) = serde_json::from_str::<NoDuplicateKeys>(line) {
+        return Err(bad(Some(id), ErrorCode::BadRequest, error.to_string()));
+    }
     if !METHODS.contains(&method.as_str()) {
         return Err(bad(
             Some(id),
@@ -418,9 +480,20 @@ pub fn parse_request(line: &str) -> Result<Request, ParseError> {
             format!("unknown field `{key}` in the request of `{method}`"),
         ));
     }
-    object
-        .entry("params")
-        .or_insert_with(|| Value::Object(Default::default()));
+    // A struct would also accept an array here, so the shape is checked first.
+    match object.get("params") {
+        None => {
+            object.insert("params".into(), Value::Object(Default::default()));
+        }
+        Some(Value::Object(_)) => {}
+        Some(_) => {
+            return Err(bad(
+                Some(id),
+                ErrorCode::InvalidParams,
+                format!("`params` of `{method}` must be an object"),
+            ));
+        }
+    }
     serde_json::from_value(value).map_err(|e| {
         bad(
             Some(id),

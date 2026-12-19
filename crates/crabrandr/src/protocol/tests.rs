@@ -555,3 +555,41 @@ fn apply_failed_carries_the_failure() {
     };
     assert_eq!(error.apply_failure(), Some(failure));
 }
+
+#[test]
+fn params_that_is_not_an_object_is_refused_even_when_a_struct_would_take_it() {
+    for params in ["[]", "[1]", r#""x""#, "5", "true", "null"] {
+        for method in ["status", "pause", "subscribe", "hello", "apply"] {
+            let line = format!(r#"{{"id": 6, "method": "{method}", "params": {params}}}"#);
+            let error = parse_error(&line);
+            assert_eq!(
+                (error.code, error.id),
+                (ErrorCode::InvalidParams, Some(6)),
+                "{line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_duplicate_key_is_refused_wherever_it_is() {
+    for line in [
+        r#"{"id": 1, "id": 2, "method": "status"}"#,
+        r#"{"id": 1, "method": "status", "method": "pause"}"#,
+        r#"{"id": 1, "method": "status", "params": {}, "params": {}}"#,
+        r#"{"id": 1, "method": "hello", "params": {"min_version": 1, "min_version": 2, "max_version": 3}}"#,
+        r#"{"id": 1, "method": "apply", "params": {"target": {"kind": "profile", "name": "a", "name": "b"}}}"#,
+        r#"{"id": 1, "method": "reboot", "params": {"a": [{"b": 1, "b": 2}]}}"#,
+    ] {
+        let error = parse_error(line);
+        assert_eq!(error.code, ErrorCode::BadRequest, "{line}");
+        assert!(
+            error.message.contains("duplicate key"),
+            "{line}: {}",
+            error.message
+        );
+    }
+    // The same key in different objects is fine.
+    let line = r#"{"id": 1, "method": "apply", "params": {"target": {"kind": "profile", "name": "a"}, "save": true}}"#;
+    parse_request(line).unwrap();
+}

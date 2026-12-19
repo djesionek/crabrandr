@@ -23,6 +23,14 @@ codes below that have it). Every method has a params object; one without paramet
 in order. An error to a line whose id could not be read has `"id": null`. A line over the
 limit is answered with `line_too_long` and skipped; the connection stays open.
 
+`params` must be a JSON object; anything else (an array, a string, `null`) fails with
+`invalid_params`. A request with the same key twice in one object, anywhere in it, fails with
+`bad_request`.
+
+A client may close its sending side after its requests (a half-close). The daemon still
+writes the answers to every request it read, for up to 5 seconds (`DRAIN_TIMEOUT`), then
+closes the connection.
+
 The first request on a connection must be `hello`; every other method before a successful
 `hello` fails with `hello_required`.
 
@@ -96,6 +104,10 @@ One client can never block the daemon or another client. Every connection has a 
 the daemon disconnects that client: for a subscriber it is dropped from the subscribers and
 its connection closed. A client that was disconnected for falling behind reconnects, sends
 `hello` and calls `status` to learn the current state; events it missed are not replayed.
+
+A connection that sends no complete request line within 30 seconds (`IDLE_TIMEOUT`) before
+its `hello` is closed, so idle connections cannot hold every slot. After `hello` a connection
+may stay idle, for example to wait for events.
 
 The daemon serves at most 64 connections at once. One more gets a single
 `too_many_connections` error (id `null`) and is closed. When the daemon runs out of file

@@ -37,8 +37,8 @@ use tokio::{
 use crate::{
     paths::{self, RuntimeDirError},
     protocol::{
-        Call, ErrorCode, Event, HelloResult, MAX_CONNECTIONS, MAX_LINE_BYTES, OUTBOUND_QUEUE,
-        Response, StatusResult, SupportedVersions, parse_request,
+        Call, DRAIN_TIMEOUT, ErrorCode, Event, HelloResult, IDLE_TIMEOUT, MAX_CONNECTIONS,
+        MAX_LINE_BYTES, OUTBOUND_QUEUE, Response, StatusResult, SupportedVersions, parse_request,
     },
 };
 
@@ -182,6 +182,7 @@ impl Events {
 pub struct Server {
     listener: UnixListener,
     events: Events,
+    idle_timeout: Duration,
     // Field order is drop order: the socket closes, its file goes, then the lock is let go.
     _file: SocketFile,
     _lock: File,
@@ -244,9 +245,17 @@ impl Server {
         Ok(Self {
             listener,
             events: Events::default(),
+            idle_timeout: IDLE_TIMEOUT,
             _file: file,
             _lock: lock,
         })
+    }
+
+    /// Closes connections that stay silent this long before `hello` (default
+    /// [`IDLE_TIMEOUT`]); tests use a short one.
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
     }
 
     /// The event hub of this server.
@@ -268,7 +277,12 @@ impl Server {
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, _)) => match limit.clone().try_acquire_owned() {
                         Ok(permit) => {
-                            connections.spawn(connection(stream, self.events.clone(), permit));
+                            connections.spawn(connection(
+                                stream,
+                                self.events.clone(),
+                                self.idle_timeout,
+                                permit,
+                            ));
                         }
                         Err(_) => refuse(&stream),
                     },
@@ -421,7 +435,12 @@ fn enqueue(queue: &mpsc::Sender<Arc<[u8]>>, response: &Response) -> Result<(), E
     })
 }
 
-async fn connection(stream: UnixStream, events: Events, _permit: OwnedSemaphorePermit) {
+async fn connection(
+    stream: UnixStream,
+    events: Events,
+    idle_timeout: Duration,
+    _permit: OwnedSemaphorePermit,
+) {
     tracing::debug!("client connected");
     let (reader, mut writer) = stream.into_split();
     let (queue, mut outgoing) = mpsc::channel::<Arc<[u8]>>(OUTBOUND_QUEUE);
@@ -435,19 +454,35 @@ async fn connection(stream: UnixStream, events: Events, _permit: OwnedSemaphoreP
         }
     });
     let mut subscription = None;
+    let mut drain = false;
     tokio::select! {
-        ended = read_requests(reader, &queue, &events, &kick, &mut subscription) => {
-            if matches!(ended, Ended::QueueFull) {
-                tracing::warn!("a client does not read its answers; disconnecting it");
+        ended = read_requests(reader, &queue, &events, &kick, idle_timeout, &mut subscription) => {
+            match ended {
+                // The client closed its sending side, perhaps right after a request: what
+                // is queued for it is still written.
+                Ended::Closed => drain = true,
+                Ended::QueueFull => {
+                    tracing::warn!("a client does not read its answers; disconnecting it");
+                }
             }
         }
         () = kick.notified() => {}
         _ = &mut writer => {}
     }
-    writer.abort();
     if let Some(id) = subscription {
         events.unsubscribe(id);
     }
+    if drain {
+        // With every sender gone the writer ends once the queue is empty.
+        drop(queue);
+        if tokio::time::timeout(DRAIN_TIMEOUT, &mut writer)
+            .await
+            .is_err()
+        {
+            tracing::debug!("a client that closed its side does not read; giving up on it");
+        }
+    }
+    writer.abort();
     tracing::debug!("client disconnected");
 }
 
@@ -456,6 +491,7 @@ async fn read_requests(
     queue: &mpsc::Sender<Arc<[u8]>>,
     events: &Events,
     kick: &Arc<Notify>,
+    idle_timeout: Duration,
     subscription: &mut Option<u64>,
 ) -> Ended {
     let mut reader = BufReader::new(reader);
@@ -465,15 +501,23 @@ async fn read_requests(
         buf.clear();
         // One byte more than the longest line, so a line without its newline within the
         // limit is told apart from one that ends exactly at it.
-        let read = match (&mut reader)
-            .take(MAX_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut buf)
-            .await
-        {
-            Ok(0) | Err(_) => return Ended::Closed,
-            Ok(read) => read,
+        let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64 + 1);
+        let line = limited.read_until(b'\n', &mut buf);
+        // Before `hello` a connection may not sit idle.
+        let read = if state.greeted {
+            line.await
+        } else {
+            match tokio::time::timeout(idle_timeout, line).await {
+                Ok(read) => read,
+                Err(_) => {
+                    tracing::debug!("closing a connection that stayed silent before hello");
+                    return Ended::Closed;
+                }
+            }
         };
-        debug_assert!(read > 0);
+        if matches!(read, Ok(0) | Err(_)) {
+            return Ended::Closed;
+        }
         if buf.last() != Some(&b'\n') && buf.len() > MAX_LINE_BYTES {
             // Too long: say so, throw away the rest of the line, and carry on.
             let response = Response::error(
