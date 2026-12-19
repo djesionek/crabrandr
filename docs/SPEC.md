@@ -236,7 +236,7 @@ Subcommands of `crabrandr`:
 | `import <script.sh>` / `export [profile]` | ARandR script conversion |
 | `daemon` | Run the daemon in the foreground |
 | `pause` / `resume` | Control automatic applying |
-| `debug dump` | Write the complete RandR state to a file, for bug reports and test fixtures. Contains no hostname, user name or paths. Monitor serial numbers are removed from the EDIDs unless `--no-redact` is given. |
+| `debug dump` | Write the complete RandR state to a file, for bug reports and test fixtures. Contains no hostname, user name or paths. Monitor serial numbers are removed from the EDIDs unless `--no-redact` is given, and extension blocks are dropped. |
 
 - **R-CLI-1** Every command supports `--json` for machine-readable output.
 - **R-CLI-2** Exit code 0 on success, non-zero with a one-line error on stderr otherwise.

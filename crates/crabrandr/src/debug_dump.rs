@@ -16,7 +16,9 @@ crabrandr-dump.json. `-o -` writes to standard output. An existing file is not
 overwritten.
 
 Monitor serial numbers are removed from the EDIDs unless --no-redact is given.
-An unredacted dump identifies your monitors: do not attach it to a public issue.";
+An unredacted dump identifies your monitors: do not attach it to a public issue.
+A redacted dump has different EDID bytes, so the monitor identities computed from it
+differ from the ones computed on your machine.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -64,6 +66,22 @@ pub fn write_new(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
+/// Writes `text` to the new file `path`, or to `stdout` when there is none.
+pub fn write_output(
+    path: Option<&std::path::Path>,
+    text: &str,
+    stdout: &mut impl std::io::Write,
+) -> Result<(), String> {
+    match path {
+        None => stdout
+            .write_all(text.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|error| format!("cannot write to standard output: {error}")),
+        Some(path) => write_new(path, text)
+            .map_err(|error| format!("cannot write {}: {error}", path.display())),
+    }
+}
+
 /// Runs the command with the arguments after `debug dump`.
 pub fn run(args: &[String]) -> Result<(), String> {
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
@@ -76,13 +94,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .read_raw_state()
         .map_err(|error| error.to_string())?;
     let text = render(&state, options.redact);
-    match &options.output {
-        None => print!("{text}"),
-        Some(path) => {
-            write_new(path, &text)
-                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-            eprintln!("wrote {}", path.display());
-        }
+    write_output(options.output.as_deref(), &text, &mut std::io::stdout())?;
+    if let Some(path) = &options.output {
+        eprintln!("wrote {}", path.display());
     }
     if !options.redact {
         eprintln!("warning: the dump is not redacted and contains monitor serial numbers");
@@ -143,6 +157,16 @@ mod tests {
         let redacted = render(&state, true);
         assert!(!redacted.contains(serial_hex));
         assert!(dump::parse(&redacted).unwrap().redacted);
+    }
+
+    #[test]
+    fn stdout_output_is_the_parsable_dump_and_creates_no_file() {
+        let text = render(&state_with_serial(), true);
+        let mut out = Vec::new();
+        write_output(None, &text, &mut out).unwrap();
+        let written = String::from_utf8(out).unwrap();
+        assert_eq!(written, text);
+        assert_eq!(dump::parse(&written).unwrap().state.outputs.len(), 1);
     }
 
     #[test]
