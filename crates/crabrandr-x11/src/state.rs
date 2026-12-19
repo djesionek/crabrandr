@@ -53,6 +53,10 @@ pub struct OutputInfo {
     pub modes: Vec<u32>,
     /// How many of [`modes`](Self::modes), from the start, the monitor prefers.
     pub num_preferred: u16,
+    /// Ids of the CRTCs that can drive the output.
+    pub crtcs: Vec<u32>,
+    /// Ids of the outputs that can share a CRTC with this one.
+    pub clones: Vec<u32>,
     /// The output's `EDID` property, or `None` if it has none.
     pub edid: Option<Property>,
 }
@@ -75,10 +79,16 @@ pub struct CrtcInfo {
     pub id: u32,
     pub x: i16,
     pub y: i16,
+    /// The part of the screen the CRTC shows: its mode after rotation and transform, or 0
+    /// when it is off.
+    pub width: u16,
+    pub height: u16,
     /// The mode the CRTC shows, or 0 if it is off.
     pub mode: u32,
     /// RandR rotation and reflection bits (`Rotate_0` … `Reflect_Y`).
     pub rotation: u16,
+    /// The rotation and reflection bits the CRTC supports.
+    pub rotations: u16,
     /// The current transform, row by row, in 16.16 fixed point.
     pub transform: [i32; 9],
 }
@@ -86,4 +96,20 @@ pub struct CrtcInfo {
 impl CrtcInfo {
     /// The identity transform: no scaling.
     pub const IDENTITY: [i32; 9] = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 16];
+}
+
+/// The size of the screen and the range it may take, as `RRGetScreenSizeRange` and the
+/// root window report them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenInfo {
+    /// The current size in pixels.
+    pub width: u16,
+    pub height: u16,
+    /// The current physical size in millimetres, or 0 when unknown.
+    pub width_mm: u32,
+    pub height_mm: u32,
+    pub min_width: u16,
+    pub min_height: u16,
+    pub max_width: u16,
+    pub max_height: u16,
 }

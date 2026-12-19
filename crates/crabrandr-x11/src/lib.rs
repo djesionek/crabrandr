@@ -3,6 +3,7 @@
 
 mod backend;
 pub mod dump;
+pub mod plan;
 pub mod state;
 pub mod translate;
 

@@ -99,7 +99,7 @@ fn crtc_of<'a>(
         })
 }
 
-fn core_mode(mode: &ModeInfo) -> Mode {
+pub(crate) fn core_mode(mode: &ModeInfo) -> Mode {
     Mode {
         width: mode.width.into(),
         height: mode.height.into(),
@@ -279,8 +279,11 @@ mod tests {
             id,
             x: 0,
             y: 0,
+            width: 0,
+            height: 0,
             mode,
             rotation: ROTATE_0,
+            rotations: ROTATE_0,
             transform: CrtcInfo::IDENTITY,
         }
     }
@@ -297,6 +300,8 @@ mod tests {
                     crtc: 0x30,
                     modes: vec![1, 2],
                     num_preferred: 1,
+                    crtcs: vec![],
+                    clones: vec![],
                     edid: Some(edid_property(&[0x00, 0xff, 0xff, 0xff])),
                 },
                 OutputInfo {
@@ -306,6 +311,8 @@ mod tests {
                     crtc: 0x31,
                     modes: vec![3, 1, 4],
                     num_preferred: 1,
+                    crtcs: vec![],
+                    clones: vec![],
                     edid: Some(edid_property(&[0x00, 0xff, 0x10])),
                 },
                 OutputInfo {
@@ -315,6 +322,8 @@ mod tests {
                     crtc: 0,
                     modes: vec![],
                     num_preferred: 0,
+                    crtcs: vec![],
+                    clones: vec![],
                     edid: None,
                 },
             ],
@@ -530,6 +539,8 @@ mod tests {
                 crtc: 0x60,
                 modes: vec![7],
                 num_preferred: 1,
+                crtcs: vec![],
+                clones: vec![],
                 edid: None,
             }],
             crtcs: vec![crtc(0x60, 7)],
