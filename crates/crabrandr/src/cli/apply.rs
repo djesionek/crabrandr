@@ -1,0 +1,257 @@
+//! `crabrandr apply <name>`: apply a saved profile or an unbound layout (SPEC §4.8,
+//! R-PROF-7).
+
+use std::{io::Write, path::Path};
+
+use anyhow::{Context, bail};
+use crabrandr_core::store::ProfileStore;
+use serde::Serialize;
+
+use crate::{
+    client::Client,
+    engine::{
+        Applied, ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport,
+        SaveResult, Settings, SystemClock,
+    },
+};
+
+use super::{ApplyArgs, Env};
+
+/// Where an apply goes (R-DMN-7).
+enum ApplyRoute {
+    /// No daemon answers: the CLI applies through the engine itself.
+    Direct,
+    /// A daemon runs, so the apply has to go through it. The version is the daemon's.
+    Daemon { version: String },
+}
+
+/// Decides between applying directly and through a running daemon (R-DMN-7). This is the
+/// one place the CLI makes that choice; sending the apply to the daemon is issue #29's
+/// work and goes where [`run`] matches on [`ApplyRoute::Daemon`].
+fn apply_route(socket: Option<&Path>) -> anyhow::Result<ApplyRoute> {
+    let Some(socket) = socket else {
+        return Ok(ApplyRoute::Direct);
+    };
+    let context = "cannot tell whether a daemon is running";
+    let Some(mut client) = Client::connect(socket).context(context)? else {
+        return Ok(ApplyRoute::Direct);
+    };
+    let hello = client.hello().context(context)?;
+    Ok(ApplyRoute::Daemon {
+        version: hello.daemon,
+    })
+}
+
+#[derive(Serialize)]
+struct ApplyJson {
+    /// Fingerprint of the setup the layout was applied to.
+    fingerprint: String,
+    source: SourceJson,
+    saved: SavedJson,
+    warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct SourceJson {
+    /// `profile` or `layout` (an unbound layout).
+    kind: &'static str,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct SavedJson {
+    /// `off`, `unchanged`, `created` or `replaced`.
+    result: &'static str,
+    /// The profile the layout is saved in; null when `result` is `off`.
+    profile: Option<String>,
+}
+
+impl From<&SaveResult> for SavedJson {
+    fn from(saved: &SaveResult) -> Self {
+        let (result, profile) = match saved {
+            SaveResult::Off => ("off", None),
+            SaveResult::Unchanged(name) => ("unchanged", Some(name)),
+            SaveResult::Created(name) => ("created", Some(name)),
+            SaveResult::Replaced(name) => ("replaced", Some(name)),
+        };
+        Self {
+            result,
+            profile: profile.cloned(),
+        }
+    }
+}
+
+/// What recovery did, as lines to show, and whether it left the screen in doubt.
+struct RecoveryNotes {
+    lines: Vec<String>,
+    failed: bool,
+}
+
+impl RecoveryNotes {
+    fn of(report: &RecoveryReport) -> Self {
+        let mut notes = Self {
+            lines: Vec::new(),
+            failed: false,
+        };
+        match &report.record {
+            None | Some(RecordOutcome::TargetShown | RecordOutcome::PreviousShown) => {}
+            Some(RecordOutcome::Unreadable(why)) => notes.lines.push(format!(
+                "dropped an unreadable record of an earlier apply: {why}"
+            )),
+            Some(RecordOutcome::Reapplied(Ok(()))) => notes.lines.push(
+                "an earlier apply was cut short; the layout from before it is back".to_owned(),
+            ),
+            Some(RecordOutcome::Reapplied(Err(error))) => notes.fail(format!(
+                "an earlier apply was cut short and its previous layout could not be restored: \
+                 {error}"
+            )),
+        }
+        if let Some(rescue) = &report.rescue {
+            match &rescue.result {
+                Ok(()) => notes
+                    .lines
+                    .push(format!("no output was lit; switched on {}", rescue.output)),
+                Err(error) => notes.fail(format!(
+                    "no output was lit and switching on {} failed: {error}",
+                    rescue.output
+                )),
+            }
+        }
+        if let Some(problem) = &report.record_problem {
+            notes.lines.push(problem.to_string());
+        }
+        notes
+    }
+
+    fn fail(&mut self, line: String) {
+        self.failed = true;
+        self.lines.push(line);
+    }
+}
+
+/// An engine error as one message, with what the engine did about it.
+fn engine_error(error: &EngineError) -> anyhow::Error {
+    let mut message = error.to_string();
+    if let EngineError::Apply {
+        recovery,
+        record_problem,
+        ..
+    } = error
+    {
+        match recovery.as_deref() {
+            Some(Ok(report)) => {
+                for line in RecoveryNotes::of(report).lines {
+                    message.push_str("; ");
+                    message.push_str(&line);
+                }
+            }
+            Some(Err(error)) => message.push_str(&format!("; recovery failed: {error}")),
+            None => {}
+        }
+        if let Some(problem) = record_problem {
+            message.push_str(&format!("; {problem}"));
+        }
+    }
+    anyhow::anyhow!(message)
+}
+
+/// The profile or unbound layout called `name`. A profile wins over an unbound layout of
+/// the same name.
+fn find_source(store: &ProfileStore, name: &str) -> anyhow::Result<LayoutSource> {
+    if store.profiles().contains(name)? {
+        Ok(LayoutSource::Profile(name.to_owned()))
+    } else if store.layouts().contains(name)? {
+        Ok(LayoutSource::Unbound(name.to_owned()))
+    } else {
+        bail!("no profile or layout named `{name}`; see `crabrandr list`")
+    }
+}
+
+pub(super) fn run(
+    args: &ApplyArgs,
+    json: bool,
+    env: &mut Env,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let source = find_source(&ProfileStore::new(env.store_root), &args.name)?;
+    match apply_route(env.socket)? {
+        ApplyRoute::Direct => {}
+        ApplyRoute::Daemon { version } => bail!(
+            "a daemon (version {version}) is running, and applying through a running daemon \
+             is not supported yet; stop the daemon to apply from here"
+        ),
+    }
+    let mut engine = Engine::new(
+        env.store_root,
+        env.state_dir,
+        Settings {
+            auto_save: env.auto_save,
+            lid_aware: env.lid_aware,
+            ..Settings::default()
+        },
+        Box::new(SystemClock),
+    );
+    // An apply cut short earlier is settled before a new one starts (SPEC §7 case 11).
+    let report = engine
+        .recover(&mut *env.backend, env.lid)
+        .map_err(|error| anyhow::anyhow!("cannot check for an interrupted apply: {error}"))?;
+    let notes = RecoveryNotes::of(&report);
+    if notes.failed {
+        bail!("{}", notes.lines.join("; "));
+    }
+    let mut warnings = notes.lines;
+    let request = ApplyRequest {
+        source: source.clone(),
+        save: !args.no_save,
+        lid: env.lid,
+    };
+    let applied = engine
+        .apply(&mut *env.backend, &request)
+        .map_err(|error| engine_error(&error))?;
+    warnings.extend(applied.record_problem.iter().map(ToString::to_string));
+    report_applied(&source, &applied, warnings, json, out)
+}
+
+fn report_applied(
+    source: &LayoutSource,
+    applied: &Applied,
+    warnings: Vec<String>,
+    json: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let (kind, name) = match source {
+        LayoutSource::Profile(name) => ("profile", name),
+        LayoutSource::Unbound(name) => ("layout", name),
+        LayoutSource::Layout(_) => bail!("not a named layout"),
+    };
+    if json {
+        let result = ApplyJson {
+            fingerprint: applied.fingerprint.to_string(),
+            source: SourceJson {
+                kind,
+                name: name.clone(),
+            },
+            saved: (&applied.saved).into(),
+            warnings,
+        };
+        serde_json::to_writer_pretty(&mut *out, &result)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    writeln!(out, "Applied {kind} `{name}`.")?;
+    match &applied.saved {
+        SaveResult::Off => writeln!(out, "Not saved.")?,
+        SaveResult::Unchanged(profile) => writeln!(out, "Profile for this setup: `{profile}`.")?,
+        SaveResult::Created(profile) => {
+            writeln!(out, "Saved as the new profile `{profile}` for this setup.")?
+        }
+        SaveResult::Replaced(profile) => writeln!(
+            out,
+            "Saved as profile `{profile}` for this setup, replacing it."
+        )?,
+    }
+    for warning in warnings {
+        writeln!(out, "Warning: {warning}")?;
+    }
+    Ok(())
+}

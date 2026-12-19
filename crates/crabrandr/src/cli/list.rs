@@ -54,7 +54,7 @@ fn problem(kind: &'static str, (name, error): &(String, impl std::fmt::Display))
 }
 
 pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<()> {
-    let current = Current::read(env.backend, env.lid, env.lid_aware)?;
+    let current = Current::read(&*env.backend, env.lid, env.lid_aware)?;
     let now = &current.fingerprint.fingerprint;
     let store = ProfileStore::new(env.store_root);
     let profiles = store.profiles().list().context("cannot read profiles")?;

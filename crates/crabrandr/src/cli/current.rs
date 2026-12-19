@@ -3,7 +3,7 @@
 use crabrandr_core::{
     backend::DisplayBackend,
     fingerprint::SetupFingerprint,
-    identity::identify,
+    identity::{MonitorIdentity, identify},
     lid::LidReading,
     model::{Connection, ConnectorName, Fingerprint, MonitorId, OutputConfig, Profile},
     store::{Stored, match_profile},
@@ -35,6 +35,9 @@ pub struct Current {
     pub fingerprint: SetupFingerprint,
     /// Sorted by connector.
     pub monitors: Vec<Connected>,
+    /// The identity of every connected monitor, with what the EDID says about it; `save`
+    /// names a new profile after them (R-PROF-6).
+    pub identities: Vec<MonitorIdentity>,
 }
 
 impl Current {
@@ -55,16 +58,23 @@ impl Current {
                 output.preferred_mode.as_ref(),
                 output.connector.is_internal(),
             );
-            let model = identity.info.and_then(|info| info.model_name);
-            found.push((identity.id, output, model));
+            let model = identity
+                .info
+                .as_ref()
+                .and_then(|info| info.model_name.clone());
+            found.push((identity, output, model));
         }
         let fingerprint = SetupFingerprint::compute(
             found
                 .iter()
-                .map(|(id, o, _)| (id.clone(), o.connector.clone())),
+                .map(|(identity, o, _)| (identity.id.clone(), o.connector.clone())),
             LidReading::or_unavailable(lid),
             lid_aware,
         )?;
+        let identities = found
+            .iter()
+            .map(|(identity, ..)| identity.clone())
+            .collect();
         let mut monitors: Vec<_> = found
             .into_iter()
             .map(|(_, output, model)| Connected {
@@ -82,6 +92,7 @@ impl Current {
         Ok(Self {
             fingerprint,
             monitors,
+            identities,
         })
     }
 }

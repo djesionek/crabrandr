@@ -98,21 +98,25 @@ fn real_main(cli: &Cli) -> anyhow::Result<()> {
     let root =
         paths::config_dir_from_env().context("cannot find the config directory: set HOME")?;
     let config = Config::load(&root.join("config.toml")).context("cannot load config.toml")?;
-    let backend = X11Backend::connect(None).context("cannot connect to the X server")?;
+    let state_dir =
+        paths::state_dir_from_env().context("cannot find the state directory: set HOME")?;
+    let mut backend = X11Backend::connect(None).context("cannot connect to the X server")?;
     // Without logind the lid state is unknown, which is not an error.
     let lid: Option<LidReading> = LogindLidSource::connect()
         .and_then(|source| source.current())
         .ok();
     let socket = paths::socket_path_from_env();
-    let env = Env {
-        backend: &backend,
+    let mut env = Env {
+        backend: &mut backend,
         store_root: &root,
+        state_dir: &state_dir,
+        auto_save: config.auto_save,
         lid,
         lid_aware: config.lid_aware,
         socket: socket.as_deref(),
     };
     let mut stdout = std::io::stdout().lock();
-    cli::run(cli, &env, &mut stdout)?;
+    cli::run(cli, &mut env, &mut stdout)?;
     stdout.flush()?;
     Ok(())
 }
