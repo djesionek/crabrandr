@@ -139,7 +139,7 @@ pub fn refresh_rate(mode: &ModeInfo) -> Option<RefreshRate> {
     RefreshRate::from_millihertz(u32::try_from(millihertz).ok()?)
 }
 
-fn connection(state: u8) -> Connection {
+pub(crate) fn connection(state: u8) -> Connection {
     match randr::Connection::from(state) {
         randr::Connection::CONNECTED => Connection::Connected,
         randr::Connection::DISCONNECTED => Connection::Disconnected,
