@@ -3,7 +3,9 @@
 //! logind exposes `LidClosed` on `org.freedesktop.login1.Manager` and emits
 //! `PropertiesChanged` when it flips, so lid changes arrive without polling. logind has no
 //! property for "this machine has a lid" (`LidClosed` is simply false on a desktop), so
-//! presence is taken from the kernel's ACPI lid button directory.
+//! presence is taken from the kernel's ACPI lid button directory
+//! ([`ACPI_LID_DIR`]). A laptop that exposes its lid another way (for example a lid switch
+//! that is not registered with ACPI) has no entry there and is treated as having no lid.
 
 use std::path::Path;
 
