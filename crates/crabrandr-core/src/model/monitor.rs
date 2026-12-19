@@ -5,10 +5,18 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// The SHA-256 hash of a monitor's full EDID, as 64 lowercase hex digits.
+/// A SHA-256 hash as 64 lowercase hex digits: the stored value of an `edid:` or `fallback:`
+/// identity (R-PROF-1). The hashed bytes are a contract, because stored profiles depend on
+/// them:
 ///
-/// This is the stored value of an EDID-based identity (R-PROF-1). Computing it from an
-/// [`Edid`](super::Edid) is part of the identity rules, not of this type.
+/// - `edid:` — SHA-256 of the ASCII bytes `edid`, one zero byte, then the raw EDID exactly as
+///   read, every block and no normalisation.
+/// - `fallback:` — SHA-256 of the ASCII bytes `fallback`, one zero byte, then
+///   `<connector>`, a zero byte, and the preferred mode as `<w>x<h>@<millihertz>` (with `i`
+///   after the height if interlaced) or `none` if there is no preferred mode.
+///
+/// The fixed prefixes keep the two kinds from colliding. Computing the hash is done by
+/// `identity::identify`, not by this type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EdidHash(String);
 

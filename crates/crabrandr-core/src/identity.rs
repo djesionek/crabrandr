@@ -81,13 +81,14 @@ pub fn parse_edid(edid: &Edid) -> Result<EdidInfo, EdidError> {
         .ok_or(EdidError::BadManufacturer)?;
 
     let serial = u32::from_le_bytes([block[12], block[13], block[14], block[15]]);
+    // The first descriptor with this tag and a non-empty text wins.
     let descriptor_text = |tag: u8| {
         DESCRIPTORS
             .iter()
             .map(|&start| &block[start..start + DESCRIPTOR_LEN])
-            .find(|d| d[..3] == [0, 0, 0] && d[3] == tag)
+            .filter(|d| d[..3] == [0, 0, 0] && d[3] == tag)
             .map(|d| descriptor_string(&d[5..]))
-            .filter(|text| !text.is_empty())
+            .find(|text| !text.is_empty())
     };
 
     Ok(EdidInfo {
@@ -419,6 +420,16 @@ mod tests {
     }
 
     #[test]
+    fn empty_descriptor_does_not_hide_a_later_one_with_the_same_tag() {
+        let mut b = FIXTURES[2].bytes();
+        put_text(&mut b, 1, TAG_MODEL_NAME, b"\n");
+        put_text(&mut b, 2, TAG_MODEL_NAME, b"   \n");
+        put_text(&mut b, 3, TAG_MODEL_NAME, b"Later\n");
+        let info = parse_edid(&Edid::new(with_checksum(b))).unwrap();
+        assert_eq!(info.model_name.as_deref(), Some("Later"));
+    }
+
+    #[test]
     fn non_ascii_descriptor_bytes_are_replaced() {
         let mut b = FIXTURES[2].bytes();
         put_text(
@@ -546,6 +557,42 @@ mod tests {
         assert_ne!(identify(&c, None, Some(&other), false).id, missing.id);
         assert_ne!(identify(&c, None, None, false).id, missing.id);
         assert!(identify(&c, None, None, false).id.is_low_confidence());
+    }
+
+    #[test]
+    fn stored_hash_format_is_the_documented_one() {
+        let hex = |bytes: &[u8]| -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let c = ConnectorName::new("DP-3");
+        let raw = FIXTURES[0].bytes();
+        let id = identify(&c, Some(&Edid::new(raw.clone())), None, false).id;
+        let mut input = b"edid\0".to_vec();
+        input.extend(&raw);
+        assert_eq!(id.to_string(), format!("edid:{}", hex(&input)));
+
+        let id = identify(&c, None, Some(&mode()), false).id;
+        assert_eq!(
+            id.to_string(),
+            format!("fallback:{}", hex(b"fallback\0DP-3\x001920x1080@60000"))
+        );
+        let interlaced = Mode {
+            interlaced: true,
+            ..mode()
+        };
+        let id = identify(&c, None, Some(&interlaced), false).id;
+        assert_eq!(
+            id.to_string(),
+            format!("fallback:{}", hex(b"fallback\0DP-3\x001920x1080i@60000"))
+        );
+        let id = identify(&c, None, None, false).id;
+        assert_eq!(
+            id.to_string(),
+            format!("fallback:{}", hex(b"fallback\0DP-3\0none"))
+        );
     }
 
     #[test]
