@@ -107,11 +107,12 @@ pub(crate) fn update_snapshot(
 /// (R-WM-3) and hands out a [`RestoreTicket`] for that restore. The tracker resumes when
 /// [`finish_restore`](Self::finish_restore) takes the ticket back with the restore's
 /// result, provided the restore ran to the end and, since the ticket was issued, nothing
-/// suspended the tracker and no other restore finished. A restore that began earlier was planned for an arrangement that has
-/// changed since, and does not count; one cut off because the window manager could not be
-/// reached does not count either, so a half-restored arrangement is never recorded. Only a
-/// due restore yields a ticket, so nothing else can resume the tracker. For restores that
-/// overlap, see "Overlapping restores" under [`finish_restore`](Self::finish_restore).
+/// suspended the tracker and no other restore finished. A restore that began earlier was
+/// planned for an arrangement that has changed since, and does not count; one cut off
+/// because the window manager could not be reached does not count either, so a
+/// half-restored arrangement is never recorded. Only a due restore yields a ticket, so
+/// nothing else can resume the tracker. For restores that overlap, see "Overlapping
+/// restores" under [`finish_restore`](Self::finish_restore).
 ///
 /// A new tracker is suspended, so the daemon restores before it first tracks.
 ///
@@ -1265,11 +1266,12 @@ mod tests {
         Suspend,
         /// `restore_due` hands out a ticket (only taken while one is due).
         BeginRestore,
-        /// The restore with this ticket finishes: `true` ran, `false` was cut off.
+        /// The restore with this ticket finishes: `true` ran, `false` was cut off. The same
+        /// restore can finish again.
         FinishRestore(usize, bool),
         /// A read ticket is taken and the state read.
         Read,
-        /// The update for this read is applied.
+        /// The update for this read is applied. The same read can be applied again.
         Update(usize),
     }
 
@@ -1280,8 +1282,14 @@ mod tests {
         now: usize,
         last_suspension: usize,
         last_finished_restore: Option<usize>,
-        restores: Vec<(RestoreTicket, bool)>,
-        reads: Vec<(ReadTicket, usize, bool)>,
+        /// Whether tracking is on, by the rule of the spec and not by the tracker's
+        /// counter: only a restore that ran and began after the last suspension and the
+        /// last finished restore resumes it (R-WM-2).
+        tracking: bool,
+        /// Each restore's ticket and the time it began.
+        restores: Vec<(RestoreTicket, usize)>,
+        /// Each read's ticket and the time it was taken.
+        reads: Vec<(ReadTicket, usize)>,
         steps: Vec<Op>,
     }
 
@@ -1311,17 +1319,11 @@ mod tests {
         if due.is_some() {
             next.push(Op::BeginRestore);
         }
-        for (i, (_, finished)) in history.restores.iter().enumerate() {
-            if !finished {
-                next.push(Op::FinishRestore(i, true));
-                next.push(Op::FinishRestore(i, false));
-            }
+        for i in 0..history.restores.len() {
+            next.push(Op::FinishRestore(i, true));
+            next.push(Op::FinishRestore(i, false));
         }
-        for (i, (_, _, applied)) in history.reads.iter().enumerate() {
-            if !applied {
-                next.push(Op::Update(i));
-            }
-        }
+        next.extend((0..history.reads.len()).map(Op::Update));
 
         let mut recorded = 0;
         for op in next {
@@ -1332,22 +1334,31 @@ mod tests {
                 Op::Suspend => {
                     h.tracker.on_apply();
                     h.last_suspension = h.now;
+                    h.tracking = false;
                 }
-                Op::BeginRestore => h.restores.push((due.unwrap(), false)),
+                Op::BeginRestore => h.restores.push((due.unwrap(), h.now)),
                 Op::FinishRestore(i, ran_to_the_end) => {
                     let executed = if ran_to_the_end {
                         ran()
                     } else {
                         Err(WmError::Connection("broken pipe".to_owned()))
                     };
-                    let _ = h.tracker.finish_restore(h.restores[i].0, &executed);
-                    h.restores[i].1 = true;
+                    let (ticket, began_at) = h.restores[i];
+                    let resumes = ran_to_the_end
+                        && began_at > h.last_suspension
+                        && h.last_finished_restore.is_none_or(|f| began_at > f);
+                    assert_eq!(
+                        h.tracker.finish_restore(ticket, &executed),
+                        resumes,
+                        "{:?}",
+                        h.steps
+                    );
+                    h.tracking |= resumes;
                     h.last_finished_restore = Some(h.now);
                 }
-                Op::Read => h.reads.push((h.tracker.begin_read(), h.now, false)),
+                Op::Read => h.reads.push((h.tracker.begin_read(), h.now)),
                 Op::Update(i) => {
-                    let (ticket, read_at, _) = h.reads[i];
-                    h.reads[i].2 = true;
+                    let (ticket, read_at) = h.reads[i];
                     let decision = h.tracker.update(
                         ticket,
                         &WmSnapshot::default(),
@@ -1373,6 +1384,7 @@ mod tests {
                     }
                 }
             }
+            assert_eq!(h.tracker.is_tracking(), h.tracking, "{:?}", h.steps);
             recorded += explore(&h, depth - 1, docked);
         }
         recorded
@@ -1392,6 +1404,7 @@ mod tests {
             now: 0,
             last_suspension: 0,
             last_finished_restore: None,
+            tracking: false,
             restores: Vec::new(),
             reads: Vec::new(),
             steps: Vec::new(),
