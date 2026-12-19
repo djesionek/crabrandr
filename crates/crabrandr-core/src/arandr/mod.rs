@@ -10,7 +10,7 @@
 //!
 //! An unterminated quote swallows the rest of the script into one word. That word is not
 //! interpreted, and the warnings it would cause (a missing value, or a missing mode for the
-//! output holding it) are replaced by the one unterminated-quote warning. Options before it
+//! output whose option it was the value of) are replaced by the one unterminated-quote warning. Options before it
 //! are interpreted and warned about as usual.
 //!
 //! Rules where `xrandr` itself would use the current state of the screen, which a script
@@ -162,13 +162,16 @@ fn parse_xrandr(
 ) {
     // An unterminated quote makes the last word swallow the rest of the script. That word is
     // not interpreted, and the problems it causes (a missing value, or a missing mode for the
-    // output holding it) are not reported: the unterminated-quote warning covers them.
+    // output whose option it was the value of) are not reported: the unterminated-quote
+    // warning covers them.
     let cut = command.truncated;
     let end = command.words.len() - usize::from(cut);
     let words = command.words.get(1..end).unwrap_or(&[]);
     let mut current: Option<Pending> = None;
     let mut warn = |line: usize, message: String| warnings.push(ImportWarning { line, message });
     let mut finished: Vec<Pending> = Vec::new();
+    // The unterminated word was the value of an option of the output being read.
+    let mut holds_quote = false;
 
     let mut i = 0;
     while i < words.len() {
@@ -237,7 +240,10 @@ fn parse_xrandr(
             }
             _ => {
                 let Some(text) = value(&mut i) else {
-                    if !(cut && i >= words.len()) {
+                    if cut && i >= words.len() {
+                        // The broken word was this option's value.
+                        holds_quote = true;
+                    } else {
                         warn(line, format!("{name} without a value"));
                     }
                     pending.mode_given |= name == "--mode";
@@ -273,7 +279,7 @@ fn parse_xrandr(
     finished.extend(current);
     let last = finished.len().saturating_sub(1);
     for (n, pending) in finished.into_iter().enumerate() {
-        pending.finish(outputs, warnings, cut && n == last);
+        pending.finish(outputs, warnings, holds_quote && n == last);
     }
 }
 

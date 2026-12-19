@@ -249,3 +249,30 @@ fn problems_before_an_unterminated_quote_are_still_reported() {
     assert_eq!(settings(&script, "A").mode.width, 1920);
     assert!(!script.layout.outputs.contains_key(&connector("C")));
 }
+
+#[test]
+fn a_quote_that_is_not_an_option_value_keeps_the_missing_mode_warning() {
+    for text in [
+        "xrandr --output A --output \"B\n",
+        "xrandr --output A --mode 1x1 --output B \"x\n",
+    ] {
+        let script = parse_script(text);
+        let got: Vec<&str> = script.warnings.iter().map(|w| w.message.as_str()).collect();
+        let missing = if text.contains("--mode") { "B" } else { "A" };
+        assert_eq!(got.len(), 2, "{text}: {got:?}");
+        assert!(got[0].contains("unterminated"), "{got:?}");
+        assert!(
+            got[1].contains(&format!("output {missing} has no --mode")),
+            "{got:?}"
+        );
+    }
+}
+
+#[test]
+fn a_quote_as_an_option_value_silences_only_that_outputs_missing_mode() {
+    let script = parse_script("xrandr --output A --output B --mode \"1x\n");
+    let got: Vec<&str> = script.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].contains("unterminated"));
+    assert!(got[1].contains("output A has no --mode"));
+}
