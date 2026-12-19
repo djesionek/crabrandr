@@ -109,6 +109,8 @@ name = "crabrandr-x11"
 version = "0.0.0"
 dependencies = [
  "crabrandr-core",
+ "serde",
+ "serde_json",
  "thiserror",
  "x11rb",
 ]
