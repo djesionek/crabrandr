@@ -3,6 +3,7 @@
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -32,6 +33,18 @@ pub fn socket_path() -> Result<PathBuf> {
     } else {
         Err(Error::NoSocketPath)
     }
+}
+
+pub(crate) fn set_timeouts(stream: &UnixStream, timeout: Option<Duration>) -> Result<()> {
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    Ok(())
+}
+
+fn open_stream(path: &Path, timeout: Duration) -> Result<UnixStream> {
+    let stream = UnixStream::connect(path)?;
+    set_timeouts(&stream, Some(timeout))?;
+    Ok(stream)
 }
 
 #[derive(Deserialize)]
@@ -64,23 +77,41 @@ pub(crate) fn exchange(stream: &mut UnixStream, kind: u32, payload: &[u8]) -> Re
 #[derive(Debug)]
 pub struct Client {
     path: PathBuf,
+    /// Look the socket path up again on every reconnect (a full i3 restart changes it).
+    discover: bool,
+    timeout: Duration,
     stream: Option<UnixStream>,
 }
+
+/// How long a request waits for i3 unless [`Client::set_timeout`] says otherwise.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Client {
     /// Connects to the socket found by [`socket_path`].
     pub fn connect() -> Result<Client> {
-        Client::connect_to(socket_path()?)
+        let mut client = Client::connect_to(socket_path()?)?;
+        client.discover = true;
+        Ok(client)
     }
 
     /// Connects to a specific socket.
     pub fn connect_to(path: impl AsRef<Path>) -> Result<Client> {
         let path = path.as_ref().to_path_buf();
-        let stream = UnixStream::connect(&path)?;
+        let stream = open_stream(&path, DEFAULT_TIMEOUT)?;
         Ok(Client {
             path,
+            discover: false,
+            timeout: DEFAULT_TIMEOUT,
             stream: Some(stream),
         })
+    }
+
+    /// Bounds every connect, write and read; exceeding it yields [`Error::Timeout`].
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+        if let Some(stream) = &self.stream {
+            let _ = set_timeouts(stream, Some(timeout));
+        }
     }
 
     fn request(&mut self, kind: u32, payload: &[u8], retry: bool) -> Result<Vec<u8>> {
@@ -93,11 +124,17 @@ impl Client {
 
     fn try_request(&mut self, kind: u32, payload: &[u8]) -> Result<Vec<u8>> {
         if self.stream.is_none() {
-            self.stream = Some(UnixStream::connect(&self.path)?);
+            if self.discover {
+                self.path = socket_path()?;
+            }
+            self.stream = Some(open_stream(&self.path, self.timeout)?);
         }
         let stream = self.stream.as_mut().expect("connected above");
         let result = exchange(stream, kind, payload);
-        if matches!(result, Err(Error::Io(_) | Error::Protocol(_))) {
+        if matches!(
+            result,
+            Err(Error::Io(_) | Error::Protocol(_) | Error::Timeout)
+        ) {
             self.stream = None;
         }
         result

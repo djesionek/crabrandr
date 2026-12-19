@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::client::{SUBSCRIBE, SuccessReply, exchange, socket_path};
+use crate::client::{
+    DEFAULT_TIMEOUT, SUBSCRIBE, SuccessReply, exchange, set_timeouts, socket_path,
+};
 use crate::error::{Error, Result};
 use crate::frame::read_message;
 use crate::types::{Event, EventKind};
@@ -36,21 +38,24 @@ pub struct Subscription {
 impl Subscription {
     /// Subscribes using the socket found by [`socket_path`].
     pub fn subscribe(kinds: &[EventKind]) -> Result<Subscription> {
-        Subscription::subscribe_at(socket_path()?, kinds)
+        Subscription::start(Source::Discover, kinds)
     }
 
     /// Subscribes on a specific socket. Fails if i3 cannot be reached now; later
     /// connection losses are retried until the subscription is dropped.
     pub fn subscribe_at(path: impl AsRef<Path>, kinds: &[EventKind]) -> Result<Subscription> {
-        let path = path.as_ref().to_path_buf();
+        Subscription::start(Source::Fixed(path.as_ref().to_path_buf()), kinds)
+    }
+
+    fn start(source: Source, kinds: &[EventKind]) -> Result<Subscription> {
         let names: Vec<&str> = kinds.iter().map(|k| k.name()).collect();
         let payload = serde_json::to_vec(&names)?;
         let current: SharedStream = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let first = open(&path, &payload, &current)?;
+        let first = open(&source.path()?, &payload, &current, &stop)?;
         let (tx, rx) = mpsc::channel();
         let worker = Worker {
-            path,
+            source,
             payload,
             current: current.clone(),
             stop: stop.clone(),
@@ -85,21 +90,50 @@ impl Drop for Subscription {
     }
 }
 
-/// Connects, subscribes and publishes the stream in `current` so `Drop` can close it.
-fn open(path: &PathBuf, payload: &[u8], current: &SharedStream) -> Result<UnixStream> {
+/// Where the socket path comes from.
+enum Source {
+    Fixed(PathBuf),
+    /// Looked up again on every reconnect: a full i3 restart changes the path.
+    Discover,
+}
+
+impl Source {
+    fn path(&self) -> Result<PathBuf> {
+        match self {
+            Source::Fixed(p) => Ok(p.clone()),
+            Source::Discover => socket_path(),
+        }
+    }
+}
+
+/// Connects and subscribes. The stream is published in `current` before the handshake
+/// so `Drop` can close it even while we wait for the reply, which is bounded by a
+/// timeout. Afterwards reads block without limit: events come when they come.
+fn open(
+    path: &Path,
+    payload: &[u8],
+    current: &SharedStream,
+    stop: &AtomicBool,
+) -> Result<UnixStream> {
     let mut stream = UnixStream::connect(path)?;
+    set_timeouts(&stream, Some(DEFAULT_TIMEOUT))?;
+    *current.lock().unwrap() = Some(stream.try_clone()?);
+    if stop.load(Ordering::SeqCst) {
+        return Err(Error::Io(std::io::ErrorKind::Interrupted.into()));
+    }
     let reply: SuccessReply = serde_json::from_slice(&exchange(&mut stream, SUBSCRIBE, payload)?)?;
     if !reply.success {
         return Err(Error::Rejected(
             reply.error.unwrap_or_else(|| "subscribe failed".into()),
         ));
     }
-    *current.lock().unwrap() = Some(stream.try_clone()?);
+    stream.set_write_timeout(Some(DEFAULT_TIMEOUT))?;
+    stream.set_read_timeout(None)?;
     Ok(stream)
 }
 
 struct Worker {
-    path: PathBuf,
+    source: Source,
     payload: Vec<u8>,
     current: SharedStream,
     stop: Arc<AtomicBool>,
@@ -133,10 +167,11 @@ impl Worker {
         loop {
             match read_message(stream) {
                 Ok((kind, body)) if kind & 0x8000_0000 != 0 => {
-                    // An event this crate cannot parse is skipped, not fatal.
-                    if let Ok(event) = Event::parse(kind, &body)
-                        && self.tx.send(event).is_err()
-                    {
+                    // An unparsable event is not dropped silently: tell the consumer.
+                    let event = Event::parse(kind, &body).unwrap_or(Event::Unparsed {
+                        kind: kind & 0x7fff_ffff,
+                    });
+                    if self.tx.send(event).is_err() {
                         return false;
                     }
                 }
@@ -152,7 +187,11 @@ impl Worker {
             if self.stopped() {
                 return None;
             }
-            if let Ok(stream) = open(&self.path, &self.payload, &self.current) {
+            let opened = self
+                .source
+                .path()
+                .and_then(|p| open(&p, &self.payload, &self.current, &self.stop));
+            if let Ok(stream) = opened {
                 // Drop may have run between the check and `open` storing the clone.
                 if self.stopped() {
                     return None;

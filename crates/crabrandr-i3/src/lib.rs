@@ -12,7 +12,7 @@ mod frame;
 mod subscription;
 mod types;
 
-pub use client::{Client, socket_path};
+pub use client::{Client, DEFAULT_TIMEOUT, socket_path};
 pub use error::{Error, Result};
 pub use subscription::Subscription;
 pub use types::{

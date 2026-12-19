@@ -175,6 +175,9 @@ pub enum Event {
     Shutdown { change: String },
     /// A subscribed event type this crate does not model.
     Other { kind: u32 },
+    /// An event arrived that could not be parsed. State may have changed unseen:
+    /// re-query it, as after [`Event::Reconnected`].
+    Unparsed { kind: u32 },
     /// The subscription connection was lost and re-established. Events may have been
     /// missed in between: re-query the state.
     Reconnected,
