@@ -33,12 +33,18 @@
 //!   takes one that moves the fewest outputs off the CRTC they are on, since a move
 //!   flickers, then shares the fewest CRTCs between outputs; ties go to the first in the
 //!   server's CRTC order, current CRTC first.
-//!   Two outputs share a CRTC only when they show the same mode id, position, rotation,
-//!   reflection and scale and each lists the other as a clone.
+//!   Outputs share a CRTC only when they show the same position, rotation, reflection and
+//!   scale, each lists the others as clones, and all list one mode id for their mode: the
+//!   one the first of them chose if it is common, else the lowest common one. A bipartite
+//!   matching decides first whether every output can get a CRTC at all, so a layout with
+//!   too many outputs fails at once; searching for the best assignment only starts when
+//!   one exists.
 //! - **Screen.** The new size is the bounding box of the enabled outputs, at least the
 //!   screen's minimum; a larger box than the maximum is refused. The physical size keeps
 //!   the current DPI per axis, or assumes 96 DPI when the current physical size is unknown.
-//! - **Primary.** At most one output may be primary. A layout without one clears it.
+//! - **Layout.** [`ResolvedLayout::validate`] refuses what no display system takes (several
+//!   primaries, negative positions); the plan adds RandR's limit of 32767 for positions.
+//! - **Primary.** A layout without a primary output clears it.
 //!
 //! # Order
 //!
@@ -77,12 +83,20 @@
 //! cycle (two outputs swapping CRTCs) cannot be ordered: such a holder is replaced
 //! instead, which releases its outputs in the first step. Each replacement removes one CRTC
 //! from the in-place set, so this ends; within a phase, ties go to the server's CRTC order.
+//!
+//! # What the executor must do
+//!
+//! - Grab the server for the whole sequence, so no other client sees the intermediate
+//!   states or changes the configuration between two requests.
+//! - Read the current physical size for [`ScreenInfo`] from the connection setup (the
+//!   root screen's size in millimetres): no RandR request returns it without making the
+//!   server re-probe its outputs.
 
 use std::fmt;
 
 use crabrandr_core::backend::{ApplyError, ApplyStep};
 use crabrandr_core::model::{
-    ConnectorName, OutputConfig, OutputSettings, Position, Reflection, RequestedMode,
+    ConnectorName, LayoutError, OutputConfig, OutputSettings, Position, Reflection, RequestedMode,
     ResolvedLayout, Rotation, Scale, ScaleFactor,
 };
 use x11rb::protocol::randr;
@@ -171,7 +185,7 @@ pub enum PlanError {
         output: ConnectorName,
         mode: RequestedMode,
     },
-    /// The output's position is negative or beyond RandR's 16-bit coordinates.
+    /// The output's position is beyond RandR's 16-bit coordinates.
     PositionOutOfRange {
         output: ConnectorName,
         position: Position,
@@ -188,11 +202,9 @@ pub enum PlanError {
     ScaleNotSupported(ConnectorName),
     /// The outputs before this one, in the server's order, use up every CRTC it can use.
     NotEnoughCrtcs(ConnectorName),
-    /// More than one output is primary; names the second.
-    SeveralPrimaries {
-        first: ConnectorName,
-        second: ConnectorName,
-    },
+    /// The layout is invalid on any display system: several primaries, a negative
+    /// position.
+    Layout(LayoutError),
     /// The layout's bounding box exceeds the largest screen the server supports.
     ScreenTooLarge {
         width: u64,
@@ -214,8 +226,8 @@ impl PlanError {
             | Self::NoCrtc(output)
             | Self::RotationNotSupported { output, .. }
             | Self::ScaleNotSupported(output)
-            | Self::NotEnoughCrtcs(output)
-            | Self::SeveralPrimaries { second: output, .. } => Some(output),
+            | Self::NotEnoughCrtcs(output) => Some(output),
+            Self::Layout(error) => Some(error.output()),
             Self::State(TranslateError::UnknownMode { output, .. })
             | Self::State(TranslateError::UnknownCrtc { output, .. }) => Some(output),
             Self::NoEnabledOutput | Self::ScreenTooLarge { .. } => None,
@@ -230,12 +242,9 @@ impl PlanError {
             Self::ModeNotOffered { mode, .. } => {
                 format!("mode {} not offered", describe_mode(mode))
             }
-            Self::PositionOutOfRange { position, .. } => format!(
-                "position {},{} outside the range 0 to {}",
-                position.x,
-                position.y,
-                i16::MAX
-            ),
+            Self::PositionOutOfRange { position, .. } => {
+                format!("position {},{} beyond {}", position.x, position.y, i16::MAX)
+            }
             Self::NoCrtc(_) => "no CRTC can drive the output".into(),
             Self::RotationNotSupported {
                 rotation,
@@ -248,7 +257,7 @@ impl PlanError {
             ),
             Self::ScaleNotSupported(_) => "no CRTC supports scaling".into(),
             Self::NotEnoughCrtcs(_) => "not enough CRTCs".into(),
-            Self::SeveralPrimaries { first, .. } => format!("{first} is primary too"),
+            Self::Layout(error) => error.reason(),
             Self::ScreenTooLarge {
                 width,
                 height,
@@ -275,6 +284,12 @@ impl fmt::Display for PlanError {
 }
 
 impl std::error::Error for PlanError {}
+
+impl From<LayoutError> for PlanError {
+    fn from(error: LayoutError) -> Self {
+        Self::Layout(error)
+    }
+}
 
 impl From<TranslateError> for PlanError {
     fn from(error: TranslateError) -> Self {
@@ -335,6 +350,7 @@ pub fn plan(
     if !layout.outputs.values().any(OutputConfig::is_enabled) {
         return Err(PlanError::NoEnabledOutput);
     }
+    layout.validate()?;
     let targets = targets(state, layout)?;
     let assignment = assign_or_explain(&targets)?;
     let wanted = crtc_targets(state, &targets, &assignment);
@@ -402,6 +418,9 @@ struct Target {
     /// Its clones: the outputs it may share a CRTC with.
     clones: Vec<u32>,
     mode: u32,
+    /// Every mode id it lists for the same core mode as [`mode`](Self::mode), lowest
+    /// first: outputs sharing a CRTC need one id they all list.
+    same_modes: Vec<u32>,
     x: i16,
     y: i16,
     rotation: u16,
@@ -417,16 +436,15 @@ struct Target {
 }
 
 impl Target {
-    /// Whether `other` shows exactly the same picture, so the two can share a CRTC.
+    /// Whether `other` shows the same picture: same position, rotation, reflection and
+    /// scale, and a mode id both list for their mode.
     fn same_picture(&self, other: &Target) -> bool {
-        (self.mode, self.x, self.y, self.rotation, self.transform)
-            == (
-                other.mode,
-                other.x,
-                other.y,
-                other.rotation,
-                other.transform,
-            )
+        (self.x, self.y, self.rotation, self.transform)
+            == (other.x, other.y, other.rotation, other.transform)
+            && self
+                .same_modes
+                .iter()
+                .any(|id| other.same_modes.contains(id))
     }
 
     fn can_share_with(&self, other: &Target) -> bool {
@@ -434,6 +452,19 @@ impl Target {
             && self.clones.contains(&other.id)
             && other.clones.contains(&self.id)
     }
+}
+
+/// The mode ids every output of `group` lists for its mode, lowest first.
+fn common_modes<'a>(group: impl IntoIterator<Item = &'a Target>) -> Vec<u32> {
+    let mut group = group.into_iter();
+    let Some(first) = group.next() else {
+        return Vec::new();
+    };
+    let mut common = first.same_modes.clone();
+    for target in group {
+        common.retain(|id| target.same_modes.contains(id));
+    }
+    common
 }
 
 fn output_name(info: &OutputInfo) -> ConnectorName {
@@ -456,16 +487,7 @@ fn targets(state: &RandrState, layout: &ResolvedLayout) -> Result<Vec<Target>, P
         let Some(OutputConfig::Enabled(settings)) = layout.outputs.get(&name) else {
             continue;
         };
-        let target = target(state, info, name, settings)?;
-        if target.primary
-            && let Some(first) = targets.iter().find(|other| other.primary)
-        {
-            return Err(PlanError::SeveralPrimaries {
-                first: first.name.clone(),
-                second: target.name,
-            });
-        }
-        targets.push(target);
+        targets.push(target(state, info, name, settings)?);
     }
     Ok(targets)
 }
@@ -486,11 +508,9 @@ fn target(
         output: name.clone(),
         position: settings.position,
     };
+    // `ResolvedLayout::validate` ruled out negative positions.
     let x = i16::try_from(settings.position.x).map_err(|_| position_out_of_range())?;
     let y = i16::try_from(settings.position.y).map_err(|_| position_out_of_range())?;
-    if x < 0 || y < 0 {
-        return Err(position_out_of_range());
-    }
 
     let rotation = rotation_bits(settings.rotation, settings.reflection);
     let (width, height) = match settings.rotation {
@@ -536,10 +556,27 @@ fn target(
     candidates.sort_unstable_by_key(|&index| (Some(index) != current, index));
     candidates.dedup();
 
+    let chosen = core_mode(mode);
+    let mut same_modes: Vec<u32> = info
+        .modes
+        .iter()
+        .copied()
+        .filter(|&id| {
+            state
+                .modes
+                .iter()
+                .find(|other| other.id == id)
+                .is_some_and(|other| core_mode(other) == chosen)
+        })
+        .collect();
+    same_modes.sort_unstable();
+    same_modes.dedup();
+
     Ok(Target {
         id: info.id,
         clones: info.clones.clone(),
         mode: mode.id,
+        same_modes,
         x,
         y,
         rotation,
@@ -635,9 +672,10 @@ type Cost = (usize, usize);
 
 /// The best CRTC per target, as indices into the state's CRTCs; `None` if there is none.
 ///
-/// An exhaustive search, pruned by the best cost so far: a screen has a handful of CRTCs
-/// and outputs, and without sharing at most `CRTCs! / (CRTCs - outputs)!` assignments
-/// exist.
+/// A search over all assignments, cut short by a lower bound on what the outputs still
+/// to place will cost: those whose current CRTC is out of reach will move, and those
+/// beyond the free CRTCs will share. Callers rule out the unsatisfiable case first with
+/// [`first_without_crtc`], since the bound only works against an assignment found.
 fn assign(targets: &[Target]) -> Option<Vec<usize>> {
     struct Search<'a> {
         targets: &'a [Target],
@@ -648,24 +686,56 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
     }
 
     impl Search<'_> {
+        /// Whether the target at `index` can go to `crtc` next to the targets already
+        /// there.
+        fn can_join(&self, index: usize, crtc: usize) -> bool {
+            let target = &self.targets[index];
+            let users = &self.users[crtc];
+            users
+                .iter()
+                .all(|&user| target.can_share_with(&self.targets[user]))
+                && (users.is_empty()
+                    || !common_modes(
+                        users
+                            .iter()
+                            .map(|&user| &self.targets[user])
+                            .chain([target]),
+                    )
+                    .is_empty())
+        }
+
+        /// A lower bound on the cost of placing the targets from `next` on.
+        fn bound(&self, next: usize) -> Cost {
+            let remaining = self.targets.len() - next;
+            let free = self.users.iter().filter(|users| users.is_empty()).count();
+            let moved = (next..self.targets.len())
+                .filter(|&index| {
+                    let target = &self.targets[index];
+                    target.current.is_some_and(|current| {
+                        !target.candidates.contains(&current) || !self.can_join(index, current)
+                    })
+                })
+                .count();
+            (moved, remaining.saturating_sub(free))
+        }
+
         fn run(&mut self, cost: Cost) {
             let next = self.chosen.len();
             let Some(target) = self.targets.get(next) else {
                 self.best = Some((cost, self.chosen.clone()));
                 return;
             };
+            if let Some((best, _)) = &self.best {
+                let bound = self.bound(next);
+                if (cost.0 + bound.0, cost.1 + bound.1) >= *best {
+                    return;
+                }
+            }
             for &crtc in &target.candidates {
-                let shared = match self.users[crtc].as_slice() {
-                    [] => 0,
-                    users
-                        if users
-                            .iter()
-                            .all(|&user| target.can_share_with(&self.targets[user])) =>
-                    {
-                        1
-                    }
-                    _ => continue,
-                };
+                if !self.can_join(next, crtc) {
+                    continue;
+                }
+                let shared = usize::from(!self.users[crtc].is_empty());
                 let moved = usize::from(target.current.is_some_and(|current| current != crtc));
                 let cost = (cost.0 + moved, cost.1 + shared);
                 // Keeps the first of equally good assignments.
@@ -681,14 +751,9 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
         }
     }
 
-    let crtcs = targets
-        .iter()
-        .flat_map(|target| target.candidates.iter().map(|&index| index + 1))
-        .max()
-        .unwrap_or(0);
     let mut search = Search {
         targets,
-        users: vec![Vec::new(); crtcs],
+        users: vec![Vec::new(); crtc_count(targets)],
         chosen: Vec::with_capacity(targets.len()),
         best: None,
     };
@@ -696,16 +761,103 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
     search.best.map(|(_, chosen)| chosen)
 }
 
+/// One more than the highest CRTC index any target can use.
+fn crtc_count(targets: &[Target]) -> usize {
+    targets
+        .iter()
+        .flat_map(|target| target.candidates.iter().map(|&index| index + 1))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The index of the first target, in the server's order, that the ones before it leave
+/// without a CRTC even if every group of outputs that could share needed one CRTC only;
+/// `None` if there is none.
+///
+/// A bipartite matching of those groups to CRTCs, grown one target at a time along
+/// augmenting paths. Without outputs that could share, every group is one output and the
+/// answer is exact.
+fn first_without_crtc(targets: &[Target]) -> Option<usize> {
+    // Group the targets that could share a CRTC, directly or through others.
+    let mut group: Vec<usize> = (0..targets.len()).collect();
+    for later in 0..targets.len() {
+        for earlier in 0..later {
+            let (from, to) = (group[later], group[earlier]);
+            if from != to && targets[later].can_share_with(&targets[earlier]) {
+                group
+                    .iter_mut()
+                    .filter(|g| **g == from)
+                    .for_each(|g| *g = to);
+            }
+        }
+    }
+    let crtcs = crtc_count(targets);
+    let candidates: Vec<Vec<usize>> = (0..targets.len())
+        .map(|label| {
+            let mut union: Vec<usize> = (0..targets.len())
+                .filter(|&index| group[index] == label)
+                .flat_map(|index| targets[index].candidates.iter().copied())
+                .collect();
+            union.sort_unstable();
+            union.dedup();
+            union
+        })
+        .collect();
+
+    fn augment(
+        label: usize,
+        candidates: &[Vec<usize>],
+        holder: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> bool {
+        for &crtc in &candidates[label] {
+            if std::mem::replace(&mut seen[crtc], true) {
+                continue;
+            }
+            let free = match holder[crtc] {
+                None => true,
+                Some(other) => augment(other, candidates, holder, seen),
+            };
+            if free {
+                holder[crtc] = Some(label);
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut holder = vec![None; crtcs];
+    let mut placed = vec![false; targets.len()];
+    for (index, &label) in group.iter().enumerate() {
+        if placed[label] {
+            continue;
+        }
+        if !augment(label, &candidates, &mut holder, &mut vec![false; crtcs]) {
+            return Some(index);
+        }
+        placed[label] = true;
+    }
+    None
+}
+
 /// [`assign`], or the first output, in the server's order, that the ones before it leave
 /// without a CRTC.
+///
+/// The matching in [`first_without_crtc`] decides this at once unless outputs could
+/// share: then a group of them may need more than one CRTC, which only searching prefixes
+/// of the outputs tells.
 fn assign_or_explain(targets: &[Target]) -> Result<Vec<usize>, PlanError> {
+    let not_enough = |index: usize| PlanError::NotEnoughCrtcs(targets[index].name.clone());
+    if let Some(index) = first_without_crtc(targets) {
+        return Err(not_enough(index));
+    }
     if let Some(assignment) = assign(targets) {
         return Ok(assignment);
     }
     let failing = (1..targets.len())
         .find(|&count| assign(&targets[..count]).is_none())
         .unwrap_or(targets.len());
-    Err(PlanError::NotEnoughCrtcs(targets[failing - 1].name.clone()))
+    Err(not_enough(failing - 1))
 }
 
 /// What a CRTC shows: now, or once the layout is applied.
@@ -761,31 +913,41 @@ impl CrtcState {
 }
 
 /// Per CRTC index, what it shows once the layout is applied, or `None` for off.
+///
+/// Outputs sharing a CRTC show the mode id the first of them chose, if they all list it,
+/// else the lowest id they all list.
 fn crtc_targets(
     state: &RandrState,
     targets: &[Target],
     assignment: &[usize],
 ) -> Vec<Option<CrtcState>> {
-    let mut wanted: Vec<Option<CrtcState>> = state.crtcs.iter().map(|_| None).collect();
+    let mut groups: Vec<Vec<&Target>> = state.crtcs.iter().map(|_| Vec::new()).collect();
     for (target, &crtc) in targets.iter().zip(assignment) {
-        match &mut wanted[crtc] {
-            Some(shared) => shared.outputs.push(target.id),
-            slot @ None => {
-                *slot = Some(CrtcState {
-                    mode: target.mode,
-                    x: target.x,
-                    y: target.y,
-                    rotation: target.rotation,
-                    transform: target.transform,
-                    width: target.width,
-                    height: target.height,
-                    outputs: vec![target.id],
-                    name: Some(target.name.clone()),
-                })
-            }
-        }
+        groups[crtc].push(target);
     }
-    wanted
+    groups
+        .into_iter()
+        .map(|group| {
+            let first = *group.first()?;
+            let common = common_modes(group.iter().copied());
+            let mode = if common.contains(&first.mode) {
+                first.mode
+            } else {
+                common.first().copied().unwrap_or(first.mode)
+            };
+            Some(CrtcState {
+                mode,
+                x: first.x,
+                y: first.y,
+                rotation: first.rotation,
+                transform: first.transform,
+                width: first.width,
+                height: first.height,
+                outputs: group.iter().map(|target| target.id).collect(),
+                name: Some(first.name.clone()),
+            })
+        })
+        .collect()
 }
 
 /// Per CRTC index, what it shows now, or `None` for off.

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use crabrandr_core::model::{RefreshRate, Scale};
+use crabrandr_core::model::{LayoutError, RefreshRate, Scale};
 
 use super::*;
 use crate::translate;
@@ -1394,16 +1394,29 @@ fn unknown_output_is_rejected_when_enabled_and_ignored_when_disabled() {
 
 #[test]
 fn position_outside_the_coordinate_range_is_rejected() {
-    for (x, y) in [(-1, 0), (0, -120), (32_768, 0)] {
+    let at = |x, y| layout(&[("eDP-1", Some(settings(1920, 1080, x, y)))]);
+    // Negative positions are refused by core.
+    for (x, y) in [(-1, 0), (0, -120)] {
         assert_eq!(
-            plan_error(
-                single(),
-                &layout(&[("eDP-1", Some(settings(1920, 1080, x, y)))])
-            ),
+            plan_error(single(), &at(x, y)),
+            PlanError::Layout(LayoutError::NegativePosition {
+                output: ConnectorName::new("eDP-1"),
+                position: Position { x, y },
+            })
+        );
+    }
+    for (x, y) in [(32_768, 0), (0, 40_000)] {
+        let error = plan_error(single(), &at(x, y));
+        assert_eq!(
+            error,
             PlanError::PositionOutOfRange {
                 output: ConnectorName::new("eDP-1"),
                 position: Position { x, y },
             }
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("eDP-1: position {x},{y} beyond 32767")
         );
     }
 }
@@ -1456,18 +1469,19 @@ fn several_primaries_are_rejected() {
             ("DP-1", Some(primary(settings(2560, 1440, 1920, 0)))),
         ]),
     );
+    // Checked by core, in connector order.
     assert_eq!(
         error,
-        PlanError::SeveralPrimaries {
-            first: ConnectorName::new("eDP-1"),
-            second: ConnectorName::new("DP-1"),
-        }
+        PlanError::Layout(LayoutError::SeveralPrimaries {
+            first: ConnectorName::new("DP-1"),
+            second: ConnectorName::new("eDP-1"),
+        })
     );
     assert_eq!(
         ApplyError::from(error),
         ApplyError::Rejected {
-            output: Some(ConnectorName::new("DP-1")),
-            reason: "eDP-1 is primary too".into(),
+            output: Some(ConnectorName::new("eDP-1")),
+            reason: "DP-1 is primary too".into(),
         }
     );
 }
@@ -1610,4 +1624,154 @@ fn existing_mirror_on_one_crtc_is_left_alone() {
         ("DP-1", Some(settings(1920, 1080, 0, 0))),
     ]);
     assert_eq!(run((state, screen), &mirror), vec![]);
+}
+
+// Sharing a mode id, and failing fast.
+
+/// Two monitors that list the same two ids for 1920x1080 at 60 Hz, each preferring
+/// another one, both only on C0, and clones of each other.
+fn clones_on_one_crtc(panel_modes: &[u32], external_modes: &[u32]) -> RandrState {
+    let mut state = machine();
+    state.outputs[0].modes = panel_modes.to_vec();
+    state.outputs[1].modes = external_modes.to_vec();
+    for output in &mut state.outputs[..2] {
+        output.crtcs = vec![C0];
+    }
+    state.outputs[0].clones = vec![DP1];
+    state.outputs[1].clones = vec![EDP];
+    state
+}
+
+fn mirrored() -> ResolvedLayout {
+    layout(&[
+        ("eDP-1", Some(settings(1920, 1080, 0, 0))),
+        ("DP-1", Some(settings(1920, 1080, 0, 0))),
+    ])
+}
+
+#[test]
+fn clones_share_a_mode_id_both_list() {
+    // The panel prefers M1080, DP-1 M1080_ALT: they share the panel's choice.
+    let state = clones_on_one_crtc(&[M1080, M1080_ALT], &[M1080_ALT, M1080]);
+    let requests = run((state, screen(1920, 1080)), &mirrored());
+    let configs = configs(&requests);
+    assert_eq!(configs.len(), 1);
+    assert_eq!(
+        (configs[0].mode, &configs[0].outputs[..]),
+        (M1080, &[EDP, DP1][..])
+    );
+}
+
+#[test]
+fn clones_fall_back_to_the_lowest_common_mode_id() {
+    // The panel prefers M1080_ALT, which DP-1 does not list.
+    let state = clones_on_one_crtc(&[M1080_ALT, M1080], &[M1080]);
+    let requests = run((state, screen(1920, 1080)), &mirrored());
+    assert_eq!(configs(&requests)[0].mode, M1080);
+
+    // No id in common: no sharing.
+    let state = clones_on_one_crtc(&[M1080_ALT], &[M1080]);
+    assert_eq!(
+        plan_error((state, screen(1920, 1080)), &mirrored()),
+        PlanError::NotEnoughCrtcs(ConnectorName::new("DP-1"))
+    );
+}
+
+/// `outputs` monitors offering 1920x1080 on `crtcs` CRTCs, each output able to use every
+/// CRTC, and a layout putting them side by side.
+fn wall(outputs: u32, crtcs: u32) -> (RandrState, ScreenInfo, ResolvedLayout) {
+    let crtc_ids: Vec<u32> = (0..crtcs).map(|index| 0x200 + index).collect();
+    let state = RandrState {
+        outputs: (0..outputs)
+            .map(|index| OutputInfo {
+                crtcs: crtc_ids.clone(),
+                ..output(0x100 + index, &format!("DP-{index}"), &[M1080])
+            })
+            .collect(),
+        crtcs: crtc_ids.iter().map(|&id| crtc_off(id)).collect(),
+        modes: modes(),
+        primary: 0,
+    };
+    let screen = ScreenInfo {
+        max_width: 32_767,
+        ..screen(1920, 1080)
+    };
+    let names: Vec<String> = (0..outputs).map(|index| format!("DP-{index}")).collect();
+    let wanted: Vec<(&str, Option<OutputSettings>)> = names
+        .iter()
+        .zip(0..)
+        .map(|(name, index)| (name.as_str(), Some(settings(1920, 1080, index * 1920, 0))))
+        .collect();
+    (state, screen, layout(&wanted))
+}
+
+#[track_caller]
+fn quickly<T>(work: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let result = work();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "took {:?}",
+        start.elapsed()
+    );
+    result
+}
+
+#[test]
+fn too_many_outputs_fail_at_once() {
+    let (state, screen, wanted) = wall(11, 10);
+    assert_eq!(
+        quickly(|| plan_error((state, screen), &wanted)),
+        PlanError::NotEnoughCrtcs(ConnectorName::new("DP-10"))
+    );
+}
+
+#[test]
+fn many_outputs_that_all_move_are_placed_at_once() {
+    // Every output is on its own CRTC but may only use the others.
+    let (mut state, screen, wanted) = wall(11, 11);
+    for index in 0..11 {
+        let crtc = state.crtcs[index].id;
+        let id = state.outputs[index].id;
+        let x = i16::try_from(index * 1920).unwrap();
+        light(
+            &mut state,
+            id,
+            crtc,
+            M1080,
+            (x, 0),
+            ROTATE_0,
+            CrtcInfo::IDENTITY,
+        );
+        state.outputs[index].crtcs.retain(|&other| other != crtc);
+    }
+    let screen = ScreenInfo {
+        width: 21_120,
+        ..screen
+    };
+    quickly(|| run((state, screen), &wanted));
+}
+
+#[test]
+fn many_mirrored_clones_share_one_crtc_at_once() {
+    let (mut state, screen, _) = wall(11, 10);
+    let ids: Vec<u32> = state.outputs.iter().map(|output| output.id).collect();
+    for output in &mut state.outputs {
+        output.clones = ids.iter().copied().filter(|&id| id != output.id).collect();
+    }
+    let names: Vec<String> = (0..11).map(|index| format!("DP-{index}")).collect();
+    let all_at_origin: Vec<(&str, Option<OutputSettings>)> = names
+        .iter()
+        .map(|name| (name.as_str(), Some(settings(1920, 1080, 0, 0))))
+        .collect();
+    let requests = quickly(|| run((state, screen), &layout(&all_at_origin)));
+    let configs = configs(&requests);
+    assert_eq!(configs.len(), 10);
+    assert_eq!(
+        configs
+            .iter()
+            .map(|config| config.outputs.len())
+            .sum::<usize>(),
+        11
+    );
 }

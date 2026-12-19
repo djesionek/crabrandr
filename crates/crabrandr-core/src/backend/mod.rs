@@ -8,7 +8,7 @@ pub mod fake;
 
 use std::{fmt, sync::mpsc::Receiver};
 
-use crate::model::{ConnectorName, Output, ResolvedLayout};
+use crate::model::{ConnectorName, LayoutError, Output, ResolvedLayout};
 
 /// A connection to a display system: query outputs, apply layouts, report changes.
 ///
@@ -121,7 +121,8 @@ pub enum ApplyError {
     #[error("layout leaves no output enabled")]
     NoEnabledOutput,
     /// The display system cannot take the layout: no such output, mode not offered, not
-    /// enough CRTCs, screen larger than the maximum, … Refused before anything changed.
+    /// enough CRTCs, screen larger than the maximum, an invalid layout
+    /// ([`LayoutError`]), … Refused before anything changed.
     #[error("layout rejected{}: {reason}", on(.output))]
     Rejected {
         /// The output the layout cannot be taken for; `None` when the reason belongs to no
@@ -156,6 +157,16 @@ pub enum ApplyError {
     /// layout partly applied.
     #[error(transparent)]
     Backend(#[from] BackendError),
+}
+
+impl From<LayoutError> for ApplyError {
+    /// An invalid layout is rejected, naming the output.
+    fn from(error: LayoutError) -> Self {
+        Self::Rejected {
+            output: Some(error.output().clone()),
+            reason: error.reason(),
+        }
+    }
 }
 
 /// " on DP-2" for an error that belongs to an output, nothing otherwise.

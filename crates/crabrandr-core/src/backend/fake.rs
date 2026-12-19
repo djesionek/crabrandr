@@ -283,6 +283,7 @@ impl State {
     }
 
     fn validate(&self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        layout.validate()?;
         for (connector, config) in &layout.outputs {
             let output = self
                 .outputs
@@ -718,6 +719,32 @@ mod tests {
         assert_eq!(backend.query().unwrap(), before);
         assert!(display.applied().is_empty());
         assert!(display.steps(&all_off).is_empty());
+    }
+
+    #[test]
+    fn apply_rejects_an_invalid_layout() {
+        let display = docked();
+        let mut backend = display.backend();
+        let before = backend.query().unwrap();
+        let two_primaries = layout([("eDP-1", enabled(0, true)), ("DP-1", enabled(1920, true))]);
+        assert_eq!(
+            backend.apply(&two_primaries),
+            Err(ApplyError::Rejected {
+                output: Some(connector("eDP-1")),
+                reason: "DP-1 is primary too".into(),
+            })
+        );
+        let left_of_zero = layout([("eDP-1", enabled(-1920, true))]);
+        assert_eq!(
+            backend.apply(&left_of_zero),
+            Err(ApplyError::Rejected {
+                output: Some(connector("eDP-1")),
+                reason: "position -1920,0 is negative".into(),
+            })
+        );
+        assert_eq!(backend.query().unwrap(), before);
+        assert!(display.applied().is_empty());
+        assert!(display.steps(&two_primaries).is_empty());
     }
 
     #[test]
