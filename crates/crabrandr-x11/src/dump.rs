@@ -97,11 +97,10 @@ const KEPT_TAGS: [u8; 8] = [0xFC, 0xFD, 0xFB, 0xFA, 0xF9, 0xF8, 0xF7, 0x10];
 ///
 /// Per EDID, an allow-list: the base block keeps its header, vendor, product code, dates,
 /// basic parameters, standard timings, detailed timing descriptors and the display
-/// descriptors in [`KEPT_TAGS`]. Of those, the dummy descriptor (0x10) keeps nothing but
-/// its tag and the range limits descriptor (0xFD) is rebuilt from its defined fields, so
-/// neither can carry text in bytes the standard leaves free. Any other descriptor becomes
-/// a dummy descriptor. Extension
-/// blocks are dropped, because they can carry serial strings too, and the checksum is
+/// descriptors in [`KEPT_TAGS`]. Each of those is rewritten from the fields the standard
+/// defines for it (`rebuild_display_descriptor`): reserved bits and bytes become 0 and
+/// unused tails the standard's filler, so no text can hide in them. Any other descriptor
+/// becomes a dummy descriptor. Extension blocks are dropped, because they can carry serial strings too, and the checksum is
 /// fixed. The serial number field is replaced by a number counted from 1 in order of first
 /// appearance of the EDID's serial data, so monitors that differed still differ and
 /// monitors that were identical stay identical (R-PROF-2). An EDID shorter than one block
@@ -133,11 +132,7 @@ pub fn redact(state: &RandrState) -> RandrState {
                 descriptor[3] = 0x10;
             } else if is_display_descriptor(descriptor) {
                 let before = descriptor.to_vec();
-                match descriptor[3] {
-                    0x10 => descriptor[4..].fill(0),
-                    0xFD => rebuild_range_limits(descriptor),
-                    _ => {}
-                }
+                rebuild_display_descriptor(descriptor);
                 if before != *descriptor {
                     key.extend_from_slice(&before);
                 }
@@ -160,21 +155,77 @@ fn is_display_descriptor(descriptor: &[u8]) -> bool {
     descriptor[..3] == [0, 0, 0]
 }
 
-/// Rewrites a range limits descriptor (0xFD) from its defined fields only: the offsets
-/// byte (4, low nibble), the vertical and horizontal rate limits and the maximum pixel
-/// clock (5-9), the timing support flag (10) and, for the flags that define them, the
-/// secondary GTF (0x02) or CVT (0x04) fields (11-17). Every other byte, including the
-/// free bytes after the flag "default GTF" (0x00) and after an undefined flag, becomes the
-/// standard filler: line feed, then spaces.
-fn rebuild_range_limits(descriptor: &mut [u8]) {
-    descriptor[4] &= 0x0F;
-    match descriptor[10] {
-        0x02 | 0x04 => {}
-        _ => {
-            descriptor[10] = 0;
-            descriptor[11] = 0x0A;
-            descriptor[12..].fill(0x20);
+/// Filler of the unused tail of a descriptor: a line feed, then spaces.
+fn pad_text(tail: &mut [u8]) {
+    if let Some((first, rest)) = tail.split_first_mut() {
+        *first = 0x0A;
+        rest.fill(0x20);
+    }
+}
+
+/// Rewrites a kept display descriptor from the fields EDID 1.4 defines for its tag, so that
+/// bytes the standard leaves reserved or unused cannot carry anything: reserved bits and
+/// bytes become 0 and the unused tail the filler the standard names (a line feed and
+/// spaces for text, 0x0A for a lone pad byte). Byte 4 is reserved in all of them but 0xFD.
+fn rebuild_display_descriptor(d: &mut [u8]) {
+    if d[3] != 0xFD {
+        d[4] = 0;
+    }
+    match d[3] {
+        // Dummy: everything after the tag is free.
+        0x10 => d[4..].fill(0),
+        // Monitor name: text up to the line feed (13 characters at most), then the filler.
+        0xFC => {
+            if let Some(end) = d[5..].iter().position(|&byte| byte == 0x0A) {
+                pad_text(&mut d[5 + end..]);
+            }
         }
+        // Range limits: byte 4 holds the rate offsets in bits 0-3; 5-9 are limits; 10 says
+        // what 11-17 hold.
+        0xFD => {
+            d[4] &= 0x0F;
+            match d[10] {
+                // Default GTF, or limits only: 11-17 are unused.
+                0x00 | 0x01 => pad_text(&mut d[11..]),
+                // Secondary GTF: 11 is reserved, 12-17 are fields.
+                0x02 => d[11] = 0,
+                // CVT: 11-13 and 17 are fields; 14 and 15 keep bits 7-3, 16 bits 7-4.
+                0x04 => {
+                    d[14] &= 0xF8;
+                    d[15] &= 0xF8;
+                    d[16] &= 0xF0;
+                }
+                _ => {
+                    d[10] = 0;
+                    pad_text(&mut d[11..]);
+                }
+            }
+        }
+        // Colour point: two white points (index, low bits in 3-0 of the second byte, two
+        // high bytes, gamma), then 0x0A, 0x20, 0x20.
+        0xFB => {
+            d[6] &= 0x0F;
+            d[11] &= 0x0F;
+            pad_text(&mut d[15..]);
+        }
+        // Standard timings: six 2-byte identifiers, then a 0x0A pad byte.
+        0xFA => d[17] = 0x0A,
+        // Colour management data: version and six pairs of coefficients, no free byte.
+        0xF9 => {}
+        // CVT timing codes: a version byte, then four 3-byte codes whose bits 1-0 of the
+        // second byte and bit 7 of the third are reserved.
+        0xF8 => {
+            for code in d[6..18].chunks_exact_mut(3) {
+                code[1] &= 0xFC;
+                code[2] &= 0x7F;
+            }
+        }
+        // Established timings III: revision byte, 44 timing bits, then reserved bytes.
+        0xF7 => {
+            d[11] &= 0xF0;
+            d[12..].fill(0);
+        }
+        _ => {}
     }
 }
 
@@ -365,8 +416,8 @@ mod tests {
 
     #[test]
     fn redaction_keeps_allowed_descriptors_and_timings() {
-        // 0xFD and 0x10 are kept in form only: see the tests that rewrite their free bytes.
-        for tag in [0xFC, 0xFB, 0xFA, 0xF9, 0xF8, 0xF7] {
+        // The other tags are rewritten: see the tests of their free bytes.
+        for tag in [0xFC] {
             let state = state_of(vec![Some(synthetic_edid(1, Some((tag, "KEEP")), 0))]);
             let redacted = redact(&state);
             assert_eq!(
@@ -429,14 +480,124 @@ mod tests {
         assert_eq!(bytes[82], 0);
         assert!(!bytes.windows(6).any(|w| w == b"SECRET"));
 
-        // Secondary GTF and CVT carry defined fields: kept.
-        for flag in [0x02, 0x04] {
-            let tail = [1, 2, 3, 4, 5, 6, 7];
-            let state = state_of(vec![Some(range_limits(flag, &tail))]);
-            let bytes = data(&redact(&state), 0).to_vec();
-            assert_eq!(bytes[82], flag);
-            assert_eq!(bytes[83..90], tail);
+        // Limits only: 11-17 are unused, and the flag stays.
+        let state = state_of(vec![Some(range_limits(1, b"SECRET9"))]);
+        let bytes = data(&redact(&state), 0).to_vec();
+        assert_eq!(bytes[82], 1);
+        assert_eq!(bytes[83], 0x0A);
+        assert!(bytes[84..90].iter().all(|&byte| byte == 0x20));
+
+        // Secondary GTF: byte 11 is reserved, 12-17 are fields.
+        let state = state_of(vec![Some(range_limits(0x02, b"S\x01\x02\x03\x04\x05\x06"))]);
+        let bytes = data(&redact(&state), 0).to_vec();
+        assert_eq!(bytes[82], 0x02);
+        assert_eq!(bytes[83], 0, "the reserved byte is cleared");
+        assert_eq!(bytes[84..90], [1, 2, 3, 4, 5, 6]);
+
+        // CVT: reserved bits of 14, 15 and 16 go; the fields stay.
+        let state = state_of(vec![Some(range_limits(
+            0x04,
+            &[0x11, 0xAB, 0xCD, 0xFF, 0xFF, 0xFF, 0x3C],
+        ))]);
+        let bytes = data(&redact(&state), 0).to_vec();
+        assert_eq!(bytes[82], 0x04);
+        assert_eq!(bytes[83..90], [0x11, 0xAB, 0xCD, 0xF8, 0xF8, 0xF0, 0x3C]);
+    }
+
+    /// An EDID with `bytes` as the descriptor at 72, redacted, and what is at 72 afterwards.
+    fn redacted_descriptor(bytes: [u8; DESCRIPTOR_LEN]) -> [u8; DESCRIPTOR_LEN] {
+        let mut edid = synthetic_edid(1, None, 0);
+        edid[72..90].copy_from_slice(&bytes);
+        let redacted = redact(&state_of(vec![Some(edid)]));
+        data(&redacted, 0)[72..90].try_into().unwrap()
+    }
+
+    fn descriptor(tag: u8, body: &[u8]) -> [u8; DESCRIPTOR_LEN] {
+        let mut bytes = [0u8; DESCRIPTOR_LEN];
+        bytes[3] = tag;
+        bytes[4..4 + body.len()].copy_from_slice(body);
+        bytes
+    }
+
+    #[test]
+    fn redaction_clears_everything_after_the_name_in_a_monitor_name() {
+        let name = redacted_descriptor(descriptor(0xFC, b"\x07ABC\nSECRET9Z"));
+        assert_eq!(name[4], 0, "byte 4 is reserved");
+        assert_eq!(&name[5..9], b"ABC\n");
+        assert!(name[9..].iter().all(|&byte| byte == 0x20));
+        // A name of the full 13 characters has no filler.
+        let full = descriptor(0xFC, b"\0ABCDEFGHIJKLM");
+        assert_eq!(redacted_descriptor(full), full);
+    }
+
+    #[test]
+    fn redaction_clears_reserved_bytes_of_a_colour_point() {
+        let mut body = [0u8; 14];
+        body[1] = 1; // white point index
+        body[2] = 0xFF; // low bits: only 3-0 are defined
+        body[3..6].copy_from_slice(&[0x11, 0x22, 0x33]);
+        body[6] = 2;
+        body[7] = 0xF5;
+        body[8..11].copy_from_slice(&[0x44, 0x55, 0x66]);
+        body[11..].copy_from_slice(b"SEC");
+        let out = redacted_descriptor(descriptor(0xFB, &body));
+        assert_eq!(out[4], 0);
+        assert_eq!(out[5..7], [1, 0x0F]);
+        assert_eq!(out[7..10], [0x11, 0x22, 0x33]);
+        assert_eq!(out[10], 2);
+        assert_eq!(out[11], 0x05);
+        assert_eq!(out[12..15], [0x44, 0x55, 0x66]);
+        assert_eq!(out[15..], [0x0A, 0x20, 0x20]);
+    }
+
+    #[test]
+    fn redaction_clears_the_pad_of_standard_timings() {
+        let mut body = [0u8; 14];
+        for (index, byte) in body.iter_mut().enumerate() {
+            *byte = 0x40 + index as u8;
         }
+        let out = redacted_descriptor(descriptor(0xFA, &body));
+        assert_eq!(out[4], 0, "byte 4 is reserved");
+        assert_eq!(out[5], 0x41);
+        assert_eq!(out[6..17], descriptor(0xFA, &body)[6..17]);
+        assert_eq!(out[17], 0x0A);
+    }
+
+    #[test]
+    fn redaction_clears_reserved_byte_of_colour_management_data() {
+        let mut body = [0u8; 14];
+        body[0] = 0x55;
+        body[1] = 3;
+        body[2..].fill(0x66);
+        let out = redacted_descriptor(descriptor(0xF9, &body));
+        assert_eq!(out[4], 0);
+        assert_eq!(out[5..], descriptor(0xF9, &body)[5..]);
+    }
+
+    #[test]
+    fn redaction_clears_reserved_bits_of_cvt_timing_codes() {
+        let mut body = [0xFFu8; 14];
+        body[0] = 0x77;
+        body[1] = 1;
+        let out = redacted_descriptor(descriptor(0xF8, &body));
+        assert_eq!(out[4], 0);
+        assert_eq!(out[5], 1);
+        for code in out[6..].chunks_exact(3) {
+            assert_eq!(code, [0xFF, 0xFC, 0x7F]);
+        }
+    }
+
+    #[test]
+    fn redaction_clears_reserved_bytes_of_established_timings_iii() {
+        let mut body = [0xFFu8; 14];
+        body[0] = 0x66;
+        body[1] = 0x0A;
+        let out = redacted_descriptor(descriptor(0xF7, &body));
+        assert_eq!(out[4], 0);
+        assert_eq!(out[5], 0x0A);
+        assert_eq!(out[6..11], [0xFF; 5]);
+        assert_eq!(out[11], 0xF0);
+        assert!(out[12..].iter().all(|&byte| byte == 0));
     }
 
     #[test]
