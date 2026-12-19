@@ -8,6 +8,7 @@ pub mod arandr;
 pub mod backend;
 pub mod config;
 pub mod debounce;
+pub mod fingerprint;
 pub mod identity;
 pub mod internal;
 pub mod lid;
