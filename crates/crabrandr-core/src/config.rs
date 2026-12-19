@@ -1,0 +1,366 @@
+//! The `config.toml` file (SPEC §5). Every key is optional; missing keys, and a missing
+//! file, give the defaults.
+
+use std::{fs, io, path::Path};
+
+use toml_edit::{DocumentMut, Item, Table, Value};
+
+/// What to do when the connected setup matches no profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnUnknownSetup {
+    /// Show the chooser.
+    Chooser,
+    /// Apply the named preset.
+    Preset(String),
+    /// Leave the layout alone.
+    Nothing,
+}
+
+/// The `[restore]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreConfig {
+    pub workspaces: bool,
+    pub windows: bool,
+    pub focus: bool,
+}
+
+/// The `[hooks]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HooksConfig {
+    pub pre_apply: Vec<String>,
+    pub post_apply: Vec<String>,
+    pub hook_timeout_s: u64,
+}
+
+/// The whole configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub debounce_ms: u64,
+    pub auto_save: bool,
+    pub lid_aware: bool,
+    pub on_unknown_setup: OnUnknownSetup,
+    pub confirm_timeout_s: u64,
+    pub tray: bool,
+    pub restore: RestoreConfig,
+    pub hooks: HooksConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            debounce_ms: 500,
+            auto_save: true,
+            lid_aware: true,
+            on_unknown_setup: OnUnknownSetup::Chooser,
+            confirm_timeout_s: 15,
+            tray: true,
+            restore: RestoreConfig {
+                workspaces: true,
+                windows: true,
+                focus: true,
+            },
+            hooks: HooksConfig {
+                pre_apply: Vec::new(),
+                post_apply: Vec::new(),
+                hook_timeout_s: 10,
+            },
+        }
+    }
+}
+
+/// Why a config file could not be loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read config file: {0}")]
+    Io(#[from] io::Error),
+    #[error("config is not valid TOML: {0}")]
+    Syntax(String),
+    #[error("invalid value for `{key}`: expected {expected}, found {found}")]
+    InvalidValue {
+        key: String,
+        expected: &'static str,
+        found: String,
+    },
+}
+
+impl Config {
+    /// Reads the file at `path`. A missing file gives the defaults.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Parses config text. Missing keys keep their defaults; unknown keys are ignored.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let doc: DocumentMut = text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| ConfigError::Syntax(e.to_string()))?;
+        let root = doc.as_table();
+        let mut c = Self::default();
+
+        set_uint(root, "", "debounce_ms", &mut c.debounce_ms)?;
+        set_bool(root, "", "auto_save", &mut c.auto_save)?;
+        set_bool(root, "", "lid_aware", &mut c.lid_aware)?;
+        set_uint_min(root, "", "confirm_timeout_s", 1, &mut c.confirm_timeout_s)?;
+        set_bool(root, "", "tray", &mut c.tray)?;
+        if let Some(item) = root.get("on_unknown_setup") {
+            c.on_unknown_setup = parse_on_unknown(item)?;
+        }
+        if let Some(t) = sub_table(root, "restore")? {
+            set_bool(t, "restore.", "workspaces", &mut c.restore.workspaces)?;
+            set_bool(t, "restore.", "windows", &mut c.restore.windows)?;
+            set_bool(t, "restore.", "focus", &mut c.restore.focus)?;
+        }
+        if let Some(t) = sub_table(root, "hooks")? {
+            set_strings(t, "hooks.", "pre_apply", &mut c.hooks.pre_apply)?;
+            set_strings(t, "hooks.", "post_apply", &mut c.hooks.post_apply)?;
+            set_uint_min(
+                t,
+                "hooks.",
+                "hook_timeout_s",
+                1,
+                &mut c.hooks.hook_timeout_s,
+            )?;
+        }
+        Ok(c)
+    }
+}
+
+fn describe(item: &Item) -> String {
+    match item {
+        Item::Value(Value::String(s)) => format!("string {:?}", s.value()),
+        Item::Value(Value::Integer(i)) => format!("integer {}", i.value()),
+        Item::Value(Value::Float(f)) => format!("float {}", f.value()),
+        Item::Value(Value::Boolean(b)) => format!("boolean {}", b.value()),
+        Item::Value(Value::Array(_)) => "an array".into(),
+        Item::Value(_) => "a date/time or inline table".into(),
+        Item::Table(_) => "a table".into(),
+        _ => "an unsupported value".into(),
+    }
+}
+
+fn invalid(prefix: &str, name: &str, expected: &'static str, item: &Item) -> ConfigError {
+    ConfigError::InvalidValue {
+        key: format!("{prefix}{name}"),
+        expected,
+        found: describe(item),
+    }
+}
+
+fn sub_table<'a>(root: &'a Table, name: &str) -> Result<Option<&'a Table>, ConfigError> {
+    match root.get(name) {
+        None => Ok(None),
+        Some(item) => item
+            .as_table()
+            .map(Some)
+            .ok_or_else(|| invalid("", name, "a table", item)),
+    }
+}
+
+fn set_bool(t: &Table, prefix: &str, name: &str, out: &mut bool) -> Result<(), ConfigError> {
+    if let Some(item) = t.get(name) {
+        *out = item
+            .as_bool()
+            .ok_or_else(|| invalid(prefix, name, "true or false", item))?;
+    }
+    Ok(())
+}
+
+fn set_uint(t: &Table, prefix: &str, name: &str, out: &mut u64) -> Result<(), ConfigError> {
+    set_uint_min(t, prefix, name, 0, out)
+}
+
+fn set_uint_min(
+    t: &Table,
+    prefix: &str,
+    name: &str,
+    min: u64,
+    out: &mut u64,
+) -> Result<(), ConfigError> {
+    if let Some(item) = t.get(name) {
+        let expected = if min == 0 {
+            "a non-negative integer"
+        } else {
+            "an integer of at least 1"
+        };
+        *out = item
+            .as_integer()
+            .and_then(|i| u64::try_from(i).ok())
+            .filter(|v| *v >= min)
+            .ok_or_else(|| invalid(prefix, name, expected, item))?;
+    }
+    Ok(())
+}
+
+fn set_strings(
+    t: &Table,
+    prefix: &str,
+    name: &str,
+    out: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    const EXPECTED: &str = "an array of strings";
+    if let Some(item) = t.get(name) {
+        let arr = item
+            .as_array()
+            .ok_or_else(|| invalid(prefix, name, EXPECTED, item))?;
+        *out = arr
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or_else(|| invalid(prefix, name, EXPECTED, item))?;
+    }
+    Ok(())
+}
+
+fn parse_on_unknown(item: &Item) -> Result<OnUnknownSetup, ConfigError> {
+    const EXPECTED: &str = "\"chooser\", \"nothing\" or \"preset:<name>\"";
+    let s = item
+        .as_str()
+        .ok_or_else(|| invalid("", "on_unknown_setup", EXPECTED, item))?;
+    match s {
+        "chooser" => Ok(OnUnknownSetup::Chooser),
+        "nothing" => Ok(OnUnknownSetup::Nothing),
+        _ => match s.strip_prefix("preset:") {
+            Some(name) if !name.is_empty() => Ok(OnUnknownSetup::Preset(name.to_owned())),
+            _ => Err(invalid("", "on_unknown_setup", EXPECTED, item)),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_text_gives_spec_defaults() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c, Config::default());
+        assert_eq!(c.debounce_ms, 500);
+        assert!(c.auto_save && c.lid_aware && c.tray);
+        assert_eq!(c.on_unknown_setup, OnUnknownSetup::Chooser);
+        assert_eq!(c.confirm_timeout_s, 15);
+        assert!(c.restore.workspaces && c.restore.windows && c.restore.focus);
+        assert!(c.hooks.pre_apply.is_empty() && c.hooks.post_apply.is_empty());
+        assert_eq!(c.hooks.hook_timeout_s, 10);
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let dir = std::env::temp_dir().join("crabrandr-config-test-missing-dir");
+        let c = Config::load(&dir.join("config.toml")).unwrap();
+        assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn load_reads_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "crabrandr-config-load-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "debounce_ms = 100\n").unwrap();
+        let c = Config::load(&path);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(c.unwrap().debounce_ms, 100);
+    }
+
+    #[test]
+    fn missing_keys_keep_defaults() {
+        let c =
+            Config::parse("tray = false\n[restore]\nfocus = false\n[hooks]\npost_apply = [\"a\"]")
+                .unwrap();
+        assert!(!c.tray && !c.restore.focus);
+        assert!(c.restore.windows);
+        assert_eq!(c.hooks.post_apply, ["a"]);
+        assert_eq!(c.debounce_ms, 500);
+    }
+
+    #[test]
+    fn on_unknown_setup_variants() {
+        let p = |v: &str| {
+            Config::parse(&format!("on_unknown_setup = \"{v}\""))
+                .unwrap()
+                .on_unknown_setup
+        };
+        assert_eq!(p("nothing"), OnUnknownSetup::Nothing);
+        assert_eq!(p("preset:mirror"), OnUnknownSetup::Preset("mirror".into()));
+    }
+
+    fn err(text: &str) -> String {
+        Config::parse(text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn invalid_values_name_key_and_accepted_values() {
+        let e = err("on_unknown_setup = \"popup\"");
+        assert!(
+            e.contains("`on_unknown_setup`")
+                && e.contains("\"chooser\", \"nothing\" or \"preset:<name>\""),
+            "{e}"
+        );
+        let e = err("on_unknown_setup = \"preset:\"");
+        assert!(e.contains("preset:<name>"), "{e}");
+        let e = err("debounce_ms = -5");
+        assert!(
+            e.contains("`debounce_ms`") && e.contains("non-negative integer"),
+            "{e}"
+        );
+        let e = err("tray = \"yes\"");
+        assert!(e.contains("`tray`") && e.contains("true or false"), "{e}");
+        let e = err("[restore]\nwindows = 1");
+        assert!(e.contains("`restore.windows`"), "{e}");
+        let e = err("[hooks]\npre_apply = [1]");
+        assert!(
+            e.contains("`hooks.pre_apply`") && e.contains("array of strings"),
+            "{e}"
+        );
+        let e = err("confirm_timeout_s = 0");
+        assert!(
+            e.contains("`confirm_timeout_s`") && e.contains("at least 1"),
+            "{e}"
+        );
+        let e = err("[hooks]\nhook_timeout_s = 0");
+        assert!(
+            e.contains("`hooks.hook_timeout_s`") && e.contains("at least 1"),
+            "{e}"
+        );
+        let e = err("[hooks]\nhook_timeout_s = -1");
+        assert!(
+            e.contains("`hooks.hook_timeout_s`") && e.contains("at least 1"),
+            "{e}"
+        );
+        let e = err("[restore]\nworkspaces = \"on\"");
+        assert!(e.contains("`restore.workspaces`"), "{e}");
+        let e = err("[restore]\nfocus = 0");
+        assert!(e.contains("`restore.focus`"), "{e}");
+        let e = err("hooks = 3");
+        assert!(e.contains("`hooks`") && e.contains("a table"), "{e}");
+    }
+
+    #[test]
+    fn zero_debounce_is_valid_and_minimum_timeouts_accepted() {
+        let c =
+            Config::parse("debounce_ms = 0\nconfirm_timeout_s = 1\n[hooks]\nhook_timeout_s = 1")
+                .unwrap();
+        assert_eq!(
+            (c.debounce_ms, c.confirm_timeout_s, c.hooks.hook_timeout_s),
+            (0, 1, 1)
+        );
+    }
+
+    #[test]
+    fn syntax_error_is_reported() {
+        assert!(matches!(
+            Config::parse("tray = "),
+            Err(ConfigError::Syntax(_))
+        ));
+    }
+}

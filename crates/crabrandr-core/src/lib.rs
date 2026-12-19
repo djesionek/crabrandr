@@ -4,6 +4,8 @@
 //! All decisions are made here. This crate does no I/O to X11, i3 or D-Bus and
 //! contains no X11 or i3 types.
 
+pub mod config;
+
 #[cfg(test)]
 mod tests {
     #[test]

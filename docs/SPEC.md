@@ -242,6 +242,9 @@ post_apply = []
 hook_timeout_s = 10
 ```
 
+`confirm_timeout_s` and `hooks.hook_timeout_s` must be at least 1 (0 is rejected with an error
+naming the key); `debounce_ms = 0` is valid and means no debounce.
+
 ## 6. Quality requirements
 
 - **R-Q-1** The daemon's idle CPU use is not measurable (event-driven, no polling) and its
