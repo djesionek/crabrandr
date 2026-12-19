@@ -1,0 +1,322 @@
+//! [`WmIntegration`] for i3, on top of [`Client`] and [`Subscription`].
+
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crabrandr_core::model::ConnectorName;
+use crabrandr_core::wm::{
+    CommandOutcome, ContainerId, Window, WindowId, WmCommand, WmError, WmEvent, WmIntegration,
+    WmOutput, WmState, WmSubscription, WorkspaceState, X11WindowId,
+};
+
+use crate::{Client, Error, Event, EventKind, Node, Subscription};
+
+/// How often the forwarding thread checks whether it should stop.
+const STOP_POLL: Duration = Duration::from_millis(20);
+
+/// i3 behind the window manager seam of the core.
+#[derive(Debug)]
+pub struct I3Wm {
+    client: Client,
+    /// The socket to subscribe on; `None` looks it up again, as [`Client::connect`] does.
+    socket: Option<PathBuf>,
+}
+
+impl I3Wm {
+    /// Connects to the socket found by [`socket_path`](crate::socket_path).
+    pub fn connect() -> Result<Self, WmError> {
+        Ok(Self {
+            client: Client::connect().map_err(wm_error)?,
+            socket: None,
+        })
+    }
+
+    /// Connects to a specific socket.
+    pub fn connect_to(path: impl Into<PathBuf>) -> Result<Self, WmError> {
+        let path = path.into();
+        Ok(Self {
+            client: Client::connect_to(&path).map_err(wm_error)?,
+            socket: Some(path),
+        })
+    }
+}
+
+fn wm_error(error: Error) -> WmError {
+    match error {
+        Error::NoSocketPath => WmError::NotRunning,
+        Error::Io(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            WmError::NotRunning
+        }
+        Error::Io(_) | Error::Timeout => WmError::Connection(error.to_string()),
+        Error::Protocol(_) | Error::Parse(_) | Error::Rejected(_) => {
+            WmError::Protocol(error.to_string())
+        }
+    }
+}
+
+/// Every workspace of the tree. The tree holds what `GET_WORKSPACES` reports: the output a
+/// workspace is under, whether it is the one its output shows (first in the focus order of
+/// its parent) and whether the input focus is inside it. Taking all of it from one reply is
+/// what keeps workspaces and windows from describing two different moments. The internal
+/// `__i3` output and its workspaces are left out, as `GET_WORKSPACES` leaves them out.
+fn workspaces(root: &Node) -> Vec<WorkspaceState> {
+    let mut out = Vec::new();
+    collect_workspaces(root, None, None, &mut out);
+    out
+}
+
+fn collect_workspaces(
+    node: &Node,
+    output: Option<&str>,
+    parent: Option<&Node>,
+    out: &mut Vec<WorkspaceState>,
+) {
+    let output = if node.kind == "output" {
+        node.name.as_deref()
+    } else {
+        output
+    };
+    if node.kind == "workspace" {
+        if let (Some(name), Some(output)) = (node.name.as_deref(), output)
+            && !name.starts_with("__i3")
+        {
+            out.push(WorkspaceState {
+                name: name.to_owned(),
+                output: ConnectorName::new(output),
+                visible: parent.is_some_and(|p| p.focus.first() == Some(&node.id)),
+                focused: node.descendants().iter().any(|n| n.focused),
+            });
+        }
+        return;
+    }
+    for child in &node.nodes {
+        collect_workspaces(child, output, Some(node), out);
+    }
+}
+
+/// Every window of the tree with the workspace it is on. Containers without an X11 window
+/// (splits, workspaces) and windows outside a workspace (bars) are left out, and so are
+/// the internal `__i3` workspaces such as the scratchpad.
+fn windows(root: &Node) -> Vec<Window> {
+    let mut out = Vec::new();
+    collect_windows(root, None, &mut out);
+    out
+}
+
+fn collect_windows(node: &Node, workspace: Option<&str>, out: &mut Vec<Window>) {
+    let workspace = if node.kind == "workspace" {
+        node.name.as_deref()
+    } else {
+        workspace
+    };
+    if let (Some(x11), Some(workspace)) = (node.window, workspace)
+        && !workspace.starts_with("__i3")
+    {
+        let properties = node.window_properties.as_ref();
+        out.push(Window {
+            id: WindowId {
+                container: ContainerId::new(node.id),
+                x11: X11WindowId::new(x11),
+            },
+            class: properties.and_then(|p| p.class.clone()),
+            instance: properties.and_then(|p| p.instance.clone()),
+            workspace: workspace.to_owned(),
+        });
+    }
+    for child in node.nodes.iter().chain(&node.floating_nodes) {
+        collect_windows(child, workspace, out);
+    }
+}
+
+/// An i3 quoted string: `"` and `\` are escaped, everything else is literal.
+fn quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// Shows and focuses a workspace. `--no-auto-back-and-forth` keeps i3 from jumping to the
+/// previous workspace when the target is already focused and `workspace_auto_back_and_forth`
+/// is on. A workspace that does not exist is created (empty); the planner only names
+/// workspaces that exist.
+fn focus_workspace(workspace: &str) -> String {
+    format!("workspace --no-auto-back-and-forth {}", quote(workspace))
+}
+
+impl I3Wm {
+    /// Runs one i3 command string and folds its per-command results into one outcome.
+    fn run(&mut self, command: &str) -> Result<CommandOutcome, WmError> {
+        let results = self.client.run_command(command).map_err(wm_error)?;
+        if results.is_empty() {
+            return Ok(CommandOutcome::Failed {
+                reason: "i3 returned no result".into(),
+            });
+        }
+        let reasons: Vec<&str> = results
+            .iter()
+            .filter(|r| !r.success)
+            .map(|r| r.error.as_deref().unwrap_or("i3 reported a failure"))
+            .collect();
+        Ok(if reasons.is_empty() {
+            CommandOutcome::Succeeded
+        } else {
+            CommandOutcome::Failed {
+                reason: reasons.join("; "),
+            }
+        })
+    }
+
+    fn execute_one(&mut self, command: &WmCommand) -> Result<CommandOutcome, WmError> {
+        match command {
+            WmCommand::MoveWorkspaceToOutput { workspace, output } => {
+                // `move workspace to output` acts on the focused workspace, so focus the
+                // target first, and do not move whatever else has the focus if that fails.
+                let focused = self.run(&focus_workspace(workspace))?;
+                if focused != CommandOutcome::Succeeded {
+                    return Ok(focused);
+                }
+                self.run(&format!(
+                    "move workspace to output {}",
+                    quote(output.as_str())
+                ))
+            }
+            WmCommand::MoveWindowToWorkspace { window, workspace } => self.run(&format!(
+                "[con_id=\"{}\"] move container to workspace {}",
+                window.get(),
+                quote(workspace)
+            )),
+            WmCommand::FocusWorkspace { workspace } => self.run(&focus_workspace(workspace)),
+            WmCommand::FocusOutput { output } => {
+                self.run(&format!("focus output {}", quote(output.as_str())))
+            }
+        }
+    }
+}
+
+impl WmIntegration for I3Wm {
+    /// `GET_OUTPUTS`: the tree does not say whether an output is active. This is a separate
+    /// request from [`state`](Self::state), so the two can differ by an event in between;
+    /// callers re-query on events.
+    fn outputs(&mut self) -> Result<Vec<WmOutput>, WmError> {
+        let outputs = self.client.get_outputs().map_err(wm_error)?;
+        Ok(outputs
+            .into_iter()
+            .map(|o| WmOutput {
+                name: ConnectorName::new(o.name),
+                active: o.active,
+            })
+            .collect())
+    }
+
+    fn state(&mut self) -> Result<WmState, WmError> {
+        // One `GET_TREE` reply for both parts, so they describe the same moment.
+        let tree = self.client.get_tree().map_err(wm_error)?;
+        Ok(WmState {
+            workspaces: workspaces(&tree),
+            windows: windows(&tree),
+        })
+    }
+
+    /// Focusing a workspace that does not exist creates it in i3, so a command naming a
+    /// missing workspace leaves an empty one behind; the planner only names workspaces
+    /// that exist. A command i3 refuses is reported, not retried.
+    fn execute(&mut self, commands: &[WmCommand]) -> Result<Vec<CommandOutcome>, WmError> {
+        commands.iter().map(|c| self.execute_one(c)).collect()
+    }
+
+    fn subscribe(&self) -> Result<WmSubscription, WmError> {
+        let kinds = [
+            EventKind::Workspace,
+            EventKind::Output,
+            EventKind::Window,
+            EventKind::Shutdown,
+        ];
+        let subscription = match &self.socket {
+            Some(path) => Subscription::subscribe_at(path, &kinds),
+            None => Subscription::subscribe(&kinds),
+        }
+        .map_err(wm_error)?;
+        let (sender, receiver) = mpsc::channel();
+        let guard = Forwarder::start(subscription, sender).map_err(|e| wm_error(e.into()))?;
+        Ok(WmSubscription::new(receiver, guard))
+    }
+}
+
+/// Translates an i3 event; `None` for events the seam has no use for.
+fn translate(event: Event) -> Option<WmEvent> {
+    match event {
+        Event::Workspace { .. } => Some(WmEvent::WorkspacesChanged),
+        Event::Output { .. } => Some(WmEvent::OutputsChanged),
+        Event::Window { change, .. } => {
+            matches!(change.as_str(), "new" | "close" | "move").then_some(WmEvent::WindowsChanged)
+        }
+        Event::Shutdown { change } => Some(match change.as_str() {
+            "restart" => WmEvent::Restarting,
+            "exit" => WmEvent::Exiting,
+            _ => WmEvent::Resync,
+        }),
+        Event::Reconnected | Event::Unparsed { .. } => Some(WmEvent::Resync),
+        Event::Other { .. } => None,
+    }
+}
+
+/// Owns the i3 [`Subscription`] on a thread that forwards its events. Dropping it stops
+/// the thread, which drops the subscription and with it i3 connection and reader thread.
+struct Forwarder {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Forwarder {
+    fn start(
+        subscription: Subscription,
+        sender: Sender<Result<WmEvent, WmError>>,
+    ) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = thread::Builder::new()
+            .name("crabrandr-i3-forward".into())
+            .spawn(move || {
+                while !flag.load(Ordering::SeqCst) {
+                    match subscription.events().recv_timeout(STOP_POLL) {
+                        Ok(event) => {
+                            if let Some(event) = translate(event)
+                                && sender.send(Ok(event)).is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}

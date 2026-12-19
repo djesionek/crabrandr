@@ -11,6 +11,7 @@ mod error;
 mod frame;
 mod subscription;
 mod types;
+mod wm;
 
 pub use client::{Client, DEFAULT_TIMEOUT, socket_path};
 pub use error::{Error, Result};
@@ -18,3 +19,4 @@ pub use subscription::Subscription;
 pub use types::{
     CommandOutcome, Event, EventKind, Node, Output, Rect, WindowProperties, Workspace,
 };
+pub use wm::I3Wm;
