@@ -13,11 +13,14 @@
 //! - [`ApplyError::StepFailed`] when a request was refused and every request before it
 //!   was undone: the server is back where it started. The error names the refused
 //!   request's step and output. A refusal of the first request leaves nothing to undo;
-//! - [`ApplyError::RollbackFailed`] when undoing was refused too. Undoing stops at that
-//!   request, so the layout is partly applied;
+//! - [`ApplyError::RollbackFailed`] when undoing was refused too, or the connection went
+//!   away while undoing; the reason for that comes after the refused step's. Undoing
+//!   stops there, so the layout is partly applied. A [`Sender`] that lost its connection
+//!   says so in [`SendError::ConnectionLost`], and the caller must treat the connection
+//!   as gone: [`X11Backend`](crate::X11Backend) does;
 //! - [`ApplyError::Backend`] with [`BackendError::ConnectionLost`] when the connection
-//!   went away, forward or while undoing. Nothing more is sent; the layout may be partly
-//!   applied.
+//!   went away before any request was refused. Nothing more is sent; the layout may be
+//!   partly applied.
 //!
 //! A refused request changes nothing: X11 requests take effect whole or not at all. So the
 //! one place where a failure leaves the screen as it was without any undo is before the
@@ -48,6 +51,37 @@
 //! the server refuses for ordering reasons. Undoing can still fail if the configuration
 //! changed outside the plan in between, which the server grab rules out, or if the
 //! hardware refuses a configuration it showed a moment ago.
+//!
+//! # If the process dies mid-sequence
+//!
+//! Nothing is rolled back when the process dies (killed, crashed, an uncaught panic)
+//! between two requests. The X server ends the grab when the connection closes and keeps
+//! every request it carried out: the screen shows the plan up to that request, which is
+//! neither the old layout nor the new one. Depending on where the plan stopped:
+//!
+//! - CRTCs turned off in the first phase are still off. A CRTC replaced, or two outputs
+//!   swapping CRTCs, can leave an output dark, and when every enabled CRTC was replaced,
+//!   no output is on at all: a black screen, which R-X11-5 otherwise rules out;
+//! - the screen may have its new size with CRTCs not yet configured for it;
+//! - the primary output may be unset, or still the old one.
+//!
+//! A panic caught inside the process leaves the screen the same way, but the backend's
+//! grab guard ends the grab at once. [`ApplyError::RollbackFailed`] and a lost connection
+//! during the apply leave the same kind of state.
+//!
+//! The server alone cannot tell that an apply was cut short. Whoever applies layouts (the
+//! apply engine, and the daemon through it) should therefore, at the next start or the
+//! next call after such an error:
+//!
+//! 1. know that an apply was under way: write the queried layout before and the target
+//!    layout to a small record before applying, and remove it once `apply` returned
+//!    `Ok`, `StepFailed`, `Rejected` or `NoEnabledOutput`;
+//! 2. finding the record, or after `RollbackFailed`, query: if the screen shows the target,
+//!    finish (save, restore windows) as if the apply had succeeded; otherwise apply the
+//!    layout before again, the last known good one;
+//! 3. whatever the record says, if the query shows no enabled output, enable the internal
+//!    panel at its preferred mode (SPEC §7, edge case 7), or any connected output if there
+//!    is no panel.
 //!
 //! A restored transform gets the filter `nearest` when it is the identity and `bilinear`
 //! otherwise: the state does not record the filter a transform had before.
@@ -131,25 +165,22 @@ fn roll_back<S: Sender + ?Sized>(
     undo: &[Vec<PlannedRequest>],
 ) -> ApplyError {
     for request in undo.iter().rev().flatten() {
-        match sender.send(&request.request) {
-            Ok(()) => {}
-            Err(SendError::ConnectionLost(lost)) => {
-                return BackendError::ConnectionLost(lost).into();
-            }
-            Err(SendError::Refused(refused)) => {
-                let on = request
-                    .output
-                    .as_ref()
-                    .map(|output| format!(" on {output}"))
-                    .unwrap_or_default();
-                return ApplyError::RollbackFailed {
-                    output: failed.output.clone(),
-                    step: failed.step,
-                    reason,
-                    rollback_reason: format!("undoing step '{}'{on}: {refused}", request.step),
-                };
-            }
-        }
+        let why = match sender.send(&request.request) {
+            Ok(()) => continue,
+            Err(SendError::Refused(refused)) => refused,
+            Err(SendError::ConnectionLost(lost)) => format!("connection lost: {lost}"),
+        };
+        let on = request
+            .output
+            .as_ref()
+            .map(|output| format!(" on {output}"))
+            .unwrap_or_default();
+        return ApplyError::RollbackFailed {
+            output: failed.output.clone(),
+            step: failed.step,
+            reason,
+            rollback_reason: format!("undoing step '{}'{on}: {why}", request.step),
+        };
     }
     ApplyError::StepFailed {
         output: failed.output.clone(),

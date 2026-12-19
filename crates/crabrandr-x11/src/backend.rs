@@ -196,10 +196,9 @@ impl X11Backend {
                 None => self.read_physical()?,
             };
             self.physical = Some(physical);
-            self.connection.grab_server().map_err(lost)?;
+            let grab = ServerGrab::new(&self.connection)?;
             let outcome = self.apply_grabbed(layout, physical);
-            self.connection.ungrab_server().map_err(lost)?;
-            self.connection.flush().map_err(lost)?;
+            grab.release()?;
             match outcome {
                 Grabbed::Stale => self.physical = None,
                 Grabbed::Done(result, physical) => {
@@ -237,12 +236,13 @@ impl X11Backend {
             Ok(requests) => requests,
             Err(error) => return Grabbed::Done(Err(error.into()), Some(physical)),
         };
-        let mut sender = X11Sender {
-            connection: &self.connection,
-            root: self.root,
-            config_timestamp,
-        };
+        let mut sender = X11Sender::new(&self.connection, self.root, config_timestamp);
         let result = exec::execute(&mut sender, &state, &screen, &requests);
+        // A connection lost while rolling back is reported as `RollbackFailed`, to keep
+        // the failed step; the backend is finished all the same.
+        if let Some(reason) = sender.lost {
+            let _ = self.lost.set(BackendError::ConnectionLost(reason));
+        }
         let physical = match &result {
             Ok(()) => Some(
                 requests
@@ -478,16 +478,83 @@ enum Grabbed {
     Done(Result<(), ApplyError>, Option<Physical>),
 }
 
+/// What [`ServerGrab`] needs of a connection.
+trait Grab {
+    fn grab(&self) -> Result<(), ConnectionError>;
+    /// Ends the grab and flushes, so the server sees it at once.
+    fn ungrab(&self) -> Result<(), ConnectionError>;
+}
+
+impl Grab for RustConnection {
+    fn grab(&self) -> Result<(), ConnectionError> {
+        self.grab_server()?;
+        Ok(())
+    }
+
+    fn ungrab(&self) -> Result<(), ConnectionError> {
+        self.ungrab_server()?;
+        self.flush()
+    }
+}
+
+/// The server grab, held while it lives: dropping it ends the grab on every path, a panic
+/// included, so a backend that outlives a caught panic does not leave every other client
+/// of the X server frozen.
+struct ServerGrab<'a, C: Grab> {
+    connection: &'a C,
+    released: bool,
+}
+
+impl<'a, C: Grab> ServerGrab<'a, C> {
+    fn new(connection: &'a C) -> Result<Self, BackendError> {
+        connection.grab().map_err(lost)?;
+        Ok(Self {
+            connection,
+            released: false,
+        })
+    }
+
+    /// Ends the grab, reporting a lost connection.
+    fn release(mut self) -> Result<(), BackendError> {
+        self.released = true;
+        self.connection.ungrab().map_err(lost)
+    }
+}
+
+impl<C: Grab> Drop for ServerGrab<'_, C> {
+    fn drop(&mut self) {
+        if !self.released {
+            // Nothing to report to: the connection is lost if this fails.
+            let _ = self.connection.ungrab();
+        }
+    }
+}
+
 /// Sends plan requests over the backend's connection, waiting for each answer.
 struct X11Sender<'a> {
     connection: &'a RustConnection,
     root: xproto::Window,
     /// The config timestamp of the screen resources the plan was made from.
     config_timestamp: xproto::Timestamp,
+    /// Why the connection was lost, once a request found it lost.
+    lost: Option<String>,
 }
 
-impl Sender for X11Sender<'_> {
-    fn send(&mut self, request: &Request) -> Result<(), SendError> {
+impl<'a> X11Sender<'a> {
+    fn new(
+        connection: &'a RustConnection,
+        root: xproto::Window,
+        config_timestamp: xproto::Timestamp,
+    ) -> Self {
+        Self {
+            connection,
+            root,
+            config_timestamp,
+            lost: None,
+        }
+    }
+
+    fn send_request(&self, request: &Request) -> Result<(), SendError> {
         let conn = self.connection;
         let lost = |error: ConnectionError| SendError::ConnectionLost(error.to_string());
         match request {
@@ -553,6 +620,16 @@ impl Sender for X11Sender<'_> {
                 .check()
                 .map_err(refused),
         }
+    }
+}
+
+impl Sender for X11Sender<'_> {
+    fn send(&mut self, request: &Request) -> Result<(), SendError> {
+        let result = self.send_request(request);
+        if let Err(SendError::ConnectionLost(reason)) = &result {
+            self.lost.get_or_insert_with(|| reason.clone());
+        }
+        result
     }
 }
 
@@ -799,6 +876,53 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
+    /// Records grabs and ungrabs.
+    #[derive(Default)]
+    struct Grabs(std::cell::RefCell<Vec<&'static str>>);
+
+    impl Grab for Grabs {
+        fn grab(&self) -> Result<(), ConnectionError> {
+            self.0.borrow_mut().push("grab");
+            Ok(())
+        }
+
+        fn ungrab(&self) -> Result<(), ConnectionError> {
+            self.0.borrow_mut().push("ungrab");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn released_grab_is_ended_once() {
+        let grabs = Grabs::default();
+        ServerGrab::new(&grabs).unwrap().release().unwrap();
+        assert_eq!(*grabs.0.borrow(), ["grab", "ungrab"]);
+    }
+
+    #[test]
+    fn panic_under_the_grab_ends_it() {
+        let grabs = Grabs::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _grab = ServerGrab::new(&grabs).unwrap();
+            panic!("a bug between grab and ungrab");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(*grabs.0.borrow(), ["grab", "ungrab"]);
+    }
+
+    #[test]
+    fn early_return_under_the_grab_ends_it() {
+        fn apply(grabs: &Grabs) -> Result<(), BackendError> {
+            let _grab = ServerGrab::new(grabs)?;
+            Err(BackendError::Request(
+                "refused before the first request".into(),
+            ))
+        }
+        let grabs = Grabs::default();
+        assert!(apply(&grabs).is_err());
+        assert_eq!(*grabs.0.borrow(), ["grab", "ungrab"]);
+    }
+
     /// Tests against a live X server, opt-in: they change its configuration, so they run
     /// only on the display `CRABRANDR_TEST_DISPLAY` names and never fall back to
     /// `$DISPLAY`. Point it at a private Xvfb with its default output and a 1280x1024
@@ -954,11 +1078,7 @@ mod tests {
             );
             for at in 0..requests.len() {
                 let mut sender = FailAt {
-                    inner: X11Sender {
-                        connection: &backend.connection,
-                        root: backend.root,
-                        config_timestamp: timestamp,
-                    },
+                    inner: X11Sender::new(&backend.connection, backend.root, timestamp),
                     at,
                     count: 0,
                 };
@@ -977,11 +1097,7 @@ mod tests {
             assert_eq!(shown(&backend).mode.width, 1280);
 
             // The server's own refusal comes back as one, and changes nothing.
-            let mut sender = X11Sender {
-                connection: &backend.connection,
-                root: backend.root,
-                config_timestamp: timestamp,
-            };
+            let mut sender = X11Sender::new(&backend.connection, backend.root, timestamp);
             let too_large = Request::SetScreenSize {
                 width: screen.max_width,
                 height: screen.max_height.saturating_add(1),
@@ -993,6 +1109,26 @@ mod tests {
                 Err(SendError::Refused("X11 error Value".into()))
             );
             assert_eq!(shown(&backend).mode.width, 1280);
+
+            // A panic under the grab ends it while the backend lives on: another client is
+            // answered.
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _grab = ServerGrab::new(&backend.connection).unwrap();
+                backend.connection.flush().unwrap();
+                panic!("a bug between grab and ungrab");
+            }));
+            assert!(caught.is_err());
+            let (answered, answer) = std::sync::mpsc::channel();
+            let display = display();
+            std::thread::spawn(move || {
+                let other = X11Backend::connect(Some(&display)).unwrap();
+                let _ = answered.send(other.query().map(|outputs| outputs.len()));
+            });
+            assert_eq!(
+                answer.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(Ok(1)),
+                "the server is still grabbed"
+            );
         }
     }
 }

@@ -479,10 +479,10 @@ fn refused_undo_at_every_position_reports_rollback_failure() {
 }
 
 #[test]
-fn lost_connection_at_every_request_stops_at_once() {
+fn lost_connection_stops_at_once_and_keeps_the_refused_step() {
     for scenario in with_requests(1) {
         let requests = scenario.plan();
-        for failing in 0..requests.len() {
+        for (failing, planned) in requests.iter().enumerate() {
             let what = format!("{}, lost at request {failing}", scenario.name);
             let (server, result) = scenario.run(|server| server.lose_at = Some(failing));
             assert_eq!(
@@ -500,12 +500,27 @@ fn lost_connection_at_every_request_stops_at_once() {
                     server.refuse = vec![failing];
                     server.lose_at = Some(lost);
                 });
-                assert!(
-                    matches!(
-                        result,
-                        Err(ApplyError::Backend(BackendError::ConnectionLost(_)))
+                let Err(ApplyError::RollbackFailed {
+                    output,
+                    step,
+                    reason,
+                    rollback_reason,
+                }) = &result
+                else {
+                    panic!("{what}, undo {undo}: {result:?}");
+                };
+                assert_eq!(
+                    (output, *step, reason),
+                    (
+                        &planned.output,
+                        planned.step,
+                        &format!("{INJECTED} {failing}")
                     ),
-                    "{what}, undo {undo}: {result:?}"
+                    "{what}, undo {undo}: the refused step is kept"
+                );
+                assert!(
+                    rollback_reason.ends_with("connection lost: broken pipe"),
+                    "{what}, undo {undo}: {rollback_reason}"
                 );
                 assert_eq!(server.sent.len(), lost + 1, "{what}, undo {undo}");
             }
