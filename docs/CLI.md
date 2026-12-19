@@ -37,10 +37,11 @@ Each monitor:
 | `model` | string or null | Model name from the EDID, if it has one. |
 | `output` | object | Current configuration, below. |
 
-`output` always has `enabled` (bool). When `enabled` is true it also has:
+`output` has `enabled` and, only when `enabled` is true, all the other fields:
 
 | Field | Type | Meaning |
 |---|---|---|
+| `enabled` | bool | The output is on. When false, no other field is present. |
 | `width`, `height` | number | Mode size in pixels, before rotation. |
 | `refresh_hz` | number or null | Refresh rate in hertz; null if the mode reports none. |
 | `interlaced` | bool | Interlaced mode. |
@@ -59,10 +60,26 @@ Each monitor:
 | `layouts` | array | Unbound layouts (R-MIG-3), sorted by name. |
 | `problems` | array | Files that could not be read. They hide nothing else; the exit code stays 0. |
 
-Each profile: `name` (string), `fingerprint` (string), `current` (bool, true for the profile
-matching the connected setup) and `monitors` (array of monitor identities in its layout).
+Each profile:
 
-Each layout: `name` (string) and `monitors` (array of monitor identities).
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | Profile name. |
+| `fingerprint` | string | The setup fingerprint the profile is saved for. |
+| `current` | bool | True for the profile matching the connected setup. If several profiles share a fingerprint, the first by name matches, here and in `status`. |
+| `monitors` | array | Monitor identities in the profile's layout. |
 
-Each problem: `kind` (`profile` or `layout`), `name` (string, the file name without
-extension) and `error` (string, one line).
+Each layout:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | Layout name. |
+| `monitors` | array | Monitor identities in the layout. |
+
+Each problem:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string | `profile` or `layout`. |
+| `name` | string | File name without extension. |
+| `error` | string | What is wrong, one line. |

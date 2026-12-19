@@ -6,11 +6,11 @@ use anyhow::Context;
 use crabrandr_core::{
     lid::{LidReading, LidState},
     model::OutputConfig,
-    store::{ProfileStore, match_profile},
+    store::ProfileStore,
 };
 use serde::Serialize;
 
-use super::{Current, Env, json::OutputJson};
+use super::{Current, Env, current::matching_profile, json::OutputJson};
 
 #[derive(Serialize)]
 struct StatusJson {
@@ -65,11 +65,8 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
     let current = Current::read(env.backend, env.lid, env.lid_aware)?;
     let store = ProfileStore::new(env.store_root);
     let listing = store.profiles().list().context("cannot read profiles")?;
-    let profile = match_profile(
-        listing.items.iter().map(|stored| &stored.value),
-        &current.fingerprint.fingerprint,
-    )
-    .map(|profile| profile.name.clone());
+    let profile =
+        matching_profile(&listing.items, &current.fingerprint.fingerprint).map(str::to_owned);
     let lid = lid_word(env.lid);
 
     if json {

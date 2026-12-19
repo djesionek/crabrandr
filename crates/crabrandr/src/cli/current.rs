@@ -5,8 +5,19 @@ use crabrandr_core::{
     fingerprint::SetupFingerprint,
     identity::identify,
     lid::LidReading,
-    model::{Connection, ConnectorName, MonitorId, OutputConfig},
+    model::{Connection, ConnectorName, Fingerprint, MonitorId, OutputConfig, Profile},
+    store::{Stored, match_profile},
 };
+
+/// Name of the profile for `fingerprint`, by core's `match_profile` (the first in the
+/// listing wins). `status` and `list` both use this, so they always agree.
+pub(super) fn matching_profile<'a>(
+    profiles: &'a [Stored<Profile>],
+    fingerprint: &Fingerprint,
+) -> Option<&'a str> {
+    match_profile(profiles.iter().map(|stored| &stored.value), fingerprint)
+        .map(|profile| profile.name.as_str())
+}
 
 /// One connected monitor.
 #[derive(Debug, Clone)]

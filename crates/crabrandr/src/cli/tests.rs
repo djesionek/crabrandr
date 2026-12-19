@@ -380,3 +380,104 @@ fn json_flag_works_before_and_after_the_command() {
     );
     assert!(Cli::try_parse_from(["crabrandr", "frobnicate"]).is_err());
 }
+
+#[test]
+fn status_and_list_agree_when_two_profiles_share_a_fingerprint() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let fp = current_fingerprint(&display, &tmp.0);
+    save_profile(&tmp.0, "zulu", &fp);
+    save_profile(&tmp.0, "alpha", &fp);
+    let status = json(&["status", "--json"], &display, &tmp.0);
+    let list = json(&["list", "--json"], &display, &tmp.0);
+    // Core's rule: the first in the name-sorted listing wins.
+    assert_eq!(status["profile"], "alpha");
+    let marked: Vec<_> = list["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["current"] == true)
+        .map(|p| p["name"].clone())
+        .collect();
+    assert_eq!(marked, vec![Value::from("alpha")]);
+}
+
+fn keys(value: &Value) -> Vec<&str> {
+    let mut keys: Vec<_> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// The keys documented in `docs/CLI.md` under `heading`: the first column of the tables
+/// that follow it, up to the next heading of the same or higher level.
+fn documented_keys(heading: &str, table: usize) -> Vec<String> {
+    let doc = include_str!("../../../../docs/CLI.md");
+    let start = doc
+        .find(heading)
+        .unwrap_or_else(|| panic!("no {heading} in CLI.md"));
+    let section = &doc[start + heading.len()..];
+    let end = section.find("\n## ").unwrap_or(section.len());
+    let tables: Vec<Vec<String>> = section[..end]
+        .split("\n\n")
+        .filter(|block| block.starts_with("| Field"))
+        .map(|block| {
+            block
+                .lines()
+                .skip(2)
+                .flat_map(|line| {
+                    let first = line.trim_start_matches('|').split('|').next().unwrap();
+                    first
+                        .split(',')
+                        .map(|k| k.trim().trim_matches('`').to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+        .collect();
+    let mut keys = tables[table].clone();
+    keys.sort_unstable();
+    keys
+}
+
+fn assert_documented(value: &Value, heading: &str, table: usize) {
+    assert_eq!(keys(value), documented_keys(heading, table), "{heading}");
+}
+
+#[test]
+fn json_keys_are_exactly_the_documented_ones() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let fp = current_fingerprint(&display, &tmp.0);
+    save_profile(&tmp.0, "desk", &fp);
+    ProfileStore::new(&tmp.0)
+        .layouts()
+        .create(UnboundLayout {
+            name: "imported".to_owned(),
+            layout: layout_of(&[MonitorId::Internal]),
+        })
+        .unwrap();
+    fs::write(tmp.0.join("profiles/bad.toml"), "not [valid").unwrap();
+
+    let status = json(&["status", "--json"], &display, &tmp.0);
+    assert_documented(&status, "## `status`", 0);
+    assert_documented(&status["monitors"][0], "## `status`", 1);
+    assert_documented(&status["monitors"][0]["output"], "## `status`", 2);
+    // The disabled form has only `enabled`.
+    let off = FakeDisplay::new([Output {
+        current: OutputConfig::Disabled,
+        ..output("DP-1", Some(edid(1)), 0, false)
+    }]);
+    let v = json(&["status", "--json"], &off, &tmp.0);
+    assert_eq!(keys(&v["monitors"][0]["output"]), ["enabled"]);
+
+    let list = json(&["list", "--json"], &display, &tmp.0);
+    assert_documented(&list, "## `list`", 0);
+    assert_documented(&list["profiles"][0], "## `list`", 1);
+    assert_documented(&list["layouts"][0], "## `list`", 2);
+    assert_documented(&list["problems"][0], "## `list`", 3);
+}

@@ -6,7 +6,7 @@ use anyhow::Context;
 use crabrandr_core::{model::Layout, store::ProfileStore};
 use serde::Serialize;
 
-use super::{Current, Env};
+use super::{Current, Env, current::matching_profile};
 
 #[derive(Serialize)]
 struct ListJson {
@@ -60,22 +60,17 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
     let profiles = store.profiles().list().context("cannot read profiles")?;
     let layouts = store.layouts().list().context("cannot read layouts")?;
 
-    // Only the first profile with the fingerprint is the match (see `match_profile`).
-    let matching = profiles
-        .items
-        .iter()
-        .position(|stored| &stored.value.fingerprint == now);
+    let matching = matching_profile(&profiles.items, now);
 
     let report = ListJson {
         current_fingerprint: now.to_string(),
         profiles: profiles
             .items
             .iter()
-            .enumerate()
-            .map(|(i, stored)| ProfileJson {
+            .map(|stored| ProfileJson {
                 name: stored.value.name.clone(),
                 fingerprint: stored.value.fingerprint.to_string(),
-                current: Some(i) == matching,
+                current: matching == Some(stored.value.name.as_str()),
                 monitors: monitors(&stored.value.layout),
             })
             .collect(),
