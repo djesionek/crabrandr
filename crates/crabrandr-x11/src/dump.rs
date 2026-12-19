@@ -84,7 +84,10 @@ const KEPT_TAGS: [u8; 8] = [0xFC, 0xFD, 0xFB, 0xFA, 0xF9, 0xF8, 0xF7, 0x10];
 ///
 /// Per EDID, an allow-list: the base block keeps its header, vendor, product code, dates,
 /// basic parameters, standard timings, detailed timing descriptors and the display
-/// descriptors in [`KEPT_TAGS`]. Any other descriptor becomes a dummy descriptor. Extension
+/// descriptors in [`KEPT_TAGS`]. Of those, the dummy descriptor (0x10) keeps nothing but
+/// its tag and the range limits descriptor (0xFD) is rebuilt from its defined fields, so
+/// neither can carry text in bytes the standard leaves free. Any other descriptor becomes
+/// a dummy descriptor. Extension
 /// blocks are dropped, because they can carry serial strings too, and the checksum is
 /// fixed. The serial number field is replaced by a number counted from 1 in order of first
 /// appearance of the EDID's serial data, so monitors that differed still differ and
@@ -110,11 +113,21 @@ pub fn redact(state: &RandrState) -> RandrState {
 
         let mut key = data[SERIAL_NUMBER].to_vec();
         for &at in &DESCRIPTORS {
-            if !is_kept_descriptor(&data[at..at + DESCRIPTOR_LEN]) {
-                key.extend_from_slice(&data[at..at + DESCRIPTOR_LEN]);
-                let descriptor = &mut data[at..at + DESCRIPTOR_LEN];
+            let descriptor = &mut data[at..at + DESCRIPTOR_LEN];
+            if !is_kept_descriptor(descriptor) {
+                key.extend_from_slice(descriptor);
                 descriptor.fill(0);
                 descriptor[3] = 0x10;
+            } else if is_display_descriptor(descriptor) {
+                let before = descriptor.to_vec();
+                match descriptor[3] {
+                    0x10 => descriptor[4..].fill(0),
+                    0xFD => rebuild_range_limits(descriptor),
+                    _ => {}
+                }
+                if before != *descriptor {
+                    key.extend_from_slice(&before);
+                }
             }
         }
         let next = seen.len() as u32 + 1;
@@ -126,6 +139,30 @@ pub fn redact(state: &RandrState) -> RandrState {
         data[CHECKSUM] = 0u8.wrapping_sub(sum);
     }
     state
+}
+
+/// Whether the 18 bytes are a display descriptor (they start with 0, 0, 0) rather than a
+/// detailed timing.
+fn is_display_descriptor(descriptor: &[u8]) -> bool {
+    descriptor[..3] == [0, 0, 0]
+}
+
+/// Rewrites a range limits descriptor (0xFD) from its defined fields only: the offsets
+/// byte (4, low nibble), the vertical and horizontal rate limits and the maximum pixel
+/// clock (5-9), the timing support flag (10) and, for the flags that define them, the
+/// secondary GTF (0x02) or CVT (0x04) fields (11-17). Every other byte, including the
+/// free bytes after the flag "default GTF" (0x00) and after an undefined flag, becomes the
+/// standard filler: line feed, then spaces.
+fn rebuild_range_limits(descriptor: &mut [u8]) {
+    descriptor[4] &= 0x0F;
+    match descriptor[10] {
+        0x02 | 0x04 => {}
+        _ => {
+            descriptor[10] = 0;
+            descriptor[11] = 0x0A;
+            descriptor[12..].fill(0x20);
+        }
+    }
 }
 
 /// A detailed timing descriptor (non-zero pixel clock) or a display descriptor on the
@@ -298,7 +335,8 @@ mod tests {
 
     #[test]
     fn redaction_keeps_allowed_descriptors_and_timings() {
-        for tag in [0xFC, 0xFD, 0xFB, 0xFA, 0xF9, 0xF8, 0xF7, 0x10] {
+        // 0xFD and 0x10 are kept in form only: see the tests that rewrite their free bytes.
+        for tag in [0xFC, 0xFB, 0xFA, 0xF9, 0xF8, 0xF7] {
             let state = state_of(vec![Some(synthetic_edid(1, Some((tag, "KEEP")), 0))]);
             let redacted = redact(&state);
             assert_eq!(
@@ -315,6 +353,68 @@ mod tests {
         ]);
         let state = state_of(vec![Some(edid)]);
         assert_eq!(data(&redact(&state), 0)[72..90], data(&state, 0)[72..90]);
+    }
+
+    #[test]
+    fn redaction_clears_the_free_bytes_of_a_dummy_descriptor() {
+        let mut edid = synthetic_edid(1, Some((0x10, "SECRET99")), 0);
+        edid[76] = 0x55;
+        let state = state_of(vec![Some(edid)]);
+        let bytes = data(&redact(&state), 0).to_vec();
+        assert_eq!(bytes[72..75], [0, 0, 0]);
+        assert_eq!(bytes[75], 0x10);
+        assert!(bytes[76..90].iter().all(|&byte| byte == 0));
+    }
+
+    /// A range limits descriptor at 72: offsets byte, limits 48..85 Hz, 30..83 kHz, 20 *
+    /// 10 MHz, then `flag` and `tail`.
+    fn range_limits(flag: u8, tail: &[u8]) -> Vec<u8> {
+        let mut edid = synthetic_edid(1, None, 0);
+        let mut descriptor = [0x20u8; DESCRIPTOR_LEN];
+        descriptor[..5].copy_from_slice(&[0, 0, 0, 0xFD, 0xF5]);
+        descriptor[5..11].copy_from_slice(&[48, 85, 30, 83, 20, flag]);
+        descriptor[11..11 + tail.len()].copy_from_slice(tail);
+        edid[72..90].copy_from_slice(&descriptor);
+        edid
+    }
+
+    #[test]
+    fn redaction_rebuilds_range_limits_from_their_defined_fields() {
+        // Default GTF: bytes 11-17 are free.
+        let state = state_of(vec![Some(range_limits(0, b"SECRET9"))]);
+        let bytes = data(&redact(&state), 0).to_vec();
+        assert_eq!(bytes[72..77], [0, 0, 0, 0xFD, 0x05], "reserved offset bits go");
+        assert_eq!(bytes[77..83], [48, 85, 30, 83, 20, 0]);
+        assert_eq!(bytes[83], 0x0A);
+        assert!(bytes[84..90].iter().all(|&byte| byte == 0x20));
+        assert!(!bytes.windows(6).any(|w| w == b"SECRET"));
+
+        // An undefined flag: nothing after the limits is defined.
+        let state = state_of(vec![Some(range_limits(0x77, b"SECRET9"))]);
+        let bytes = data(&redact(&state), 0).to_vec();
+        assert_eq!(bytes[82], 0);
+        assert!(!bytes.windows(6).any(|w| w == b"SECRET"));
+
+        // Secondary GTF and CVT carry defined fields: kept.
+        for flag in [0x02, 0x04] {
+            let tail = [1, 2, 3, 4, 5, 6, 7];
+            let state = state_of(vec![Some(range_limits(flag, &tail))]);
+            let bytes = data(&redact(&state), 0).to_vec();
+            assert_eq!(bytes[82], flag);
+            assert_eq!(bytes[83..90], tail);
+        }
+    }
+
+    #[test]
+    fn redaction_tells_apart_monitors_that_differ_only_in_free_bytes() {
+        let state = state_of(vec![
+            Some(range_limits(0, b"AAAAAAA")),
+            Some(range_limits(0, b"AAAAAAA")),
+            Some(range_limits(0, b"BBBBBBB")),
+        ]);
+        let redacted = redact(&state);
+        assert_eq!(data(&redacted, 0), data(&redacted, 1));
+        assert_ne!(data(&redacted, 0), data(&redacted, 2));
     }
 
     #[test]
