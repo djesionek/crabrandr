@@ -12,5 +12,5 @@ workspace = true
 crabrandr-core = { path = "../crabrandr-core" }
 crabrandr-x11 = { path = "../crabrandr-x11" }
 crabrandr-i3 = { path = "../crabrandr-i3" }
-zbus = "6"
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 futures-lite = "2.7.0"
