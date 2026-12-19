@@ -9,6 +9,7 @@ pub mod debounce;
 pub mod internal;
 pub mod lid;
 pub mod model;
+pub mod wm;
 
 #[cfg(test)]
 mod tests {
