@@ -77,15 +77,18 @@ pub trait DisplayBackend {
 }
 
 pub trait WmIntegration {
-    fn outputs(&self) -> Result<Vec<WmOutput>, WmError>;
-    fn state(&self) -> Result<WmState, WmError>;
+    fn outputs(&mut self) -> Result<Vec<WmOutput>, WmError>;
+    fn state(&mut self) -> Result<WmState, WmError>;
     fn execute(&mut self, commands: &[WmCommand]) -> Result<Vec<CommandOutcome>, WmError>;
-    fn subscribe(&self) -> Result<Receiver<Result<WmEvent, WmError>>, WmError>;
+    /// The handle owns the receiver and the backend's thread and connection; dropping it
+    /// stops them.
+    fn subscribe(&self) -> Result<WmSubscription, WmError>;
 }
 
-// core, pure:
-fn update_snapshot(prev: &WmSnapshot, state: &WmState, profile_outputs: &OutputSet) -> SnapshotUpdate;
-fn plan_restore(snapshot: &WmSnapshot, state: &WmState, switches: &RestoreSwitches) -> RestorePlan;
+// core, pure. `WmState` places workspaces on connectors, `WmSnapshot` on monitors; the
+// `Setup` translates between the two.
+fn update_snapshot(prev: &WmSnapshot, state: &WmState, profile_outputs: &OutputSet, setup: &Setup) -> SnapshotUpdate;
+fn plan_restore(snapshot: &WmSnapshot, state: &WmState, setup: &Setup, switches: &RestoreSwitches) -> RestorePlan;
 ```
 
 ### Daemon protocol

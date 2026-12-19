@@ -14,11 +14,11 @@
 //! let mut backend = fake.clone();
 //! let events = backend.subscribe().unwrap();
 //!
-//! let focus = WmCommand::FocusWorkspace { workspace: "2".into() };
-//! fake.fail_command(focus.clone(), "no such workspace");
+//! let focus = WmCommand::FocusOutput { output: ConnectorName::new("DP-2") };
+//! fake.fail_command(focus.clone(), "no such output");
 //! assert_eq!(
 //!     backend.execute(&[focus.clone()]).unwrap(),
-//!     [CommandOutcome::Failed { reason: "no such workspace".into() }],
+//!     [CommandOutcome::Failed { reason: "no such output".into() }],
 //! );
 //! assert_eq!(fake.executed(), [focus]);
 //!
@@ -27,13 +27,18 @@
 //!
 //! fake.fail_next(Call::State, WmError::NotRunning);
 //! assert_eq!(backend.state(), Err(WmError::NotRunning));
+//!
+//! drop(events);
+//! assert_eq!(fake.subscriber_count(), 0);
 //! ```
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use super::{CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmState};
+use super::{
+    CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmState, WmSubscription,
+};
 
 /// A [`WmIntegration`] method, to script a failure for with [`FakeWm::fail_next`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,7 +62,28 @@ struct Inner {
     failures: HashMap<Call, VecDeque<WmError>>,
     command_failures: HashMap<WmCommand, String>,
     executed: Vec<WmCommand>,
-    subscribers: Vec<Sender<Result<WmEvent, WmError>>>,
+    subscribers: Vec<(u64, Sender<Result<WmEvent, WmError>>)>,
+    next_subscriber: u64,
+}
+
+/// The guard of a fake subscription: forgets the subscription when it is dropped, as a real
+/// backend stops its thread.
+struct Unsubscribe {
+    inner: Weak<Mutex<Inner>>,
+    id: u64,
+}
+
+impl Drop for Unsubscribe {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            lock(&inner).subscribers.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
+fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    // A panicking test thread must not hide the fake's state from the others.
+    inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl FakeWm {
@@ -111,12 +137,12 @@ impl FakeWm {
         self.lock().executed.clone()
     }
 
-    /// Sends `item` to every open subscription. Subscriptions whose receiver was dropped
-    /// are forgotten.
+    /// Sends `item` to every open subscription.
     pub fn emit(&self, item: Result<WmEvent, WmError>) {
-        self.lock()
-            .subscribers
-            .retain(|subscriber| subscriber.send(item.clone()).is_ok());
+        for (_, subscriber) in &self.lock().subscribers {
+            // The receiver lives as long as the guard that would have removed this entry.
+            let _ = subscriber.send(item.clone());
+        }
     }
 
     /// Ends every subscription, as when the backend's event thread stops: their channels
@@ -125,15 +151,14 @@ impl FakeWm {
         self.lock().subscribers.clear();
     }
 
-    /// How many subscriptions are open, counting those whose receiver was dropped since
-    /// the last [`FakeWm::emit`].
+    /// How many subscriptions are open: neither dropped nor ended by
+    /// [`FakeWm::close_subscriptions`].
     pub fn subscriber_count(&self) -> usize {
         self.lock().subscribers.len()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        // A panicking test thread must not hide the fake's state from the others.
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.inner)
     }
 }
 
@@ -147,13 +172,13 @@ impl Inner {
 }
 
 impl WmIntegration for FakeWm {
-    fn outputs(&self) -> Result<Vec<WmOutput>, WmError> {
+    fn outputs(&mut self) -> Result<Vec<WmOutput>, WmError> {
         let mut inner = self.lock();
         inner.scripted_failure(Call::Outputs)?;
         Ok(inner.outputs.clone())
     }
 
-    fn state(&self) -> Result<WmState, WmError> {
+    fn state(&mut self) -> Result<WmState, WmError> {
         let mut inner = self.lock();
         inner.scripted_failure(Call::State)?;
         Ok(inner.state.clone())
@@ -174,12 +199,18 @@ impl WmIntegration for FakeWm {
             .collect())
     }
 
-    fn subscribe(&self) -> Result<Receiver<Result<WmEvent, WmError>>, WmError> {
+    fn subscribe(&self) -> Result<WmSubscription, WmError> {
         let mut inner = self.lock();
         inner.scripted_failure(Call::Subscribe)?;
         let (sender, receiver) = mpsc::channel();
-        inner.subscribers.push(sender);
-        Ok(receiver)
+        let id = inner.next_subscriber;
+        inner.next_subscriber += 1;
+        inner.subscribers.push((id, sender));
+        let guard = Unsubscribe {
+            inner: Arc::downgrade(&self.inner),
+            id,
+        };
+        Ok(WmSubscription::new(receiver, guard))
     }
 }
 
@@ -246,11 +277,11 @@ mod tests {
     #[test]
     fn reports_the_outputs_and_state_it_was_given() {
         let outputs = vec![output("eDP-1", true), output("DP-2", true)];
-        let fake = FakeWm::with_state(outputs.clone(), sample_state());
+        let mut fake = FakeWm::with_state(outputs.clone(), sample_state());
         assert_eq!(fake.outputs().unwrap(), outputs);
         assert_eq!(fake.state().unwrap(), sample_state());
 
-        let empty = FakeWm::new();
+        let mut empty = FakeWm::new();
         assert_eq!(empty.outputs().unwrap(), []);
         assert_eq!(empty.state().unwrap(), WmState::default());
     }
@@ -278,6 +309,9 @@ mod tests {
             },
             move_window(),
             focus("1"),
+            WmCommand::FocusOutput {
+                output: ConnectorName::new("eDP-1"),
+            },
         ];
         fake.fail_command(move_window(), "No matching container");
 
@@ -290,6 +324,7 @@ mod tests {
                     reason: "No matching container".into()
                 },
                 CommandOutcome::Succeeded,
+                CommandOutcome::Succeeded,
             ]
         );
         assert_eq!(fake.executed(), commands);
@@ -300,7 +335,7 @@ mod tests {
             [CommandOutcome::Succeeded]
         );
         assert_eq!(fake.execute(&[]).unwrap(), []);
-        assert_eq!(fake.executed().len(), 4);
+        assert_eq!(fake.executed().len(), 5);
     }
 
     #[test]
@@ -351,32 +386,43 @@ mod tests {
         fake.emit(Err(WmError::Connection("reset by peer".into())));
         fake.emit(Ok(WmEvent::Resync));
 
-        for receiver in [&first, &second] {
-            assert_eq!(receiver.recv().unwrap(), Ok(WmEvent::WorkspacesChanged));
+        for subscription in [&first, &second] {
+            assert_eq!(subscription.recv().unwrap(), Ok(WmEvent::WorkspacesChanged));
             assert_eq!(
-                receiver.recv().unwrap(),
+                subscription.recv().unwrap(),
                 Err(WmError::Connection("reset by peer".into()))
             );
-            assert_eq!(receiver.recv().unwrap(), Ok(WmEvent::Resync));
-            assert!(receiver.try_recv().is_err());
+            assert_eq!(subscription.recv().unwrap(), Ok(WmEvent::Resync));
+            assert!(subscription.try_recv().is_err());
         }
     }
 
     #[test]
-    fn dropped_subscriptions_are_forgotten_and_closed_ones_end() {
+    fn dropping_a_subscription_ends_it_and_closed_ones_end() {
         let fake = FakeWm::new();
         let kept = fake.subscribe().unwrap();
-        drop(fake.subscribe().unwrap());
+        let dropped = fake.subscribe().unwrap();
         assert_eq!(fake.subscriber_count(), 2);
 
-        fake.emit(Ok(WmEvent::Restarting));
-        assert_eq!(fake.subscriber_count(), 1);
+        drop(dropped);
+        assert_eq!(fake.subscriber_count(), 1, "the guard unsubscribed at once");
 
+        fake.emit(Ok(WmEvent::Restarting));
         fake.emit(Ok(WmEvent::Exiting));
         fake.close_subscriptions();
         assert_eq!(kept.recv().unwrap(), Ok(WmEvent::Restarting));
         assert_eq!(kept.recv().unwrap(), Ok(WmEvent::Exiting));
         assert!(kept.recv().is_err(), "channel closes after the last event");
+        assert_eq!(fake.subscriber_count(), 0);
+        drop(kept);
+        assert_eq!(fake.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn a_subscription_may_outlive_the_fake() {
+        let subscription = FakeWm::new().subscribe().unwrap();
+        assert!(subscription.recv().is_err(), "no fake left to send");
+        drop(subscription);
     }
 
     #[test]

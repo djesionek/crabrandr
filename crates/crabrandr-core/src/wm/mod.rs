@@ -13,7 +13,9 @@
 
 pub mod fake;
 
-use std::sync::mpsc::Receiver;
+use std::fmt;
+use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, TryRecvError};
+use std::time::Duration;
 
 use crate::model::{ConnectorName, MonitorId};
 
@@ -119,6 +121,12 @@ pub struct WmSnapshot {
 /// One step for the window manager to carry out. Core has already resolved monitors to
 /// connectors and snapshot windows to current containers; the backend translates each
 /// command into the window manager's own command language and nothing more.
+///
+/// Executing a command may change which workspaces are visible and which one is focused,
+/// beyond what the command names. In i3, for example, moving a workspace to an output acts
+/// on the focused workspace, so the backend focuses that workspace first. A plan that
+/// cares what ends up visible and focused therefore ends with [`WmCommand::FocusWorkspace`]
+/// and [`WmCommand::FocusOutput`] commands.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WmCommand {
     /// Move a workspace to an output.
@@ -133,6 +141,8 @@ pub enum WmCommand {
     },
     /// Show a workspace on its output and give it the focus (i3: `workspace <name>`).
     FocusWorkspace { workspace: String },
+    /// Give the focus to the workspace visible on an output (i3: `focus output <name>`).
+    FocusOutput { output: ConnectorName },
 }
 
 /// The result of one [`WmCommand`].
@@ -179,20 +189,132 @@ pub enum WmError {
     Protocol(String),
 }
 
+/// An open event subscription: the receiving end of the channel, plus whatever the backend
+/// needs to keep delivering, such as its connection and forwarding thread.
+///
+/// Dropping the subscription drops the receiver first and then the backend's guard, so the
+/// guard's `Drop` can stop the thread and close the connection.
+pub struct WmSubscription {
+    // Field order is drop order: the receiver goes before the guard.
+    receiver: Receiver<Result<WmEvent, WmError>>,
+    _guard: Box<dyn Send>,
+}
+
+impl WmSubscription {
+    /// Wraps `receiver`, keeping `guard` alive until the subscription is dropped. A backend
+    /// with nothing to stop passes `()`.
+    pub fn new(receiver: Receiver<Result<WmEvent, WmError>>, guard: impl Send + 'static) -> Self {
+        Self {
+            receiver,
+            _guard: Box::new(guard),
+        }
+    }
+
+    /// The channel the events arrive on, for iterating or selecting.
+    pub fn receiver(&self) -> &Receiver<Result<WmEvent, WmError>> {
+        &self.receiver
+    }
+
+    /// Waits for the next item. `Err(RecvError)` means delivery has ended.
+    pub fn recv(&self) -> Result<Result<WmEvent, WmError>, RecvError> {
+        self.receiver.recv()
+    }
+
+    /// The next item if one is waiting.
+    pub fn try_recv(&self) -> Result<Result<WmEvent, WmError>, TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    /// Waits at most `timeout` for the next item.
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Result<WmEvent, WmError>, RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+}
+
+impl fmt::Debug for WmSubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WmSubscription")
+            .field("receiver", &self.receiver)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A window manager backend: it reports state, delivers events and executes commands.
+///
+/// Queries take `&mut self` because a backend talks to the window manager over one
+/// connection that it may have to reopen.
 pub trait WmIntegration {
     /// The outputs the window manager currently knows.
-    fn outputs(&self) -> Result<Vec<WmOutput>, WmError>;
+    fn outputs(&mut self) -> Result<Vec<WmOutput>, WmError>;
 
     /// Every workspace and every managed window, as of now.
-    fn state(&self) -> Result<WmState, WmError>;
+    fn state(&mut self) -> Result<WmState, WmError>;
 
     /// Executes `commands` in order. Every command is attempted, also after one failed;
     /// the result has one [`CommandOutcome`] per command, in the same order. `Err` means
     /// the window manager could not be reached, and says nothing about which commands ran.
     fn execute(&mut self, commands: &[WmCommand]) -> Result<Vec<CommandOutcome>, WmError>;
 
-    /// Starts delivering events. The subscription owns its connection and thread; a lost
-    /// connection arrives as an `Err` item, and the channel closes when delivery ends.
-    fn subscribe(&self) -> Result<Receiver<Result<WmEvent, WmError>>, WmError>;
+    /// Starts delivering events. The subscription owns its connection and thread and stops
+    /// them when dropped; a lost connection arrives as an `Err` item, and the channel
+    /// closes when delivery ends.
+    fn subscribe(&self) -> Result<WmSubscription, WmError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn subscription_delivers_from_its_receiver() {
+        let (sender, receiver) = mpsc::channel();
+        let subscription = WmSubscription::new(receiver, ());
+        sender.send(Ok(WmEvent::WindowsChanged)).unwrap();
+        sender.send(Err(WmError::NotRunning)).unwrap();
+        sender.send(Ok(WmEvent::Resync)).unwrap();
+
+        assert_eq!(subscription.recv().unwrap(), Ok(WmEvent::WindowsChanged));
+        assert_eq!(subscription.try_recv().unwrap(), Err(WmError::NotRunning));
+        assert_eq!(
+            subscription.recv_timeout(Duration::ZERO).unwrap(),
+            Ok(WmEvent::Resync)
+        );
+        assert_eq!(subscription.try_recv(), Err(TryRecvError::Empty));
+        drop(sender);
+        assert_eq!(subscription.recv(), Err(RecvError));
+    }
+
+    #[test]
+    fn dropping_the_subscription_drops_receiver_then_guard() {
+        // The guard stands in for a backend's forwarding thread: when it is dropped, the
+        // receiver must already be gone, so the thread's next send fails.
+        struct Guard {
+            sender: mpsc::Sender<Result<WmEvent, WmError>>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                assert!(self.sender.send(Ok(WmEvent::Resync)).is_err());
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Guard {
+            sender,
+            dropped: dropped.clone(),
+        };
+        let subscription = WmSubscription::new(receiver, guard);
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(subscription);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }
