@@ -7,6 +7,7 @@ pub mod client;
 pub mod daemon;
 pub mod debug_dump;
 pub mod engine;
+pub mod hooks;
 pub mod lid;
 pub mod paths;
 pub mod protocol;

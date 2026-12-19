@@ -150,6 +150,12 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   receive the profile name and fingerprint in environment variables. A failing or hanging
   hook (timeout default 10 s) is logged and does not block the apply. Hooks run on every
   apply of a profile, whether the daemon, the CLI or the GUI started it.
+  Each hook string is a command, not a shell line: it is split into words (whitespace,
+  single and double quotes, backslash; no expansion) and run directly, in its own process
+  group that a timeout kills, with stdin closed, captured and logged output, and a cleaned
+  environment plus `CRABRANDR_HOOK`, `CRABRANDR_PROFILE` and `CRABRANDR_FINGERPRINT`.
+  Global hooks run before the profile's. `post_apply` runs only after a successful apply.
+  Details: the `hooks` module docs.
 - **R-DMN-5** The daemon can be paused and resumed (`crabrandr pause|resume`), so manual
   experiments are not overridden. While paused the daemon still detects
   changes but applies nothing. Pause takes effect for every apply that has not started; an
