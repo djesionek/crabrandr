@@ -523,7 +523,7 @@ impl DisplayBackend for FakeBackend {
     fn subscribe(&self) -> Result<EventReceiver, BackendError> {
         let (sender, receiver) = mpsc::channel();
         self.connected()?.subscribers.push(sender);
-        Ok(receiver)
+        Ok(EventReceiver::new(receiver, ()))
     }
 }
 
@@ -616,7 +616,7 @@ mod tests {
     }
 
     fn drain(receiver: &EventReceiver) -> Vec<Result<BackendEvent, BackendError>> {
-        receiver.try_iter().collect()
+        receiver.receiver().try_iter().collect()
     }
 
     fn changed(names: &[&str]) -> Vec<Result<BackendEvent, BackendError>> {

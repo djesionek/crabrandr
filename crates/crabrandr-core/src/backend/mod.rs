@@ -6,7 +6,9 @@
 
 pub mod fake;
 
-use std::{fmt, sync::mpsc::Receiver};
+use std::fmt;
+use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, TryRecvError};
+use std::time::Duration;
 
 use crate::model::{ConnectorName, LayoutError, Output, ResolvedLayout};
 
@@ -54,14 +56,67 @@ pub trait DisplayBackend: Send {
     ///
     /// The subscription owns its connection and feeds the channel from its own thread. A
     /// lost connection arrives as an `Err` item, after which the channel closes; it never
-    /// ends in silence. A finished subscription is not resumed: subscribe again, on a new
-    /// backend if this one lost its connection. Events are not debounced: that is core's
-    /// job.
+    /// ends in silence. Dropping the [`EventReceiver`] ends the subscription: the thread
+    /// stops and the connection closes. A finished subscription is not resumed: subscribe
+    /// again, on a new backend if this one lost its connection. Events are not debounced:
+    /// that is core's job.
     fn subscribe(&self) -> Result<EventReceiver, BackendError>;
 }
 
-/// What [`DisplayBackend::subscribe`] returns.
-pub type EventReceiver = Receiver<Result<BackendEvent, BackendError>>;
+/// What [`DisplayBackend::subscribe`] returns: the receiving end of the event channel, plus
+/// whatever the backend needs to keep delivering, such as its connection and thread.
+///
+/// Dropping it drops the receiver first and then the backend's guard, so the guard's `Drop`
+/// can stop the thread and close the connection. A plain `Receiver` cannot do that: the
+/// sending thread would learn that it is gone only at its next send.
+pub struct EventReceiver {
+    // Field order is drop order: the receiver goes before the guard.
+    receiver: Receiver<Result<BackendEvent, BackendError>>,
+    _guard: Box<dyn Send>,
+}
+
+impl EventReceiver {
+    /// Wraps `receiver`, keeping `guard` alive until the receiver is dropped. A backend with
+    /// nothing to stop passes `()`.
+    pub fn new(
+        receiver: Receiver<Result<BackendEvent, BackendError>>,
+        guard: impl Send + 'static,
+    ) -> Self {
+        Self {
+            receiver,
+            _guard: Box::new(guard),
+        }
+    }
+
+    /// The channel the events arrive on, for iterating or selecting.
+    pub fn receiver(&self) -> &Receiver<Result<BackendEvent, BackendError>> {
+        &self.receiver
+    }
+
+    /// Waits for the next item. `Err(RecvError)` means delivery has ended.
+    pub fn recv(&self) -> Result<Result<BackendEvent, BackendError>, RecvError> {
+        self.receiver.recv()
+    }
+
+    /// The next item if one is waiting.
+    pub fn try_recv(&self) -> Result<Result<BackendEvent, BackendError>, TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    /// Waits at most `timeout` for the next item.
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Result<BackendEvent, BackendError>, RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+}
+
+impl fmt::Debug for EventReceiver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventReceiver").finish_non_exhaustive()
+    }
+}
 
 /// A change the display system reported. It says which output changed, not how: query
 /// again for the new state.
@@ -189,6 +244,40 @@ mod tests {
     fn trait_is_object_safe() {
         let backend: Box<dyn DisplayBackend> = Box::new(fake::FakeDisplay::new([]).backend());
         assert_eq!(backend.query(), Ok(vec![]));
+    }
+
+    #[test]
+    fn event_receiver_drops_the_receiver_before_the_guard() {
+        /// Records whether the channel was already closed when the guard was dropped.
+        struct Guard {
+            sender: std::sync::mpsc::Sender<Result<BackendEvent, BackendError>>,
+            closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let closed = self
+                    .sender
+                    .send(Ok(BackendEvent::Changed(ConnectorName::new("DP-1"))))
+                    .is_err();
+                self.closed
+                    .store(closed, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let closed = std::sync::Arc::default();
+        let guard = Guard {
+            sender: sender.clone(),
+            closed: std::sync::Arc::clone(&closed),
+        };
+        let events = EventReceiver::new(receiver, guard);
+        sender.send(Err(BackendError::Request("x".into()))).unwrap();
+        assert_eq!(
+            events.try_recv(),
+            Ok(Err(BackendError::Request("x".into())))
+        );
+        drop(events);
+        assert!(closed.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
