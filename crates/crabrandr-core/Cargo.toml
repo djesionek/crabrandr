@@ -12,7 +12,7 @@ workspace = true
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 thiserror = "2"
-toml_edit = "0.25"
+toml_edit = { version = "0.25", features = ["serde"] }
 
 [dev-dependencies]
 serde_json = "1"

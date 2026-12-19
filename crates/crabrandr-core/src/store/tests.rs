@@ -1,0 +1,484 @@
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use super::*;
+use crate::identity::{EdidInfo, MonitorIdentity};
+use crate::model::{Hooks, MonitorId, OutputConfig, OutputSettings, Position, RequestedMode};
+
+/// A directory of its own, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crabrandr-store-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn store(&self) -> ProfileStore {
+        ProfileStore::new(&self.0)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn edid_id(digit: char) -> MonitorId {
+    format!("edid:{}", digit.to_string().repeat(64))
+        .parse()
+        .unwrap()
+}
+
+fn enabled(width: u32, x: i32) -> OutputConfig {
+    OutputConfig::Enabled(OutputSettings {
+        mode: RequestedMode {
+            width,
+            height: 1080,
+            refresh: None,
+            interlaced: false,
+        },
+        position: Position { x, y: 0 },
+        rotation: Default::default(),
+        reflection: Default::default(),
+        scale: Default::default(),
+        primary: false,
+    })
+}
+
+fn profile(name: &str, fingerprint: &str) -> Profile {
+    Profile {
+        name: name.to_owned(),
+        fingerprint: Fingerprint::new(fingerprint),
+        layout: Layout {
+            outputs: [
+                (MonitorId::Internal, enabled(1920, 0)),
+                (edid_id('a'), enabled(2560, 1920)),
+            ]
+            .into(),
+        },
+        hooks: Hooks::default(),
+    }
+}
+
+fn monitor(id: MonitorId, model: Option<&str>) -> MonitorIdentity {
+    MonitorIdentity {
+        id,
+        info: Some(EdidInfo {
+            manufacturer: "DEL".to_owned(),
+            product_code: 0xa0c4,
+            serial: None,
+            serial_text: None,
+            model_name: model.map(str::to_owned),
+            checksum_ok: true,
+        }),
+    }
+}
+
+fn names(listing: &Listing<Profile>) -> Vec<&str> {
+    listing
+        .items
+        .iter()
+        .map(|s| s.value.name.as_str())
+        .collect()
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut files: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn one_file_per_profile_and_layouts_listed_separately() {
+    let tmp = TempDir::new();
+    let store = tmp.store();
+    assert!(store.profiles().list().unwrap().items.is_empty());
+    assert!(store.layouts().list().unwrap().items.is_empty());
+
+    store.profiles().create(profile("desk", "fp-desk")).unwrap();
+    store.profiles().create(profile("away", "fp-away")).unwrap();
+    store
+        .layouts()
+        .create(UnboundLayout {
+            name: "imported".to_owned(),
+            layout: profile("x", "y").layout,
+        })
+        .unwrap();
+
+    assert_eq!(
+        files_in(&tmp.0.join("profiles")),
+        ["away.toml", "desk.toml"]
+    );
+    assert_eq!(files_in(&tmp.0.join("layouts")), ["imported.toml"]);
+    let profiles = store.profiles().list().unwrap();
+    assert_eq!(names(&profiles), ["away", "desk"]);
+    assert!(profiles.problems.is_empty());
+    let layouts = store.layouts().list().unwrap();
+    assert_eq!(layouts.items.len(), 1);
+    assert_eq!(layouts.items[0].value.name, "imported");
+    assert_eq!(layouts.items[0].value.layout, profile("x", "y").layout);
+
+    let loaded = store.profiles().load("desk").unwrap();
+    assert_eq!(loaded.value, profile("desk", "fp-desk"));
+}
+
+#[test]
+fn writes_leave_no_temporary_files() {
+    let tmp = TempDir::new();
+    let store = tmp.store();
+    store.profiles().create(profile("desk", "fp")).unwrap();
+    let mut stored = store.profiles().load("desk").unwrap();
+    stored.value.hooks.post_apply = vec!["true".to_owned()];
+    store.profiles().save(&stored).unwrap();
+    assert_eq!(files_in(&tmp.0.join("profiles")), ["desk.toml"]);
+}
+
+const HAND_EDITED: &str = r#"# My desk at work. Keep this comment.
+name = "desk"
+fingerprint = "fp-desk" # trailing note
+future_key = { nested = 1 }
+
+[layout.outputs.internal]
+# the laptop panel
+state = "enabled"
+mode = { width = 1920, height = 1080 }
+position = { x = 0, y = 0 }
+primary = true
+vendor_note = "kept"
+
+[layout.outputs."edid:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+state = "enabled"
+mode = { width = 2560, height = 1080 }
+position = { x = 1920, y = 0 }
+
+[extras]
+# a table this program has never heard of
+answer = 42
+"#;
+
+fn write_profile_file(tmp: &TempDir, name: &str, text: &str) {
+    let dir = tmp.0.join("profiles");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{name}.toml")), text).unwrap();
+}
+
+fn read_profile_file(tmp: &TempDir, name: &str) -> String {
+    fs::read_to_string(tmp.0.join("profiles").join(format!("{name}.toml"))).unwrap()
+}
+
+#[test]
+fn comments_and_unknown_keys_survive_load_modify_save() {
+    let tmp = TempDir::new();
+    write_profile_file(&tmp, "desk", HAND_EDITED);
+    let store = tmp.store();
+
+    let mut stored = store.profiles().load("desk").unwrap();
+    stored.value.hooks.post_apply = vec!["notify-send done".to_owned()];
+    stored.value.layout.outputs.remove(&edid_id('a'));
+    stored
+        .value
+        .layout
+        .outputs
+        .insert(edid_id('b'), enabled(1280, 1920));
+    if let Some(OutputConfig::Enabled(s)) =
+        stored.value.layout.outputs.get_mut(&MonitorId::Internal)
+    {
+        s.position.x = 5;
+    }
+    store.profiles().save(&stored).unwrap();
+
+    let text = read_profile_file(&tmp, "desk");
+    for kept in [
+        "# My desk at work. Keep this comment.",
+        "# trailing note",
+        "future_key = { nested = 1 }",
+        "# the laptop panel",
+        "vendor_note = \"kept\"",
+        "# a table this program has never heard of",
+        "answer = 42",
+    ] {
+        assert!(text.contains(kept), "lost `{kept}` in:\n{text}");
+    }
+
+    let reread = store.profiles().load("desk").unwrap();
+    assert_eq!(reread.value, stored.value);
+    assert!(reread.value.layout.outputs.contains_key(&edid_id('b')));
+    assert!(!reread.value.layout.outputs.contains_key(&edid_id('a')));
+    assert!(
+        !text.contains("aaaaaaaa"),
+        "removed output is still in:\n{text}"
+    );
+    assert_eq!(reread.value.hooks.post_apply, ["notify-send done"]);
+}
+
+#[test]
+fn saving_an_unchanged_value_keeps_the_file_as_it_was() {
+    let tmp = TempDir::new();
+    write_profile_file(&tmp, "desk", HAND_EDITED);
+    let store = tmp.store();
+    let stored = store.profiles().load("desk").unwrap();
+    store.profiles().save(&stored).unwrap();
+    assert_eq!(read_profile_file(&tmp, "desk"), HAND_EDITED);
+}
+
+#[test]
+fn removing_an_optional_known_key_removes_it() {
+    let tmp = TempDir::new();
+    write_profile_file(
+        &tmp,
+        "desk",
+        "name = \"desk\"\nfingerprint = \"fp\"\nhooks = { pre_apply = [\"a\"], post_apply = [] }\n[layout.outputs.internal]\nstate = \"disabled\"\nnote = 1\n",
+    );
+    let store = tmp.store();
+    let mut stored = store.profiles().load("desk").unwrap();
+    stored.value.hooks.pre_apply.clear();
+    stored
+        .value
+        .layout
+        .outputs
+        .insert(edid_id('b'), enabled(1280, 0));
+    stored.value.layout.outputs.remove(&MonitorId::Internal);
+    store.profiles().save(&stored).unwrap();
+    let text = read_profile_file(&tmp, "desk");
+    assert!(
+        !text.contains("internal") && !text.contains("note"),
+        "{text}"
+    );
+    assert!(!text.contains("pre_apply = [\"a\"]"), "{text}");
+    assert_eq!(store.profiles().load("desk").unwrap().value, stored.value);
+}
+
+#[test]
+fn a_value_that_would_not_read_back_is_not_written() {
+    let tmp = TempDir::new();
+    write_profile_file(&tmp, "desk", HAND_EDITED);
+    let store = tmp.store();
+    let mut stored = store.profiles().load("desk").unwrap();
+    stored.value.layout.outputs.clear();
+    assert!(matches!(
+        store.profiles().save(&stored),
+        Err(StoreError::Invalid { .. })
+    ));
+    assert_eq!(read_profile_file(&tmp, "desk"), HAND_EDITED);
+}
+
+#[test]
+fn rename_delete_and_duplicate() {
+    let tmp = TempDir::new();
+    write_profile_file(&tmp, "desk", HAND_EDITED);
+    let store = tmp.store();
+    let profiles = store.profiles();
+
+    profiles.duplicate("desk", "desk-copy").unwrap();
+    let copy = read_profile_file(&tmp, "desk-copy");
+    assert!(copy.contains("# My desk at work. Keep this comment."));
+    assert!(copy.contains("name = \"desk-copy\""));
+    assert!(copy.contains("answer = 42"));
+    assert_eq!(profiles.load("desk-copy").unwrap().value.name, "desk-copy");
+    assert_eq!(profiles.load("desk").unwrap().value.name, "desk");
+
+    profiles.rename("desk-copy", "home").unwrap();
+    assert!(matches!(
+        profiles.load("desk-copy"),
+        Err(StoreError::NotFound(_))
+    ));
+    assert_eq!(profiles.load("home").unwrap().value.name, "home");
+    assert!(read_profile_file(&tmp, "home").contains("answer = 42"));
+
+    assert!(matches!(
+        profiles.rename("home", "desk"),
+        Err(StoreError::AlreadyExists(n)) if n == "desk"
+    ));
+    assert!(matches!(
+        profiles.duplicate("home", "desk"),
+        Err(StoreError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        profiles.rename("missing", "other"),
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        profiles.create(profile("desk", "fp")),
+        Err(StoreError::AlreadyExists(_))
+    ));
+
+    profiles.delete("home").unwrap();
+    assert!(matches!(
+        profiles.delete("home"),
+        Err(StoreError::NotFound(_))
+    ));
+    assert_eq!(names(&profiles.list().unwrap()), ["desk"]);
+}
+
+#[test]
+fn file_name_wins_over_a_stale_name_key() {
+    let tmp = TempDir::new();
+    write_profile_file(&tmp, "renamed", HAND_EDITED);
+    let loaded = tmp.store().profiles().load("renamed").unwrap();
+    assert_eq!(loaded.value.name, "renamed");
+}
+
+#[test]
+fn rejects_names_that_are_not_safe_file_names() {
+    let tmp = TempDir::new();
+    let profiles = tmp.store().profiles().clone();
+    for bad in [
+        "",
+        ".hidden",
+        "a/b",
+        "a\\b",
+        " pad",
+        "pad ",
+        "tab\there",
+        "../x",
+    ] {
+        assert!(
+            matches!(
+                profiles.create(profile(bad, "fp")),
+                Err(StoreError::InvalidName { .. })
+            ),
+            "accepted {bad:?}"
+        );
+        assert!(matches!(
+            profiles.load(bad),
+            Err(StoreError::InvalidName { .. })
+        ));
+    }
+    assert!(matches!(
+        profiles.create(profile(&"x".repeat(MAX_NAME_LEN + 1), "fp")),
+        Err(StoreError::InvalidName { .. })
+    ));
+    profiles.create(profile("my desk (2)", "fp")).unwrap();
+    assert!(
+        !tmp.0
+            .join("profiles")
+            .read_dir()
+            .unwrap()
+            .any(|e| { e.unwrap().file_name().to_string_lossy().starts_with("..") })
+    );
+}
+
+#[test]
+fn a_broken_file_is_reported_and_does_not_hide_the_others() {
+    let tmp = TempDir::new();
+    let store = tmp.store();
+    store.profiles().create(profile("good", "fp")).unwrap();
+    write_profile_file(&tmp, "syntax", "name = [");
+    write_profile_file(&tmp, "schema", "name = \"schema\"\n");
+    fs::write(tmp.0.join("profiles").join("notes.txt"), "ignored").unwrap();
+    fs::create_dir(tmp.0.join("profiles").join("dir.toml")).unwrap();
+
+    let listing = store.profiles().list().unwrap();
+    assert_eq!(names(&listing), ["good"]);
+    let broken: Vec<&str> = listing.problems.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(broken, ["schema", "syntax"]);
+    assert!(matches!(
+        store.profiles().load("syntax"),
+        Err(StoreError::Invalid { .. })
+    ));
+}
+
+#[test]
+fn unique_name_appends_a_counter() {
+    let tmp = TempDir::new();
+    let store = tmp.store();
+    let profiles = store.profiles();
+    assert_eq!(profiles.unique_name("laptop").unwrap(), "laptop");
+    profiles.create(profile("laptop", "a")).unwrap();
+    assert_eq!(profiles.unique_name("laptop").unwrap(), "laptop-2");
+    profiles.create(profile("laptop-2", "b")).unwrap();
+    assert_eq!(profiles.unique_name("laptop").unwrap(), "laptop-3");
+}
+
+#[test]
+fn generated_names_follow_the_monitor_models() {
+    let laptop = monitor(MonitorId::Internal, Some("Built-in Panel"));
+    let dell = monitor(edid_id('a'), Some("DELL U2720Q"));
+    assert_eq!(
+        generated_name(&[laptop.clone(), dell.clone()]),
+        "laptop+dell-u2720q"
+    );
+    assert_eq!(
+        generated_name(&[dell.clone(), laptop.clone()]),
+        "laptop+dell-u2720q"
+    );
+    assert_eq!(generated_name(std::slice::from_ref(&laptop)), "laptop");
+
+    let lg = monitor(edid_id('b'), Some("LG ULTRAWIDE"));
+    assert_eq!(
+        generated_name(&[lg.clone(), laptop.clone(), dell.clone()]),
+        "laptop+dell-u2720q+lg-ultrawide"
+    );
+    assert_eq!(
+        generated_name(&[lg, dell.clone(), laptop]),
+        "laptop+dell-u2720q+lg-ultrawide"
+    );
+
+    let unnamed = monitor(edid_id('c'), None);
+    assert_eq!(generated_name(&[unnamed]), "del-a0c4");
+    let unreadable = MonitorIdentity {
+        id: edid_id('d'),
+        info: None,
+    };
+    assert_eq!(generated_name(&[unreadable]), "monitor");
+    assert_eq!(generated_name(&[]), "no-monitors");
+    assert_eq!(
+        generated_name(&[monitor(edid_id('e'), Some("  Odd / Name!! "))]),
+        "odd-name"
+    );
+}
+
+#[test]
+fn generated_names_are_always_valid_file_names() {
+    let many: Vec<MonitorIdentity> = (0..30)
+        .map(|_| monitor(edid_id('a'), Some("A Very Long Monitor Model Name")))
+        .collect();
+    let name = generated_name(&many);
+    assert!(name.len() <= MAX_NAME_LEN);
+    name::validate(&name).unwrap();
+}
+
+#[test]
+fn matches_the_profile_with_the_fingerprint() {
+    let profiles = [profile("desk", "fp-desk"), profile("away", "fp-away")];
+    let found = match_profile(&profiles, &Fingerprint::new("fp-away")).unwrap();
+    assert_eq!(found.name, "away");
+    assert!(match_profile(&profiles, &Fingerprint::new("fp-other")).is_none());
+    assert!(match_profile(&profiles[..0], &Fingerprint::new("fp-away")).is_none());
+
+    let twins = [profile("a", "same"), profile("b", "same")];
+    assert_eq!(
+        match_profile(&twins, &Fingerprint::new("same"))
+            .unwrap()
+            .name,
+        "a"
+    );
+}
+
+#[test]
+fn matches_over_a_store_listing() {
+    let tmp = TempDir::new();
+    let store = tmp.store();
+    store.profiles().create(profile("desk", "fp-desk")).unwrap();
+    store.profiles().create(profile("away", "fp-away")).unwrap();
+    let listing = store.profiles().list().unwrap();
+    let found = match_profile(
+        listing.items.iter().map(|s| &s.value),
+        &Fingerprint::new("fp-desk"),
+    );
+    assert_eq!(found.map(|p| p.name.as_str()), Some("desk"));
+}
