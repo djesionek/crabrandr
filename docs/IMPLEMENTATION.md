@@ -153,11 +153,13 @@ schemas, see [PROTOCOL.md](PROTOCOL.md); this is the message set they cover:
    evidence, and closes the issue (`Closes #n`).
 3. A PR is mergeable when CI is green, every "Done when" box of the issue is ticked with
    evidence, and the spec was updated in the same PR if behaviour deviates from it.
-4. Review is done by someone (or something) other than the author. The maintainer merges.
+4. Review is done by a reviewer other than the author. Once CI is green and that reviewer
+   has approved, the maintainer, or an agent acting on the maintainer's behalf,
+   squash-merges the pull request.
 5. Decision issues (`needs-decision`) are answered by the maintainer and closed by a change
    to the spec and whatever the decision affects, not by a comment alone.
 6. Hardware acceptance issues (`needs-hardware`) are the maintainer's: they tick the
-   milestone's "Done when" on real monitors. Agents do not close them.
+   milestone's "Done when" on real monitors. Only the maintainer closes them.
 
 Labels: `area:*` (core, x11, i3, engine, daemon, cli, gui, ci, docs), `size:S|M|L`,
 `agent-ready`, `needs-decision`, `needs-hardware`, `spike`. `area:engine` is the library

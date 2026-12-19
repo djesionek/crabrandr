@@ -52,6 +52,10 @@ use crate::{
 /// descriptors) before it tries again.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
+/// Exit status of `crabrandr daemon` when another daemon already holds the socket. Service
+/// managers must not treat it as a crash: the unit lists it in `RestartPreventExitStatus=`.
+pub const EXIT_ALREADY_RUNNING: u8 = 3;
+
 /// Why the daemon could not take its socket.
 #[derive(Debug)]
 pub enum StartError {
