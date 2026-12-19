@@ -241,7 +241,7 @@ impl ScaleFactor {
 impl ScaleFactor {
     /// The shortest decimal of at most 6 places that rounds back to this factor. Six places
     /// always suffice: they are finer than half of 1/65536.
-    fn to_short_decimal(self) -> f64 {
+    pub(crate) fn to_short_decimal(self) -> f64 {
         (0..=6)
             .filter_map(|places| format!("{:.places$}", self.to_f64()).parse::<f64>().ok())
             .find(|decimal| Self::from_f64(*decimal) == Ok(self))
