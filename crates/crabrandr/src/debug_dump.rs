@@ -4,14 +4,14 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use crabrandr_x11::state::RandrState;
+use crabrandr_x11::state::{RandrState, ScreenInfo};
 use crabrandr_x11::{X11Backend, dump};
 
 const DEFAULT_FILE: &str = "crabrandr-dump.json";
 
 pub const USAGE: &str = "usage: crabrandr debug dump [--no-redact] [-o FILE]
 
-Writes the RandR state (outputs, CRTCs, modes, EDID) as JSON to FILE, or to
+Writes the RandR state (outputs, CRTCs, modes, EDID, screen size) as JSON to FILE, or to
 crabrandr-dump.json. `-o -` writes to standard output. An existing file is not
 overwritten.
 
@@ -48,12 +48,12 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-/// The text of the dump of `state`.
-pub fn render(state: &RandrState, redact: bool) -> String {
+/// The text of the dump of `state` on `screen`.
+pub fn render(state: &RandrState, screen: ScreenInfo, redact: bool) -> String {
     if redact {
-        dump::to_json(&dump::redact(state), true)
+        dump::to_json(&dump::redact(state), screen, true)
     } else {
-        dump::to_json(state, false)
+        dump::to_json(state, screen, false)
     }
 }
 
@@ -93,7 +93,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let state = backend
         .read_raw_state()
         .map_err(|error| error.to_string())?;
-    let text = render(&state, options.redact);
+    let screen = backend
+        .read_screen_info()
+        .map_err(|error| error.to_string())?;
+    let text = render(&state, screen, options.redact);
     write_output(options.output.as_deref(), &text, &mut std::io::stdout())?;
     if let Some(path) = &options.output {
         eprintln!("wrote {}", path.display());
@@ -153,15 +156,15 @@ mod tests {
     fn rendered_dump_is_redacted_unless_asked_otherwise() {
         let state = state_with_serial();
         let serial_hex = "0df0feca";
-        assert!(render(&state, false).contains(serial_hex));
-        let redacted = render(&state, true);
+        assert!(render(&state, ScreenInfo::default(), false).contains(serial_hex));
+        let redacted = render(&state, ScreenInfo::default(), true);
         assert!(!redacted.contains(serial_hex));
         assert!(dump::parse(&redacted).unwrap().redacted);
     }
 
     #[test]
     fn stdout_output_is_the_parsable_dump_and_creates_no_file() {
-        let text = render(&state_with_serial(), true);
+        let text = render(&state_with_serial(), ScreenInfo::default(), true);
         let mut out = Vec::new();
         write_output(None, &text, &mut out).unwrap();
         let written = String::from_utf8(out).unwrap();

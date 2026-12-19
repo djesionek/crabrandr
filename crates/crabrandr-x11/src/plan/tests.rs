@@ -1819,26 +1819,10 @@ fn clone_group_needing_two_crtcs_names_the_output_left_over() {
 
 // The recorded dumps of `tests/fixtures`.
 
-/// A fixture's state, and a screen as large as its enabled CRTCs reach: the dump records
-/// no screen size.
+/// A fixture's state and the screen the dump recorded.
 fn fixture(json: &str) -> (RandrState, ScreenInfo) {
-    let state = crate::dump::parse(json).unwrap().state;
-    let reach = |start: i16, extent: u16| u16::try_from(i32::from(start) + i32::from(extent));
-    let width = state
-        .crtcs
-        .iter()
-        .filter(|crtc| crtc.mode != 0)
-        .map(|crtc| reach(crtc.x, crtc.width).unwrap())
-        .max()
-        .unwrap();
-    let height = state
-        .crtcs
-        .iter()
-        .filter(|crtc| crtc.mode != 0)
-        .map(|crtc| reach(crtc.y, crtc.height).unwrap())
-        .max()
-        .unwrap();
-    (state, screen(width, height))
+    let dump = crate::dump::parse(json).unwrap();
+    (dump.state, dump.screen)
 }
 
 fn laptop_only() -> (RandrState, ScreenInfo) {
@@ -1849,6 +1833,10 @@ fn docked_identical() -> (RandrState, ScreenInfo) {
     fixture(include_str!(
         "../../tests/fixtures/docked-identical-monitors.json"
     ))
+}
+
+fn mirrored_clones() -> (RandrState, ScreenInfo) {
+    fixture(include_str!("../../tests/fixtures/mirrored-clones.json"))
 }
 
 fn desktop_rotated_scaled() -> (RandrState, ScreenInfo) {
@@ -1886,7 +1874,12 @@ fn settings_of(layout: &ResolvedLayout, name: &str) -> OutputSettings {
 
 #[test]
 fn every_recorded_fixture_plans_its_own_layout_as_nothing() {
-    for fixture in [laptop_only(), docked_identical(), desktop_rotated_scaled()] {
+    for fixture in [
+        laptop_only(),
+        docked_identical(),
+        desktop_rotated_scaled(),
+        mirrored_clones(),
+    ] {
         let own = current_layout(&fixture.0);
         assert_eq!(run(fixture, &own), vec![]);
     }

@@ -102,7 +102,7 @@ impl CrtcInfo {
 
 /// The size of the screen and the range it may take, as `RRGetScreenSizeRange` and the
 /// root window report them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenInfo {
     /// The current size in pixels.
     pub width: u16,

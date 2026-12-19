@@ -1,9 +1,16 @@
-//! Backend parsing against dumps of three synthetic setups (R-Q-4). The dumps are built
+//! Backend parsing against dumps of four synthetic setups (R-Q-4). The dumps are built
 //! by hand: no real machine's EDID is committed (issue #91 tracks real captures).
 
 use crabrandr_core::model::{Connection, Output, Rotation};
 use crabrandr_x11::dump;
 use crabrandr_x11::translate;
+
+const FIXTURES: [&str; 4] = [
+    "laptop-only",
+    "docked-identical-monitors",
+    "desktop-rotated-scaled",
+    "mirrored-clones",
+];
 
 fn load(name: &str) -> (dump::Dump, Vec<Output>) {
     let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
@@ -68,12 +75,60 @@ fn desktop_with_rotated_scaled_and_interlaced_outputs() {
 }
 
 #[test]
+fn mirrored_clones_share_one_crtc() {
+    let (dump, outputs) = load("mirrored-clones");
+    let (left, right) = (find(&outputs, "DP-1"), find(&outputs, "DP-2"));
+    let (left_on, right_on) = (
+        left.current.settings().unwrap(),
+        right.current.settings().unwrap(),
+    );
+    assert_eq!(
+        left_on.mode, right_on.mode,
+        "mirrored outputs show the same area"
+    );
+    assert_eq!(left_on.position, right_on.position);
+    assert!(left.current.is_enabled());
+    let crtcs: Vec<u32> = dump
+        .state
+        .outputs
+        .iter()
+        .filter(|output| output.crtc != 0)
+        .map(|output| output.crtc)
+        .collect();
+    assert_eq!(crtcs, [50, 50]);
+    assert!(!find(&outputs, "eDP-1").current.is_enabled());
+}
+
+#[test]
+fn enabled_crtcs_of_a_fixture_do_not_overlap_and_fit_the_screen() {
+    for name in FIXTURES {
+        let (dump, _) = load(name);
+        let areas: Vec<(i32, i32, i32, i32)> = dump
+            .state
+            .crtcs
+            .iter()
+            .filter(|crtc| crtc.mode != 0)
+            .map(|crtc| {
+                let (x, y) = (i32::from(crtc.x), i32::from(crtc.y));
+                (x, y, x + i32::from(crtc.width), y + i32::from(crtc.height))
+            })
+            .collect();
+        for (index, a) in areas.iter().enumerate() {
+            assert!(
+                a.2 <= i32::from(dump.screen.width) && a.3 <= i32::from(dump.screen.height),
+                "{name}: {a:?} is outside the screen"
+            );
+            for b in &areas[index + 1..] {
+                let apart = a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1;
+                assert!(apart, "{name}: {a:?} overlaps {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn fixtures_hold_only_synthetic_serials_and_no_machine_names() {
-    for name in [
-        "laptop-only",
-        "docked-identical-monitors",
-        "desktop-rotated-scaled",
-    ] {
+    for name in FIXTURES {
         let (dump, _) = load(name);
         assert!(dump.redacted, "{name}");
         assert_eq!(

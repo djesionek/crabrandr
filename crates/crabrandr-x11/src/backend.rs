@@ -23,7 +23,7 @@ use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
-use crate::state::{CrtcInfo, ModeInfo, OutputInfo, Property, RandrState};
+use crate::state::{CrtcInfo, ModeInfo, OutputInfo, Property, RandrState, ScreenInfo};
 use crate::{subscription, translate};
 
 /// The oldest RandR version that has everything a query reads: the current screen
@@ -67,6 +67,8 @@ pub enum X11ConnectError {
 pub struct X11Backend {
     pub(crate) connection: RustConnection,
     pub(crate) root: xproto::Window,
+    /// The index of the root's screen in the connection setup.
+    screen: usize,
     /// The display connected to, so a subscription can open its own connection to it.
     display: Option<String>,
     /// Set by the first call that loses the connection; every later call returns it.
@@ -100,6 +102,7 @@ impl X11Backend {
         Ok(Self {
             connection,
             root,
+            screen,
             display,
             lost: OnceLock::new(),
         })
@@ -133,6 +136,30 @@ impl X11Backend {
             Err(BackendError::Request(format!(
                 "the configuration kept changing while it was read: {reason}"
             )))
+        })
+    }
+
+    /// The screen's current size in pixels and millimetres and the range it may take, for a
+    /// dump. The millimetres are the ones the connection setup reported (no RandR request
+    /// returns the current ones), so they can be stale after a size change.
+    pub fn read_screen_info(&self) -> Result<ScreenInfo, BackendError> {
+        self.guard(|| {
+            let conn = &self.connection;
+            let geometry = conn.get_geometry(self.root).map_err(lost)?;
+            let range = conn.randr_get_screen_size_range(self.root).map_err(lost)?;
+            let geometry = geometry.reply().map_err(failed)?;
+            let range = range.reply().map_err(failed)?;
+            let root = &conn.setup().roots[self.screen];
+            Ok(ScreenInfo {
+                width: geometry.width,
+                height: geometry.height,
+                width_mm: root.width_in_millimeters.into(),
+                height_mm: root.height_in_millimeters.into(),
+                min_width: range.min_width,
+                min_height: range.min_height,
+                max_width: range.max_width,
+                max_height: range.max_height,
+            })
         })
     }
 

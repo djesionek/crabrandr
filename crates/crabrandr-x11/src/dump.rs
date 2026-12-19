@@ -1,8 +1,8 @@
 //! The JSON dump of a [`RandrState`]: the attachment for bug reports and the format of the
 //! test fixtures (R-Q-4, SPEC §4.8).
 //!
-//! The dump holds the raw state exactly as [`translate`](crate::translate) takes it, plus a
-//! format number and the crabrandr version. It holds nothing about the machine: no host
+//! The dump holds the raw state exactly as [`translate`](crate::translate) takes it, plus
+//! the screen size and its range, a format number and the crabrandr version. It holds nothing about the machine: no host
 //! name, user name, display name or path. What it does hold, the EDID of each monitor,
 //! contains the monitor's serial number; [`redact`] removes that (and, with it, the match
 //! between the dump's monitor identities and the live ones).
@@ -12,10 +12,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::RandrState;
+use crate::state::{RandrState, ScreenInfo};
 
 /// The number of the dump layout. A reader refuses a dump with another number.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 /// A [`RandrState`] with the header a dump file carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +30,8 @@ pub struct Dump {
     /// Free text for people reading the file, such as where a hand-built fixture comes from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The screen size in pixels and millimetres, and the range it may take.
+    pub screen: ScreenInfo,
     pub state: RandrState,
 }
 
@@ -38,17 +40,21 @@ pub struct Dump {
 pub enum ParseError {
     #[error("not a valid dump: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("dump format {found} is not supported (this version reads format {FORMAT})")]
+    #[error(
+        "dump format {found} is not supported (this version reads format {FORMAT}): \
+         take a new dump with `crabrandr debug dump`"
+    )]
     Format { found: u32 },
 }
 
-/// The dump of `state`, as pretty-printed JSON ending in a newline.
-pub fn to_json(state: &RandrState, redacted: bool) -> String {
+/// The dump of `state` on a screen of `screen`, as pretty-printed JSON ending in a newline.
+pub fn to_json(state: &RandrState, screen: ScreenInfo, redacted: bool) -> String {
     let dump = Dump {
         format: FORMAT,
         crabrandr: env!("CARGO_PKG_VERSION").to_owned(),
         redacted,
         note: None,
+        screen,
         state: state.clone(),
     };
     let mut json = serde_json::to_string_pretty(&dump).expect("a plain data tree serialises");
@@ -58,11 +64,18 @@ pub fn to_json(state: &RandrState, redacted: bool) -> String {
 
 /// Reads a dump written by [`to_json`] or built by hand.
 pub fn parse(json: &str) -> Result<Dump, ParseError> {
-    let dump: Dump = serde_json::from_str(json)?;
-    if dump.format != FORMAT {
-        return Err(ParseError::Format { found: dump.format });
+    // The number first: a dump of another format may not have the fields of this one.
+    #[derive(Deserialize)]
+    struct Header {
+        format: u32,
     }
-    Ok(dump)
+    let header: Header = serde_json::from_str(json)?;
+    if header.format != FORMAT {
+        return Err(ParseError::Format {
+            found: header.format,
+        });
+    }
+    Ok(serde_json::from_str(json)?)
 }
 
 const BLOCK: usize = 128;
@@ -280,6 +293,17 @@ mod tests {
         }
     }
 
+    const SCREEN: ScreenInfo = ScreenInfo {
+        width: 1920,
+        height: 1080,
+        width_mm: 508,
+        height_mm: 286,
+        min_width: 8,
+        min_height: 8,
+        max_width: 16384,
+        max_height: 16384,
+    };
+
     fn data(state: &RandrState, index: usize) -> &[u8] {
         &state.outputs[index].edid.as_ref().unwrap().data
     }
@@ -290,16 +314,22 @@ mod tests {
             Some(synthetic_edid(7, Some((0xFF, "ABC123")), 0)),
             None,
         ]);
-        let dump = parse(&to_json(&state, false)).unwrap();
+        let dump = parse(&to_json(&state, SCREEN, false)).unwrap();
         assert_eq!(dump.state, state);
+        assert_eq!(dump.screen, SCREEN);
         assert_eq!(dump.format, FORMAT);
     }
 
     #[test]
     fn another_format_is_refused() {
-        let json =
-            r#"{"format": 3, "state": {"outputs": [], "crtcs": [], "modes": [], "primary": 0}}"#;
-        assert!(matches!(parse(json), Err(ParseError::Format { found: 3 })));
+        // Format 2 had no screen; it is refused for its number, not for the missing field.
+        let old =
+            r#"{"format": 2, "state": {"outputs": [], "crtcs": [], "modes": [], "primary": 0}}"#;
+        let error = parse(old).unwrap_err();
+        assert!(matches!(error, ParseError::Format { found: 2 }));
+        assert!(error.to_string().contains("take a new dump"), "{error}");
+        let next = r#"{"format": 4, "state": {}}"#;
+        assert!(matches!(parse(next), Err(ParseError::Format { found: 4 })));
     }
 
     #[test]
@@ -383,7 +413,11 @@ mod tests {
         // Default GTF: bytes 11-17 are free.
         let state = state_of(vec![Some(range_limits(0, b"SECRET9"))]);
         let bytes = data(&redact(&state), 0).to_vec();
-        assert_eq!(bytes[72..77], [0, 0, 0, 0xFD, 0x05], "reserved offset bits go");
+        assert_eq!(
+            bytes[72..77],
+            [0, 0, 0, 0xFD, 0x05],
+            "reserved offset bits go"
+        );
         assert_eq!(bytes[77..83], [48, 85, 30, 83, 20, 0]);
         assert_eq!(bytes[83], 0x0A);
         assert!(bytes[84..90].iter().all(|&byte| byte == 0x20));
@@ -449,6 +483,7 @@ mod tests {
     fn a_dump_names_no_host_user_or_path() {
         let json = to_json(
             &redact(&state_of(vec![Some(synthetic_edid(1, None, 0))])),
+            SCREEN,
             true,
         );
         for needle in ["/home", "/Users", "localhost", ":0"] {

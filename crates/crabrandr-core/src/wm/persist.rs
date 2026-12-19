@@ -260,7 +260,10 @@ fn first_line_version(text: &str) -> Option<i64> {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with('#'))?;
-    let value = line.strip_prefix("version")?.trim_start().strip_prefix('=')?;
+    let value = line
+        .strip_prefix("version")?
+        .trim_start()
+        .strip_prefix('=')?;
     let value = value.split('#').next()?.trim();
     value.parse().ok()
 }
