@@ -11,10 +11,10 @@ use crabrandr_core::model::{OutputSettings, Reflection, ResolvedLayout, Rotation
 use super::*;
 use crate::plan::plan;
 use crate::plan::tests::{
-    C0, C1, C2, DP1, M1080, ROTATE_0, ROTATE_90, ROTATE_180, dual, dual_layout, footprint, layout,
+    C1, C2, DP1, M1080, ONE, ROTATE_0, ROTATE_90, ROTATE_180, dual, dual_layout, footprint, layout,
     light, primary, rotated_scaled, screen, settings, single, triple,
 };
-use crate::state::OutputInfo;
+use crate::state::{CrtcInfo, OutputInfo};
 
 const INJECTED: &str = "injected refusal";
 
@@ -23,8 +23,8 @@ const INJECTED: &str = "injected refusal";
 struct FakeServer {
     state: RandrState,
     screen: ScreenInfo,
-    /// Transforms sent and not yet put in effect, per CRTC.
-    pending: BTreeMap<u32, [i32; 9]>,
+    /// Transforms and their filters sent and not yet put in effect, per CRTC.
+    pending: BTreeMap<u32, ([i32; 9], Filter)>,
     /// Every request received, refused ones included.
     sent: Vec<Request>,
     /// Request numbers, from 0, to refuse.
@@ -69,13 +69,18 @@ impl FakeServer {
 
     fn carry_out(&mut self, request: &Request) -> Result<(), String> {
         match request {
-            &Request::SetCrtcTransform {
-                crtc, transform, ..
+            Request::SetCrtcTransform {
+                crtc,
+                transform,
+                filter,
             } => {
-                if !self.crtc(crtc)?.transforms {
+                if !self.crtc(*crtc)?.transforms {
                     return Err("BadValue: no transform support".into());
                 }
-                self.pending.insert(crtc, transform);
+                if filter.name.is_empty() && !filter.params.is_empty() {
+                    return Err("BadMatch: parameters without a filter".into());
+                }
+                self.pending.insert(*crtc, (*transform, filter.clone()));
                 Ok(())
             }
             Request::SetCrtcConfig(config) => self.configure(config),
@@ -120,14 +125,19 @@ impl FakeServer {
         }
     }
 
-    /// `RRSetCrtcConfig`: puts a pending transform in effect, on or off.
+    /// `RRSetCrtcConfig`: puts a pending transform and its filter in effect, on or off.
     fn configure(&mut self, config: &CrtcConfig) -> Result<(), String> {
-        let crtc = *self.crtc(config.crtc)?;
-        let transform = self
+        let crtc = self.crtc(config.crtc)?.clone();
+        let (transform, filter) = self
             .pending
             .get(&config.crtc)
-            .copied()
-            .unwrap_or(crtc.transform);
+            .cloned()
+            .unwrap_or_else(|| (crtc.transform, Filter::of(&crtc)));
+        let crtc = CrtcInfo {
+            filter: filter.name,
+            filter_params: filter.params,
+            ..crtc
+        };
         let lit = if config.mode == 0 {
             if !config.outputs.is_empty() {
                 return Err("BadMatch: outputs without a mode".into());
@@ -204,12 +214,13 @@ impl FakeServer {
         Ok(())
     }
 
-    /// Whether every pending transform is the one in effect, which the server takes for
-    /// nothing pending.
+    /// Whether every pending transform is the one in effect with its filter, which the
+    /// server takes for nothing pending.
     fn nothing_pending(&self) -> bool {
-        self.pending
-            .iter()
-            .all(|(&id, transform)| self.crtc(id).is_ok_and(|crtc| crtc.transform == *transform))
+        self.pending.iter().all(|(&id, pending)| {
+            self.crtc(id)
+                .is_ok_and(|crtc| (crtc.transform, Filter::of(crtc)) == *pending)
+        })
     }
 }
 
@@ -332,14 +343,30 @@ fn crossed_layout(dp1_x: i32) -> ResolvedLayout {
     ])
 }
 
+/// The rotated and scaled fixture with filters the plan never sends: the panel's scale
+/// shown with `best`, DP-1 with a 3x1 `convolution` kernel. Undoing must restore them as
+/// they were.
+fn rotated_scaled_filtered() -> (RandrState, ScreenInfo) {
+    let (mut state, screen) = rotated_scaled();
+    state.crtcs[0].filter = b"best".to_vec();
+    state.crtcs[1].filter = b"convolution".to_vec();
+    state.crtcs[1].filter_params = vec![3 * ONE, ONE, ONE / 4, ONE / 2, ONE / 4];
+    (state, screen)
+}
+
 /// Every fixture to every layout, and back from each layout to every fixture; the CRTC
-/// swaps of the plan tests; a CRTC without transform support.
+/// swaps of the plan tests; a CRTC without transform support; filters the plan never
+/// sends.
 fn scenarios() -> Vec<Scenario> {
     let mut fixtures: Vec<(&str, (RandrState, ScreenInfo))> = vec![
         ("single", single()),
         ("dual", dual()),
         ("triple", triple()),
         ("rotated and scaled", rotated_scaled()),
+        (
+            "rotated and scaled, unusual filters",
+            rotated_scaled_filtered(),
+        ),
     ];
     let (mut plain, plain_screen) = triple();
     plain.crtcs[2].transforms = false;
@@ -550,7 +577,8 @@ fn undo_names_the_step_and_output_it_undoes() {
         ]
     );
     // The refused primary request changed nothing. Undo, in order: C1's transform and C1
-    // off, for the configure; C1's transform, for the transform; the screen size.
+    // off, for the configure; C1's transform, for the transform; the screen size. C1 was
+    // never given a filter, so it gets none back.
     let (_, result) = scenario.run(|server| server.refuse = vec![3, 5]);
     assert_eq!(
         result,
@@ -569,13 +597,13 @@ fn undo_names_the_step_and_output_it_undoes() {
             &Request::SetCrtcTransform {
                 crtc: C1,
                 transform: CrtcInfo::IDENTITY,
-                filter: Filter::Nearest
+                filter: Filter::default()
             },
             &Request::SetCrtcConfig(off(C1)),
             &Request::SetCrtcTransform {
                 crtc: C1,
                 transform: CrtcInfo::IDENTITY,
-                filter: Filter::Nearest
+                filter: Filter::default()
             },
             &Request::SetScreenSize {
                 width: 1920,
@@ -614,27 +642,31 @@ fn undoing_a_resize_with_unknown_physical_size_assumes_96_dpi() {
 }
 
 #[test]
-fn scaled_crtc_gets_its_transform_back_with_bilinear_filter() {
-    // Rotated and scaled to dual: the panel's CRTC loses its scale of 1.5.
-    let (state, screen) = rotated_scaled();
+fn transforms_get_their_filters_and_parameters_back_exactly() {
+    // Unusual filters to dual: the panel's CRTC loses its scale of 1.5, DP-1's its
+    // rotation; the plan sends `nearest` for both. The last request is refused.
+    let (state, screen) = rotated_scaled_filtered();
     let requests = plan(&state, &screen, &dual_layout()).unwrap();
-    let configure = requests
-        .iter()
-        .position(|r| matches!(&r.request, Request::SetCrtcConfig(config) if config.crtc == C0))
-        .unwrap();
     let mut server = FakeServer::new(&state, &screen);
-    server.refuse = vec![configure + 1];
+    server.refuse = vec![requests.len() - 1];
     let result = execute(&mut server, &state, &screen, &requests);
     assert!(
         matches!(result, Err(ApplyError::StepFailed { .. })),
         "{result:?}"
     );
     assert_eq!(server.state, state);
-    assert!(server.sent.contains(&Request::SetCrtcTransform {
-        crtc: C0,
-        transform: state.crtcs[0].transform,
-        filter: Filter::Bilinear,
-    }));
+    for crtc in &state.crtcs[..2] {
+        assert!(
+            server.sent.contains(&Request::SetCrtcTransform {
+                crtc: crtc.id,
+                transform: crtc.transform,
+                filter: Filter::of(crtc),
+            }),
+            "{:#x} restored with {:?}",
+            crtc.id,
+            String::from_utf8_lossy(&crtc.filter)
+        );
+    }
 }
 
 #[test]

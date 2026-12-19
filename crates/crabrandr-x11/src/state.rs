@@ -74,7 +74,7 @@ pub struct Property {
 }
 
 /// One CRTC, as `RRGetCrtcInfo` and `RRGetCrtcTransform` describe it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrtcInfo {
     pub id: u32,
     pub x: i16,
@@ -91,6 +91,12 @@ pub struct CrtcInfo {
     pub rotations: u16,
     /// The current transform, row by row, in 16.16 fixed point.
     pub transform: [i32; 9],
+    /// The Render filter of the current transform, such as `bilinear`; empty when no
+    /// client has set one.
+    #[serde(with = "text")]
+    pub filter: Vec<u8>,
+    /// The filter's parameters, in 16.16 fixed point; most filters take none.
+    pub filter_params: Vec<i32>,
     /// Whether the CRTC supports transforms; one that does not refuses even the identity.
     pub transforms: bool,
 }

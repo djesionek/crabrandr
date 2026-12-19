@@ -117,6 +117,8 @@
           0,
           65536
         ],
+        "filter": "",
+        "filter_params": [],
         "transforms": true
       },
       {
@@ -139,6 +141,8 @@
           0,
           65536
         ],
+        "filter": "",
+        "filter_params": [],
         "transforms": true
       },
       {
@@ -161,6 +165,8 @@
           0,
           65536
         ],
+        "filter": "",
+        "filter_params": [],
         "transforms": true
       }
     ],

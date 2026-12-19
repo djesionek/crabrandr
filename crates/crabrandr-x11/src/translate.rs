@@ -285,6 +285,8 @@ mod tests {
             rotation: ROTATE_0,
             rotations: ROTATE_0,
             transform: CrtcInfo::IDENTITY,
+            filter: Vec::new(),
+            filter_params: Vec::new(),
             transforms: true,
         }
     }

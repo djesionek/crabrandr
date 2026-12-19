@@ -126,6 +126,20 @@ fn enabled_crtcs_of_a_fixture_do_not_overlap_and_fit_the_screen() {
     }
 }
 
+/// The filter names the Render extension defines, and none at all.
+const RENDER_FILTERS: [&[u8]; 10] = [
+    b"",
+    b"nearest",
+    b"bilinear",
+    b"fast",
+    b"good",
+    b"best",
+    b"convolution",
+    b"binomial",
+    b"gaussian",
+    b"separable-convolution",
+];
+
 #[test]
 fn fixtures_hold_only_synthetic_serials_and_no_machine_names() {
     for name in FIXTURES {
@@ -145,5 +159,14 @@ fn fixtures_hold_only_synthetic_serials_and_no_machine_names() {
             !text.contains("/home") && !text.contains("localhost"),
             "{name}"
         );
+        // The filter name is the one other free text a dump holds: only Render's own.
+        for crtc in &dump.state.crtcs {
+            assert!(
+                RENDER_FILTERS.contains(&crtc.filter.as_slice()),
+                "{name}: CRTC {:#x} has filter {:?}",
+                crtc.id,
+                String::from_utf8_lossy(&crtc.filter)
+            );
+        }
     }
 }

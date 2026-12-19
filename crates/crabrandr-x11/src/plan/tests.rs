@@ -21,7 +21,7 @@ pub(crate) const ROTATE_180: u16 = 1 << 2;
 const ROTATE_270: u16 = 1 << 3;
 const REFLECT_X: u16 = 1 << 4;
 const ALL_ROTATIONS: u16 = 0b11_1111;
-const ONE: i32 = 1 << 16;
+pub(crate) const ONE: i32 = 1 << 16;
 
 /// 1920x1080 at 60 Hz.
 pub(crate) const M1080: u32 = 1;
@@ -96,6 +96,8 @@ fn crtc_off(id: u32) -> CrtcInfo {
         rotation: ROTATE_0,
         rotations: ALL_ROTATIONS,
         transform: CrtcInfo::IDENTITY,
+        filter: Vec::new(),
+        filter_params: Vec::new(),
         transforms: true,
     }
 }
@@ -160,7 +162,7 @@ pub(crate) fn light(
         mode,
         rotation,
         transform,
-        ..*info
+        ..info.clone()
     };
     state
         .outputs
@@ -340,7 +342,7 @@ impl Server {
                     "BadValue: no transform support"
                 );
                 let identity = *transform == CrtcInfo::IDENTITY;
-                assert_eq!(*filter == Filter::Nearest, identity, "{planned:?}");
+                assert_eq!(*filter == Filter::nearest(), identity, "{planned:?}");
                 self.pending.insert(*crtc, *transform);
             }
             (Request::SetCrtcConfig(config), ApplyStep::Disable) => {
@@ -361,7 +363,7 @@ impl Server {
                     mode: 0,
                     width: 0,
                     height: 0,
-                    ..*info
+                    ..info.clone()
                 };
             }
             (Request::SetCrtcConfig(config), ApplyStep::Configure) => self.configure(config),
@@ -400,7 +402,7 @@ impl Server {
     }
 
     fn configure(&mut self, config: &CrtcConfig) {
-        let crtc = *self.crtc(config.crtc);
+        let crtc = self.crtc(config.crtc).clone();
         let transform = match self.pending.remove(&config.crtc) {
             Some(transform) => transform,
             None if !crtc.transforms => crtc.transform,
@@ -768,7 +770,7 @@ fn rotated_and_scaled_layout_sends_the_diagonal_transform() {
         request: Request::SetCrtcTransform {
             crtc: C0,
             transform: [ONE * 3 / 2, 0, 0, 0, ONE * 5 / 4, 0, 0, 0, ONE],
-            filter: Filter::Bilinear,
+            filter: Filter::bilinear(),
         },
     }));
     let rotated = configs(&requests)
@@ -827,7 +829,7 @@ fn removing_a_scale_sends_the_identity_with_nearest_filter() {
         == Request::SetCrtcTransform {
             crtc: C0,
             transform: CrtcInfo::IDENTITY,
-            filter: Filter::Nearest,
+            filter: Filter::nearest(),
         }));
 }
 
@@ -1535,8 +1537,8 @@ fn physical_size_keeps_the_dpi() {
 
 #[test]
 fn filter_names() {
-    assert_eq!(Filter::Nearest.name(), b"nearest");
-    assert_eq!(Filter::Bilinear.name(), b"bilinear");
+    assert_eq!(Filter::nearest().name, b"nearest");
+    assert_eq!(Filter::bilinear().name, b"bilinear");
 }
 
 // Transform support, idempotence.
@@ -2057,7 +2059,7 @@ fn desktop_fixture_drops_scale_and_rotation() {
         request: Request::SetCrtcTransform {
             crtc: 60,
             transform: CrtcInfo::IDENTITY,
-            filter: Filter::Nearest,
+            filter: Filter::nearest(),
         },
     }));
 

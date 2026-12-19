@@ -158,21 +158,37 @@ pub struct CrtcConfig {
     pub outputs: Vec<u32>,
 }
 
-/// The Render filter of a CRTC transform.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Filter {
-    /// For the identity transform, which needs no filtering.
-    Nearest,
-    /// For a scaled output.
-    Bilinear,
+/// The Render filter of a CRTC transform, as the request carries it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// The filter name, such as `bilinear`; empty for none.
+    pub name: Vec<u8>,
+    /// Its parameters, in 16.16 fixed point.
+    pub params: Vec<i32>,
 }
 
 impl Filter {
-    /// The filter name as the request carries it.
-    pub fn name(self) -> &'static [u8] {
-        match self {
-            Self::Nearest => b"nearest",
-            Self::Bilinear => b"bilinear",
+    /// `nearest`, the plan's filter for the identity transform, which needs no filtering.
+    pub fn nearest() -> Self {
+        Self {
+            name: b"nearest".to_vec(),
+            params: Vec::new(),
+        }
+    }
+
+    /// `bilinear`, the plan's filter for a scaled output.
+    pub fn bilinear() -> Self {
+        Self {
+            name: b"bilinear".to_vec(),
+            params: Vec::new(),
+        }
+    }
+
+    /// The filter `crtc` shows its current transform with.
+    pub fn of(crtc: &CrtcInfo) -> Self {
+        Self {
+            name: crtc.filter.clone(),
+            params: crtc.filter_params.clone(),
         }
     }
 }
@@ -1261,9 +1277,9 @@ fn configure(
     // output, so it needs none.
     if state.crtcs[index].transforms {
         let filter = if then.transform == CrtcInfo::IDENTITY {
-            Filter::Nearest
+            Filter::nearest()
         } else {
-            Filter::Bilinear
+            Filter::bilinear()
         };
         requests.push(PlannedRequest {
             step: ApplyStep::Scale,

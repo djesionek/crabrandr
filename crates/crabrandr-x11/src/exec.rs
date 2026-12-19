@@ -36,10 +36,12 @@
 //! state the plan was made for and the requests sent since:
 //!
 //! - configuring or turning off a CRTC: the CRTC's configuration before it. A CRTC that
-//!   supports transforms gets its transform from before first, since a configure puts the
-//!   pending transform into effect;
-//! - setting a CRTC transform: the transform pending before, or the current one when none
-//!   was pending;
+//!   supports transforms gets its transform from before first, with the filter and filter
+//!   parameters it had, since a configure puts the pending transform into effect;
+//! - setting a CRTC transform: the transform pending before, or the current one with its
+//!   filter when none was pending. The plan's state does not hold a transform another
+//!   client left pending, so undoing replaces such a one with the current transform, as
+//!   the plan does going forward;
 //! - setting the screen size: the size before, in pixels and millimetres (96 DPI when the
 //!   physical size was unknown, as the plan assumes);
 //! - setting the primary output: the primary output before.
@@ -82,16 +84,13 @@
 //! 3. whatever the record says, if the query shows no enabled output, enable the internal
 //!    panel at its preferred mode (SPEC §7, edge case 7), or any connected output if there
 //!    is no panel.
-//!
-//! A restored transform gets the filter `nearest` when it is the identity and `bilinear`
-//! otherwise: the state does not record the filter a transform had before.
 
 use crabrandr_core::backend::{ApplyError, ApplyStep, BackendError};
 use crabrandr_core::model::ConnectorName;
 use x11rb::protocol::randr;
 
 use crate::plan::{CrtcConfig, Filter, PlannedRequest, Request, millimetres};
-use crate::state::{CrtcInfo, RandrState, ScreenInfo};
+use crate::state::{RandrState, ScreenInfo};
 
 #[cfg(test)]
 mod tests;
@@ -197,15 +196,6 @@ fn crtc_of(request: &Request) -> Option<u32> {
     }
 }
 
-/// The filter a restored transform is sent with.
-fn filter_for(transform: &[i32; 9]) -> Filter {
-    if *transform == CrtcInfo::IDENTITY {
-        Filter::Nearest
-    } else {
-        Filter::Bilinear
-    }
-}
-
 /// What the server holds as the requests go out, as far as they change it.
 struct Tracker<'a> {
     state: &'a RandrState,
@@ -217,8 +207,9 @@ struct Tracker<'a> {
 struct TrackedCrtc {
     config: CrtcConfig,
     transforms: bool,
-    /// The transform in effect.
+    /// The transform in effect, and its filter.
     transform: [i32; 9],
+    filter: Filter,
     /// A transform sent since and not yet put in effect by a configure.
     pending: Option<([i32; 9], Filter)>,
 }
@@ -248,6 +239,7 @@ impl<'a> Tracker<'a> {
                 },
                 transforms: crtc.transforms,
                 transform: crtc.transform,
+                filter: Filter::of(crtc),
                 pending: None,
             })
             .collect();
@@ -299,7 +291,7 @@ impl<'a> Tracker<'a> {
                         request: Request::SetCrtcTransform {
                             crtc: before.crtc,
                             transform: crtc.transform,
-                            filter: filter_for(&crtc.transform),
+                            filter: crtc.filter.clone(),
                         },
                     });
                 }
@@ -320,7 +312,8 @@ impl<'a> Tracker<'a> {
                 };
                 let (transform, filter) = crtc
                     .pending
-                    .unwrap_or((crtc.transform, filter_for(&crtc.transform)));
+                    .clone()
+                    .unwrap_or_else(|| (crtc.transform, crtc.filter.clone()));
                 vec![PlannedRequest {
                     step: ApplyStep::Scale,
                     output: crtc.config.outputs.first().and_then(|&id| self.name(id)),
@@ -359,8 +352,9 @@ impl<'a> Tracker<'a> {
         match request {
             Request::SetCrtcConfig(config) => {
                 if let Some(crtc) = self.crtc_mut(config.crtc) {
-                    if let Some((transform, _)) = crtc.pending.take() {
+                    if let Some((transform, filter)) = crtc.pending.take() {
                         crtc.transform = transform;
+                        crtc.filter = filter;
                     }
                     crtc.config = config.clone();
                 }
@@ -371,7 +365,7 @@ impl<'a> Tracker<'a> {
                 filter,
             } => {
                 if let Some(crtc) = self.crtc_mut(*crtc) {
-                    crtc.pending = Some((*transform, *filter));
+                    crtc.pending = Some((*transform, filter.clone()));
                 }
             }
             &Request::SetScreenSize {

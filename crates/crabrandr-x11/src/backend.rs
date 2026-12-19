@@ -278,24 +278,15 @@ impl X11Backend {
         &self,
         physical: Physical,
     ) -> Result<Option<(RandrState, xproto::Timestamp, ScreenInfo)>, BackendError> {
-        let conn = &self.connection;
-        let geometry = conn.get_geometry(self.root).map_err(lost)?;
-        let range = conn.randr_get_screen_size_range(self.root).map_err(lost)?;
-        let geometry = geometry.reply().map_err(failed)?;
-        let range = range.reply().map_err(failed)?;
-        if (geometry.width, geometry.height) != (physical.width, physical.height) {
+        let screen = self.read_screen_info()?;
+        if (screen.width, screen.height) != (physical.width, physical.height) {
             return Ok(None);
         }
         let (state, timestamp) = self.read_settled()?;
         let screen = ScreenInfo {
-            width: geometry.width,
-            height: geometry.height,
             width_mm: physical.width_mm,
             height_mm: physical.height_mm,
-            min_width: range.min_width,
-            min_height: range.min_height,
-            max_width: range.max_width,
-            max_height: range.max_height,
+            ..screen
         };
         Ok(Some((state, timestamp, screen)))
     }
@@ -419,10 +410,11 @@ impl X11Backend {
             if let Some(read) = stale(info.status) {
                 return Ok(read);
             }
-            let (transform, transforms) = match transform.reply() {
-                Ok(transform) => (transform.current_transform, transform.has_transforms),
+            let transform = match transform.reply() {
+                Ok(transform) => transform,
                 Err(error) => return changed_or_failed(error),
             };
+            let current = transform.current_transform;
             crtcs.push(CrtcInfo {
                 id,
                 x: info.x,
@@ -433,17 +425,19 @@ impl X11Backend {
                 rotation: info.rotation.into(),
                 rotations: info.rotations.into(),
                 transform: [
-                    transform.matrix11,
-                    transform.matrix12,
-                    transform.matrix13,
-                    transform.matrix21,
-                    transform.matrix22,
-                    transform.matrix23,
-                    transform.matrix31,
-                    transform.matrix32,
-                    transform.matrix33,
+                    current.matrix11,
+                    current.matrix12,
+                    current.matrix13,
+                    current.matrix21,
+                    current.matrix22,
+                    current.matrix23,
+                    current.matrix31,
+                    current.matrix32,
+                    current.matrix33,
                 ],
-                transforms,
+                filter: transform.current_filter_name,
+                filter_params: transform.current_params,
+                transforms: transform.has_transforms,
             });
         }
 
@@ -599,7 +593,7 @@ impl<'a> X11Sender<'a> {
                     matrix32: m32,
                     matrix33: m33,
                 };
-                conn.randr_set_crtc_transform(*crtc, transform, filter.name(), &[])
+                conn.randr_set_crtc_transform(*crtc, transform, &filter.name, &filter.params)
                     .map_err(lost)?
                     .check()
                     .map_err(refused)

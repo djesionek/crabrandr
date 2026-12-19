@@ -1,8 +1,10 @@
 //! The JSON dump of a [`RandrState`]: the attachment for bug reports and the format of the
 //! test fixtures (R-Q-4, SPEC §4.8).
 //!
-//! The dump holds the raw state exactly as [`translate`](crate::translate) takes it, plus
-//! the screen size and its range, a format number and the crabrandr version. It holds nothing about the machine: no host
+//! The dump holds the raw state exactly as [`translate`](crate::translate) takes it, with
+//! each CRTC's transform filter and its parameters (which an apply needs to restore a
+//! transform as it was), plus the screen size and its range, a format number and the
+//! crabrandr version. It holds nothing about the machine: no host
 //! name, user name, display name or path. What it does hold, the EDID of each monitor,
 //! contains the monitor's serial number; [`redact`] removes that (and, with it, the match
 //! between the dump's monitor identities and the live ones).
@@ -361,10 +363,24 @@ mod tests {
 
     #[test]
     fn a_dump_reads_back_as_it_was_written() {
-        let state = state_of(vec![
+        let mut state = state_of(vec![
             Some(synthetic_edid(7, Some((0xFF, "ABC123")), 0)),
             None,
         ]);
+        state.crtcs.push(crate::state::CrtcInfo {
+            id: 0x32,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            mode: 0,
+            rotation: 1,
+            rotations: 1,
+            transform: crate::state::CrtcInfo::IDENTITY,
+            filter: b"convolution".to_vec(),
+            filter_params: vec![3 << 16, 1 << 16, 1 << 14, 1 << 15, 1 << 14],
+            transforms: true,
+        });
         let dump = parse(&to_json(&state, SCREEN, false)).unwrap();
         assert_eq!(dump.state, state);
         assert_eq!(dump.screen, SCREEN);
