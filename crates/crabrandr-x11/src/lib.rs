@@ -1,0 +1,10 @@
+//! RandR backend: implements the core's `DisplayBackend` trait by querying
+//! outputs, modes and EDID, applying a layout, and subscribing to hotplug events.
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn crate_builds() {
+        assert!(!env!("CARGO_PKG_VERSION").is_empty());
+    }
+}

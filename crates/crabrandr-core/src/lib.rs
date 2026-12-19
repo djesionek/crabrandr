@@ -1,0 +1,13 @@
+//! Data model, fingerprinting, profile matching, presets, debounce, snapshot and
+//! restore planning, ARandR script parse/emit, and config and profile file formats.
+//!
+//! All decisions are made here. This crate does no I/O to X11, i3 or D-Bus and
+//! contains no X11 or i3 types.
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn crate_builds() {
+        assert!(!env!("CARGO_PKG_VERSION").is_empty());
+    }
+}

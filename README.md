@@ -8,7 +8,7 @@ scripts around it.
 - **i3 restore** — workspaces and windows go back to the screens they were on.
 - **Quick chooser** — extend / mirror / external only, one keypress away.
 
-> **Status:** specification only. Nothing is implemented yet.
+> **Status:** specification and an empty Cargo workspace. Nothing is implemented yet.
 
 - [Specification](docs/SPEC.md)
 - [Roadmap](docs/ROADMAP.md)
