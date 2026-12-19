@@ -55,6 +55,8 @@ pub enum StoreError {
     AlreadyExists(String),
     #[error("`{0}` does not exist")]
     NotFound(String),
+    #[error("`{0}` is a symbolic link to a file that does not exist")]
+    BrokenLink(String),
     #[error("`{0}` has no outputs; a layout needs at least one")]
     NoOutputs(String),
     #[error("`{0}` was changed on disk since it was read; read it again")]
@@ -157,7 +159,7 @@ impl<T: Record> Collection<T> {
     /// Whether an item called `name` exists.
     pub fn contains(&self, name: &str) -> Result<bool, StoreError> {
         let path = self.path_of(name)?;
-        path.try_exists().map_err(|e| io_error(&path, e))
+        exists(&path).map_err(|e| io_error(&path, e))
     }
 
     /// Reads every item. A missing directory is an empty collection.
@@ -174,7 +176,11 @@ impl<T: Record> Collection<T> {
         let mut files = Vec::new();
         for entry in entries {
             let path = entry.map_err(|e| io_error(&self.dir, e))?.path();
-            let is_item = path.extension().is_some_and(|e| e == EXTENSION) && path.is_file();
+            // A symbolic link counts even when its target is missing: it is reported as a
+            // problem by `read`, not left out.
+            let is_item = path.extension().is_some_and(|e| e == EXTENSION)
+                && fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink());
             if let (true, Some(name)) = (is_item, path.file_stem()) {
                 files.push((name.to_string_lossy().into_owned(), path.clone()));
             }
@@ -201,7 +207,11 @@ impl<T: Record> Collection<T> {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(StoreError::NotFound(name.to_owned()));
+                return Err(if exists(path).unwrap_or(false) {
+                    StoreError::BrokenLink(name.to_owned())
+                } else {
+                    StoreError::NotFound(name.to_owned())
+                });
             }
             Err(e) => return Err(io_error(path, e)),
         };
@@ -247,22 +257,18 @@ impl<T: Record> Collection<T> {
     fn write(&self, stored: &mut Stored<T>, expected: Option<&str>) -> Result<(), StoreError> {
         let name = stored.value.name().to_owned();
         let path = self.path_of(&name)?;
-        if stored.value.has_no_outputs() {
-            return Err(StoreError::NoOutputs(name));
-        }
-        let text =
-            merge::render(&stored.value, &stored.doc).map_err(|message| StoreError::Invalid {
-                name: name.clone(),
-                message,
-            })?;
+        let text = self.render(stored)?;
         let current = match fs::read_to_string(&path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(io_error(&path, e)),
         };
+        // A link to a missing file reads as absent but is not free: writing would replace
+        // the link.
+        let taken = current.is_some() || exists(&path).map_err(|e| io_error(&path, e))?;
         match (expected, current.as_deref()) {
-            (None, None) => {}
-            (None, Some(_)) => return Err(StoreError::AlreadyExists(name)),
+            (None, _) if taken => return Err(StoreError::AlreadyExists(name)),
+            (None, _) => {}
             (Some(a), Some(b)) if a == b => {}
             _ => return Err(StoreError::Changed(name)),
         }
@@ -277,23 +283,43 @@ impl<T: Record> Collection<T> {
         Ok(())
     }
 
+    /// Checks that `stored` can be written and gives its text.
+    fn render(&self, stored: &Stored<T>) -> Result<String, StoreError> {
+        let name = stored.value.name();
+        if stored.value.has_no_outputs() {
+            return Err(StoreError::NoOutputs(name.to_owned()));
+        }
+        merge::render(&stored.value, &stored.doc).map_err(|message| StoreError::Invalid {
+            name: name.to_owned(),
+            message,
+        })
+    }
+
     /// Gives the item `from` the name `to`. Fails if `to` exists.
     ///
-    /// The file is renamed in one step, so the item is never in both places. Its `name`
-    /// key is rewritten afterwards; until then the file name already decides the name.
+    /// Everything that can fail is checked before the file moves. The file is then renamed
+    /// in one step, so the item is never in both places, and never replaces a file that
+    /// appeared in the meantime where the system can refuse that (Linux, on file systems
+    /// that support it; elsewhere there is a short window between the check and the
+    /// rename). Its `name` key is rewritten afterwards; until then the file name already
+    /// decides the name.
     pub fn rename(&self, from: &str, to: &str) -> Result<(), StoreError> {
         let mut item = self.load(from)?;
         if from == to {
             return Ok(());
         }
         let (from_path, to_path) = (self.path_of(from)?, self.path_of(to)?);
+        let read_text = item.on_disk.as_ref().map(|(_, text)| text.clone());
+        item.value.set_name(to.to_owned());
+        self.render(&item)?;
         if self.contains(to)? {
             return Err(StoreError::AlreadyExists(to.to_owned()));
         }
-        fs::rename(&from_path, &to_path).map_err(|e| io_error(&from_path, e))?;
-        item.value.set_name(to.to_owned());
-        let text = item.on_disk.as_ref().map(|(_, text)| text.clone());
-        self.write(&mut item, text.as_deref())
+        rename_no_replace(&from_path, &to_path).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => StoreError::AlreadyExists(to.to_owned()),
+            _ => io_error(&from_path, e),
+        })?;
+        self.write(&mut item, read_text.as_deref())
     }
 
     /// Copies the item `from` under the name `to`, comments and unknown keys included.
@@ -379,6 +405,36 @@ fn io_error(path: &Path, source: io::Error) -> StoreError {
         path: path.to_owned(),
         source,
     }
+}
+
+/// Whether something, a dangling symbolic link included, is at `path`.
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Renames `from` to `to`, failing with `AlreadyExists` instead of replacing `to`.
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::{
+            fs::{CWD, RenameFlags, renameat_with},
+            io::Errno,
+        };
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            // The file system cannot refuse to replace: check first instead.
+            Err(Errno::INVAL | Errno::NOSYS) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if exists(to)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to)
 }
 
 /// Writes `text` to `target` through a temporary file next to it, so a reader sees the old

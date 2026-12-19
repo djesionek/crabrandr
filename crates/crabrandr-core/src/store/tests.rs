@@ -666,3 +666,116 @@ fn matches_over_a_store_listing() {
     );
     assert_eq!(found.map(|p| p.name.as_str()), Some("desk"));
 }
+
+#[test]
+fn a_rename_that_cannot_succeed_leaves_the_file_where_it_is() {
+    let tmp = TempDir::new();
+    let no_outputs = "name = \"bare\"\nfingerprint = \"fp\"\n[layout.outputs]\n";
+    write_profile_file(&tmp, "bare", no_outputs);
+    write_profile_file(&tmp, "taken", HAND_EDITED);
+    let store = tmp.store();
+    assert!(store.profiles().load("bare").is_ok());
+    assert!(matches!(
+        store.profiles().rename("bare", "other"),
+        Err(StoreError::NoOutputs(_))
+    ));
+    assert_eq!(
+        files_in(&tmp.0.join("profiles")),
+        ["bare.toml", "taken.toml"]
+    );
+    assert_eq!(read_profile_file(&tmp, "bare"), no_outputs);
+    assert!(matches!(
+        store.profiles().rename("taken", "bad/name"),
+        Err(StoreError::InvalidName { .. })
+    ));
+    assert!(matches!(
+        store.profiles().rename("taken", "bare"),
+        Err(StoreError::AlreadyExists(_))
+    ));
+    assert_eq!(read_profile_file(&tmp, "taken"), HAND_EDITED);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_missing_file_is_reported_and_its_name_is_taken() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new();
+    let store = tmp.store();
+    store.profiles().create(profile("good", "fp")).unwrap();
+    store.profiles().create(profile("other", "fp2")).unwrap();
+    let link = tmp.0.join("profiles/ghost.toml");
+    symlink(tmp.0.join("missing.toml"), &link).unwrap();
+
+    let listing = store.profiles().list().unwrap();
+    assert_eq!(names(&listing), ["good", "other"]);
+    assert!(matches!(
+        listing.problems.as_slice(),
+        [(n, StoreError::BrokenLink(_))] if n == "ghost"
+    ));
+    assert!(store.profiles().contains("ghost").unwrap());
+    assert!(matches!(
+        store.profiles().load("ghost"),
+        Err(StoreError::BrokenLink(_))
+    ));
+    assert!(matches!(
+        store.profiles().create(profile("ghost", "fp")),
+        Err(StoreError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        store.profiles().rename("good", "ghost"),
+        Err(StoreError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        store.profiles().duplicate("good", "ghost"),
+        Err(StoreError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        store.profiles().rename("ghost", "x"),
+        Err(StoreError::BrokenLink(_))
+    ));
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!tmp.0.join("missing.toml").exists());
+    assert_eq!(store.profiles().unique_name("ghost").unwrap(), "ghost-2");
+    store.profiles().delete("ghost").unwrap();
+    assert!(!store.profiles().contains("ghost").unwrap());
+}
+
+#[test]
+fn rejects_other_invisible_and_formatting_characters_in_names() {
+    let tmp = TempDir::new();
+    let profiles = tmp.store().profiles().clone();
+    for bad in [
+        "a\u{034f}b",
+        "a\u{3164}b",
+        "a\u{115f}b",
+        "a\u{2800}b",
+        "a\u{fff9}b",
+        "a\u{fffb}b",
+        "a\u{fe0f}b",
+        "a\u{e0100}b",
+        "a\u{e0041}b",
+        "a\u{00a0}b",
+        "a\u{3000}b",
+        "a\u{e000}b",
+        "a\u{0378}b",
+        "a\u{ffa0}b",
+        "a\u{17b4}b",
+    ] {
+        assert!(
+            matches!(
+                profiles.create(profile(bad, "fp")),
+                Err(StoreError::InvalidName { .. })
+            ),
+            "accepted {bad:?}"
+        );
+    }
+    for good in ["büro", "我的", "a b", "e\u{0301}", "x+y-z_(1)"] {
+        profiles.create(profile(good, "fp")).unwrap();
+    }
+}

@@ -97,18 +97,41 @@ pub(super) fn validate(name: &str) -> Result<(), StoreError> {
     })
 }
 
-/// Characters that change how a name looks without being visible: control characters,
-/// zero-width characters, line and paragraph separators and bidirectional controls.
+/// Characters that make a name look different from what it is, or look empty.
+///
+/// By Unicode general category: control, format (zero-width, bidirectional controls,
+/// interlinear annotation, tag characters, and so on), private-use, unassigned, and every
+/// space or line or paragraph separator except the plain space. Format characters are a
+/// category of their own, so new ones are covered as Unicode adds them.
+///
+/// A few default-ignorable or blank-looking characters are letters, marks or symbols by
+/// category, so they are listed: combining grapheme joiner, Hangul fillers, Mongolian and
+/// ordinary variation selectors, Khmer inherent vowels and the braille blank.
 fn is_invisible(c: char) -> bool {
-    c.is_control()
-        || matches!(
+    use unicode_general_category::{GeneralCategory as G, get_general_category};
+    match get_general_category(c) {
+        G::Control
+        | G::Format
+        | G::Surrogate
+        | G::PrivateUse
+        | G::Unassigned
+        | G::LineSeparator
+        | G::ParagraphSeparator => true,
+        G::SpaceSeparator => c != ' ',
+        _ => matches!(
             c,
-            '\u{00ad}'
-                | '\u{061c}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-        )
+            '\u{034f}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180d}'
+                | '\u{180f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{ffa0}'
+                | '\u{e0100}'..='\u{e01ef}'
+        ),
+    }
 }
