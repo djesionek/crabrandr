@@ -656,3 +656,59 @@ fn status_reports_a_daemon_that_answers_nonsense() {
     assert!(daemon["error"].is_string());
     stub.join().unwrap();
 }
+
+#[test]
+fn pause_and_resume_drive_the_daemon_and_status_shows_it() {
+    let sockets = crate::testutil::TempDir::new();
+    let daemon = crate::testutil::TestDaemon::start(&sockets.socket()).unwrap();
+    let tmp = TempDir::new();
+    let run =
+        |args: &[&str]| run_cli_with_socket(args, &desk(), &tmp.0, OPEN, Some(&sockets.socket()));
+
+    let (result, out) = run(&["pause"]);
+    result.unwrap();
+    assert!(out.contains("paused"), "{out}");
+    assert!(daemon.pause.is_paused());
+    let (result, out) = run(&["status"]);
+    result.unwrap();
+    assert!(out.contains("paused"), "{out}");
+
+    let (result, out) = run(&["resume", "--json"]);
+    result.unwrap();
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value, serde_json::json!({"paused": false}));
+    assert_documented(&value, "## `pause` and `resume`", 0);
+    assert!(!daemon.pause.is_paused());
+
+    let (result, out) = run(&["--json", "pause"]);
+    result.unwrap();
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value, serde_json::json!({"paused": true}));
+    assert_documented(&value, "## `pause` and `resume`", 0);
+    daemon.stop();
+}
+
+#[test]
+fn pause_without_a_daemon_fails_with_one_line() {
+    let sockets = crate::testutil::TempDir::new();
+    let tmp = TempDir::new();
+    for command in ["pause", "resume"] {
+        let (result, out) =
+            run_cli_with_socket(&[command], &desk(), &tmp.0, OPEN, Some(&sockets.socket()));
+        let line = error_line(&result.unwrap_err());
+        assert_eq!(line, "crabrandr: no daemon is running");
+        assert!(out.is_empty());
+        let (result, _) = run_cli_with_socket(&[command], &desk(), &tmp.0, OPEN, None);
+        assert!(error_line(&result.unwrap_err()).contains("XDG_RUNTIME_DIR"));
+    }
+}
+
+#[test]
+fn pause_and_resume_need_no_display() {
+    for args in [["crabrandr", "pause"], ["crabrandr", "resume"]] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(!cli.command.needs_display());
+    }
+    let cli = Cli::try_parse_from(["crabrandr", "status"]).unwrap();
+    assert!(cli.command.needs_display());
+}

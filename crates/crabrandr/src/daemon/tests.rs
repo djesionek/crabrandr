@@ -190,8 +190,6 @@ fn methods_the_skeleton_lacks_answer_not_implemented() {
         ("trial_apply", json!({"target": target, "timeout_secs": 10})),
         ("confirm", json!({})),
         ("revert", json!({})),
-        ("pause", json!({})),
-        ("resume", json!({})),
     ] {
         let answer = raw.ask(json!({"id": 9, "method": method, "params": params}));
         assert_eq!(answer["id"], 9, "{method}");
@@ -816,7 +814,10 @@ fn answers_are_written_when_the_end_of_the_stream_is_already_there() {
             .unwrap();
         let served = tokio::spawn(connection(
             server_end,
-            Events::default(),
+            Shared {
+                events: Events::default(),
+                pause: PauseFlag::default(),
+            },
             Duration::from_secs(60),
             permit,
         ));
@@ -850,7 +851,10 @@ fn in_virtual_time<F: std::future::Future>(
         // The deadline starts at accept, which is now.
         let served = tokio::spawn(connection(
             server_end,
-            Events::default(),
+            Shared {
+                events: Events::default(),
+                pause: PauseFlag::default(),
+            },
             IDLE_TIMEOUT,
             permit,
         ));
@@ -987,4 +991,123 @@ fn a_good_hello_ends_the_deadline_for_good() {
         // Dropping the client ends the connection.
         drop(conn);
     });
+}
+
+/// Sends `method` with empty params and returns the answer.
+fn call(raw: &mut Raw, id: u64, method: &str) -> Value {
+    raw.ask(json!({"id": id, "method": method, "params": {}}))
+}
+
+fn status_paused(raw: &mut Raw, id: u64) -> bool {
+    raw.ask(json!({"id": id, "method": "status"}))["result"]["paused"]
+        .as_bool()
+        .expect("`paused` is a bool")
+}
+
+#[test]
+fn pause_and_resume_change_status_and_the_flag_the_loop_reads() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    assert!(!daemon.pause.is_paused());
+    assert_eq!(call(&mut raw, 2, "pause"), json!({"id": 2, "result": {}}));
+    assert!(daemon.pause.is_paused());
+    assert!(status_paused(&mut raw, 3));
+    assert_eq!(call(&mut raw, 4, "resume"), json!({"id": 4, "result": {}}));
+    assert!(!daemon.pause.is_paused());
+    assert!(!status_paused(&mut raw, 5));
+    daemon.stop();
+}
+
+#[test]
+fn the_paused_state_is_shared_by_all_clients() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut one = Raw::connect(&tmp.socket());
+    let mut two = Raw::connect(&tmp.socket());
+    one.hello();
+    two.hello();
+    call(&mut one, 2, "pause");
+    assert!(status_paused(&mut two, 2));
+    call(&mut two, 3, "resume");
+    assert!(!status_paused(&mut one, 3));
+    daemon.stop();
+}
+
+#[test]
+fn pause_and_resume_publish_one_event_per_change() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut watcher = Raw::connect(&tmp.socket());
+    watcher.hello();
+    watcher.send_line(&json!({"id": 2, "method": "subscribe"}).to_string());
+    assert_eq!(watcher.recv().unwrap(), json!({"id": 2, "result": {}}));
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    // Repeating a request changes nothing and says nothing.
+    call(&mut raw, 2, "pause");
+    call(&mut raw, 3, "pause");
+    call(&mut raw, 4, "resume");
+    call(&mut raw, 5, "resume");
+    // A marker after the last change: everything before it was already queued.
+    daemon
+        .events
+        .publish(&Event::TrialStarted { timeout_secs: 1 });
+    assert_eq!(watcher.recv().unwrap(), json!({"event": "paused"}));
+    assert_eq!(watcher.recv().unwrap(), json!({"event": "resumed"}));
+    assert_eq!(
+        watcher.recv().unwrap(),
+        json!({"event": "trial_started", "timeout_secs": 1})
+    );
+    daemon.stop();
+}
+
+#[test]
+fn pause_and_resume_refuse_params_and_need_hello() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    let answer = call(&mut raw, 1, "pause");
+    assert_eq!(error_code(&answer), "hello_required");
+    assert!(!daemon.pause.is_paused());
+    raw.hello();
+    for method in ["pause", "resume"] {
+        let answer = raw.ask(json!({"id": 9, "method": method, "params": {"for": 5}}));
+        assert_eq!(error_code(&answer), "invalid_params", "{method}");
+    }
+    assert!(!daemon.pause.is_paused());
+    // Without a params object, as `status` allows.
+    assert!(raw.ask(json!({"id": 10, "method": "pause"}))["result"].is_object());
+    assert!(daemon.pause.is_paused());
+    daemon.stop();
+}
+
+#[test]
+fn a_new_daemon_starts_active() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    call(&mut raw, 2, "pause");
+    daemon.stop();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    assert!(!daemon.pause.is_paused());
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    assert!(!status_paused(&mut raw, 2));
+    daemon.stop();
+}
+
+#[test]
+fn the_client_pauses_and_resumes() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut client = Client::connect(&tmp.socket()).unwrap().unwrap();
+    client.hello().unwrap();
+    client.pause().unwrap();
+    assert!(client.status().unwrap().paused);
+    client.resume().unwrap();
+    assert!(!client.status().unwrap().paused);
+    daemon.stop();
 }

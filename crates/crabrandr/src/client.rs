@@ -126,6 +126,19 @@ impl Client {
         )?)
     }
 
+    /// `pause`: the daemon stops applying layouts by itself. Pausing a paused daemon is not
+    /// an error.
+    pub fn pause(&mut self) -> anyhow::Result<()> {
+        self.call(Call::Pause(NoParams {}))?;
+        Ok(())
+    }
+
+    /// `resume`, the opposite of [`Client::pause`].
+    pub fn resume(&mut self) -> anyhow::Result<()> {
+        self.call(Call::Resume(NoParams {}))?;
+        Ok(())
+    }
+
     /// `subscribe`: events arrive from now on, see [`Client::next_event`].
     pub fn subscribe(&mut self) -> anyhow::Result<()> {
         self.call(Call::Subscribe(NoParams {}))?;

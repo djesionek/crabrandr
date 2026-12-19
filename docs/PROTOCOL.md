@@ -88,7 +88,7 @@ Events, `{"event": "<name>", ...}`:
 | `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed |
 | `trial_started` | `timeout_secs` | A trial began |
 | `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`) | A trial ended |
-| `paused`, `resumed` | none | The daemon state changed |
+| `paused`, `resumed` | none | The daemon state changed (not sent for a `pause` of a paused daemon, or a `resume` of an active one) |
 
 **Apply failures (R-X11-3).** The `data` of an `apply_failed` error and the fields of an
 `apply_failed` event: `output` (connector, or null when the failure belongs to no output),
@@ -123,7 +123,7 @@ descriptors while accepting, it logs the failure, waits 100 ms and keeps serving
 
 ## What the daemon does today
 
-The skeleton (M2-03) answers `hello`, `status` (always `setup: null`, not paused, no trial)
-and `subscribe`; nothing publishes events yet. The other methods are defined but answer
+The skeleton (M2-03) answers `hello`, `status` (always `setup: null`, no trial),
+`subscribe`, `pause` and `resume`. The other methods are defined but answer
 `not_implemented` until their issues land: `apply`, `trial_apply`, `confirm`, `revert`
-(M2-04), `pause`, `resume` (M2-11). Events come with M2-05 onwards.
+(M2-04). Events come with M2-05 onwards; only `paused` and `resumed` are sent so far.

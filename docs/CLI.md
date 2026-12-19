@@ -81,6 +81,22 @@ daemon runs at a time: it holds an exclusive lock on `crabrandr.lock` next to th
 its whole life. A stale socket is replaced; the socket is removed on exit, and only if it is
 still the one this daemon created. The daemon serves at most 64 clients at once.
 
+## `pause` and `resume`
+
+`crabrandr pause` stops the daemon applying layouts by itself, so manual experiments are not
+overridden (R-DMN-5); `crabrandr resume` lets it go on. The daemon still notices display
+changes while paused, it just does not act on them. Both talk to the daemon only, so they
+need no X display. Pausing a paused daemon (or resuming an active one) is not an error. The
+state lasts until `resume` or until the daemon exits: a restarted daemon is active. `status`
+shows it (`daemon.paused`).
+
+With no daemon running, they exit with 1 and `crabrandr: no daemon is running`. Output is one
+line of text, or with `--json`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `paused` | bool | The state the daemon is in after the command: true for `pause`, false for `resume`. |
+
 ## `list`
 
 | Field | Type | Meaning |

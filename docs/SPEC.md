@@ -151,7 +151,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   hook (timeout default 10 s) is logged and does not block the apply. Hooks run on every
   apply of a profile, whether the daemon, the CLI or the GUI started it.
 - **R-DMN-5** The daemon can be paused and resumed (`crabrandr pause|resume`), so manual
-  experiments are not overridden.
+  experiments are not overridden. While paused the daemon still detects
+  changes but applies nothing. The state is not saved: a restarted daemon starts active.
 - **R-DMN-6** Runs as a systemd user service or from the WM's autostart; a unit file ships
   with the project.
 - **R-DMN-7** While a daemon runs, CLI and GUI apply layouts through it instead of talking to

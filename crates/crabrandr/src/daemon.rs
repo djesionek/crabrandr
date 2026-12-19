@@ -2,9 +2,9 @@
 //!
 //! This is the skeleton. It owns the socket (mode 0600 in a private directory, one daemon at
 //! a time through a lock file, a stale socket is replaced, the file is removed on exit),
-//! reads request lines, answers `hello`, `status` and `subscribe`, and answers every other
-//! method of the protocol with `not_implemented`. The apply path comes with M2-04, the
-//! match-and-apply loop with M2-05, pause and resume with M2-11.
+//! reads request lines, answers `hello`, `status`, `subscribe`, `pause` and `resume`, and
+//! answers every other method of the protocol with `not_implemented`. The apply path comes
+//! with M2-04, the match-and-apply loop with M2-05; that loop consults [`PauseFlag`].
 //!
 //! No client can stall the loop: every connection has its own task and a bounded queue of
 //! outgoing lines, and a connection whose queue is full is disconnected.
@@ -33,6 +33,10 @@ use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
 };
+
+mod pause;
+
+pub use pause::PauseFlag;
 
 use crate::{
     paths::{self, RuntimeDirError},
@@ -182,6 +186,7 @@ impl Events {
 pub struct Server {
     listener: UnixListener,
     events: Events,
+    pause: PauseFlag,
     // Field order is drop order: the socket closes, its file goes, then the lock is let go.
     _file: SocketFile,
     _lock: File,
@@ -244,6 +249,7 @@ impl Server {
         Ok(Self {
             listener,
             events: Events::default(),
+            pause: PauseFlag::default(),
             _file: file,
             _lock: lock,
         })
@@ -252,6 +258,11 @@ impl Server {
     /// The event hub of this server.
     pub fn events(&self) -> Events {
         self.events.clone()
+    }
+
+    /// The paused state of this server; the match-and-apply loop consults it.
+    pub fn pause_flag(&self) -> PauseFlag {
+        self.pause.clone()
     }
 
     /// Serves clients until `shutdown` completes, then drops the connections and removes
@@ -270,7 +281,10 @@ impl Server {
                         Ok(permit) => {
                             connections.spawn(connection(
                                 stream,
-                                self.events.clone(),
+                                Shared {
+                                    events: self.events.clone(),
+                                    pause: self.pause.clone(),
+                                },
                                 IDLE_TIMEOUT,
                                 permit,
                             ));
@@ -312,6 +326,13 @@ fn refuse(stream: &UnixStream) {
     }
 }
 
+/// What every connection shares with the rest of the daemon.
+#[derive(Clone)]
+struct Shared {
+    events: Events,
+    pause: PauseFlag,
+}
+
 /// What one connection has done so far.
 #[derive(Default)]
 struct ConnState {
@@ -326,7 +347,7 @@ struct Reply {
 }
 
 /// Answers one parsed line.
-fn respond(line: &str, state: &mut ConnState) -> Reply {
+fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
     let plain = |response| Reply {
         response,
         subscribe: false,
@@ -375,10 +396,12 @@ fn respond(line: &str, state: &mut ConnState) -> Reply {
             id,
             &StatusResult {
                 setup: None,
-                paused: false,
+                paused: shared.pause.is_paused(),
                 trial: false,
             },
         ),
+        Call::Pause(_) => set_paused(id, true, shared),
+        Call::Resume(_) => set_paused(id, false, shared),
         Call::Subscribe(_) => {
             let subscribe = !state.subscribed;
             state.subscribed = true;
@@ -393,6 +416,20 @@ fn respond(line: &str, state: &mut ConnState) -> Reply {
             format!("`{}` is not implemented yet", method_name(&other)),
         ),
     })
+}
+
+/// Pauses or resumes. Asking for the state the daemon is in is not an error and sends no
+/// event: `paused` and `resumed` mean the state changed.
+fn set_paused(id: u64, paused: bool, shared: &Shared) -> Response {
+    if shared.pause.set(paused) {
+        tracing::info!(paused, "automatic applying switched");
+        shared.events.publish(&if paused {
+            Event::Paused
+        } else {
+            Event::Resumed
+        });
+    }
+    Response::ok(id, &crate::protocol::Empty {})
 }
 
 fn method_name(call: &Call) -> &'static str {
@@ -428,7 +465,7 @@ fn enqueue(queue: &mpsc::Sender<Arc<[u8]>>, response: &Response) -> Result<(), E
 
 async fn connection(
     stream: UnixStream,
-    events: Events,
+    shared: Shared,
     idle_timeout: Duration,
     _permit: OwnedSemaphorePermit,
 ) {
@@ -449,7 +486,7 @@ async fn connection(
     let mut subscription = None;
     let mut drain = false;
     tokio::select! {
-        ended = read_requests(reader, &queue, &events, &kick, hello_deadline, &mut subscription) => {
+        ended = read_requests(reader, &queue, &shared, &kick, hello_deadline, &mut subscription) => {
             match ended {
                 // The client closed its sending side, perhaps right after a request: what
                 // is queued for it is still written.
@@ -463,7 +500,7 @@ async fn connection(
         _ = &mut writer => {}
     }
     if let Some(id) = subscription {
-        events.unsubscribe(id);
+        shared.events.unsubscribe(id);
     }
     if drain {
         // With every sender gone the writer ends once the queue is empty.
@@ -482,7 +519,7 @@ async fn connection(
 async fn read_requests(
     reader: tokio::net::unix::OwnedReadHalf,
     queue: &mpsc::Sender<Arc<[u8]>>,
-    events: &Events,
+    shared: &Shared,
     kick: &Arc<Notify>,
     hello_deadline: tokio::time::Instant,
     subscription: &mut Option<u64>,
@@ -537,7 +574,7 @@ async fn read_requests(
             continue;
         }
         let reply = match std::str::from_utf8(buf.trim_ascii_end()) {
-            Ok(line) => respond(line, &mut state),
+            Ok(line) => respond(line, &mut state, shared),
             Err(_) => Reply {
                 response: Response::error(None, ErrorCode::BadRequest, "not UTF-8"),
                 subscribe: false,
@@ -549,7 +586,7 @@ async fn read_requests(
             return ended;
         }
         if reply.subscribe {
-            *subscription = Some(events.subscribe(queue.clone(), kick.clone()));
+            *subscription = Some(shared.events.subscribe(queue.clone(), kick.clone()));
         }
     }
 }
