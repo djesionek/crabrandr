@@ -135,4 +135,38 @@ mod tests {
         assert!(d.poll(c.at(5)));
         assert!(!d.poll(c.at(5)));
     }
+
+    #[test]
+    fn set_delay_keeps_pending_deadline() {
+        let c = Clock::new();
+        let mut d = Debouncer::from_millis(500);
+        d.event(c.at(0));
+        assert_eq!(d.deadline(), Some(c.at(500)));
+
+        d.set_delay(Duration::from_secs(2));
+        assert_eq!(
+            d.deadline(),
+            Some(c.at(500)),
+            "pending burst keeps its deadline"
+        );
+        assert!(!d.poll(c.at(499)));
+        assert!(d.poll(c.at(500)));
+    }
+
+    #[test]
+    fn same_instant_zero_delay_settles_once_per_burst() {
+        let c = Clock::new();
+        let mut d = Debouncer::from_millis(0);
+        d.event(c.at(7));
+        d.event(c.at(7));
+        assert!(
+            d.poll(c.at(7)),
+            "two events at one instant settle as one burst"
+        );
+        assert!(!d.poll(c.at(7)), "no second settle for the same burst");
+
+        d.event(c.at(7));
+        assert!(d.poll(c.at(7)), "a later burst at the same instant settles");
+        assert!(!d.poll(c.at(7)));
+    }
 }
