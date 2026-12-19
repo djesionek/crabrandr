@@ -21,7 +21,7 @@ Versions and licences were checked on crates.io on 2026-12-19. All are compatibl
 | Serialisation | `serde`, `serde_json`, `toml_edit` for profiles and config | `toml_edit` preserves comments and unknown keys (R-PROF-5). |
 | Fingerprint hash | `sha2` (SHA-256, hex, truncated for display) | Stable across versions and platforms. |
 | Errors / logging | `thiserror` in libraries, `anyhow` in binaries, `tracing` | Typed errors where callers branch on them (R-X11-3). |
-| Paths | `directories` | XDG config, state and runtime directories. |
+| Paths | Hand-written XDG lookup in the binary | `directories` pulls in `option-ext` (MPL-2.0), which `deny.toml` does not allow. The lookup is a few lines: `$XDG_CONFIG_HOME` or `~/.config`, relative values ignored. |
 | Notifications | `notify-rust` | R-Q-6. |
 | GUI | `iced` with its canvas widget | Decided in SPEC §1. |
 | Tray | open — spike M6-01 | i3bar shows XEmbed icons only; see SPEC §8 Q1. |

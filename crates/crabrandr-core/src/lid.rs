@@ -20,6 +20,13 @@ pub enum LidReading {
 }
 
 impl LidReading {
+    /// The reading to fingerprint when the lid source could not be read (`None`, for
+    /// example because logind is missing): the machine is treated as having no lid
+    /// (R-PROF-3). Every caller maps an unavailable source through this function.
+    pub fn or_unavailable(reading: Option<LidReading>) -> LidReading {
+        reading.unwrap_or(LidReading::NoLid)
+    }
+
     /// The lid state that belongs in a setup fingerprint (R-PROF-3), if any.
     ///
     /// A machine without a lid, or a configuration with `lid_aware = false`, has none: the
@@ -103,6 +110,13 @@ mod tests {
         let closed = LidReading::Lid(LidState::Closed);
         assert_eq!(closed.for_fingerprint(true), Some(LidState::Closed));
         assert_eq!(closed.for_fingerprint(false), None);
+    }
+
+    #[test]
+    fn an_unavailable_source_counts_as_no_lid() {
+        assert_eq!(LidReading::or_unavailable(None), LidReading::NoLid);
+        let open = LidReading::Lid(LidState::Open);
+        assert_eq!(LidReading::or_unavailable(Some(open)), open);
     }
 
     #[test]
