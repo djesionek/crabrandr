@@ -43,7 +43,19 @@ fn main() -> ExitCode {
     if let Command::Daemon(daemon_args) = &cli.command {
         return finish(run_daemon(daemon_args));
     }
+    if !cli.command.needs_display() {
+        return finish(daemon_control(&cli));
+    }
     finish(real_main(&cli))
+}
+
+/// `pause` and `resume` talk to the daemon only, so they work without a display.
+fn daemon_control(cli: &Cli) -> anyhow::Result<()> {
+    let socket = paths::socket_path_from_env();
+    let mut stdout = std::io::stdout().lock();
+    cli::run_daemon_control(cli, socket.as_deref(), &mut stdout)?;
+    stdout.flush()?;
+    Ok(())
 }
 
 fn finish(result: anyhow::Result<()>) -> ExitCode {

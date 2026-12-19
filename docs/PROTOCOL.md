@@ -59,7 +59,7 @@ the range the daemon speaks. Both are 1 today.
 | Method | Params | Result |
 |---|---|---|
 | `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>"}` |
-| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "trial": bool}` |
+| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool}` |
 | `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | `{"saved": bool}` |
 | `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}` |
 | `confirm`, `revert` | `{}` | `{}` |
@@ -68,6 +68,15 @@ the range the daemon speaks. Both are 1 today.
 
 A target is `{"kind": "profile", "name": "..."}`, `{"kind": "preset", "name": "..."}` or
 `{"kind": "layout", "layout": <a layout object, the JSON form of core's `Layout`>}`.
+
+`pause` answers once the paused state is in force: new applies are refused from then on and
+an apply already running has finished, or after 30 seconds with an `internal` error (the
+daemon is paused all the same). Pausing a paused daemon, or resuming an active one, is not an
+error. The paused state is kept in the file `crabrandr.paused` next to the socket and survives a
+daemon restart within the login session. If the file cannot be written or removed, the answer
+is an `internal` error naming its path, and the state is unchanged. If a `resume` arrives
+while a `pause` waits, the `pause` is answered with `invalid_state`: the daemon is active.
+A client waits for the answer to `pause` for its usual timeout plus those 30 seconds.
 
 `setup` in `status` is the setup the daemon last read; it is `null` while the daemon has not
 read the display. `profile` is null when no saved profile matches.
@@ -88,7 +97,7 @@ Events, `{"event": "<name>", ...}`:
 | `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed |
 | `trial_started` | `timeout_secs` | A trial began |
 | `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`) | A trial ended |
-| `paused`, `resumed` | none | The daemon state changed |
+| `paused`, `resumed` | none | The daemon state changed (not sent for a `pause` of a paused daemon, or a `resume` of an active one) |
 
 **Apply failures (R-X11-3).** The `data` of an `apply_failed` error and the fields of an
 `apply_failed` event: `output` (connector, or null when the failure belongs to no output),
@@ -123,7 +132,7 @@ descriptors while accepting, it logs the failure, waits 100 ms and keeps serving
 
 ## What the daemon does today
 
-The skeleton (M2-03) answers `hello`, `status` (always `setup: null`, not paused, no trial)
-and `subscribe`; nothing publishes events yet. The other methods are defined but answer
+The skeleton (M2-03) answers `hello`, `status` (always `setup: null`, no trial),
+`subscribe`, `pause` and `resume`. The other methods are defined but answer
 `not_implemented` until their issues land: `apply`, `trial_apply`, `confirm`, `revert`
-(M2-04), `pause`, `resume` (M2-11). Events come with M2-05 onwards.
+(M2-04). Events come with M2-05 onwards; only `paused` and `resumed` are sent so far.

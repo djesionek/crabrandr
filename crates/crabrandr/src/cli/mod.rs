@@ -12,6 +12,7 @@
 mod current;
 mod json;
 mod list;
+mod pause;
 mod status;
 
 use std::{io::Write, path::Path};
@@ -52,6 +53,10 @@ pub enum Command {
     List,
     /// Run the daemon in the foreground until interrupted.
     Daemon(DaemonArgs),
+    /// Stop the daemon applying layouts by itself, until `resume`.
+    Pause,
+    /// Let the daemon apply layouts by itself again.
+    Resume,
 }
 
 #[derive(Debug, clap::Args)]
@@ -66,9 +71,27 @@ pub fn run(cli: &Cli, env: &Env, out: &mut dyn Write) -> anyhow::Result<()> {
     match &cli.command {
         Command::Status => status::run(env, cli.json, out),
         Command::List => list::run(env, cli.json, out),
+        Command::Pause | Command::Resume => pause::run(cli, env.socket, out),
         // Long-running, so `main` starts it before any display connection.
         Command::Daemon(_) => anyhow::bail!("`daemon` is not run through the command runner"),
     }
+}
+
+impl Command {
+    /// False for the commands that need no display connection: `pause` and `resume` talk to
+    /// the daemon only, and `daemon` is started before any connection.
+    pub fn needs_display(&self) -> bool {
+        !matches!(self, Self::Pause | Self::Resume | Self::Daemon(_))
+    }
+}
+
+/// Runs `pause` or `resume` without a display connection.
+pub fn run_daemon_control(
+    cli: &Cli,
+    socket: Option<&Path>,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    pause::run(cli, socket, out)
 }
 
 /// The error as the single line printed to stderr.
