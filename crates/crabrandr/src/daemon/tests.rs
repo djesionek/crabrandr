@@ -854,9 +854,18 @@ fn in_virtual_time<F: std::future::Future>(
             IDLE_TIMEOUT,
             permit,
         ));
-        let out = scenario(UnixStreamPair { client }).await;
-        served.await.unwrap();
-        out
+        // A bound in virtual time, so a daemon that never closes fails the test instead of
+        // hanging it. The longest scenario sleeps 100 deadlines.
+        let limit = IDLE_TIMEOUT * 1000;
+        tokio::time::timeout(limit, async {
+            let out = scenario(UnixStreamPair { client }).await;
+            served.await.unwrap();
+            out
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the scenario did not finish within {limit:?} of virtual time: the daemon kept a connection it should have closed")
+        })
     })
 }
 
