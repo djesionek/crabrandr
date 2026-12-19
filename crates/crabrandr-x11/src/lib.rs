@@ -1,6 +1,12 @@
 //! RandR backend: implements the core's `DisplayBackend` trait by querying
 //! outputs, modes and EDID, applying a layout, and subscribing to hotplug events.
 
+mod backend;
+pub mod state;
+pub mod translate;
+
+pub use backend::{X11Backend, X11ConnectError};
+
 #[cfg(test)]
 mod tests {
     #[test]
