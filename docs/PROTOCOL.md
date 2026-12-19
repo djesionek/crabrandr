@@ -105,9 +105,11 @@ the daemon disconnects that client: for a subscriber it is dropped from the subs
 its connection closed. A client that was disconnected for falling behind reconnects, sends
 `hello` and calls `status` to learn the current state; events it missed are not replayed.
 
-A connection that sends no complete request line within 30 seconds (`IDLE_TIMEOUT`) before
-its `hello` is closed, so idle connections cannot hold every slot. After `hello` a connection
-may stay idle, for example to wait for events.
+A connection that has not completed a successful `hello` within 30 seconds of being
+accepted (`IDLE_TIMEOUT`) is closed, however many requests it sends meanwhile and even if
+they are refused `hello`s; this keeps such connections from holding every slot. The one
+deadline runs from accept to the first good `hello`; after that a connection may stay idle,
+for example to wait for events.
 
 The daemon serves at most 64 connections at once. One more gets a single
 `too_many_connections` error (id `null`) and is closed. When the daemon runs out of file

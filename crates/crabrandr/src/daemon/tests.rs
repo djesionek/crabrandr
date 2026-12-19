@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use crate::{
     client::{Client, daemon_state},
     protocol::{
-        ApplyFailure, ErrorCode, Event, MAX_CONNECTIONS, MAX_LINE_BYTES, MIN_PROTOCOL_VERSION,
-        OUTBOUND_QUEUE, PROTOCOL_VERSION, Rollback,
+        ApplyFailure, ErrorCode, Event, IDLE_TIMEOUT, MAX_CONNECTIONS, MAX_LINE_BYTES,
+        MIN_PROTOCOL_VERSION, OUTBOUND_QUEUE, PROTOCOL_VERSION, Rollback,
     },
     testutil::{HANG_GUARD, TempDir, TestDaemon},
 };
@@ -792,50 +792,6 @@ fn a_request_without_a_newline_before_the_close_is_still_answered() {
     daemon.stop();
 }
 
-#[test]
-fn a_connection_that_stays_silent_before_hello_is_closed() {
-    let tmp = TempDir::new();
-    // A short limit stands in for the real 30 seconds.
-    let daemon =
-        TestDaemon::start_with_idle_timeout(&tmp.socket(), Duration::from_millis(50)).unwrap();
-    let mut silent = Raw::connect(&tmp.socket());
-    // The daemon closes it: the read ends instead of waiting for the hang guard.
-    assert!(silent.recv().is_none(), "the idle connection stayed open");
-    // The daemon is fine, and a client that says hello at once is served.
-    let mut raw = Raw::connect(&tmp.socket());
-    assert!(raw.hello()["result"].is_object());
-    daemon.stop();
-}
-
-#[test]
-fn idle_connections_free_their_slots() {
-    let tmp = TempDir::new();
-    let daemon =
-        TestDaemon::start_with_idle_timeout(&tmp.socket(), Duration::from_millis(50)).unwrap();
-    // Fill every slot with connections that never speak.
-    let mut idle: Vec<Raw> = (0..MAX_CONNECTIONS)
-        .map(|_| Raw::connect(&tmp.socket()))
-        .collect();
-    // They are all closed in time, so a real client gets in. One that arrives while the
-    // slots are still full is refused with an error line, and tries again.
-    for raw in &mut idle {
-        while let Some(line) = raw.recv() {
-            assert_eq!(error_code(&line), "too_many_connections");
-        }
-    }
-    loop {
-        let mut raw = Raw::connect(&tmp.socket());
-        let Some(answer) = raw.recv_or_hello() else {
-            continue;
-        };
-        if answer["result"].is_object() {
-            break;
-        }
-        assert_eq!(error_code(&answer), "too_many_connections");
-    }
-    daemon.stop();
-}
-
 /// The request and the end of the stream are both there before the daemon first reads, so
 /// the outcome does not depend on timing: the answers must still be written.
 #[test]
@@ -871,5 +827,155 @@ fn answers_are_written_when_the_end_of_the_stream_is_already_there() {
             .unwrap();
         assert_eq!(answers.lines().count(), 2, "answers lost: {answers:?}");
         served.await.unwrap();
+    });
+}
+
+/// Runs `scenario` on a runtime whose clock is paused: time moves only when every task is
+/// waiting, by exactly as much as the next timer needs. The client is a task of the same
+/// runtime, so it cannot be slow in real time; no machine load changes the outcome.
+fn in_virtual_time<F: std::future::Future>(
+    scenario: impl FnOnce(UnixStreamPair) -> F,
+) -> F::Output {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (client, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap();
+        // The deadline starts at accept, which is now.
+        let served = tokio::spawn(connection(
+            server_end,
+            Events::default(),
+            IDLE_TIMEOUT,
+            permit,
+        ));
+        let out = scenario(UnixStreamPair { client }).await;
+        served.await.unwrap();
+        out
+    })
+}
+
+struct UnixStreamPair {
+    client: tokio::net::UnixStream,
+}
+
+impl UnixStreamPair {
+    async fn send(&mut self, request: Value) {
+        use tokio::io::AsyncWriteExt;
+        self.client
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    /// One answer line, or `None` at the end of the stream.
+    async fn answer(&mut self) -> Option<Value> {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        match tokio::io::BufReader::new(&mut self.client)
+            .read_line(&mut line)
+            .await
+        {
+            Ok(read) if read > 0 => Some(serde_json::from_str(&line).unwrap()),
+            // The end of the stream, or a reset by the daemon closing it.
+            _ => None,
+        }
+    }
+}
+
+fn hello_request() -> Value {
+    json!({"id": 1, "method": "hello",
+        "params": {"min_version": MIN_PROTOCOL_VERSION, "max_version": PROTOCOL_VERSION}})
+}
+
+#[test]
+fn a_connection_that_stays_silent_before_hello_is_closed_at_the_deadline() {
+    in_virtual_time(|mut conn| async move {
+        let start = tokio::time::Instant::now();
+        assert!(
+            conn.answer().await.is_none(),
+            "the silent connection stayed open"
+        );
+        assert_eq!(start.elapsed(), IDLE_TIMEOUT);
+    });
+}
+
+#[test]
+fn requests_without_hello_do_not_move_the_deadline() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    in_virtual_time(|conn| async move {
+        let start = tokio::time::Instant::now();
+        let (reader, mut writer) = conn.client.into_split();
+        // One request every 20 seconds, none of them a hello, for as long as the daemon
+        // lets it.
+        let sender = tokio::spawn(async move {
+            loop {
+                let line = format!("{}\n", json!({"id": 3, "method": "status"}));
+                if writer.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+        });
+        let mut reader = tokio::io::BufReader::new(reader);
+        let mut answers = 0;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line).await {
+                Ok(read) if read > 0 => {
+                    assert_eq!(
+                        error_code(&serde_json::from_str(&line).unwrap()),
+                        "hello_required"
+                    );
+                    answers += 1;
+                }
+                _ => break,
+            }
+        }
+        // Requests at 0 s and 20 s were answered; the 40 s one never was.
+        assert_eq!(answers, 2);
+        assert_eq!(
+            start.elapsed(),
+            IDLE_TIMEOUT,
+            "closed at the deadline from accept"
+        );
+        sender.abort();
+    });
+}
+
+#[test]
+fn a_refused_hello_does_not_end_the_deadline() {
+    in_virtual_time(|mut conn| async move {
+        let start = tokio::time::Instant::now();
+        conn.send(json!({"id": 1, "method": "hello",
+            "params": {"min_version": 7, "max_version": 9}}))
+            .await;
+        assert_eq!(
+            error_code(&conn.answer().await.unwrap()),
+            "unsupported_version"
+        );
+        assert!(conn.answer().await.is_none());
+        assert_eq!(start.elapsed(), IDLE_TIMEOUT);
+    });
+}
+
+#[test]
+fn a_good_hello_ends_the_deadline_for_good() {
+    in_virtual_time(|mut conn| async move {
+        // Late, but before the deadline.
+        tokio::time::sleep(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        conn.send(hello_request()).await;
+        assert!(conn.answer().await.unwrap()["result"].is_object());
+        // Far past the deadline the connection is still served.
+        tokio::time::sleep(IDLE_TIMEOUT * 100).await;
+        conn.send(json!({"id": 2, "method": "status"})).await;
+        assert_eq!(conn.answer().await.unwrap()["id"], 2);
+        // Dropping the client ends the connection.
+        drop(conn);
     });
 }

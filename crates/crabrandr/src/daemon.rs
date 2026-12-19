@@ -182,7 +182,6 @@ impl Events {
 pub struct Server {
     listener: UnixListener,
     events: Events,
-    idle_timeout: Duration,
     // Field order is drop order: the socket closes, its file goes, then the lock is let go.
     _file: SocketFile,
     _lock: File,
@@ -245,17 +244,9 @@ impl Server {
         Ok(Self {
             listener,
             events: Events::default(),
-            idle_timeout: IDLE_TIMEOUT,
             _file: file,
             _lock: lock,
         })
-    }
-
-    /// Closes connections that stay silent this long before `hello` (default
-    /// [`IDLE_TIMEOUT`]); tests use a short one.
-    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
-        self.idle_timeout = idle_timeout;
-        self
     }
 
     /// The event hub of this server.
@@ -280,7 +271,7 @@ impl Server {
                             connections.spawn(connection(
                                 stream,
                                 self.events.clone(),
-                                self.idle_timeout,
+                                IDLE_TIMEOUT,
                                 permit,
                             ));
                         }
@@ -453,10 +444,12 @@ async fn connection(
             }
         }
     });
+    // One deadline for the whole connection, from accept to the first good `hello`.
+    let hello_deadline = tokio::time::Instant::now() + idle_timeout;
     let mut subscription = None;
     let mut drain = false;
     tokio::select! {
-        ended = read_requests(reader, &queue, &events, &kick, idle_timeout, &mut subscription) => {
+        ended = read_requests(reader, &queue, &events, &kick, hello_deadline, &mut subscription) => {
             match ended {
                 // The client closed its sending side, perhaps right after a request: what
                 // is queued for it is still written.
@@ -491,7 +484,7 @@ async fn read_requests(
     queue: &mpsc::Sender<Arc<[u8]>>,
     events: &Events,
     kick: &Arc<Notify>,
-    idle_timeout: Duration,
+    hello_deadline: tokio::time::Instant,
     subscription: &mut Option<u64>,
 ) -> Ended {
     let mut reader = BufReader::new(reader);
@@ -503,14 +496,15 @@ async fn read_requests(
         // limit is told apart from one that ends exactly at it.
         let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64 + 1);
         let line = limited.read_until(b'\n', &mut buf);
-        // Before `hello` a connection may not sit idle.
+        // The deadline is not moved by requests: a client that never says hello is closed
+        // however often it writes.
         let read = if state.greeted {
             line.await
         } else {
-            match tokio::time::timeout(idle_timeout, line).await {
+            match tokio::time::timeout_at(hello_deadline, line).await {
                 Ok(read) => read,
                 Err(_) => {
-                    tracing::debug!("closing a connection that stayed silent before hello");
+                    tracing::debug!("closing a connection that did not say hello in time");
                     return Ended::Closed;
                 }
             }

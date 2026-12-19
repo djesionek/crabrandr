@@ -59,13 +59,6 @@ pub struct TestDaemon {
 
 impl TestDaemon {
     pub fn start(socket: &Path) -> Result<Self, StartError> {
-        Self::start_with_idle_timeout(socket, crate::protocol::IDLE_TIMEOUT)
-    }
-
-    pub fn start_with_idle_timeout(
-        socket: &Path,
-        idle_timeout: Duration,
-    ) -> Result<Self, StartError> {
         let socket = socket.to_owned();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
@@ -77,7 +70,7 @@ impl TestDaemon {
                 .unwrap();
             runtime.block_on(async {
                 let server = match Server::bind(&socket) {
-                    Ok(server) => server.with_idle_timeout(idle_timeout),
+                    Ok(server) => server,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
                         return;
