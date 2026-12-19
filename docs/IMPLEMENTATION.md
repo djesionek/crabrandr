@@ -98,8 +98,13 @@ pub trait WmIntegration {
 }
 
 // core, pure. `WmState` places workspaces on connectors, `WmSnapshot` on monitors; the
-// `Setup` translates between the two.
-fn update_snapshot(prev: &WmSnapshot, state: &WmState, profile_outputs: &OutputSet, setup: &Setup) -> SnapshotUpdate;
+// `Setup` translates between the two. `profile` is the active profile's layout. With
+// mirrored outputs the snapshot names whichever clone the window manager kept active.
+fn update_snapshot(previous: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout) -> SnapshotUpdate;
+// The latch over it (R-WM-2): suspended on an output change, a setup change or an apply,
+// resumed by a restore that began after the last suspension. The daemon calls
+// `SnapshotTracker::update`, which has the same parameters.
+struct SnapshotTracker; // on_wm_event, on_setup_change, on_apply, begin_restore, finish_restore, update
 fn plan_restore(snapshot: &WmSnapshot, state: &WmState, setup: &Setup, switches: &RestoreSwitches) -> RestorePlan;
 ```
 

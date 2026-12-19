@@ -7,12 +7,18 @@
 //! outputs that remain; that evacuated arrangement must not overwrite the snapshot, or the
 //! restore after re-plugging would have nothing to put back.
 //!
-//! The function is pure: the daemon queries the window manager and the display backend,
-//! hands the results in and keeps what comes back.
+//! That guard judges a single moment. When an output drops out and comes back before the
+//! daemon looks, i3's outputs match the profile again while the workspaces are still
+//! evacuated. [`SnapshotTracker`] therefore latches the guard: it suspends updates on every
+//! output change, setup change and apply, and resumes only once a restore has put the
+//! snapshot's arrangement back (R-WM-2, R-WM-3).
+//!
+//! Both are pure: the daemon queries the window manager and the display backend, hands the
+//! results in and keeps what comes back.
 
 use std::collections::BTreeSet;
 
-use super::{WmOutput, WmSnapshot, WmState, WorkspaceSnapshot};
+use super::{WmEvent, WmOutput, WmSnapshot, WmState, WorkspaceSnapshot};
 use crate::model::{ConnectorName, Layout, MonitorId, Position, Setup};
 
 /// What [`update_snapshot`] decided.
@@ -29,6 +35,9 @@ pub enum SnapshotUpdate {
 /// Why a window manager state was not recorded (R-WM-2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IgnoreReason {
+    /// The [`SnapshotTracker`] is suspended: the outputs, the setup or the layout changed
+    /// and no restore has completed since.
+    AwaitingRestore,
     /// A monitor the profile turns on is not in the current setup: the setup has changed
     /// and the profile is no longer the one that fits it.
     ProfileMonitorNotConnected(MonitorId),
@@ -72,14 +81,13 @@ pub enum IgnoreReason {
 ///
 /// In the snapshot each workspace is placed on the monitor its connector carries in
 /// `setup`, so that a monitor that comes back on another connector still gets its
-/// workspaces (SPEC §7 case 2). Windows are kept as reported.
+/// workspaces (SPEC §7 case 2). With mirrored monitors, the workspaces are placed on the
+/// monitor of whichever clone the window manager kept active. Windows are kept as reported.
 ///
-/// The guard only sees the moment it is called. Once it has ignored a state because the
-/// outputs changed, the caller must not track again until it has restored the snapshot
-/// (R-WM-3), even when the outputs match again without any profile being applied: a
-/// monitor that drops out and comes back on the same connector within the debounce leaves
-/// the setup and the layout as they were, but i3 has moved its workspaces to the remaining
-/// outputs, and that arrangement passes the guard.
+/// The guard only sees the moment it is called: a monitor that drops out and comes back
+/// before the caller looks leaves the outputs matching and the workspaces evacuated, and
+/// that arrangement passes. The daemon calls this through [`SnapshotTracker::update`],
+/// which holds updates back until a restore has run.
 pub fn update_snapshot(
     previous: &WmSnapshot,
     outputs: &[WmOutput],
@@ -91,6 +99,115 @@ pub fn update_snapshot(
         Err(reason) => SnapshotUpdate::Ignored(reason),
         Ok(snapshot) if &snapshot == previous => SnapshotUpdate::Unchanged,
         Ok(snapshot) => SnapshotUpdate::Updated(snapshot),
+    }
+}
+
+/// The latch over [`update_snapshot`] (R-WM-2): whether the arrangement i3 shows may still be
+/// the user's, or may be one i3 made by itself.
+///
+/// When an output disappears, i3 moves its workspaces to the outputs that remain. If the
+/// output comes back before the daemon looks (a dock that flickers within the debounce,
+/// a monitor that returns on another connector), or while an apply waits for its restore,
+/// i3's outputs match the profile again and the evacuated arrangement passes the guard.
+/// The tracker therefore suspends updates whenever the arrangement may have been changed
+/// for the user:
+///
+/// - on [`WmEvent::OutputsChanged`], through [`on_wm_event`](Self::on_wm_event);
+/// - on every change the display backend reports, as it arrives and before the debounce
+///   settles, through [`on_setup_change`](Self::on_setup_change);
+/// - before every apply touches the display, through [`on_apply`](Self::on_apply).
+///
+/// It resumes when a restore (R-WM-3) that began after the last suspension has finished:
+/// [`begin_restore`](Self::begin_restore) hands out a [`RestoreTicket`] and
+/// [`finish_restore`](Self::finish_restore) takes it back. A restore that began earlier was
+/// planned for an arrangement that has changed since, and does not count. Since a restore
+/// runs on start and after every settled setup change that ends with a profile active
+/// (R-WM-3), every suspension is followed by one.
+///
+/// A new tracker is suspended, so the daemon restores before it first tracks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotTracker {
+    /// Counts suspensions, so that a ticket tells whether one happened after it was issued.
+    suspensions: u64,
+    tracking: bool,
+}
+
+/// Proof that a restore began at a given point; see [`SnapshotTracker::begin_restore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "hand the ticket back to finish_restore once the restore has run"]
+pub struct RestoreTicket(u64);
+
+impl SnapshotTracker {
+    /// A suspended tracker: nothing is recorded until a restore has finished.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether [`update`](Self::update) currently passes states to the guard.
+    pub fn is_tracking(&self) -> bool {
+        self.tracking
+    }
+
+    /// Takes note of a window manager event. [`WmEvent::OutputsChanged`] suspends; other
+    /// events change nothing here.
+    pub fn on_wm_event(&mut self, event: WmEvent) {
+        if event == WmEvent::OutputsChanged {
+            self.suspend();
+        }
+    }
+
+    /// Suspends: the display backend reported a change. Call it for every change as it
+    /// arrives, not only when the debounce settles, and also when the burst ends in the
+    /// setup it started from.
+    pub fn on_setup_change(&mut self) {
+        self.suspend();
+    }
+
+    /// Suspends: a layout is about to be applied.
+    pub fn on_apply(&mut self) {
+        self.suspend();
+    }
+
+    /// Starts a restore. Hand the ticket to [`finish_restore`](Self::finish_restore) once
+    /// the restore has run.
+    pub fn begin_restore(&self) -> RestoreTicket {
+        RestoreTicket(self.suspensions)
+    }
+
+    /// Ends a restore and resumes tracking, unless something suspended the tracker after
+    /// `ticket` was issued. Returns whether tracking resumed.
+    ///
+    /// A restore has run when its commands were executed, also when parts of it are
+    /// switched off (R-WM-5) or single commands failed because a workspace or window was
+    /// gone (R-WM-4). One that could not reach the window manager has not run.
+    pub fn finish_restore(&mut self, ticket: RestoreTicket) -> bool {
+        let current = ticket.0 == self.suspensions;
+        if current {
+            self.tracking = true;
+        }
+        current
+    }
+
+    /// [`update_snapshot`], while tracking; [`IgnoreReason::AwaitingRestore`] while
+    /// suspended.
+    pub fn update(
+        &self,
+        previous: &WmSnapshot,
+        outputs: &[WmOutput],
+        state: &WmState,
+        setup: &Setup,
+        profile: &Layout,
+    ) -> SnapshotUpdate {
+        if self.tracking {
+            update_snapshot(previous, outputs, state, setup, profile)
+        } else {
+            SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
+        }
+    }
+
+    fn suspend(&mut self) {
+        self.suspensions = self.suspensions.wrapping_add(1);
+        self.tracking = false;
     }
 }
 
@@ -530,10 +647,18 @@ mod tests {
         );
     }
 
-    /// One step of a recorded output change: what the daemon read from the display
-    /// backend and the window manager in response to an event. The comment on each step
-    /// names the event; [`update_snapshot`] does not look at events.
+    /// What made the daemon look again.
+    #[derive(Debug, Clone, Copy)]
+    enum Cause {
+        Wm(WmEvent),
+        /// The display backend reported a change.
+        SetupChange,
+    }
+
+    /// One step of a recorded output change: the cause, and what the daemon read from the
+    /// display backend and the window manager in response.
     struct Step {
+        cause: Cause,
         setup: Setup,
         outputs: Vec<WmOutput>,
         state: WmState,
@@ -562,50 +687,58 @@ mod tests {
         ]);
         let mut evacuated = state(evacuated_workspaces());
         vec![
-            // 0: workspace event; docked and settled.
+            // 0: docked and settled.
             Step {
+                cause: Cause::Wm(WmEvent::WorkspacesChanged),
                 setup: docked_setup(),
                 outputs: outputs(&[PANEL, DOCK], &[]),
                 state: docked_state(),
             },
-            // 1: workspace event: the user focuses workspace 4 on the external monitor.
+            // 1: the user focuses workspace 4 on the external monitor.
             //    This is the arrangement the snapshot must keep.
             Step {
+                cause: Cause::Wm(WmEvent::WorkspacesChanged),
                 setup: docked_setup(),
                 outputs: outputs(&[PANEL, DOCK], &[]),
                 state: focused_4.clone(),
             },
-            // 2: workspace event, cable pulled. i3 handles the change in one go and
-            //    moves workspaces 3 and 4 to the panel. The daemon was between its two
-            //    queries for an earlier event: it read the output list before i3 handled
-            //    the change and the workspaces after.
+            // 2: cable pulled. i3 handles the change in one go, moves workspaces 3 and 4
+            //    to the panel and sends workspace events before its output event. The
+            //    daemon was between its two queries for an earlier workspace event: it
+            //    read the output list before i3 handled the change and the workspaces
+            //    after.
             Step {
+                cause: Cause::Wm(WmEvent::WorkspacesChanged),
                 setup: docked_setup(),
                 outputs: outputs(&[PANEL, DOCK], &[]),
                 state: evacuated.clone(),
             },
-            // 3: output event: i3 announces that DP-1 is gone.
+            // 3: i3 announces that DP-1 is gone.
             Step {
+                cause: Cause::Wm(WmEvent::OutputsChanged),
                 setup: docked_setup(),
                 outputs: outputs(&[PANEL], &[DOCK]),
                 state: evacuated.clone(),
             },
-            // 4: window event: i3 moved the focus with the evacuated workspace.
+            // 4: i3 moved the focus with the evacuated workspace.
             Step {
+                cause: Cause::Wm(WmEvent::WindowsChanged),
                 setup: docked_setup(),
                 outputs: outputs(&[PANEL], &[DOCK]),
                 state: evacuated.clone(),
             },
-            // 5: workspace event, after the RandR change has reached the daemon. The
+            // 5: the RandR change reaches the daemon. The
             //    docked profile is still the active one until the laptop profile has
             //    been applied.
             Step {
+                cause: Cause::SetupChange,
                 setup: laptop_setup(),
                 outputs: outputs(&[PANEL], &[DOCK]),
                 state: evacuated.clone(),
             },
-            // 6: window event: the user opens a window on the panel meanwhile.
+            // 6: the user opens a window on the panel meanwhile.
             Step {
+                cause: Cause::Wm(WmEvent::WindowsChanged),
                 setup: laptop_setup(),
                 outputs: outputs(&[PANEL], &[]),
                 state: {
@@ -614,6 +747,19 @@ mod tests {
                 },
             },
         ]
+    }
+
+    /// The snapshot after step 1 of [`unplug_sequence`].
+    fn pre_unplug_snapshot() -> WmSnapshot {
+        WmSnapshot {
+            workspaces: vec![
+                snap("1", MonitorId::Internal, "visible"),
+                snap("2", MonitorId::Internal, ""),
+                snap("3", external(), ""),
+                snap("4", external(), "focused"),
+            ],
+            windows: windows(),
+        }
     }
 
     /// Feeds `steps` to [`update_snapshot`] for `profile`, starting from `snapshot`, and
@@ -640,15 +786,7 @@ mod tests {
         let steps = unplug_sequence();
         let (decisions, snapshot) = replay(&steps, &docked_profile(), WmSnapshot::default());
 
-        let pre_unplug = WmSnapshot {
-            workspaces: vec![
-                snap("1", MonitorId::Internal, "visible"),
-                snap("2", MonitorId::Internal, ""),
-                snap("3", external(), ""),
-                snap("4", external(), "focused"),
-            ],
-            windows: windows(),
-        };
+        let pre_unplug = pre_unplug_snapshot();
         assert_eq!(decisions[1], SnapshotUpdate::Updated(pre_unplug.clone()));
         assert_eq!(snapshot, pre_unplug);
 
@@ -673,27 +811,270 @@ mod tests {
         }
     }
 
-    #[test]
-    fn replug_on_the_same_connector_passes_the_guard() {
-        // The external monitor drops out and comes back on DP-1 within the debounce. Setup
-        // and layout are as before, but i3 has moved 3 and 4 to the panel and opened a new
-        // workspace on DP-1. The guard alone accepts this; that is why the caller does not
-        // track after an ignored state until it has restored (see `update_snapshot`).
-        let mut workspaces = evacuated_workspaces();
-        workspaces.push(ws("5", DOCK, "visible"));
-        let result = update(
+    /// A tracker that has finished a restore, as after the daemon's start.
+    fn tracking() -> SnapshotTracker {
+        let mut tracker = SnapshotTracker::new();
+        let ticket = tracker.begin_restore();
+        assert!(tracker.finish_restore(ticket));
+        tracker
+    }
+
+    /// The snapshot taken docked, before anything happened.
+    fn docked_snapshot() -> WmSnapshot {
+        let SnapshotUpdate::Updated(snapshot) = tracking().update(
             &WmSnapshot::default(),
             &outputs(&[PANEL, DOCK], &[]),
-            &state(workspaces),
+            &docked_state(),
+            &docked_setup(),
+            &docked_profile(),
+        ) else {
+            panic!("docked state not recorded");
+        };
+        snapshot
+    }
+
+    #[test]
+    fn new_tracker_waits_for_a_restore() {
+        let mut tracker = SnapshotTracker::new();
+        assert!(!tracker.is_tracking());
+        let docked = |tracker: &SnapshotTracker| {
+            tracker.update(
+                &WmSnapshot::default(),
+                &outputs(&[PANEL, DOCK], &[]),
+                &docked_state(),
+                &docked_setup(),
+                &docked_profile(),
+            )
+        };
+        assert_eq!(
+            docked(&tracker),
+            SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
         );
-        assert!(matches!(result, SnapshotUpdate::Updated(_)), "{result:?}");
+
+        let ticket = tracker.begin_restore();
+        assert!(tracker.finish_restore(ticket));
+        assert!(tracker.is_tracking());
+        assert!(matches!(docked(&tracker), SnapshotUpdate::Updated(_)));
+    }
+
+    #[test]
+    fn tracker_still_applies_the_guard() {
+        let result = tracking().update(
+            &docked_snapshot(),
+            &outputs(&[PANEL], &[DOCK]),
+            &docked_state(),
+            &docked_setup(),
+            &docked_profile(),
+        );
+        assert!(
+            matches!(
+                result,
+                SnapshotUpdate::Ignored(IgnoreReason::OutputsDiffer { .. })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn output_events_setup_changes_and_applies_suspend() {
+        type Suspend = fn(&mut SnapshotTracker);
+        let suspensions: [(&str, Suspend); 3] = [
+            ("output event", |t| t.on_wm_event(WmEvent::OutputsChanged)),
+            ("setup change", SnapshotTracker::on_setup_change),
+            ("apply", SnapshotTracker::on_apply),
+        ];
+        for (what, suspend) in suspensions {
+            let mut tracker = tracking();
+            suspend(&mut tracker);
+            assert!(!tracker.is_tracking(), "{what}");
+        }
+
+        let mut tracker = tracking();
+        for event in [
+            WmEvent::WorkspacesChanged,
+            WmEvent::WindowsChanged,
+            WmEvent::Restarting,
+            WmEvent::Exiting,
+            WmEvent::Resync,
+        ] {
+            tracker.on_wm_event(event);
+            assert!(tracker.is_tracking(), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn restore_begun_before_a_suspension_does_not_resume() {
+        // Profile A is restored; while its restore runs, the user applies profile B.
+        let mut tracker = SnapshotTracker::new();
+        let restore_a = tracker.begin_restore();
+        tracker.on_apply();
+        assert!(!tracker.finish_restore(restore_a));
+        assert!(!tracker.is_tracking());
+
+        let restore_b = tracker.begin_restore();
+        assert!(tracker.finish_restore(restore_b));
+        assert!(tracker.is_tracking());
+    }
+
+    #[test]
+    fn quick_replug_keeps_the_snapshot() {
+        // The external monitor drops out and comes back on DP-1 within the debounce, and
+        // the daemon only looks afterwards. Setup and layout are as before, but i3 has
+        // moved 3 and 4 to the panel and opened workspace 5 on DP-1.
+        let mut workspaces = evacuated_workspaces();
+        workspaces.push(ws("5", DOCK, "visible"));
+        let replugged = state(workspaces);
+        let docked_outputs = outputs(&[PANEL, DOCK], &[]);
+        let snapshot = docked_snapshot();
+
+        // The guard alone would take it.
+        assert!(matches!(
+            update(&snapshot, &docked_outputs, &replugged),
+            SnapshotUpdate::Updated(_)
+        ));
+
+        let mut tracker = tracking();
+        tracker.on_wm_event(WmEvent::OutputsChanged);
+        tracker.on_setup_change();
+        tracker.on_setup_change();
+        tracker.on_wm_event(WmEvent::OutputsChanged);
+        tracker.on_wm_event(WmEvent::WorkspacesChanged);
+        let decision = tracker.update(
+            &snapshot,
+            &docked_outputs,
+            &replugged,
+            &docked_setup(),
+            &docked_profile(),
+        );
+        assert_eq!(
+            decision,
+            SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
+        );
+
+        // The debounce settles on the setup it started from; the docked profile is still
+        // active, so the daemon restores it, and only then tracks again.
+        let ticket = tracker.begin_restore();
+        assert!(tracker.finish_restore(ticket));
+        assert_eq!(
+            tracker.update(
+                &snapshot,
+                &docked_outputs,
+                &docked_state(),
+                &docked_setup(),
+                &docked_profile()
+            ),
+            SnapshotUpdate::Unchanged
+        );
+    }
+
+    #[test]
+    fn monitor_back_on_another_connector_keeps_the_snapshot() {
+        // The external monitor comes back on HDMI-1. The profile's layout is by monitor, so
+        // it is unchanged; i3 has evacuated DP-1 and opened workspace 5 on HDMI-1.
+        let setup = Setup::new(
+            [
+                (MonitorId::Internal, connector(PANEL)),
+                (external(), connector("HDMI-1")),
+            ],
+            Some(LidState::Open),
+        )
+        .unwrap();
+        let mut workspaces = evacuated_workspaces();
+        workspaces.push(ws("5", "HDMI-1", "visible"));
+        let moved = state(workspaces);
+        let moved_outputs = outputs(&[PANEL, "HDMI-1"], &[DOCK]);
+        let snapshot = docked_snapshot();
+
+        assert!(matches!(
+            update_snapshot(&snapshot, &moved_outputs, &moved, &setup, &docked_profile()),
+            SnapshotUpdate::Updated(_)
+        ));
+
+        let mut tracker = tracking();
+        tracker.on_setup_change();
+        tracker.on_wm_event(WmEvent::OutputsChanged);
+        assert_eq!(
+            tracker.update(&snapshot, &moved_outputs, &moved, &setup, &docked_profile()),
+            SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
+        );
+    }
+
+    #[test]
+    fn nothing_is_recorded_between_an_apply_and_its_restore() {
+        // Back from the laptop profile: the docked profile is applied, i3 activates DP-1
+        // and opens workspace 5 there, all before the restore has moved 3 and 4 back.
+        let mut workspaces = evacuated_workspaces();
+        workspaces.push(ws("5", DOCK, "visible"));
+        let before_restore = state(workspaces);
+        let docked_outputs = outputs(&[PANEL, DOCK], &[]);
+        let snapshot = docked_snapshot();
+
+        let mut tracker = tracking();
+        tracker.on_setup_change();
+        tracker.on_apply();
+        let ticket = tracker.begin_restore();
+        tracker.on_wm_event(WmEvent::OutputsChanged);
+        tracker.on_wm_event(WmEvent::WorkspacesChanged);
+        assert_eq!(
+            tracker.update(
+                &snapshot,
+                &docked_outputs,
+                &before_restore,
+                &docked_setup(),
+                &docked_profile()
+            ),
+            SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
+        );
+        // i3 only reported DP-1 after this restore was planned: it does not release.
+        assert!(!tracker.finish_restore(ticket));
+        let ticket = tracker.begin_restore();
+        assert!(tracker.finish_restore(ticket));
+        assert!(tracker.is_tracking());
+    }
+
+    #[test]
+    fn tracker_keeps_the_pre_unplug_snapshot_through_the_unplug_sequence() {
+        let mut tracker = tracking();
+        let mut snapshot = WmSnapshot::default();
+        let mut decisions = Vec::new();
+        for step in unplug_sequence() {
+            match step.cause {
+                Cause::Wm(event) => tracker.on_wm_event(event),
+                Cause::SetupChange => tracker.on_setup_change(),
+            }
+            let decision = tracker.update(
+                &snapshot,
+                &step.outputs,
+                &step.state,
+                &step.setup,
+                &docked_profile(),
+            );
+            if let SnapshotUpdate::Updated(next) = &decision {
+                snapshot = next.clone();
+            }
+            decisions.push(decision);
+        }
+
+        assert_eq!(snapshot, pre_unplug_snapshot());
+        // Step 2 comes before i3's output event: the guard catches it.
+        assert_eq!(
+            decisions[2],
+            SnapshotUpdate::Ignored(IgnoreReason::OutputWithoutWorkspace(connector(DOCK)))
+        );
+        for decision in &decisions[3..] {
+            assert_eq!(
+                decision,
+                &SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
+            );
+        }
     }
 
     #[test]
     fn unplug_sequence_passes_the_guard_for_the_laptop_profile() {
         // From step 5 the setup is the laptop's, and the daemon switches to the laptop
         // profile: the guard accepts the evacuated arrangement for that profile. (The
-        // daemon still restores the laptop profile's own snapshot before it tracks.)
+        // daemon still restores the laptop profile's own snapshot before it tracks; see
+        // `SnapshotTracker`.)
         let steps = unplug_sequence();
         let (decisions, snapshot) = replay(&steps[5..], &laptop_profile(), WmSnapshot::default());
 
