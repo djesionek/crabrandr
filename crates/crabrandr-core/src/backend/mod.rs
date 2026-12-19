@@ -38,8 +38,12 @@ pub trait DisplayBackend: Send {
     /// - [`ApplyError::StepFailed`]: a step failed and the previous layout was restored.
     /// - [`ApplyError::RollbackFailed`]: a step failed and restoring failed too; the screen
     ///   state is unknown until the next query.
-    /// - [`ApplyError::Backend`]: the display system could not be reached. When the
-    ///   connection was lost during the apply, the layout may be partly applied.
+    /// - [`ApplyError::Backend`] with [`BackendError::Request`]: a request outside the
+    ///   steps failed, such as reading the current state before the first step; nothing was
+    ///   changed. A request that fails during a step is reported as
+    ///   [`ApplyError::StepFailed`] or [`ApplyError::RollbackFailed`] instead.
+    /// - [`ApplyError::Backend`] with [`BackendError::ConnectionLost`]: the layout may be
+    ///   partly applied.
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError>;
 
     /// Starts delivering change events (R-X11-4).
@@ -116,11 +120,13 @@ pub enum ApplyError {
     /// The layout enables no output (R-X11-5). Nothing was changed.
     #[error("layout leaves no output enabled")]
     NoEnabledOutput,
-    /// The display system cannot take the layout for this output: no such output, mode
-    /// not offered, not enough CRTCs, … Refused before anything changed.
-    #[error("layout rejected for {output}: {reason}")]
+    /// The display system cannot take the layout: no such output, mode not offered, not
+    /// enough CRTCs, screen larger than the maximum, … Refused before anything changed.
+    #[error("layout rejected{}: {reason}", on(.output))]
     Rejected {
-        output: ConnectorName,
+        /// The output the layout cannot be taken for; `None` when the reason belongs to no
+        /// output, such as a screen larger than the maximum.
+        output: Option<ConnectorName>,
         reason: String,
     },
     /// A step failed; the previous layout was restored (R-X11-3).
@@ -145,13 +151,14 @@ pub enum ApplyError {
         reason: String,
         rollback_reason: String,
     },
-    /// The display system could not be reached. A connection lost during the apply may
-    /// leave the layout partly applied.
+    /// The display system could not be reached. After [`BackendError::Request`] nothing
+    /// was changed; a [`BackendError::ConnectionLost`] during the apply may leave the
+    /// layout partly applied.
     #[error(transparent)]
     Backend(#[from] BackendError),
 }
 
-/// " on DP-2" for a step that belongs to an output, nothing otherwise.
+/// " on DP-2" for an error that belongs to an output, nothing otherwise.
 fn on(output: &Option<ConnectorName>) -> String {
     output
         .as_ref()
@@ -179,6 +186,26 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "step 'configure' failed on DP-2: bad match; previous layout restored"
+        );
+    }
+
+    #[test]
+    fn rejection_names_the_output_it_belongs_to() {
+        let for_output = ApplyError::Rejected {
+            output: Some(ConnectorName::new("DP-2")),
+            reason: "mode 3840x2160 not offered".into(),
+        };
+        assert_eq!(
+            for_output.to_string(),
+            "layout rejected on DP-2: mode 3840x2160 not offered"
+        );
+        let for_screen = ApplyError::Rejected {
+            output: None,
+            reason: "screen 5760x1080 exceeds the maximum 4096x4096".into(),
+        };
+        assert_eq!(
+            for_screen.to_string(),
+            "layout rejected: screen 5760x1080 exceeds the maximum 4096x4096"
         );
     }
 

@@ -82,8 +82,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   current mode, position, rotation, reflection, scale, primary flag and raw EDID.
 - **R-X11-2** Apply a layout natively through RandR, without calling the `xrandr` binary.
 - **R-X11-3** Apply is all-or-nothing from the user's point of view. A layout the display
-  system cannot take (mode not offered, not enough CRTCs) is rejected before anything
-  changes. If a step fails, the previous layout is restored and the error names the step
+  system cannot take (mode not offered, not enough CRTCs, screen larger than the maximum)
+  is rejected before anything changes; the error names the output when the reason belongs
+  to one. If a step fails, the previous layout is restored and the error names the step
   and, for a step that belongs to one output, that output (a screen size change belongs to
   none). If restoring fails too, or the connection is lost during the apply, the error says
   so: the layout may then be partly applied.

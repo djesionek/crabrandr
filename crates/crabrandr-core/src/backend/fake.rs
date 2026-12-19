@@ -9,8 +9,9 @@
 //! time and reporting each change as a real display system would. A rollback restores the
 //! state from before the apply and reports those changes too.
 //!
-//! The model is simple: every CRTC is free, the screen has no size limit, and a requested
-//! mode must match an offered mode exactly (refresh rate in millihertz, if requested).
+//! The model is simple: every CRTC is free, the screen has no size limit unless
+//! [`FakeDisplay::set_max_screen_size`] sets one, and a requested mode must match an offered
+//! mode exactly (refresh rate in millihertz, if requested).
 
 use std::{
     collections::BTreeMap,
@@ -20,6 +21,7 @@ use std::{
 use super::{ApplyError, ApplyStep, BackendError, BackendEvent, DisplayBackend, EventReceiver};
 use crate::model::{
     Connection, ConnectorName, Output, OutputConfig, OutputSettings, RequestedMode, ResolvedLayout,
+    Rotation,
 };
 
 /// The message of [`BackendError::ConnectionLost`] after [`FakeDisplay::drop_connection`].
@@ -76,6 +78,8 @@ struct State {
     connection: u64,
     fault: Option<(Step, Fault)>,
     rollback_failure: Option<String>,
+    /// Width and height the screen may not exceed; `None` for no limit.
+    max_screen: Option<(u32, u32)>,
     applied: Vec<ResolvedLayout>,
 }
 
@@ -110,6 +114,7 @@ impl FakeDisplay {
                 connection: 0,
                 fault: None,
                 rollback_failure: None,
+                max_screen: None,
                 applied: Vec::new(),
             })),
         }
@@ -216,6 +221,12 @@ impl FakeDisplay {
         self.lock().rollback_failure = Some(reason.into());
     }
 
+    /// Makes applies reject, before anything changes, a layout whose enabled outputs do
+    /// not fit in a screen of `width` × `height` pixels.
+    pub fn set_max_screen_size(&self, width: u32, height: u32) {
+        self.lock().max_screen = Some((width, height));
+    }
+
     /// Drops the connection: every subscription receives a
     /// [`BackendError::ConnectionLost`] item and then closes, and every backend opened so
     /// far fails with that error from now on. Backends opened afterwards work.
@@ -276,13 +287,21 @@ impl State {
             let output = self
                 .outputs
                 .get(connector)
-                .ok_or_else(|| rejected(connector, "no such output".to_owned()))?;
+                .ok_or_else(|| rejected(Some(connector), "no such output".to_owned()))?;
             if let Some(settings) = config.settings()
                 && !offers(output, &settings.mode)
             {
                 let mode = settings.mode;
                 let reason = format!("mode {}x{} not offered", mode.width, mode.height);
-                return Err(rejected(connector, reason));
+                return Err(rejected(Some(connector), reason));
+            }
+        }
+        if let Some((max_width, max_height)) = self.max_screen {
+            let (width, height) = screen_size(layout);
+            if width > u64::from(max_width) || height > u64::from(max_height) {
+                let reason =
+                    format!("screen {width}x{height} exceeds the maximum {max_width}x{max_height}");
+                return Err(rejected(None, reason));
             }
         }
         if layout.outputs.values().any(OutputConfig::is_enabled) {
@@ -434,11 +453,37 @@ fn lost(message: &str) -> BackendError {
     BackendError::ConnectionLost(message.to_owned())
 }
 
-fn rejected(connector: &ConnectorName, reason: String) -> ApplyError {
+fn rejected(connector: Option<&ConnectorName>, reason: String) -> ApplyError {
     ApplyError::Rejected {
-        output: connector.clone(),
+        output: connector.cloned(),
         reason,
     }
+}
+
+/// The screen size `layout` needs: the bottom-right corner of its farthest enabled output,
+/// with each output's mode rotated and scaled.
+fn screen_size(layout: &ResolvedLayout) -> (u64, u64) {
+    let extent = |position: i32, length: u32, factor: f64| {
+        let length = (f64::from(length) * factor).ceil() as i64;
+        u64::try_from(i64::from(position) + length).unwrap_or(0)
+    };
+    layout
+        .outputs
+        .values()
+        .filter_map(OutputConfig::settings)
+        .map(|settings| {
+            let (width, height) = match settings.rotation {
+                Rotation::Normal | Rotation::Inverted => {
+                    (settings.mode.width, settings.mode.height)
+                }
+                Rotation::Left | Rotation::Right => (settings.mode.height, settings.mode.width),
+            };
+            (
+                extent(settings.position.x, width, settings.scale.x.to_f64()),
+                extent(settings.position.y, height, settings.scale.y.to_f64()),
+            )
+        })
+        .fold((0, 0), |(w, h), (x, y)| (w.max(x), h.max(y)))
 }
 
 /// Whether `output` offers `requested`. A refresh rate, if requested, must match exactly.
@@ -687,7 +732,7 @@ mod tests {
         assert_eq!(
             backend.apply(&with_hdmi),
             Err(ApplyError::Rejected {
-                output: connector("HDMI-1"),
+                output: Some(connector("HDMI-1")),
                 reason: "no such output".into(),
             })
         );
@@ -708,11 +753,53 @@ mod tests {
         assert_eq!(
             backend.apply(&too_big),
             Err(ApplyError::Rejected {
-                output: connector("eDP-1"),
+                output: Some(connector("eDP-1")),
                 reason: "mode 3840x2160 not offered".into(),
             })
         );
         assert_eq!(backend.query().unwrap(), before);
+    }
+
+    #[test]
+    fn apply_rejects_a_screen_larger_than_the_maximum_for_no_output() {
+        let display = docked();
+        display.set_max_screen_size(3000, 2000);
+        let mut backend = display.backend();
+        let events = backend.subscribe().unwrap();
+        let before = backend.query().unwrap();
+
+        // Side by side, the two outputs need a screen 3840 pixels wide.
+        assert_eq!(
+            backend.apply(&swapped()),
+            Err(ApplyError::Rejected {
+                output: None,
+                reason: "screen 3840x1080 exceeds the maximum 3000x2000".into(),
+            })
+        );
+        assert!(display.steps(&swapped()).is_empty());
+
+        // Rotated and scaled by 2, the panel alone needs 2160x3840.
+        let OutputConfig::Enabled(mut settings) = enabled(0, true) else {
+            unreachable!()
+        };
+        settings.rotation = Rotation::Left;
+        settings.scale = Scale::uniform(2.0).unwrap();
+        let rotated = layout([("eDP-1", OutputConfig::Enabled(settings))]);
+        assert_eq!(
+            backend.apply(&rotated),
+            Err(ApplyError::Rejected {
+                output: None,
+                reason: "screen 2160x3840 exceeds the maximum 3000x2000".into(),
+            })
+        );
+
+        assert_eq!(backend.query().unwrap(), before);
+        assert!(drain(&events).is_empty());
+        assert!(display.applied().is_empty());
+
+        // A layout that fits goes through.
+        backend.apply(&undocked()).unwrap();
+        assert_eq!(display.applied(), [undocked()]);
     }
 
     #[test]
