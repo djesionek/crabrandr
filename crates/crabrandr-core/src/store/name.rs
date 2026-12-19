@@ -75,7 +75,7 @@ fn slug(text: &str) -> String {
 }
 
 /// Checks that `name` can be the stem of a file in the store.
-pub(super) fn validate(name: &str) -> Result<(), StoreError> {
+pub(crate) fn validate(name: &str) -> Result<(), StoreError> {
     let reason = if name.is_empty() {
         "it is empty"
     } else if name.len() > MAX_NAME_LEN {
