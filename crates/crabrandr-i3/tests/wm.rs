@@ -394,7 +394,9 @@ fn subscription_translates_events_and_stops_when_dropped() {
 
     let wm = I3Wm::connect_to(&server_path).unwrap();
     let subscription = wm.subscribe().unwrap();
-    let wait = Duration::from_secs(5);
+    // Only stops a broken run from hanging; a passing run returns as soon as events arrive.
+    // Load can delay a thread by seconds, so the bound is generous.
+    let wait = Duration::from_secs(60);
     let got: Vec<_> = (0..6)
         .map(|_| subscription.recv_timeout(wait).unwrap().unwrap())
         .collect();
