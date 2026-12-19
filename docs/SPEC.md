@@ -169,12 +169,16 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - **R-WM-3** After a profile is applied and i3 reports its outputs as active, restore from
   that profile's snapshot, in this order: move each still-existing workspace to its monitor;
   move each still-existing window to its workspace; make the previously visible workspace
-  visible on each monitor; focus the previously focused workspace.
-- **R-WM-4** Windows are matched by container id together with X11 window id, falling back
-  to X11 window id alone. A container id alone is not enough: i3 gives the container id of
-  a closed window to a new one. Windows that did not exist when the snapshot was taken are
-  not touched. Workspaces and windows that no longer exist are skipped without error; a
-  window whose workspace no longer exists stays where it is.
+  visible on each monitor; focus the previously focused workspace. A snapshot names
+  whichever output of a mirrored group i3 kept active, so a workspace on a mirrored monitor
+  goes to the output of that group i3 keeps active now.
+- **R-WM-4** Windows are matched by X11 window id: no two live windows share one, and it
+  survives an i3 restart. Container ids are not used for matching, since i3 can give the
+  container id of a closed window to a new one. If the window with a snapshot window's X11
+  id has another class, it is a new window that reuses the id, and it is skipped, not
+  moved. Windows that did not exist when the snapshot was taken are not touched.
+  Workspaces and windows that no longer exist are skipped without error; a window whose
+  workspace no longer exists stays where it is.
 - **R-WM-5** Restore parts can be switched off individually: `restore.workspaces`,
   `restore.windows`, `restore.focus` (all default `true`). `restore.workspaces` covers the
   first and third step of R-WM-3, `restore.windows` the second, `restore.focus` the fourth.
@@ -295,7 +299,8 @@ naming the key); `debounce_ms = 0` is valid and means no debounce.
 6. Lid closed while docked → own fingerprint (R-PROF-3); internal panel disabled by profile.
 7. Last external monitor unplugged while internal is disabled → never zero outputs
    (R-X11-5): enable the internal panel with its preferred mode.
-8. i3 restarts in place → container ids change; fall back to X11 window ids (R-WM-4).
+8. i3 restarts in place → container ids change; windows are matched by X11 window id
+   (R-WM-4).
 9. User moved windows deliberately while another profile was active → they return to the
    workspaces remembered for the profile being applied, unless `restore.windows = false`.
 10. Daemon and manual `xrandr`/ARandR use at the same time → daemon detects a layout it did
