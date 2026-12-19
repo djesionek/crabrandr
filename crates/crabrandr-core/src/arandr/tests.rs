@@ -229,3 +229,23 @@ fn an_unterminated_quote_adds_no_missing_mode_warning() {
     assert_eq!(script.warnings.len(), 1, "{:?}", script.warnings);
     assert!(script.warnings[0].message.contains("unterminated"));
 }
+
+#[test]
+fn problems_before_an_unterminated_quote_are_still_reported() {
+    let script = parse_script(
+        "xrandr --bogus 1 --output A --mode 1920x1080 --pos zz --rotate sideways \
+         --output C --mode \"1280x7\n",
+    );
+    let got: Vec<&str> = script.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert_eq!(
+        got,
+        vec![
+            "unterminated \" quote; the rest of the script is part of one word",
+            "unsupported xrandr option --bogus ignored",
+            "cannot interpret --pos zz",
+            "cannot interpret --rotate sideways",
+        ]
+    );
+    assert_eq!(settings(&script, "A").mode.width, 1920);
+    assert!(!script.layout.outputs.contains_key(&connector("C")));
+}

@@ -8,6 +8,11 @@
 //! comments and `;`/`&&`/newline command separators are handled. Anything else is returned
 //! as an [`ImportWarning`] with its line number instead of being dropped silently.
 //!
+//! An unterminated quote swallows the rest of the script into one word. That word is not
+//! interpreted, and the warnings it would cause (a missing value, or a missing mode for the
+//! output holding it) are replaced by the one unterminated-quote warning. Options before it
+//! are interpreted and warned about as usual.
+//!
 //! Rules where `xrandr` itself would use the current state of the screen, which a script
 //! alone does not know:
 //!
@@ -54,13 +59,7 @@ pub fn parse_script(text: &str) -> ImportedScript {
             .first()
             .is_some_and(|w| w.text.rsplit('/').next() == Some("xrandr"));
         if is_xrandr {
-            let before = warnings.len();
             parse_xrandr(command, &mut outputs, &mut warnings);
-            if command.truncated {
-                // The words after the open quote are garbage; the unterminated-quote
-                // warning already says so, and more would only mislead.
-                warnings.truncate(before);
-            }
         } else {
             let first = &command.words[0];
             warnings.push(ImportWarning {
@@ -112,6 +111,7 @@ impl Pending {
         self,
         outputs: &mut BTreeMap<ConnectorName, OutputConfig>,
         warnings: &mut Vec<ImportWarning>,
+        quiet: bool,
     ) {
         let config = if self.off {
             OutputConfig::Disabled
@@ -139,7 +139,7 @@ impl Pending {
         } else {
             // A skipped output also replaces whatever an earlier call set for it.
             outputs.remove(&self.name);
-            if !self.mode_given {
+            if !self.mode_given && !quiet {
                 warnings.push(ImportWarning {
                     line: self.line,
                     message: format!(
@@ -160,7 +160,12 @@ fn parse_xrandr(
     outputs: &mut BTreeMap<ConnectorName, OutputConfig>,
     warnings: &mut Vec<ImportWarning>,
 ) {
-    let words = &command.words[1..];
+    // An unterminated quote makes the last word swallow the rest of the script. That word is
+    // not interpreted, and the problems it causes (a missing value, or a missing mode for the
+    // output holding it) are not reported: the unterminated-quote warning covers them.
+    let cut = command.truncated;
+    let end = command.words.len() - usize::from(cut);
+    let words = command.words.get(1..end).unwrap_or(&[]);
     let mut current: Option<Pending> = None;
     let mut warn = |line: usize, message: String| warnings.push(ImportWarning { line, message });
     let mut finished: Vec<Pending> = Vec::new();
@@ -186,6 +191,7 @@ fn parse_xrandr(
             }
             match value(&mut i) {
                 Some(connector) => current = Some(Pending::new(connector, line)),
+                None if cut && i >= words.len() => {}
                 None => warn(line, "--output without a connector name".into()),
             }
             continue;
@@ -231,7 +237,9 @@ fn parse_xrandr(
             }
             _ => {
                 let Some(text) = value(&mut i) else {
-                    warn(line, format!("{name} without a value"));
+                    if !(cut && i >= words.len()) {
+                        warn(line, format!("{name} without a value"));
+                    }
                     pending.mode_given |= name == "--mode";
                     continue;
                 };
@@ -263,8 +271,9 @@ fn parse_xrandr(
         }
     }
     finished.extend(current);
-    for pending in finished {
-        pending.finish(outputs, warnings);
+    let last = finished.len().saturating_sub(1);
+    for (n, pending) in finished.into_iter().enumerate() {
+        pending.finish(outputs, warnings, cut && n == last);
     }
 }
 
