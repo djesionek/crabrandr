@@ -1,0 +1,226 @@
+//! The seam between core and a display system (SPEC §3): [`DisplayBackend`].
+//!
+//! A backend reports outputs and carries out layouts; it makes no decisions. Core builds the
+//! [`Setup`](crate::model::Setup) from the raw outputs a backend reports. [`fake`] holds an
+//! in-memory backend for tests.
+
+pub mod fake;
+
+use std::{fmt, sync::mpsc::Receiver};
+
+use crate::model::{ConnectorName, Output, ResolvedLayout};
+
+/// A connection to a display system: query outputs, apply layouts, report changes.
+///
+/// The trait is object-safe and blocking, so it works as `Box<dyn DisplayBackend>` and
+/// needs no async runtime. It requires `Send` so the daemon can run it on a worker thread.
+///
+/// Once any call returned [`BackendError::ConnectionLost`], the backend is finished: every
+/// later call fails with that error too. Reconnecting means creating a new backend.
+///
+/// To miss no change, [`subscribe`](Self::subscribe) before the first
+/// [`query`](Self::query): a change between a query and a later subscription is reported
+/// nowhere.
+pub trait DisplayBackend: Send {
+    /// Every output the display system knows, connected or not, with connector name,
+    /// connection state, modes, current state and raw EDID (R-X11-1).
+    ///
+    /// Core builds the [`Setup`](crate::model::Setup) from these afterwards.
+    fn query(&self) -> Result<Vec<Output>, BackendError>;
+
+    /// Applies `layout`. Outputs the layout does not list are turned off.
+    ///
+    /// All-or-nothing as far as the display system allows (R-X11-3); the error says which
+    /// case happened:
+    ///
+    /// - [`ApplyError::NoEnabledOutput`] (R-X11-5) and [`ApplyError::Rejected`]: refused
+    ///   before anything changed.
+    /// - [`ApplyError::StepFailed`]: a step failed and the previous layout was restored.
+    /// - [`ApplyError::RollbackFailed`]: a step failed and restoring failed too; the screen
+    ///   state is unknown until the next query.
+    /// - [`ApplyError::Backend`] with [`BackendError::Request`]: a request outside the
+    ///   steps failed, such as reading the current state before the first step; nothing was
+    ///   changed. A request that fails during a step is reported as
+    ///   [`ApplyError::StepFailed`] or [`ApplyError::RollbackFailed`] instead.
+    /// - [`ApplyError::Backend`] with [`BackendError::ConnectionLost`]: the layout may be
+    ///   partly applied.
+    fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError>;
+
+    /// Starts delivering change events (R-X11-4).
+    ///
+    /// The subscription owns its connection and feeds the channel from its own thread. A
+    /// lost connection arrives as an `Err` item, after which the channel closes; it never
+    /// ends in silence. A finished subscription is not resumed: subscribe again, on a new
+    /// backend if this one lost its connection. Events are not debounced: that is core's
+    /// job.
+    fn subscribe(&self) -> Result<EventReceiver, BackendError>;
+}
+
+/// What [`DisplayBackend::subscribe`] returns.
+pub type EventReceiver = Receiver<Result<BackendEvent, BackendError>>;
+
+/// A change the display system reported. It says which output changed, not how: query
+/// again for the new state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendEvent {
+    /// A monitor was plugged into this connector, or the connector appeared.
+    Connected(ConnectorName),
+    /// The monitor on this connector was unplugged, or the connector went away.
+    Disconnected(ConnectorName),
+    /// The output's configuration changed (mode, position, rotation, primary, …).
+    Changed(ConnectorName),
+}
+
+/// A failure to talk to the display system.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BackendError {
+    /// The connection is gone, for good: the backend that reported it stays unusable.
+    #[error("connection to the display system lost: {0}")]
+    ConnectionLost(String),
+    /// A request failed while the connection stayed up.
+    #[error("display system request failed: {0}")]
+    Request(String),
+}
+
+/// One step of applying a layout, as reported in [`ApplyError::StepFailed`] and
+/// [`ApplyError::RollbackFailed`] (R-X11-3).
+///
+/// An apply is a sequence of these. Some belong to one output, others to none: a screen
+/// size change, or clearing the primary output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApplyStep {
+    /// Turning an output off: for good, or for a moment so others can be reconfigured,
+    /// which can hit an output that stays enabled.
+    Disable,
+    /// Changing the screen size. Belongs to no output.
+    ScreenSize,
+    /// Setting an output's scale. Comes before its [`Configure`](Self::Configure) step.
+    Scale,
+    /// Setting an output's mode, position, rotation and reflection.
+    Configure,
+    /// Making an output primary, or, with no output, clearing the primary output.
+    Primary,
+}
+
+impl fmt::Display for ApplyStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Disable => "disable",
+            Self::ScreenSize => "screen size",
+            Self::Scale => "scale",
+            Self::Configure => "configure",
+            Self::Primary => "primary",
+        })
+    }
+}
+
+/// Why a layout was not applied, and what state that left the screen in.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApplyError {
+    /// The layout enables no output (R-X11-5). Nothing was changed.
+    #[error("layout leaves no output enabled")]
+    NoEnabledOutput,
+    /// The display system cannot take the layout: no such output, mode not offered, not
+    /// enough CRTCs, screen larger than the maximum, … Refused before anything changed.
+    #[error("layout rejected{}: {reason}", on(.output))]
+    Rejected {
+        /// The output the layout cannot be taken for; `None` when the reason belongs to no
+        /// output, such as a screen larger than the maximum.
+        output: Option<ConnectorName>,
+        reason: String,
+    },
+    /// A step failed; the previous layout was restored (R-X11-3).
+    #[error("step '{step}' failed{}: {reason}; previous layout restored", on(.output))]
+    StepFailed {
+        /// `None` for a step that belongs to no output.
+        output: Option<ConnectorName>,
+        step: ApplyStep,
+        reason: String,
+    },
+    /// A step failed and restoring the previous layout failed too. The layout may be partly
+    /// applied: query to learn the screen state.
+    #[error(
+        "step '{step}' failed{}: {reason}; restoring the previous layout failed too: \
+         {rollback_reason}",
+        on(.output)
+    )]
+    RollbackFailed {
+        /// `None` for a step that belongs to no output.
+        output: Option<ConnectorName>,
+        step: ApplyStep,
+        reason: String,
+        rollback_reason: String,
+    },
+    /// The display system could not be reached. After [`BackendError::Request`] nothing
+    /// was changed; a [`BackendError::ConnectionLost`] during the apply may leave the
+    /// layout partly applied.
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+}
+
+/// " on DP-2" for an error that belongs to an output, nothing otherwise.
+fn on(output: &Option<ConnectorName>) -> String {
+    output
+        .as_ref()
+        .map(|output| format!(" on {output}"))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trait_is_object_safe() {
+        let backend: Box<dyn DisplayBackend> = Box::new(fake::FakeDisplay::new([]).backend());
+        assert_eq!(backend.query(), Ok(vec![]));
+    }
+
+    #[test]
+    fn step_failure_names_output_and_step() {
+        let error = ApplyError::StepFailed {
+            output: Some(ConnectorName::new("DP-2")),
+            step: ApplyStep::Configure,
+            reason: "bad match".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "step 'configure' failed on DP-2: bad match; previous layout restored"
+        );
+    }
+
+    #[test]
+    fn rejection_names_the_output_it_belongs_to() {
+        let for_output = ApplyError::Rejected {
+            output: Some(ConnectorName::new("DP-2")),
+            reason: "mode 3840x2160 not offered".into(),
+        };
+        assert_eq!(
+            for_output.to_string(),
+            "layout rejected on DP-2: mode 3840x2160 not offered"
+        );
+        let for_screen = ApplyError::Rejected {
+            output: None,
+            reason: "screen 5760x1080 exceeds the maximum 4096x4096".into(),
+        };
+        assert_eq!(
+            for_screen.to_string(),
+            "layout rejected: screen 5760x1080 exceeds the maximum 4096x4096"
+        );
+    }
+
+    #[test]
+    fn step_failure_without_output_names_the_step() {
+        let error = ApplyError::RollbackFailed {
+            output: None,
+            step: ApplyStep::ScreenSize,
+            reason: "too large".into(),
+            rollback_reason: "bad match".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "step 'screen size' failed: too large; restoring the previous layout failed \
+             too: bad match"
+        );
+    }
+}

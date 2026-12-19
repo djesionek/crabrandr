@@ -66,11 +66,23 @@ Rules that follow from SPEC §3:
 - **Time is an input.** The debounce is a state machine that is handed events and the current
   time; the daemon drives it with a timer. No sleeping inside libraries.
 
-Sketch of the two seams (not binding; M1-06 and M3-03 define them):
+The two seams, both object-safe and blocking: `DisplayBackend` in `crabrandr_core::backend`
+(M1-06) and `WmIntegration` in `crabrandr_core::wm` (M3-03), each with an in-memory fake for
+tests in its `fake` submodule. The display backend is `Send` so the daemon can run it on a
+worker thread. A display backend that lost
+its connection stays unusable; reconnecting means creating a new one. Callers subscribe
+before the first query, so no change falls between the two.
 
 ```rust
-pub trait DisplayBackend {
-    fn query(&self) -> Result<Setup, BackendError>;
+pub trait DisplayBackend: Send {
+    /// Raw outputs: connector, connection, modes, current state, EDID bytes.
+    /// Core builds the `Setup` from them.
+    fn query(&self) -> Result<Vec<Output>, BackendError>;
+    /// Outputs the layout does not list are turned off (R-X11-3, R-X11-5). The error says
+    /// what state the screen is in: unchanged (`NoEnabledOutput`, `Rejected`, a request
+    /// error outside the steps), restored (`StepFailed`), or unknown (`RollbackFailed`, a
+    /// connection lost during the apply). Rejections and failed steps name the output when
+    /// they belong to one.
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError>;
     /// Own connection, own thread; a lost connection arrives as an `Err` item.
     fn subscribe(&self) -> Result<Receiver<Result<BackendEvent, BackendError>>, BackendError>;
