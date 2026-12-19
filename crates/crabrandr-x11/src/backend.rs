@@ -4,6 +4,11 @@
 //! is involved. The replies are copied into a [`RandrState`] and handed to
 //! [`translate`](crate::translate), so everything past the wire is testable without a
 //! server.
+//!
+//! A query reports what the server knows already: it reads the current screen resources
+//! (`RRGetScreenResourcesCurrent`), which does not make the server re-probe its outputs.
+//! Probing is slow and can make screens flicker; a monitor the driver has not noticed yet
+//! shows up once the server reports it, which also sends a change event.
 
 use std::sync::OnceLock;
 
@@ -26,7 +31,7 @@ use crate::translate;
 /// they never end up in a desktop layout.
 const MIN_VERSION: (u32, u32) = (1, 3);
 
-/// How often a query starts over when the configuration changed while it was read.
+/// How often a query reads the state before it gives up on the configuration settling.
 const ATTEMPTS: usize = 4;
 
 /// EDIDs are at most 256 blocks of 128 bytes; this reads that much in 32-bit units.
@@ -104,25 +109,10 @@ impl X11Backend {
         result
     }
 
-    /// Reads a consistent [`RandrState`], starting over when the configuration changes
-    /// between the requests.
-    fn read_state(&self) -> Result<RandrState, BackendError> {
-        let mut attempt = 1;
-        loop {
-            match self.read_state_once()? {
-                Read::Done(state) => return Ok(state),
-                Read::Changed(reason) if attempt == ATTEMPTS => {
-                    return Err(BackendError::Request(format!(
-                        "the configuration kept changing while it was read: {reason}"
-                    )));
-                }
-                Read::Changed(_) => attempt += 1,
-            }
-        }
-    }
-
-    /// One pass: the screen resources first, then everything they list, pipelined.
-    fn read_state_once(&self) -> Result<Read, BackendError> {
+    /// One pass: the screen resources, everything they list, and the screen resources once
+    /// more to see that nothing changed in between. Within a step the requests are
+    /// pipelined.
+    fn read_state(&self) -> Result<Read, BackendError> {
         let conn = &self.connection;
         let edid_atom = conn.intern_atom(true, b"EDID").map_err(lost)?;
         let resources = conn
@@ -167,6 +157,10 @@ impl X11Backend {
                 ))
             })
             .collect::<Result<Vec<_>, ConnectionError>>()
+            .map_err(lost)?;
+        // The server answers in order, so this reply comes after every one above.
+        let resources_after = conn
+            .randr_get_screen_resources_current(self.root)
             .map_err(lost)?;
 
         let mut outputs = Vec::with_capacity(output_cookies.len());
@@ -232,19 +226,16 @@ impl X11Backend {
             });
         }
 
-        let modes = resources
-            .modes
-            .iter()
-            .map(|mode| ModeInfo {
-                id: mode.id,
-                width: mode.width,
-                height: mode.height,
-                dot_clock: mode.dot_clock,
-                htotal: mode.htotal,
-                vtotal: mode.vtotal,
-                flags: mode.mode_flags.into(),
-            })
-            .collect();
+        let resources_after = resources_after.reply().map_err(failed)?;
+        let modes = mode_infos(&resources);
+        if resources_after.config_timestamp != resources.config_timestamp
+            || resources_after.timestamp != resources.timestamp
+            || resources_after.outputs != resources.outputs
+            || resources_after.crtcs != resources.crtcs
+            || mode_infos(&resources_after) != modes
+        {
+            return Ok(Read::Changed("the screen resources changed".into()));
+        }
 
         Ok(Read::Done(RandrState {
             outputs,
@@ -252,6 +243,50 @@ impl X11Backend {
             modes,
             primary,
         }))
+    }
+}
+
+fn mode_infos(resources: &randr::GetScreenResourcesCurrentReply) -> Vec<ModeInfo> {
+    resources
+        .modes
+        .iter()
+        .map(|mode| ModeInfo {
+            id: mode.id,
+            width: mode.width,
+            height: mode.height,
+            dot_clock: mode.dot_clock,
+            htotal: mode.htotal,
+            vtotal: mode.vtotal,
+            flags: mode.mode_flags.into(),
+        })
+        .collect()
+}
+
+/// Reads the state with `read` and translates it, reading again when the configuration
+/// changed while it was read.
+///
+/// A state that does not translate (an output naming a mode the screen resources lack) is
+/// taken for a change in between too: Xorg ignores the config timestamp of output and CRTC
+/// requests, so a monitor plugged in mid-query can leave such a state. After [`ATTEMPTS`]
+/// reads the last reason is the error. Errors from `read` itself end the query at once.
+fn read_outputs(
+    mut read: impl FnMut() -> Result<Read, BackendError>,
+) -> Result<Vec<Output>, BackendError> {
+    let mut attempt = 1;
+    loop {
+        let error = match read()? {
+            Read::Done(state) => match translate::outputs(&state) {
+                Ok(outputs) => return Ok(outputs),
+                Err(error) => BackendError::Request(error.to_string()),
+            },
+            Read::Changed(reason) => BackendError::Request(format!(
+                "the configuration kept changing while it was read: {reason}"
+            )),
+        };
+        if attempt == ATTEMPTS {
+            return Err(error);
+        }
+        attempt += 1;
     }
 }
 
@@ -292,11 +327,9 @@ fn failed(error: ReplyError) -> BackendError {
 }
 
 impl DisplayBackend for X11Backend {
+    /// Reads what the server knows now, without making it re-probe its outputs.
     fn query(&self) -> Result<Vec<Output>, BackendError> {
-        self.guard(|| {
-            translate::outputs(&self.read_state()?)
-                .map_err(|error| BackendError::Request(error.to_string()))
-        })
+        self.guard(|| read_outputs(|| self.read_state()))
     }
 
     /// Not implemented yet: refuses every layout before sending anything.
@@ -315,5 +348,114 @@ impl DisplayBackend for X11Backend {
                 "RandR change events are not implemented yet".into(),
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// One connected output showing mode 1, or naming mode 2 too when `dangling`, as a
+    /// monitor plugged in mid-query can leave it.
+    fn state(dangling: bool) -> RandrState {
+        RandrState {
+            outputs: vec![OutputInfo {
+                id: 1,
+                name: b"DP-1".to_vec(),
+                connection: 0,
+                crtc: 0,
+                modes: if dangling { vec![1, 2] } else { vec![1] },
+                num_preferred: 1,
+                edid: None,
+            }],
+            crtcs: vec![],
+            modes: vec![ModeInfo {
+                id: 1,
+                width: 1920,
+                height: 1080,
+                dot_clock: 148_500_000,
+                htotal: 2200,
+                vtotal: 1125,
+                flags: 0,
+            }],
+            primary: 0,
+        }
+    }
+
+    /// Plays `reads` in order and counts the calls.
+    fn scripted(
+        reads: Vec<Result<Read, BackendError>>,
+        calls: &Cell<usize>,
+    ) -> impl FnMut() -> Result<Read, BackendError> {
+        let mut reads = reads.into_iter();
+        move || {
+            calls.set(calls.get() + 1);
+            reads.next().expect("read once too often")
+        }
+    }
+
+    #[test]
+    fn untranslatable_state_is_read_again() {
+        let calls = Cell::new(0);
+        let read = scripted(
+            vec![Ok(Read::Done(state(true))), Ok(Read::Done(state(false)))],
+            &calls,
+        );
+        let outputs = read_outputs(read).unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(outputs[0].modes.len(), 1);
+    }
+
+    #[test]
+    fn changed_resources_are_read_again() {
+        let calls = Cell::new(0);
+        let read = scripted(
+            vec![
+                Ok(Read::Changed("the screen resources changed".into())),
+                Ok(Read::Done(state(false))),
+            ],
+            &calls,
+        );
+        assert!(read_outputs(read).is_ok());
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn translation_error_is_reported_after_the_last_attempt() {
+        let calls = Cell::new(0);
+        let reads = (0..ATTEMPTS).map(|_| Ok(Read::Done(state(true)))).collect();
+        let error = read_outputs(scripted(reads, &calls)).unwrap_err();
+        assert_eq!(calls.get(), ATTEMPTS);
+        assert_eq!(
+            error,
+            BackendError::Request(
+                "output DP-1 refers to mode 2, which the screen does not list".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_configuration_that_keeps_changing_is_an_error() {
+        let calls = Cell::new(0);
+        let reads = (0..ATTEMPTS)
+            .map(|_| Ok(Read::Changed("reply status 1".into())))
+            .collect();
+        let error = read_outputs(scripted(reads, &calls)).unwrap_err();
+        assert_eq!(calls.get(), ATTEMPTS);
+        assert!(
+            matches!(&error, BackendError::Request(reason) if reason.contains("kept changing")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_lost_connection_is_not_retried() {
+        let calls = Cell::new(0);
+        let lost = BackendError::ConnectionLost("broken pipe".into());
+        let read = scripted(vec![Err(lost.clone())], &calls);
+        assert_eq!(read_outputs(read), Err(lost));
+        assert_eq!(calls.get(), 1);
     }
 }

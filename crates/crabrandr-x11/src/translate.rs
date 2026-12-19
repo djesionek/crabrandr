@@ -2,7 +2,7 @@
 
 use crabrandr_core::model::{
     Connection, ConnectorName, Edid, Mode, Output, OutputConfig, OutputSettings, Position,
-    Reflection, RefreshRate, RequestedMode, Rotation, Scale, ScaleFactor,
+    Reflection, RefreshRate, Rotation, Scale, ScaleFactor,
 };
 use x11rb::protocol::randr;
 
@@ -20,9 +20,8 @@ pub enum TranslateError {
 
 /// Every output of `state`, in the server's order, connected or not.
 ///
-/// Modes without a usable refresh rate (no timings, see [`refresh_rate`]) are left out of
-/// [`Output::modes`]; a current mode without one is reported with its rate left open. Two
-/// mode ids that translate to the same [`Mode`] are listed once.
+/// A mode whose timings give no refresh rate (see [`refresh_rate`]) is reported with
+/// `refresh: None`. Two mode ids that translate to the same [`Mode`] are listed once.
 pub fn outputs(state: &RandrState) -> Result<Vec<Output>, TranslateError> {
     state
         .outputs
@@ -47,10 +46,8 @@ fn translate_output(state: &RandrState, info: &OutputInfo) -> Result<Output, Tra
     let mut modes = Vec::with_capacity(info.modes.len());
     let mut preferred_mode = None;
     for (index, &id) in info.modes.iter().enumerate() {
-        let Some(mode) = core_mode(find_mode(id)?) else {
-            continue;
-        };
-        if preferred_mode.is_none() && index < usize::from(info.num_preferred) {
+        let mode = core_mode(find_mode(id)?);
+        if index == 0 && info.num_preferred > 0 {
             preferred_mode = Some(mode);
         }
         if !modes.contains(&mode) {
@@ -59,25 +56,17 @@ fn translate_output(state: &RandrState, info: &OutputInfo) -> Result<Output, Tra
     }
 
     let current = match crtc_of(state, info, &connector)? {
-        Some(crtc) if crtc.mode != 0 => {
-            let mode = find_mode(crtc.mode)?;
-            OutputConfig::Enabled(OutputSettings {
-                mode: RequestedMode {
-                    width: mode.width.into(),
-                    height: mode.height.into(),
-                    refresh: refresh_rate(mode),
-                    interlaced: is_interlaced(mode),
-                },
-                position: Position {
-                    x: crtc.x.into(),
-                    y: crtc.y.into(),
-                },
-                rotation: rotation(crtc.rotation),
-                reflection: reflection(crtc.rotation),
-                scale: scale(&crtc.transform),
-                primary: state.primary != 0 && state.primary == info.id,
-            })
-        }
+        Some(crtc) if crtc.mode != 0 => OutputConfig::Enabled(OutputSettings {
+            mode: core_mode(find_mode(crtc.mode)?).into(),
+            position: Position {
+                x: crtc.x.into(),
+                y: crtc.y.into(),
+            },
+            rotation: rotation(crtc.rotation),
+            reflection: reflection(crtc.rotation),
+            scale: scale(&crtc.transform),
+            primary: state.primary != 0 && state.primary == info.id,
+        }),
         _ => OutputConfig::Disabled,
     };
 
@@ -110,13 +99,13 @@ fn crtc_of<'a>(
         })
 }
 
-fn core_mode(mode: &ModeInfo) -> Option<Mode> {
-    Some(Mode {
+fn core_mode(mode: &ModeInfo) -> Mode {
+    Mode {
         width: mode.width.into(),
         height: mode.height.into(),
-        refresh: refresh_rate(mode)?,
+        refresh: refresh_rate(mode),
         interlaced: is_interlaced(mode),
-    })
+    }
 }
 
 fn has_flag(mode: &ModeInfo, flag: randr::ModeFlag) -> bool {
@@ -272,7 +261,7 @@ mod tests {
         Mode {
             width,
             height,
-            refresh: rate(millihertz),
+            refresh: Some(rate(millihertz)),
             interlaced,
         }
     }
@@ -522,26 +511,66 @@ mod tests {
     }
 
     #[test]
-    fn modes_without_a_rate_are_skipped_and_current_rate_left_open() {
-        let mut state = docked();
-        state.modes[0].dot_clock = 0;
-        let panel = &outputs(&state).unwrap()[0];
-        assert_eq!(panel.modes, [core(1280, 720, 60_000, false)]);
-        // The preferred mode has no rate, so the monitor names no usable preferred mode.
-        assert_eq!(panel.preferred_mode, None);
-        let current = panel.current.settings().unwrap().mode;
-        assert_eq!((current.width, current.height), (1920, 1080));
+    fn zero_clock_mode_is_kept_without_a_rate() {
+        // Xvfb's only mode has a pixel clock of 0.
+        let virtual_mode = ModeInfo {
+            id: 7,
+            width: 1280,
+            height: 1024,
+            dot_clock: 0,
+            htotal: 0,
+            vtotal: 0,
+            flags: 0,
+        };
+        let state = RandrState {
+            outputs: vec![OutputInfo {
+                id: 0x50,
+                name: b"screen".to_vec(),
+                connection: CONNECTED,
+                crtc: 0x60,
+                modes: vec![7],
+                num_preferred: 1,
+                edid: None,
+            }],
+            crtcs: vec![crtc(0x60, 7)],
+            modes: vec![virtual_mode],
+            primary: 0,
+        };
+        let without_rate = Mode {
+            width: 1280,
+            height: 1024,
+            refresh: None,
+            interlaced: false,
+        };
+        let output = &outputs(&state).unwrap()[0];
+        assert_eq!(output.modes, [without_rate]);
+        assert_eq!(output.preferred_mode, Some(without_rate));
+        let current = output.current.settings().unwrap().mode;
+        assert_eq!((current.width, current.height), (1280, 1024));
         assert_eq!(current.refresh, None);
     }
 
     #[test]
-    fn preferred_mode_is_the_first_preferred_one_with_a_rate() {
+    fn modes_with_and_without_a_rate_are_listed_together() {
+        let mut state = docked();
+        state.modes[0].dot_clock = 0;
+        let panel = &outputs(&state).unwrap()[0];
+        let without_rate = Mode {
+            refresh: None,
+            ..core(1920, 1080, 60_000, false)
+        };
+        assert_eq!(panel.modes, [without_rate, core(1280, 720, 60_000, false)]);
+        assert_eq!(panel.preferred_mode, Some(without_rate));
+        assert_eq!(panel.current.settings().unwrap().mode, without_rate.into());
+    }
+
+    #[test]
+    fn preferred_mode_is_the_first_listed_mode_if_any_is_preferred() {
         let mut state = docked();
         state.outputs[0].num_preferred = 2;
-        state.modes[0].dot_clock = 0;
         assert_eq!(
             outputs(&state).unwrap()[0].preferred_mode,
-            Some(core(1280, 720, 60_000, false))
+            Some(core(1920, 1080, 60_000, false))
         );
         state.outputs[0].num_preferred = 0;
         assert_eq!(outputs(&state).unwrap()[0].preferred_mode, None);

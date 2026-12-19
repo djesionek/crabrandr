@@ -171,12 +171,14 @@ pub fn identify(
 fn fallback_key(connector: &ConnectorName, mode: Option<&Mode>) -> String {
     match mode {
         Some(m) => format!(
-            "{}\0{}x{}{}@{}",
+            "{}\0{}x{}{}{}",
             connector,
             m.width,
             m.height,
             if m.interlaced { "i" } else { "" },
-            m.refresh.millihertz()
+            m.refresh
+                .map(|rate| format!("@{}", rate.millihertz()))
+                .unwrap_or_default()
         ),
         None => format!("{connector}\0none"),
     }
@@ -320,7 +322,7 @@ mod tests {
         Mode {
             width: 1920,
             height: 1080,
-            refresh: RefreshRate::from_millihertz(60_000).unwrap(),
+            refresh: RefreshRate::from_millihertz(60_000),
             interlaced: false,
         }
     }
@@ -587,6 +589,15 @@ mod tests {
         assert_eq!(
             id.to_string(),
             format!("fallback:{}", hex(b"fallback\0DP-3\x001920x1080i@60000"))
+        );
+        let without_rate = Mode {
+            refresh: None,
+            ..interlaced
+        };
+        let id = identify(&c, None, Some(&without_rate), false).id;
+        assert_eq!(
+            id.to_string(),
+            format!("fallback:{}", hex(b"fallback\0DP-3\x001920x1080i"))
         );
         let id = identify(&c, None, None, false).id;
         assert_eq!(
