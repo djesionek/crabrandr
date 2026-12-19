@@ -199,6 +199,14 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   When the fourth step plans no command, the focus returns to the output that had it before
   the restore.
 - **R-WM-6** If i3 is not running, R-WM is skipped and everything else works.
+- **R-WM-7** A snapshot is stored under the name of its profile and follows what happens
+  to the profile: renaming a profile moves its snapshot to the new name; deleting a
+  profile deletes its snapshot; duplicating a profile gives the copy a copy of the
+  snapshot, which from then on changes independently. A snapshot that cannot be read
+  (corrupt, or written by another version) is handled as follows: renaming moves the
+  file as it is, deleting removes it, and duplicating fails without creating the copy's
+  snapshot. An operation that would replace the snapshot of an
+  existing profile of the target name fails instead.
 
 ### 4.5 Presets and chooser
 
@@ -247,7 +255,7 @@ Subcommands of `crabrandr`:
 | `import <script.sh>` / `export [profile]` | ARandR script conversion |
 | `daemon` | Run the daemon in the foreground |
 | `pause` / `resume` | Control automatic applying |
-| `debug dump` | Write the complete RandR state to a file, for bug reports and test fixtures. Contains no hostname, user name or paths. Monitor serial numbers are removed from the EDIDs unless `--no-redact` is given, and extension blocks are dropped. |
+| `debug dump` | Write the complete RandR state to a file, for bug reports and test fixtures. Also records the screen size in pixels and millimetres and its allowed range. Contains no hostname, user name or paths. Monitor serial numbers are removed from the EDIDs unless `--no-redact` is given, and extension blocks are dropped. |
 
 - **R-CLI-1** Every command supports `--json` for machine-readable output.
 - **R-CLI-2** Exit code 0 on success, non-zero with a one-line error on stderr otherwise.

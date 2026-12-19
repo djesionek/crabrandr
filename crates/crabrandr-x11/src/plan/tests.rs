@@ -1727,6 +1727,32 @@ fn too_many_outputs_fail_at_once() {
 }
 
 #[test]
+fn unshareable_outputs_plus_a_chain_of_sharers_are_refused_at_once() {
+    // Nine monitors that can share with none, and three in a chain: the middle one is a
+    // clone of both others, which are not clones of each other. The chain needs two CRTCs,
+    // 11 in all on 10. The search must not try every way of spreading the nine over the
+    // ten before it finds that out.
+    let (mut state, screen, _) = wall(12, 10);
+    let ids: Vec<u32> = state.outputs.iter().map(|output| output.id).collect();
+    state.outputs[9].clones = vec![ids[10]];
+    state.outputs[10].clones = vec![ids[9], ids[11]];
+    state.outputs[11].clones = vec![ids[10]];
+    let names: Vec<String> = (0..12).map(|index| format!("DP-{index}")).collect();
+    let wanted: Vec<(&str, Option<OutputSettings>)> = names
+        .iter()
+        .zip(0..)
+        .map(|(name, index)| {
+            let x = index.min(9) * 1920;
+            (name.as_str(), Some(settings(1920, 1080, x, 0)))
+        })
+        .collect();
+    assert_eq!(
+        quickly(|| plan_error((state, screen), &layout(&wanted))),
+        PlanError::NotEnoughCrtcs(ConnectorName::new("DP-11"))
+    );
+}
+
+#[test]
 fn many_outputs_that_all_move_are_placed_at_once() {
     // Every output is on its own CRTC but may only use the others.
     let (mut state, screen, wanted) = wall(11, 11);
@@ -1819,26 +1845,10 @@ fn clone_group_needing_two_crtcs_names_the_output_left_over() {
 
 // The recorded dumps of `tests/fixtures`.
 
-/// A fixture's state, and a screen as large as its enabled CRTCs reach: the dump records
-/// no screen size.
+/// A fixture's state and the screen the dump recorded.
 fn fixture(json: &str) -> (RandrState, ScreenInfo) {
-    let state = crate::dump::parse(json).unwrap().state;
-    let reach = |start: i16, extent: u16| u16::try_from(i32::from(start) + i32::from(extent));
-    let width = state
-        .crtcs
-        .iter()
-        .filter(|crtc| crtc.mode != 0)
-        .map(|crtc| reach(crtc.x, crtc.width).unwrap())
-        .max()
-        .unwrap();
-    let height = state
-        .crtcs
-        .iter()
-        .filter(|crtc| crtc.mode != 0)
-        .map(|crtc| reach(crtc.y, crtc.height).unwrap())
-        .max()
-        .unwrap();
-    (state, screen(width, height))
+    let dump = crate::dump::parse(json).unwrap();
+    (dump.state, dump.screen)
 }
 
 fn laptop_only() -> (RandrState, ScreenInfo) {
@@ -1849,6 +1859,10 @@ fn docked_identical() -> (RandrState, ScreenInfo) {
     fixture(include_str!(
         "../../tests/fixtures/docked-identical-monitors.json"
     ))
+}
+
+fn mirrored_clones() -> (RandrState, ScreenInfo) {
+    fixture(include_str!("../../tests/fixtures/mirrored-clones.json"))
 }
 
 fn desktop_rotated_scaled() -> (RandrState, ScreenInfo) {
@@ -1886,7 +1900,12 @@ fn settings_of(layout: &ResolvedLayout, name: &str) -> OutputSettings {
 
 #[test]
 fn every_recorded_fixture_plans_its_own_layout_as_nothing() {
-    for fixture in [laptop_only(), docked_identical(), desktop_rotated_scaled()] {
+    for fixture in [
+        laptop_only(),
+        docked_identical(),
+        desktop_rotated_scaled(),
+        mirrored_clones(),
+    ] {
         let own = current_layout(&fixture.0);
         assert_eq!(run(fixture, &own), vec![]);
     }

@@ -11,7 +11,10 @@
 //! The file starts with `version`. Only the fields of [`WmSnapshot`] are written, as they
 //! are recorded (R-WM-1): window titles are not among them. A file that cannot be read,
 //! because it is corrupt or from another version of the program, is an error value, and
-//! the caller treats it as "no snapshot". It is never replaced silently: saving fails
+//! the caller treats it as "no snapshot". A file whose first line is `version = N` with an
+//! `N` this program does not know is reported as that version even when the rest is not
+//! valid TOML; a file without such a line, or of the known version, that does not parse is
+//! reported as invalid. It is never replaced silently: saving fails
 //! while that file exists, and [`SnapshotStore::delete`] is the explicit way to clear it.
 //! Writes are atomic, by the same helper the profile store uses.
 
@@ -250,6 +253,21 @@ struct Header {
     version: i64,
 }
 
+/// The number of a first line of the form `version = <integer>`, comments and blank lines
+/// before it skipped, for a file that is not valid TOML.
+fn first_line_version(text: &str) -> Option<i64> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    let value = line
+        .strip_prefix("version")?
+        .trim_start()
+        .strip_prefix('=')?;
+    let value = value.split('#').next()?.trim();
+    value.parse().ok()
+}
+
 fn render(snapshot: &WmSnapshot) -> Result<String, SnapshotError> {
     let file = File {
         version: FORMAT_VERSION,
@@ -299,11 +317,19 @@ fn parse(profile: &str, text: &str) -> Result<WmSnapshot, SnapshotError> {
         profile: profile.to_owned(),
         message,
     };
-    let header: Header = toml_edit::de::from_str(text).map_err(|e| invalid(e.to_string()))?;
-    if header.version != i64::from(FORMAT_VERSION) {
+    let version = match toml_edit::de::from_str::<Header>(text) {
+        Ok(header) => header.version,
+        // A file of a later version may not be TOML any more as this version reads it. If
+        // its first line still says which version it is, report that instead.
+        Err(error) => match first_line_version(text) {
+            Some(version) if version != i64::from(FORMAT_VERSION) => version,
+            _ => return Err(invalid(error.to_string())),
+        },
+    };
+    if version != i64::from(FORMAT_VERSION) {
         return Err(SnapshotError::UnsupportedVersion {
             profile: profile.to_owned(),
-            version: header.version,
+            version,
         });
     }
     let file: File = toml_edit::de::from_str(text).map_err(|e| invalid(e.to_string()))?;

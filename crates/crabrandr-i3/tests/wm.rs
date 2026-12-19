@@ -4,7 +4,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use crabrandr_core::model::ConnectorName;
 use crabrandr_core::wm::{
@@ -12,6 +11,9 @@ use crabrandr_core::wm::{
     WmOutput, WorkspaceState, X11WindowId,
 };
 use crabrandr_i3::I3Wm;
+
+mod common;
+use common::{HANG_GUARD, join, within_guard};
 
 // The same framing as i3, written out independently of the crate's own code.
 fn send(s: &mut UnixStream, kind: u32, payload: &str) {
@@ -127,7 +129,7 @@ fn state_has_every_r_wm_1_field() {
         ]
     );
     drop(wm);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 #[test]
@@ -160,7 +162,7 @@ fn state_skips_bars_scratchpad_and_split_containers() {
     assert_eq!((w.class.as_deref(), w.instance.as_deref()), (None, None));
     assert_eq!(w.workspace, "2");
     drop(wm);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 #[test]
@@ -200,7 +202,7 @@ fn workspaces_come_from_the_tree_with_visibility_and_focus() {
         ]
     );
     drop(wm);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 #[test]
@@ -221,7 +223,7 @@ fn every_failure_message_of_a_command_is_reported() {
         }]
     );
     drop(wm);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 #[test]
@@ -240,7 +242,7 @@ fn outputs_report_activity() {
         [("xroot-0", false), ("eDP-1", true), ("HDMI-1", false)]
     );
     drop(wm);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 #[test]
@@ -293,7 +295,7 @@ fn commands_run_in_order_and_a_failure_does_not_stop_the_rest() {
         ]
     );
     drop(wm);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
     let sent: Vec<String> = log_rx.try_iter().collect();
     assert_eq!(
         sent,
@@ -343,7 +345,7 @@ fn a_workspace_that_cannot_be_focused_is_not_moved() {
         ]
     );
     drop(wm);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
     // The failed focus left the focused workspace alone: no `move workspace` was sent.
     let sent: Vec<String> = log_rx.try_iter().collect();
     assert_eq!(
@@ -394,11 +396,14 @@ fn subscription_translates_events_and_stops_when_dropped() {
 
     let wm = I3Wm::connect_to(&server_path).unwrap();
     let subscription = wm.subscribe().unwrap();
-    // Only stops a broken run from hanging; a passing run returns as soon as events arrive.
-    // Load can delay a thread by seconds, so the bound is generous.
-    let wait = Duration::from_secs(60);
-    let got: Vec<_> = (0..6)
-        .map(|_| subscription.recv_timeout(wait).unwrap().unwrap())
+    let got: Vec<_> = (1..=6)
+        .map(|number| {
+            within_guard(
+                subscription.recv_timeout(HANG_GUARD),
+                &format!("event {number} of 6 from the subscription"),
+            )
+            .unwrap()
+        })
         .collect();
     assert_eq!(
         got,
@@ -414,5 +419,5 @@ fn subscription_translates_events_and_stops_when_dropped() {
     );
     drop(subscription);
     // The server loop only ends once i3's connection of the subscription was closed.
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }

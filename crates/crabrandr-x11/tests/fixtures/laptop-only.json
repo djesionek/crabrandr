@@ -1,8 +1,18 @@
 {
-  "format": 2,
+  "format": 3,
   "crabrandr": "",
   "redacted": true,
   "note": "Synthetic fixture, built by hand: made-up vendor ids, serials and names; not a capture of any real monitor.",
+  "screen": {
+    "width": 1366,
+    "height": 768,
+    "width_mm": 361,
+    "height_mm": 203,
+    "min_width": 320,
+    "min_height": 200,
+    "max_width": 16384,
+    "max_height": 16384
+  },
   "state": {
     "outputs": [
       {

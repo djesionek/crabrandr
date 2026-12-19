@@ -188,6 +188,31 @@ fn a_file_of_another_version_is_reported_and_left_alone() {
 }
 
 #[test]
+fn a_future_file_that_is_not_toml_is_still_reported_by_its_version() {
+    let dir = TempDir::new();
+    let store = dir.store();
+    fs::create_dir_all(dir.file("docked").parent().unwrap()).unwrap();
+    for (text, version) in [
+        ("version = 7\n{ not toml at all\n", Some(7)),
+        ("# note\n\nversion = 3 # next\n<<<<\n", Some(3)),
+        // The known version, or no readable version: invalid, not unsupported.
+        ("version = 1\n{ not toml\n", None),
+        ("{ not toml\nversion = 7\n", None),
+        ("version = x\n{ not toml\n", None),
+    ] {
+        fs::write(dir.file("docked"), text).unwrap();
+        match (store.load("docked"), version) {
+            (Err(SnapshotError::UnsupportedVersion { version: got, .. }), Some(want)) => {
+                assert_eq!(got, want);
+            }
+            (Err(SnapshotError::Invalid { .. }), None) => {}
+            (other, _) => panic!("{text:?}: {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(dir.file("docked")).unwrap(), text);
+    }
+}
+
+#[test]
 fn a_corrupt_file_is_an_error_not_a_panic() {
     let dir = TempDir::new();
     let store = dir.store();
