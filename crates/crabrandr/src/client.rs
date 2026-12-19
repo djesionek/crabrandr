@@ -2,7 +2,8 @@
 //! (IMPLEMENTATION §1), so this uses plain `std` sockets with timeouts.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    collections::VecDeque,
+    io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
     time::Duration,
@@ -11,23 +12,42 @@ use std::{
 use anyhow::{Context, bail};
 use serde_json::Value;
 
-use crate::protocol::{
-    Call, HelloParams, HelloResult, MAX_LINE_BYTES, PROTOCOL_VERSION, Request, Response,
-    StatusResult,
+use crate::{
+    paths::{self, RuntimeDirError},
+    protocol::{
+        Call, Event, HelloParams, HelloResult, MAX_LINE_BYTES, NoParams, Request, Response,
+        StatusResult,
+    },
 };
 
 /// How long a request may wait for the daemon's answer.
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next_id: u64,
+    /// Events that arrived while waiting for an answer.
+    events: VecDeque<Event>,
 }
 
 impl Client {
-    /// Connects to the socket. `Ok(None)` when no daemon listens there.
+    /// Connects to the socket. `Ok(None)` when no daemon listens there. The directory of the
+    /// socket must be private to the user, or this fails without connecting.
     pub fn connect(socket: &Path) -> anyhow::Result<Option<Self>> {
+        Self::connect_with_timeout(socket, IO_TIMEOUT)
+    }
+
+    pub fn connect_with_timeout(socket: &Path, timeout: Duration) -> anyhow::Result<Option<Self>> {
+        match paths::check_socket_dir(socket) {
+            Ok(()) => {}
+            Err(RuntimeDirError::Unreadable { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
         let stream = match UnixStream::connect(socket) {
             Ok(stream) => stream,
             Err(error)
@@ -42,16 +62,31 @@ impl Client {
                 return Err(error).context(format!("cannot connect to {}", socket.display()));
             }
         };
-        stream.set_read_timeout(Some(IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
         Ok(Some(Self {
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
             next_id: 1,
+            events: VecDeque::new(),
         }))
     }
 
-    /// Sends one request and returns its `result`; an error answer becomes an `Err`.
+    /// The next line from the daemon, as JSON.
+    fn read_value(&mut self) -> anyhow::Result<Value> {
+        let mut line = Vec::new();
+        let read = (&mut self.reader)
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .context("the daemon did not answer")?;
+        if read == 0 {
+            bail!("the daemon closed the connection");
+        }
+        serde_json::from_slice(&line).context("unreadable daemon message")
+    }
+
+    /// Sends one request and returns its `result`; an error answer becomes an `Err`. Events
+    /// that arrive first are kept for [`Client::next_event`].
     pub fn call(&mut self, call: Call) -> anyhow::Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
@@ -60,47 +95,55 @@ impl Client {
         self.writer
             .write_all(&line)
             .context("cannot reach the daemon")?;
-        let mut answer = Vec::new();
-        let read = self
-            .reader
-            .take_line(&mut answer)
-            .context("the daemon did not answer")?;
-        if read == 0 {
-            bail!("the daemon closed the connection");
-        }
-        match serde_json::from_slice::<Response>(&answer).context("unreadable daemon answer")? {
-            Response::Ok { id: got, result } if got == id => Ok(result),
-            Response::Err { error, .. } => {
-                bail!("the daemon refused: {} ({:?})", error.message, error.code)
+        loop {
+            let value = self.read_value()?;
+            if value.get("id").is_none() && value.get("event").is_some() {
+                self.events.push_back(serde_json::from_value(value)?);
+                continue;
             }
-            _ => bail!("the daemon answered a different request"),
+            return match serde_json::from_value::<Response>(value)
+                .context("unreadable daemon answer")?
+            {
+                Response::Ok { id: got, result } if got == id => Ok(result),
+                // An error to a line the daemon could not read has no id.
+                Response::Err { id: got, error } if got.is_none_or(|got| got == id) => {
+                    bail!("the daemon refused: {} ({:?})", error.message, error.code)
+                }
+                _ => bail!("the daemon answered a different request"),
+            };
         }
     }
 
-    /// `hello`, with the version this build speaks.
+    /// `hello`, with the versions this build speaks.
     pub fn hello(&mut self) -> anyhow::Result<HelloResult> {
-        let result = self.call(Call::Hello(HelloParams {
-            version: PROTOCOL_VERSION,
-        }))?;
+        let result = self.call(Call::Hello(HelloParams::current()))?;
         Ok(serde_json::from_value(result)?)
     }
 
     pub fn status(&mut self) -> anyhow::Result<StatusResult> {
-        Ok(serde_json::from_value(self.call(Call::Status)?)?)
+        Ok(serde_json::from_value(
+            self.call(Call::Status(NoParams {}))?,
+        )?)
     }
-}
 
-/// One bounded line read, so a broken daemon cannot fill memory.
-trait TakeLine {
-    fn take_line(&mut self, buf: &mut Vec<u8>) -> std::io::Result<usize>;
-}
+    /// `subscribe`: events arrive from now on, see [`Client::next_event`].
+    pub fn subscribe(&mut self) -> anyhow::Result<()> {
+        self.call(Call::Subscribe(NoParams {}))?;
+        Ok(())
+    }
 
-impl<R: BufRead> TakeLine for R {
-    fn take_line(&mut self, buf: &mut Vec<u8>) -> std::io::Result<usize> {
-        use std::io::Read;
-        self.by_ref()
-            .take(MAX_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', buf)
+    /// The next event, waiting for it. An event type this build does not know is
+    /// [`Event::Unknown`].
+    pub fn next_event(&mut self) -> anyhow::Result<Event> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(event);
+        }
+        let value = self.read_value()?;
+        if value.get("id").is_none() && value.get("event").is_some() {
+            Ok(serde_json::from_value(value)?)
+        } else {
+            bail!("the daemon sent an answer where an event was expected")
+        }
     }
 }
 
@@ -114,7 +157,14 @@ pub struct RunningDaemon {
 
 /// Asks the daemon on `socket` for its state; `None` when none runs.
 pub fn daemon_state(socket: &Path) -> anyhow::Result<Option<RunningDaemon>> {
-    let Some(mut client) = Client::connect(socket)? else {
+    daemon_state_with_timeout(socket, IO_TIMEOUT)
+}
+
+pub fn daemon_state_with_timeout(
+    socket: &Path,
+    timeout: Duration,
+) -> anyhow::Result<Option<RunningDaemon>> {
+    let Some(mut client) = Client::connect_with_timeout(socket, timeout)? else {
         return Ok(None);
     };
     let hello = client.hello()?;

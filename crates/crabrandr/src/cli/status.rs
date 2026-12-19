@@ -29,9 +29,12 @@ struct StatusJson {
 }
 
 /// `running` is false when no daemon answers on the socket; the other fields are then absent.
+/// `error` says why the daemon could not be asked, and then `running` is false as well.
 #[derive(Serialize)]
 struct DaemonJson {
     running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,10 +43,15 @@ struct DaemonJson {
     trial: Option<bool>,
 }
 
-impl From<&Option<RunningDaemon>> for DaemonJson {
-    fn from(daemon: &Option<RunningDaemon>) -> Self {
+/// What asking the daemon came to: its state, none running, or why it could not be asked.
+type DaemonReport = Result<Option<RunningDaemon>, String>;
+
+impl From<&DaemonReport> for DaemonJson {
+    fn from(report: &DaemonReport) -> Self {
+        let daemon = report.as_ref().ok().and_then(Option::as_ref);
         Self {
             running: daemon.is_some(),
+            error: report.as_ref().err().cloned(),
             version: daemon.as_ref().map(|d| d.version.clone()),
             paused: daemon.as_ref().map(|d| d.status.paused),
             trial: daemon.as_ref().map(|d| d.status.trial),
@@ -94,9 +102,10 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
     let profile =
         matching_profile(&listing.items, &current.fingerprint.fingerprint).map(str::to_owned);
     let lid = lid_word(env.lid);
-    let daemon = match env.socket {
-        Some(socket) => daemon_state(socket)?,
-        None => None,
+    // A daemon that cannot be asked is reported, and does not fail the command.
+    let daemon: DaemonReport = match env.socket {
+        Some(socket) => daemon_state(socket).map_err(|e| format!("{e:#}").replace('\n', " ")),
+        None => Ok(None),
     };
 
     if json {
@@ -152,8 +161,9 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
         )?;
     }
     match &daemon {
-        None => writeln!(out, "Daemon: not running")?,
-        Some(d) => writeln!(
+        Err(error) => writeln!(out, "Daemon: unknown ({error})")?,
+        Ok(None) => writeln!(out, "Daemon: not running")?,
+        Ok(Some(d)) => writeln!(
             out,
             "Daemon: running (version {}), {}{}",
             d.version,

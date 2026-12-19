@@ -27,6 +27,9 @@ impl TempDir {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        // The daemon refuses a runtime directory that others can enter.
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         Self(dir)
     }
 }
@@ -200,4 +203,59 @@ fn without_a_runtime_directory_it_says_so() {
     let status = daemon.wait().unwrap();
     assert_eq!(status.code(), Some(1), "{status}");
     assert!(stderr.contains("XDG_RUNTIME_DIR"), "{stderr}");
+}
+
+/// With very few file descriptors the daemon runs out of them while accepting. It must log
+/// that, keep running, and serve again once clients leave.
+#[test]
+fn running_out_of_file_descriptors_does_not_stop_the_daemon() {
+    use std::{io::Write, os::unix::net::UnixStream};
+    let tmp = TempDir::new();
+    let socket = tmp.0.join("crabrandr.sock");
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -n 32 && exec {} daemon",
+            env!("CARGO_BIN_EXE_crabrandr")
+        ))
+        .env("XDG_RUNTIME_DIR", &tmp.0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let daemon = Process { child, lines };
+    daemon.wait_for_log("listening");
+
+    // More idle clients than the daemon has descriptors for.
+    let clients: Vec<UnixStream> = (0..80)
+        .map(|_| UnixStream::connect(&socket).unwrap())
+        .collect();
+    daemon.wait_for_log("accept failed");
+    drop(clients);
+
+    // Once the clients are gone it serves a new one.
+    let mut client = UnixStream::connect(&socket).unwrap();
+    client.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    writeln!(
+        client,
+        r#"{{"id": 1, "method": "hello", "params": {{"min_version": 1, "max_version": 1}}}}"#
+    )
+    .unwrap();
+    let mut answer = String::new();
+    BufReader::new(client)
+        .read_line(&mut answer)
+        .expect("no answer within the hang guard");
+    assert!(answer.contains(r#""result""#), "{answer}");
+
+    daemon.terminate();
+    assert!(daemon.wait().success());
 }

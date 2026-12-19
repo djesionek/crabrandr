@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -11,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use crate::daemon::{Server, StartError};
+use crate::daemon::{Events, Server, StartError};
 
 /// Longest a test waits for the daemon thread. Only a hang guard: a healthy run takes
 /// milliseconds, a starved machine may take far longer.
@@ -28,6 +29,8 @@ impl TempDir {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&dir).unwrap();
+        // The daemon refuses a runtime directory that others can enter.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         Self(dir)
     }
 
@@ -49,6 +52,7 @@ impl Drop for TempDir {
 /// A daemon on its own thread and runtime. `start` returns once the socket is bound, so
 /// clients can connect at once.
 pub struct TestDaemon {
+    pub events: Events,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     done: mpsc::Receiver<std::io::Result<()>>,
 }
@@ -72,7 +76,7 @@ impl TestDaemon {
                         return;
                     }
                 };
-                let _ = ready_tx.send(Ok(()));
+                let _ = ready_tx.send(Ok(server.events()));
                 let result = server
                     .serve(async {
                         let _ = stop_rx.await;
@@ -81,10 +85,11 @@ impl TestDaemon {
                 let _ = done_tx.send(result);
             });
         });
-        ready_rx
+        let events = ready_rx
             .recv_timeout(HANG_GUARD)
             .expect("the daemon thread did not report within the hang guard")?;
         Ok(Self {
+            events,
             stop: Some(stop_tx),
             done: done_rx,
         })

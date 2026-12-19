@@ -22,46 +22,100 @@ fn hello_request() {
     request_shape(
         Request {
             id: 1,
-            call: Call::Hello(HelloParams { version: 1 }),
+            call: Call::Hello(HelloParams {
+                min_version: 1,
+                max_version: 3,
+            }),
         },
-        json!({"id": 1, "method": "hello", "params": {"version": 1}}),
+        json!({"id": 1, "method": "hello", "params": {"min_version": 1, "max_version": 3}}),
     );
 }
 
+fn parameterless() -> [(Call, &'static str); 6] {
+    [
+        (Call::Status(NoParams {}), "status"),
+        (Call::Confirm(NoParams {}), "confirm"),
+        (Call::Revert(NoParams {}), "revert"),
+        (Call::Pause(NoParams {}), "pause"),
+        (Call::Resume(NoParams {}), "resume"),
+        (Call::Subscribe(NoParams {}), "subscribe"),
+    ]
+}
+
 #[test]
-fn parameterless_requests() {
-    for (call, method) in [
-        (Call::Status, "status"),
-        (Call::Confirm, "confirm"),
-        (Call::Revert, "revert"),
-        (Call::Pause, "pause"),
-        (Call::Resume, "resume"),
-        (Call::Subscribe, "subscribe"),
-    ] {
-        let request = Request { id: 7, call };
-        // The canonical form has no `params`; a missing one is read the same.
-        let line = json!({"id": 7, "method": method}).to_string();
-        assert_eq!(parse_request(&line).unwrap(), request, "{method}");
-        let canonical = json_of(&request);
-        assert_eq!(canonical["method"], method);
-        assert_eq!(parse_request(&canonical.to_string()).unwrap(), request);
+fn parameterless_requests_have_an_empty_params_object() {
+    for (call, method) in parameterless() {
+        request_shape(
+            Request { id: 7, call },
+            json!({"id": 7, "method": method, "params": {}}),
+        );
     }
 }
 
 #[test]
-fn parameterless_requests_accept_empty_params() {
-    for method in [
-        "status",
-        "confirm",
-        "revert",
-        "pause",
-        "resume",
-        "subscribe",
-    ] {
-        let line = json!({"id": 2, "method": method, "params": {}}).to_string();
-        let request = parse_request(&line).unwrap_or_else(|e| panic!("{method}: {e:?}"));
-        assert_eq!(request.id, 2);
+fn a_missing_params_is_read_as_empty() {
+    for (call, method) in parameterless() {
+        let line = json!({"id": 7, "method": method}).to_string();
+        assert_eq!(
+            parse_request(&line).unwrap(),
+            Request { id: 7, call },
+            "{method}"
+        );
     }
+}
+
+#[test]
+fn unknown_params_are_refused() {
+    for (_, method) in parameterless() {
+        let line = json!({"id": 3, "method": method, "params": {"force": true}}).to_string();
+        let error = parse_error(&line);
+        assert_eq!(
+            (error.code, error.id),
+            (ErrorCode::InvalidParams, Some(3)),
+            "{method}"
+        );
+    }
+    let target = json!({"kind": "profile", "name": "p"});
+    for (method, params) in [
+        (
+            "hello",
+            json!({"min_version": 1, "max_version": 1, "extra": 1}),
+        ),
+        (
+            "apply",
+            json!({"target": target, "save": false, "force": true}),
+        ),
+        (
+            "trial_apply",
+            json!({"target": target, "timeout_secs": 5, "force": true}),
+        ),
+        (
+            "apply",
+            json!({"target": {"kind": "profile", "name": "p", "force": true}}),
+        ),
+        (
+            "apply",
+            json!({"target": {"kind": "preset", "name": "p", "force": true}}),
+        ),
+    ] {
+        let line = json!({"id": 4, "method": method, "params": params}).to_string();
+        let error = parse_error(&line);
+        assert_eq!(
+            (error.code, error.id),
+            (ErrorCode::InvalidParams, Some(4)),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn unknown_request_fields_are_refused_and_params_must_be_an_object() {
+    let error = parse_error(r#"{"id": 1, "method": "status", "force": true}"#);
+    assert_eq!((error.code, error.id), (ErrorCode::InvalidParams, Some(1)));
+    let error = parse_error(r#"{"id": 1, "method": "status", "params": [1]}"#);
+    assert_eq!((error.code, error.id), (ErrorCode::InvalidParams, Some(1)));
+    let error = parse_error(r#"{"id": 1, "method": "status", "params": null}"#);
+    assert_eq!((error.code, error.id), (ErrorCode::InvalidParams, Some(1)));
 }
 
 #[test]
@@ -133,8 +187,8 @@ fn trial_apply_request() {
 #[test]
 fn every_method_name_is_listed() {
     let calls = [
-        Call::Hello(HelloParams { version: 1 }),
-        Call::Status,
+        Call::Hello(HelloParams::current()),
+        Call::Status(NoParams {}),
         Call::Apply(ApplyParams {
             target: Target::Profile { name: "p".into() },
             save: false,
@@ -143,11 +197,11 @@ fn every_method_name_is_listed() {
             target: Target::Profile { name: "p".into() },
             timeout_secs: 1,
         }),
-        Call::Confirm,
-        Call::Revert,
-        Call::Pause,
-        Call::Resume,
-        Call::Subscribe,
+        Call::Confirm(NoParams {}),
+        Call::Revert(NoParams {}),
+        Call::Pause(NoParams {}),
+        Call::Resume(NoParams {}),
+        Call::Subscribe(NoParams {}),
     ];
     let names: Vec<String> = calls
         .into_iter()
@@ -251,7 +305,9 @@ fn error_codes_have_stable_names() {
         (NotImplemented, "not_implemented"),
         (InvalidState, "invalid_state"),
         (ApplyFailed, "apply_failed"),
+        (TooManyConnections, "too_many_connections"),
         (Internal, "internal"),
+        (Unknown, "unknown"),
     ];
     for (code, name) in names {
         assert_eq!(json_of(&code), name);
@@ -294,12 +350,27 @@ fn event_shapes() {
         ),
         (
             Event::ApplyFailed {
-                output: Some("DP-1".into()),
-                step: Some("set_crtc".into()),
                 message: "rejected".into(),
+                failure: ApplyFailure {
+                    output: Some("DP-1".into()),
+                    step: Some("set_crtc".into()),
+                    rollback: Rollback::Succeeded,
+                },
             },
-            json!({"event": "apply_failed", "output": "DP-1", "step": "set_crtc",
-                   "message": "rejected"}),
+            json!({"event": "apply_failed", "message": "rejected", "output": "DP-1",
+                   "step": "set_crtc", "rollback": "succeeded"}),
+        ),
+        (
+            Event::ApplyFailed {
+                message: "no".into(),
+                failure: ApplyFailure {
+                    output: None,
+                    step: None,
+                    rollback: Rollback::NotNeeded,
+                },
+            },
+            json!({"event": "apply_failed", "message": "no", "output": null,
+                   "step": null, "rollback": "not_needed"}),
         ),
         (
             Event::TrialStarted { timeout_secs: 15 },
@@ -364,7 +435,7 @@ fn unknown_method_keeps_the_id() {
 fn bad_params_keep_the_id() {
     for line in [
         r#"{"id": 5, "method": "hello"}"#,
-        r#"{"id": 5, "method": "hello", "params": {"version": "one"}}"#,
+        r#"{"id": 5, "method": "hello", "params": {"min_version": "one", "max_version": 1}}"#,
         r#"{"id": 5, "method": "apply", "params": {"target": {"kind": "nowhere"}}}"#,
         r#"{"id": 5, "method": "trial_apply", "params": {"target": {"kind": "profile", "name": "p"}}}"#,
     ] {
@@ -375,4 +446,112 @@ fn bad_params_keep_the_id() {
             "{line}"
         );
     }
+}
+
+#[test]
+fn rollback_states_have_stable_names() {
+    for (rollback, name) in [
+        (Rollback::NotNeeded, "not_needed"),
+        (Rollback::Succeeded, "succeeded"),
+        (Rollback::Failed, "failed"),
+        (Rollback::Unknown, "unknown"),
+    ] {
+        assert_eq!(json_of(&rollback), name);
+    }
+}
+
+#[test]
+fn unknown_error_codes_and_event_types_do_not_fail_to_parse() {
+    let answer: Response = serde_json::from_value(json!({
+        "id": 1,
+        "error": {"code": "from_the_future", "message": "m", "data": {"x": 1}, "more": true}
+    }))
+    .unwrap();
+    let Response::Err { error, .. } = answer else {
+        panic!("not an error");
+    };
+    assert_eq!(error.code, ErrorCode::Unknown);
+    assert_eq!(error.message, "m");
+
+    let event: Event =
+        serde_json::from_value(json!({"event": "from_the_future", "anything": [1, 2]})).unwrap();
+    assert_eq!(event, Event::Unknown);
+    // Known events ignore fields they do not know.
+    let event: Event =
+        serde_json::from_value(json!({"event": "paused", "since": "yesterday"})).unwrap();
+    assert_eq!(event, Event::Paused);
+}
+
+#[test]
+fn results_ignore_fields_they_do_not_know() {
+    let result: StatusResult = serde_json::from_value(
+        json!({"setup": null, "paused": false, "trial": false, "uptime": 3}),
+    )
+    .unwrap();
+    assert!(!result.paused);
+    let result: HelloResult =
+        serde_json::from_value(json!({"version": 1, "daemon": "9", "features": []})).unwrap();
+    assert_eq!(result.version, 1);
+}
+
+#[test]
+fn versions_are_negotiated_to_the_highest_common_one() {
+    let daemon = SupportedVersions { min: 2, max: 4 };
+    let client = |min_version, max_version| HelloParams {
+        min_version,
+        max_version,
+    };
+    assert_eq!(daemon.negotiate(&client(1, 3)), Some(3));
+    assert_eq!(daemon.negotiate(&client(3, 9)), Some(4));
+    assert_eq!(daemon.negotiate(&client(4, 4)), Some(4));
+    assert_eq!(daemon.negotiate(&client(2, 2)), Some(2));
+    assert_eq!(daemon.negotiate(&client(5, 9)), None);
+    assert_eq!(daemon.negotiate(&client(0, 1)), None);
+    assert_eq!(
+        SupportedVersions::CURRENT.negotiate(&HelloParams::current()),
+        Some(PROTOCOL_VERSION)
+    );
+}
+
+#[test]
+fn unsupported_version_carries_the_range() {
+    let response = Response::error_with(
+        Some(1),
+        ErrorCode::UnsupportedVersion,
+        "no",
+        &SupportedVersions { min: 1, max: 2 },
+    );
+    assert_eq!(
+        json_of(&response),
+        json!({"id": 1, "error": {"code": "unsupported_version", "message": "no",
+                                   "data": {"min": 1, "max": 2}}})
+    );
+    let Response::Err { error, .. } = response else {
+        panic!("not an error");
+    };
+    assert_eq!(
+        error.supported_versions(),
+        Some(SupportedVersions { min: 1, max: 2 })
+    );
+    assert_eq!(error.apply_failure(), None);
+}
+
+#[test]
+fn apply_failed_carries_the_failure() {
+    let failure = ApplyFailure {
+        output: Some("HDMI-1".into()),
+        step: Some("set_crtc".into()),
+        rollback: Rollback::Failed,
+    };
+    let response = Response::error_with(Some(2), ErrorCode::ApplyFailed, "boom", &failure);
+    assert_eq!(
+        json_of(&response),
+        json!({"id": 2, "error": {"code": "apply_failed", "message": "boom",
+                                   "data": {"output": "HDMI-1", "step": "set_crtc",
+                                            "rollback": "failed"}}})
+    );
+    let Response::Err { error, .. } = response else {
+        panic!("not an error");
+    };
+    assert_eq!(error.apply_failure(), Some(failure));
 }

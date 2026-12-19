@@ -6,13 +6,18 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::Path,
+    sync::Arc,
+    time::Duration,
 };
 
 use serde_json::{Value, json};
 
 use crate::{
     client::{Client, daemon_state},
-    protocol::{ErrorCode, MAX_LINE_BYTES, PROTOCOL_VERSION},
+    protocol::{
+        ApplyFailure, ErrorCode, Event, MAX_CONNECTIONS, MAX_LINE_BYTES, MIN_PROTOCOL_VERSION,
+        OUTBOUND_QUEUE, PROTOCOL_VERSION, Rollback,
+    },
     testutil::{HANG_GUARD, TempDir, TestDaemon},
 };
 
@@ -55,13 +60,39 @@ impl Raw {
         }
     }
 
+    /// Like `recv`, for a line that may not be JSON-shaped as an answer; at the end of the
+    /// stream (or a reset) `None`.
+    fn recv_raw(&mut self) -> Option<String> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(line),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                panic!("no answer from the daemon within the hang guard")
+            }
+            // A reset after the daemon dropped the connection counts as its end.
+            Err(_) => None,
+        }
+    }
+
+    /// Sends `hello` and reads the first line, which is the refusal for a client over
+    /// the limit.
+    fn recv_or_hello(&mut self) -> Option<Value> {
+        let hello = json!({"id": 1, "method": "hello",
+            "params": {"min_version": MIN_PROTOCOL_VERSION, "max_version": PROTOCOL_VERSION}});
+        // The daemon may have closed already; the refusal is still waiting to be read.
+        let _ = self.writer.write_all(format!("{hello}\n").as_bytes());
+        self.recv()
+    }
+
     fn ask(&mut self, request: Value) -> Value {
         self.send_line(&request.to_string());
         self.recv().expect("the daemon closed the connection")
     }
 
     fn hello(&mut self) -> Value {
-        self.ask(json!({"id": 1, "method": "hello", "params": {"version": PROTOCOL_VERSION}}))
+        self.ask(json!({"id": 1, "method": "hello",
+            "params": {"min_version": MIN_PROTOCOL_VERSION, "max_version": PROTOCOL_VERSION}}))
     }
 }
 
@@ -106,11 +137,44 @@ fn hello_refuses_a_version_it_does_not_speak() {
     let tmp = TempDir::new();
     let daemon = TestDaemon::start(&tmp.socket()).unwrap();
     let mut raw = Raw::connect(&tmp.socket());
-    let answer = raw.ask(json!({"id": 1, "method": "hello", "params": {"version": 999}}));
+    let answer = raw
+        .ask(json!({"id": 1, "method": "hello", "params": {"min_version": 7, "max_version": 9}}));
     assert_eq!(error_code(&answer), "unsupported_version");
+    // The error says what the daemon speaks.
+    assert_eq!(
+        answer["error"]["data"],
+        json!({"min": MIN_PROTOCOL_VERSION, "max": PROTOCOL_VERSION})
+    );
+    let answer = raw.ask(json!({"id": 2, "method": "hello",
+                                "params": {"min_version": 3, "max_version": 2}}));
+    assert_eq!(error_code(&answer), "invalid_params");
     // The refusal does not count as a greeting.
-    let answer = raw.ask(json!({"id": 2, "method": "status"}));
+    let answer = raw.ask(json!({"id": 3, "method": "status"}));
     assert_eq!(error_code(&answer), "hello_required");
+    daemon.stop();
+}
+
+#[test]
+fn hello_picks_the_highest_common_version() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    let answer = raw.ask(json!({"id": 1, "method": "hello",
+                                "params": {"min_version": 0, "max_version": 99}}));
+    assert_eq!(answer["result"]["version"], PROTOCOL_VERSION);
+    daemon.stop();
+}
+
+#[test]
+fn unknown_params_are_refused_even_after_hello() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    let answer = raw.ask(json!({"id": 2, "method": "status", "params": {"verbose": true}}));
+    assert_eq!(error_code(&answer), "invalid_params");
+    let answer = raw.ask(json!({"id": 3, "method": "from_the_future"}));
+    assert_eq!(error_code(&answer), "unknown_method");
     daemon.stop();
 }
 
@@ -128,7 +192,6 @@ fn methods_the_skeleton_lacks_answer_not_implemented() {
         ("revert", json!({})),
         ("pause", json!({})),
         ("resume", json!({})),
-        ("subscribe", json!({})),
     ] {
         let answer = raw.ask(json!({"id": 9, "method": method, "params": params}));
         assert_eq!(answer["id"], 9, "{method}");
@@ -261,12 +324,12 @@ fn a_file_that_is_not_a_socket_is_left_alone() {
 }
 
 #[test]
-fn a_missing_directory_is_an_io_error() {
+fn a_missing_directory_is_refused() {
     let tmp = TempDir::new();
     let socket = tmp.path().join("missing").join("crabrandr.sock");
     assert!(matches!(
         TestDaemon::start(&socket),
-        Err(StartError::Io { .. })
+        Err(StartError::RuntimeDir(_))
     ));
 }
 
@@ -333,4 +396,347 @@ fn error_codes_in_answers_match_the_protocol() {
         serde_json::to_value(ErrorCode::HelloRequired).unwrap()
     );
     daemon.stop();
+}
+
+fn stale_socket(path: &Path) {
+    drop(UnixListener::bind(path).unwrap());
+}
+
+#[test]
+fn simultaneous_starts_over_a_stale_socket_leave_exactly_one_daemon() {
+    const STARTERS: usize = 8;
+    for round in 0..25 {
+        let tmp = TempDir::new();
+        stale_socket(&tmp.socket());
+        let barrier = Arc::new(std::sync::Barrier::new(STARTERS));
+        let starters: Vec<_> = (0..STARTERS)
+            .map(|_| {
+                let (socket, barrier) = (tmp.socket(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    TestDaemon::start(&socket)
+                })
+            })
+            .collect();
+        let results: Vec<_> = starters.into_iter().map(|t| t.join().unwrap()).collect();
+        let (started, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+        assert_eq!(
+            started.len(),
+            1,
+            "round {round}: {} daemons started",
+            started.len()
+        );
+        for refusal in refused {
+            assert!(
+                matches!(refusal, Err(StartError::AlreadyRunning(_))),
+                "round {round}: {}",
+                refusal.err().unwrap()
+            );
+        }
+        // Losing the race must not have touched the winner's socket.
+        let mut raw = Raw::connect(&tmp.socket());
+        assert!(raw.hello()["result"].is_object(), "round {round}");
+        started.into_iter().next().unwrap().ok().unwrap().stop();
+        assert!(!tmp.socket().exists(), "round {round}: socket left behind");
+    }
+}
+
+#[test]
+fn the_lock_alone_keeps_a_second_daemon_out() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    // Even with the socket file gone, the first daemon still holds the lock.
+    fs::remove_file(tmp.socket()).unwrap();
+    assert!(matches!(
+        TestDaemon::start(&tmp.socket()),
+        Err(StartError::AlreadyRunning(_))
+    ));
+    daemon.stop();
+    // The lock goes with the daemon.
+    TestDaemon::start(&tmp.socket()).unwrap().stop();
+}
+
+#[test]
+fn a_daemon_removes_only_the_socket_it_created() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    fs::remove_file(tmp.socket()).unwrap();
+    let foreign = UnixListener::bind(tmp.socket()).unwrap();
+    daemon.stop();
+    let meta = fs::symlink_metadata(tmp.socket()).expect("the foreign socket was removed");
+    assert!(std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()));
+    drop(foreign);
+}
+
+#[test]
+fn a_directory_open_to_others_is_refused_by_daemon_and_client() {
+    let tmp = TempDir::new();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    match TestDaemon::start(&tmp.socket()) {
+        Err(StartError::RuntimeDir(error)) => assert!(error.to_string().contains("must be 700")),
+        Err(other) => panic!("wrong error: {other}"),
+        Ok(_) => panic!("started in an open directory"),
+    }
+    assert!(!tmp.socket().exists());
+    // A socket that is there anyway is not connected to.
+    let listener = UnixListener::bind(tmp.socket()).unwrap();
+    let error = Client::connect(&tmp.socket())
+        .err()
+        .expect("connected")
+        .to_string();
+    assert!(error.contains("must be 700"), "{error}");
+    let error = daemon_state(&tmp.socket()).unwrap_err().to_string();
+    assert!(error.contains("must be 700"), "{error}");
+    drop(listener);
+}
+
+#[test]
+fn a_client_over_the_connection_limit_is_refused_cleanly() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut held: Vec<Raw> = (0..MAX_CONNECTIONS)
+        .map(|_| {
+            let mut raw = Raw::connect(&tmp.socket());
+            // The answer proves the daemon has taken the connection.
+            assert!(raw.hello()["result"].is_object());
+            raw
+        })
+        .collect();
+
+    let mut extra = Raw::connect(&tmp.socket());
+    let answer = extra.recv().expect("no refusal sent");
+    assert_eq!(error_code(&answer), "too_many_connections");
+    assert!(extra.recv().is_none(), "the refused connection stayed open");
+
+    // A freed slot is reused. The daemon notices the close asynchronously, so a client
+    // that arrives too early is refused again and tries once more.
+    held.pop();
+    loop {
+        let mut raw = Raw::connect(&tmp.socket());
+        let Some(answer) = raw.recv_or_hello() else {
+            continue;
+        };
+        if answer["result"].is_object() {
+            break;
+        }
+        assert_eq!(error_code(&answer), "too_many_connections");
+        std::thread::yield_now();
+    }
+    daemon.stop();
+}
+
+#[test]
+fn subscribe_answers_before_events_and_requests_stay_allowed() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let events = daemon.events.clone();
+    let publisher = std::thread::spawn(move || {
+        for _ in 0..40 {
+            events.publish(&Event::Paused);
+            std::thread::yield_now();
+        }
+    });
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    raw.send_line(&json!({"id": 2, "method": "subscribe"}).to_string());
+    let first = raw.recv().unwrap();
+    assert_eq!(
+        first,
+        json!({"id": 2, "result": {}}),
+        "an event came before the answer"
+    );
+
+    // A request on the subscribed connection; events may come before its answer.
+    raw.send_line(&json!({"id": 3, "method": "status"}).to_string());
+    loop {
+        let line = raw.recv().expect("connection closed");
+        if line.get("id").is_some() {
+            assert_eq!(line["id"], 3);
+            assert_eq!(line["result"]["paused"], false);
+            break;
+        }
+        assert_eq!(line, json!({"event": "paused"}));
+    }
+    publisher.join().unwrap();
+    daemon.stop();
+}
+
+#[test]
+fn events_go_to_subscribers_only() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut subscriber = Raw::connect(&tmp.socket());
+    let mut bystander = Raw::connect(&tmp.socket());
+    subscriber.hello();
+    bystander.hello();
+    assert!(subscriber.ask(json!({"id": 2, "method": "subscribe"}))["result"].is_object());
+    // A second subscribe changes nothing: one event, not two.
+    assert!(subscriber.ask(json!({"id": 3, "method": "subscribe"}))["result"].is_object());
+    assert_eq!(daemon.events.subscribers(), 1);
+
+    daemon
+        .events
+        .publish(&Event::TrialStarted { timeout_secs: 9 });
+    assert_eq!(
+        subscriber.recv().unwrap(),
+        json!({"event": "trial_started", "timeout_secs": 9})
+    );
+    // The bystander's next line is its own answer.
+    assert_eq!(bystander.ask(json!({"id": 4, "method": "status"}))["id"], 4);
+    daemon.events.publish(&Event::Resumed);
+    assert_eq!(subscriber.recv().unwrap(), json!({"event": "resumed"}));
+    daemon.stop();
+}
+
+#[test]
+fn a_subscriber_that_falls_behind_is_disconnected_and_nobody_else_waits() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut stuck = Raw::connect(&tmp.socket());
+    stuck.hello();
+    assert!(stuck.ask(json!({"id": 2, "method": "subscribe"}))["result"].is_object());
+
+    // Big events, and the client reads none of them: its socket buffer and then its queue
+    // fill up.
+    let big = Event::ApplyFailed {
+        message: "x".repeat(64 * 1024),
+        failure: ApplyFailure {
+            output: None,
+            step: None,
+            rollback: Rollback::NotNeeded,
+        },
+    };
+    let mut published = 0;
+    while daemon.events.subscribers() > 0 {
+        assert!(
+            published < 100_000,
+            "the stuck subscriber was never dropped"
+        );
+        daemon.events.publish(&big);
+        published += 1;
+    }
+    assert!(
+        published > OUTBOUND_QUEUE,
+        "dropped after only {published} events"
+    );
+
+    // Another client is served as if nothing happened.
+    let mut other = Raw::connect(&tmp.socket());
+    assert!(other.hello()["result"].is_object());
+
+    // The stuck client sees what was buffered, then the end of the connection.
+    let mut lines = 0;
+    while stuck.recv_raw().is_some() {
+        lines += 1;
+    }
+    assert!(lines > 0);
+    daemon.stop();
+}
+
+#[test]
+fn a_client_that_never_reads_answers_is_disconnected() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut mute = Raw::connect(&tmp.socket());
+    // A block of requests, each answered with a short error.
+    let request = b"{\"id\": 1, \"method\": \"status\"}\n";
+    let block: Vec<u8> = request
+        .iter()
+        .copied()
+        .cycle()
+        .take(request.len() * 2000)
+        .collect();
+    let mut writes = 0;
+    loop {
+        assert!(
+            writes < 100_000,
+            "the daemon kept a client that never reads"
+        );
+        if mute.writer.write_all(&block).is_err() {
+            break;
+        }
+        writes += 1;
+        // Each round trip of a second client shows the loop is not stuck on the first.
+        if writes % 16 == 0 {
+            let mut other = Raw::connect(&tmp.socket());
+            assert!(other.hello()["result"].is_object());
+        }
+    }
+    let mut other = Raw::connect(&tmp.socket());
+    assert!(other.hello()["result"].is_object());
+    daemon.stop();
+}
+
+#[test]
+fn the_client_reads_events_and_tells_unknown_ones_apart() {
+    let tmp = TempDir::new();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut client = Client::connect(&tmp.socket()).unwrap().unwrap();
+    client.hello().unwrap();
+    client.subscribe().unwrap();
+    daemon.events.publish(&Event::Paused);
+    daemon.events.publish(&Event::Unknown);
+    // An event that arrives while the client waits for an answer is kept for later.
+    assert!(!client.status().unwrap().trial);
+    assert_eq!(client.next_event().unwrap(), Event::Paused);
+    assert_eq!(client.next_event().unwrap(), Event::Unknown);
+    daemon.stop();
+}
+
+/// A one-connection stand-in for a daemon: it reads one line, then runs `reply`.
+fn stub_daemon(
+    socket: &Path,
+    reply: impl FnOnce(&mut UnixStream) + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let listener = UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        reply(&mut stream);
+    })
+}
+
+#[test]
+fn the_client_checks_the_id_of_error_answers() {
+    let tmp = TempDir::new();
+    let stub = stub_daemon(&tmp.socket(), |stream| {
+        let answer = json!({"id": 99, "error": {"code": "internal", "message": "not yours"}});
+        writeln!(stream, "{answer}").unwrap();
+    });
+    let mut client = Client::connect(&tmp.socket()).unwrap().unwrap();
+    let error = client.hello().unwrap_err().to_string();
+    assert!(error.contains("different request"), "{error}");
+    stub.join().unwrap();
+}
+
+#[test]
+fn the_client_survives_error_codes_it_does_not_know() {
+    let tmp = TempDir::new();
+    let stub = stub_daemon(&tmp.socket(), |stream| {
+        let answer = json!({"id": 1, "error": {"code": "from_the_future", "message": "new"}});
+        writeln!(stream, "{answer}").unwrap();
+    });
+    let mut client = Client::connect(&tmp.socket()).unwrap().unwrap();
+    let error = client.hello().unwrap_err().to_string();
+    assert!(error.contains("new"), "{error}");
+    stub.join().unwrap();
+}
+
+#[test]
+fn the_client_gives_up_on_a_daemon_that_never_answers() {
+    let tmp = TempDir::new();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let stub = stub_daemon(&tmp.socket(), move |_stream| {
+        // Keep the connection open and silent until the test is done.
+        let _ = hold.recv_timeout(HANG_GUARD);
+    });
+    let error = crate::client::daemon_state_with_timeout(&tmp.socket(), Duration::from_millis(200))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("did not answer"), "{error}");
+    release.send(()).unwrap();
+    stub.join().unwrap();
 }
