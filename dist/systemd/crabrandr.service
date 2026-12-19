@@ -1,0 +1,21 @@
+[Unit]
+Description=crabrandr display layout daemon
+# i3 does not start graphical-session.target; see README for the i3 route.
+PartOf=graphical-session.target
+After=graphical-session.target
+# Only start inside a graphical session. DISPLAY is the marker; XAUTHORITY is
+# imported with it (see README) and is used by the X connection when set.
+ConditionEnvironment=DISPLAY
+# Keep retrying while X is not up yet: systemd never gives up on this unit.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/crabrandr daemon
+# Restart after a crash or an X connection failure. A clean exit (SIGTERM from
+# "systemctl --user stop") is not a failure and is not restarted.
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
