@@ -97,9 +97,24 @@ pub trait WmIntegration {
     fn subscribe(&self) -> Result<WmSubscription, WmError>;
 }
 
-// core, pure. `WmState` places workspaces on connectors, `WmSnapshot` on monitors; the
-// `Setup` translates between the two.
-fn update_snapshot(prev: &WmSnapshot, state: &WmState, profile_outputs: &OutputSet, setup: &Setup) -> SnapshotUpdate;
+// core, pure. Snapshot tracking (R-WM-1, R-WM-2): `SnapshotTracker::update` records a
+// state only while the WM's active outputs are the active profile's (`profile` is its
+// layout). `WmState` places workspaces on connectors, `WmSnapshot` on monitors; the `Setup`
+// translates between the two. When monitors mirror each other, the snapshot names the
+// monitor whose output the WM kept active. The guard itself is crate-private, so it cannot
+// be called past the latch.
+// The latch: suspended on an output change, a resync, a setup change or an apply;
+// `restore_due` says when to restore (R-WM-3) and only then hands out the ticket that
+// `finish_restore` needs to resume; resumed by a due restore that began after the last
+// suspension and ran to the end. The daemon calls `update` with a ticket taken before the
+// state was read; before the update it hands every event the WM sent before the read to
+// `on_wm_event` (for i3 a barrier such as a tick event). Any suspension or finished
+// restore (ran or cut off) after the read invalidates the ticket. Restores should not
+// overlap; if they do, the first to finish decides whether tracking resumes.
+struct SnapshotTracker; // on_wm_event, on_setup_change, on_apply, restore_due, finish_restore, begin_read, update
+fn update(&self, ticket: ReadTicket, previous: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout) -> SnapshotUpdate;
+fn restore_due(&self, display_settled: bool, setup: &Setup, profile: Option<&Layout>, wm_outputs: Option<&[WmOutput]>) -> Option<RestoreTicket>;
+fn finish_restore(&mut self, ticket: RestoreTicket, executed: &Result<Vec<CommandOutcome>, WmError>) -> bool;
 fn plan_restore(snapshot: &WmSnapshot, state: &WmState, setup: &Setup, switches: &RestoreSwitches) -> RestorePlan;
 ```
 

@@ -168,13 +168,23 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   class, instance and the workspace it is on.
 - **R-WM-2** A snapshot is only updated while i3's outputs match the active profile. This
   keeps the snapshot from being overwritten in the moment i3 evacuates workspaces from an
-  output that just disappeared.
-- **R-WM-3** After a profile is applied and i3 reports its outputs as active, restore from
-  that profile's snapshot, in this order: move each still-existing workspace to its monitor;
-  move each still-existing window to its workspace; make the previously visible workspace
-  visible on each monitor; focus the previously focused workspace. Of a group of mirrored
-  monitors i3 keeps one active, and a snapshot names whichever monitor it kept: a workspace
-  on a mirrored monitor goes to the monitor of that group that i3 keeps active now.
+  output that just disappeared. In addition, updates stop when i3 reports an output change
+  or that events may have been missed, when the display reports a setup change and when a
+  layout is applied, and resume only after a restore (R-WM-3) that began after that has run
+  to the end. A restore cut off because i3 could not be reached has not run, so a
+  half-restored arrangement is never recorded. Updates start stopped. An output that
+  disappears and comes back before the daemon looks leaves i3's outputs matching but its
+  workspaces evacuated; this rule keeps that arrangement out of the snapshot too.
+- **R-WM-3** A restore is due whenever snapshot updates are stopped (R-WM-2), the display
+  has settled, a profile is active, and i3 is reachable and reports that profile's outputs
+  as active. Whether a layout had to be applied does not matter (R-DMN-3 skips only the
+  apply). Because updates start stopped, this includes the daemon's start. The restore
+  uses the active profile's snapshot, in this order: move each still-existing workspace
+  to its monitor; move each still-existing window to its workspace; make the previously
+  visible workspace visible on each monitor; focus the previously focused workspace. Of a
+  group of mirrored monitors i3 keeps one active, and a snapshot names whichever monitor
+  it kept: a workspace on a mirrored monitor goes to the monitor of that group that i3
+  keeps active now.
 - **R-WM-4** Windows are matched by X11 window id: no two live windows share one, and it
   survives an i3 restart. Container ids are not used for matching, since i3 can give the
   container id of a closed window to a new one. If the window with a snapshot window's X11

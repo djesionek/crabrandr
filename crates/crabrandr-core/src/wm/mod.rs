@@ -13,6 +13,7 @@
 
 pub mod fake;
 pub mod restore;
+pub mod snapshot;
 
 use std::fmt;
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, TryRecvError};
