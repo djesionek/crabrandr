@@ -1,0 +1,432 @@
+//! A scriptable [`WmIntegration`] for tests of everything that drives a window manager.
+//!
+//! The fake does not imitate a window manager: executing a command records it and
+//! changes no state. A test sets the outputs and state the fake reports, scripts failures,
+//! and emits events. Clones share one fake, so a test keeps a clone while the code under
+//! test owns another.
+//!
+//! ```
+//! use crabrandr_core::model::ConnectorName;
+//! use crabrandr_core::wm::fake::{Call, FakeWm};
+//! use crabrandr_core::wm::{CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration};
+//!
+//! let fake = FakeWm::new();
+//! let mut backend = fake.clone();
+//! let events = backend.subscribe().unwrap();
+//!
+//! let focus = WmCommand::FocusWorkspace { workspace: "2".into() };
+//! fake.fail_command(focus.clone(), "no such workspace");
+//! assert_eq!(
+//!     backend.execute(&[focus.clone()]).unwrap(),
+//!     [CommandOutcome::Failed { reason: "no such workspace".into() }],
+//! );
+//! assert_eq!(fake.executed(), [focus]);
+//!
+//! fake.emit(Ok(WmEvent::WindowsChanged));
+//! assert_eq!(events.recv().unwrap(), Ok(WmEvent::WindowsChanged));
+//!
+//! fake.fail_next(Call::State, WmError::NotRunning);
+//! assert_eq!(backend.state(), Err(WmError::NotRunning));
+//! ```
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::{CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmState};
+
+/// A [`WmIntegration`] method, to script a failure for with [`FakeWm::fail_next`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Call {
+    Outputs,
+    State,
+    Execute,
+    Subscribe,
+}
+
+/// A scriptable window manager backend. See the [module documentation](self).
+#[derive(Debug, Clone, Default)]
+pub struct FakeWm {
+    inner: Arc<Mutex<Inner>>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    outputs: Vec<WmOutput>,
+    state: WmState,
+    failures: HashMap<Call, VecDeque<WmError>>,
+    command_failures: HashMap<WmCommand, String>,
+    executed: Vec<WmCommand>,
+    subscribers: Vec<Sender<Result<WmEvent, WmError>>>,
+}
+
+impl FakeWm {
+    /// A fake with no outputs, an empty state and nothing scripted.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A fake that reports `outputs` and `state`.
+    pub fn with_state(outputs: Vec<WmOutput>, state: WmState) -> Self {
+        let fake = Self::new();
+        fake.set_outputs(outputs);
+        fake.set_state(state);
+        fake
+    }
+
+    /// Sets what [`WmIntegration::outputs`] reports from now on.
+    pub fn set_outputs(&self, outputs: Vec<WmOutput>) {
+        self.lock().outputs = outputs;
+    }
+
+    /// Sets what [`WmIntegration::state`] reports from now on.
+    pub fn set_state(&self, state: WmState) {
+        self.lock().state = state;
+    }
+
+    /// Makes the next call of `call` return `error`. Queued errors are returned one per
+    /// call, in order; after that the call succeeds again.
+    pub fn fail_next(&self, call: Call, error: WmError) {
+        self.lock()
+            .failures
+            .entry(call)
+            .or_default()
+            .push_back(error);
+    }
+
+    /// Makes every execution of `command` report [`CommandOutcome::Failed`] with `reason`,
+    /// until [`FakeWm::clear_command_failures`].
+    pub fn fail_command(&self, command: WmCommand, reason: impl Into<String>) {
+        self.lock().command_failures.insert(command, reason.into());
+    }
+
+    /// Lets every command succeed again.
+    pub fn clear_command_failures(&self) {
+        self.lock().command_failures.clear();
+    }
+
+    /// Every command executed so far, in order, including those that failed. A call to
+    /// [`WmIntegration::execute`] that returned `Err` executed nothing.
+    pub fn executed(&self) -> Vec<WmCommand> {
+        self.lock().executed.clone()
+    }
+
+    /// Sends `item` to every open subscription. Subscriptions whose receiver was dropped
+    /// are forgotten.
+    pub fn emit(&self, item: Result<WmEvent, WmError>) {
+        self.lock()
+            .subscribers
+            .retain(|subscriber| subscriber.send(item.clone()).is_ok());
+    }
+
+    /// Ends every subscription, as when the backend's event thread stops: their channels
+    /// close once the events already sent are received.
+    pub fn close_subscriptions(&self) {
+        self.lock().subscribers.clear();
+    }
+
+    /// How many subscriptions are open, counting those whose receiver was dropped since
+    /// the last [`FakeWm::emit`].
+    pub fn subscriber_count(&self) -> usize {
+        self.lock().subscribers.len()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panicking test thread must not hide the fake's state from the others.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Inner {
+    fn scripted_failure(&mut self, call: Call) -> Result<(), WmError> {
+        match self.failures.get_mut(&call).and_then(VecDeque::pop_front) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl WmIntegration for FakeWm {
+    fn outputs(&self) -> Result<Vec<WmOutput>, WmError> {
+        let mut inner = self.lock();
+        inner.scripted_failure(Call::Outputs)?;
+        Ok(inner.outputs.clone())
+    }
+
+    fn state(&self) -> Result<WmState, WmError> {
+        let mut inner = self.lock();
+        inner.scripted_failure(Call::State)?;
+        Ok(inner.state.clone())
+    }
+
+    fn execute(&mut self, commands: &[WmCommand]) -> Result<Vec<CommandOutcome>, WmError> {
+        let mut inner = self.lock();
+        inner.scripted_failure(Call::Execute)?;
+        inner.executed.extend_from_slice(commands);
+        Ok(commands
+            .iter()
+            .map(|command| match inner.command_failures.get(command) {
+                Some(reason) => CommandOutcome::Failed {
+                    reason: reason.clone(),
+                },
+                None => CommandOutcome::Succeeded,
+            })
+            .collect())
+    }
+
+    fn subscribe(&self) -> Result<Receiver<Result<WmEvent, WmError>>, WmError> {
+        let mut inner = self.lock();
+        inner.scripted_failure(Call::Subscribe)?;
+        let (sender, receiver) = mpsc::channel();
+        inner.subscribers.push(sender);
+        Ok(receiver)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ConnectorName, MonitorId};
+    use crate::wm::{
+        ContainerId, Window, WindowId, WmSnapshot, WorkspaceSnapshot, WorkspaceState, X11WindowId,
+    };
+
+    fn output(name: &str, active: bool) -> WmOutput {
+        WmOutput {
+            name: ConnectorName::new(name),
+            active,
+        }
+    }
+
+    fn window(container: i64, x11: u32, workspace: &str) -> Window {
+        Window {
+            id: WindowId {
+                container: ContainerId::new(container),
+                x11: X11WindowId::new(x11),
+            },
+            class: Some("Firefox".into()),
+            instance: Some("Navigator".into()),
+            workspace: workspace.into(),
+        }
+    }
+
+    fn sample_state() -> WmState {
+        WmState {
+            workspaces: vec![
+                WorkspaceState {
+                    name: "1".into(),
+                    output: ConnectorName::new("eDP-1"),
+                    visible: true,
+                    focused: false,
+                },
+                WorkspaceState {
+                    name: "2: web".into(),
+                    output: ConnectorName::new("DP-2"),
+                    visible: true,
+                    focused: true,
+                },
+            ],
+            windows: vec![window(94_178_432_112_640, 0x0140_0003, "2: web")],
+        }
+    }
+
+    fn move_window() -> WmCommand {
+        WmCommand::MoveWindowToWorkspace {
+            window: ContainerId::new(94_178_432_112_640),
+            workspace: "1".into(),
+        }
+    }
+
+    fn focus(workspace: &str) -> WmCommand {
+        WmCommand::FocusWorkspace {
+            workspace: workspace.into(),
+        }
+    }
+
+    #[test]
+    fn reports_the_outputs_and_state_it_was_given() {
+        let outputs = vec![output("eDP-1", true), output("DP-2", true)];
+        let fake = FakeWm::with_state(outputs.clone(), sample_state());
+        assert_eq!(fake.outputs().unwrap(), outputs);
+        assert_eq!(fake.state().unwrap(), sample_state());
+
+        let empty = FakeWm::new();
+        assert_eq!(empty.outputs().unwrap(), []);
+        assert_eq!(empty.state().unwrap(), WmState::default());
+    }
+
+    #[test]
+    fn clones_share_one_fake() {
+        let fake = FakeWm::new();
+        let mut backend = fake.clone();
+        fake.set_state(sample_state());
+        fake.set_outputs(vec![output("DP-2", false)]);
+        assert_eq!(backend.state().unwrap(), sample_state());
+        assert_eq!(backend.outputs().unwrap(), [output("DP-2", false)]);
+
+        backend.execute(&[focus("1")]).unwrap();
+        assert_eq!(fake.executed(), [focus("1")]);
+    }
+
+    #[test]
+    fn executes_in_order_with_one_outcome_per_command() {
+        let mut fake = FakeWm::new();
+        let commands = [
+            WmCommand::MoveWorkspaceToOutput {
+                workspace: "1".into(),
+                output: ConnectorName::new("DP-2"),
+            },
+            move_window(),
+            focus("1"),
+        ];
+        fake.fail_command(move_window(), "No matching container");
+
+        let outcomes = fake.execute(&commands).unwrap();
+        assert_eq!(
+            outcomes,
+            [
+                CommandOutcome::Succeeded,
+                CommandOutcome::Failed {
+                    reason: "No matching container".into()
+                },
+                CommandOutcome::Succeeded,
+            ]
+        );
+        assert_eq!(fake.executed(), commands);
+
+        fake.clear_command_failures();
+        assert_eq!(
+            fake.execute(&[move_window()]).unwrap(),
+            [CommandOutcome::Succeeded]
+        );
+        assert_eq!(fake.execute(&[]).unwrap(), []);
+        assert_eq!(fake.executed().len(), 4);
+    }
+
+    #[test]
+    fn executing_changes_no_state() {
+        let mut fake = FakeWm::with_state(vec![output("eDP-1", true)], sample_state());
+        fake.execute(&[move_window(), focus("1")]).unwrap();
+        assert_eq!(fake.state().unwrap(), sample_state());
+    }
+
+    #[test]
+    fn scripted_failures_are_returned_once_each_in_order() {
+        let mut fake = FakeWm::with_state(vec![output("eDP-1", true)], sample_state());
+        fake.fail_next(Call::State, WmError::NotRunning);
+        fake.fail_next(Call::State, WmError::Connection("broken pipe".into()));
+        fake.fail_next(Call::Outputs, WmError::Protocol("bad json".into()));
+        fake.fail_next(Call::Execute, WmError::Connection("timed out".into()));
+        fake.fail_next(Call::Subscribe, WmError::NotRunning);
+
+        assert_eq!(fake.state(), Err(WmError::NotRunning));
+        assert_eq!(fake.state(), Err(WmError::Connection("broken pipe".into())));
+        assert_eq!(fake.state().unwrap(), sample_state());
+
+        assert_eq!(fake.outputs(), Err(WmError::Protocol("bad json".into())));
+        assert_eq!(fake.outputs().unwrap(), [output("eDP-1", true)]);
+
+        assert_eq!(
+            fake.execute(&[focus("1")]),
+            Err(WmError::Connection("timed out".into()))
+        );
+        assert_eq!(fake.executed(), [], "a failed execute ran nothing");
+        assert_eq!(
+            fake.execute(&[focus("1")]).unwrap(),
+            [CommandOutcome::Succeeded]
+        );
+
+        assert!(matches!(fake.subscribe(), Err(WmError::NotRunning)));
+        assert_eq!(fake.subscriber_count(), 0);
+        assert!(fake.subscribe().is_ok());
+    }
+
+    #[test]
+    fn events_reach_every_subscription_in_order() {
+        let fake = FakeWm::new();
+        let first = fake.subscribe().unwrap();
+        let second = fake.subscribe().unwrap();
+
+        fake.emit(Ok(WmEvent::WorkspacesChanged));
+        fake.emit(Err(WmError::Connection("reset by peer".into())));
+        fake.emit(Ok(WmEvent::Resync));
+
+        for receiver in [&first, &second] {
+            assert_eq!(receiver.recv().unwrap(), Ok(WmEvent::WorkspacesChanged));
+            assert_eq!(
+                receiver.recv().unwrap(),
+                Err(WmError::Connection("reset by peer".into()))
+            );
+            assert_eq!(receiver.recv().unwrap(), Ok(WmEvent::Resync));
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn dropped_subscriptions_are_forgotten_and_closed_ones_end() {
+        let fake = FakeWm::new();
+        let kept = fake.subscribe().unwrap();
+        drop(fake.subscribe().unwrap());
+        assert_eq!(fake.subscriber_count(), 2);
+
+        fake.emit(Ok(WmEvent::Restarting));
+        assert_eq!(fake.subscriber_count(), 1);
+
+        fake.emit(Ok(WmEvent::Exiting));
+        fake.close_subscriptions();
+        assert_eq!(kept.recv().unwrap(), Ok(WmEvent::Restarting));
+        assert_eq!(kept.recv().unwrap(), Ok(WmEvent::Exiting));
+        assert!(kept.recv().is_err(), "channel closes after the last event");
+    }
+
+    #[test]
+    fn events_cross_threads() {
+        let fake = FakeWm::new();
+        let events = fake.subscribe().unwrap();
+        let emitter = fake.clone();
+        std::thread::spawn(move || emitter.emit(Ok(WmEvent::OutputsChanged)))
+            .join()
+            .unwrap();
+        assert_eq!(events.recv().unwrap(), Ok(WmEvent::OutputsChanged));
+    }
+
+    #[test]
+    fn usable_as_a_trait_object() {
+        let fake = FakeWm::with_state(vec![output("eDP-1", true)], sample_state());
+        let mut backend: Box<dyn WmIntegration + Send> = Box::new(fake.clone());
+        assert_eq!(backend.state().unwrap(), sample_state());
+        backend.execute(&[focus("2: web")]).unwrap();
+        assert_eq!(fake.executed(), [focus("2: web")]);
+    }
+
+    #[test]
+    fn snapshot_records_every_field_of_r_wm_1() {
+        // R-WM-1: per workspace its name, monitor, visible and focused; per window its
+        // container id, X11 window id, class, instance and workspace.
+        let snapshot = WmSnapshot {
+            workspaces: vec![WorkspaceSnapshot {
+                name: "2: web".into(),
+                monitor: MonitorId::Internal,
+                visible: true,
+                focused: true,
+            }],
+            windows: vec![window(7, 0x0140_0003, "2: web")],
+        };
+        let workspace = &snapshot.workspaces[0];
+        assert_eq!(
+            (
+                workspace.name.as_str(),
+                &workspace.monitor,
+                workspace.visible,
+                workspace.focused
+            ),
+            ("2: web", &MonitorId::Internal, true, true)
+        );
+        let window = &snapshot.windows[0];
+        assert_eq!(window.id.container.get(), 7);
+        assert_eq!(window.id.x11.get(), 0x0140_0003);
+        assert_eq!(window.class.as_deref(), Some("Firefox"));
+        assert_eq!(window.instance.as_deref(), Some("Navigator"));
+        assert_eq!(window.workspace, "2: web");
+    }
+}

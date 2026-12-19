@@ -7,6 +7,7 @@
 pub mod config;
 pub mod debounce;
 pub mod model;
+pub mod wm;
 
 #[cfg(test)]
 mod tests {
