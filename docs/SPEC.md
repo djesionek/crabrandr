@@ -170,11 +170,16 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   that profile's snapshot, in this order: move each still-existing workspace to its monitor;
   move each still-existing window to its workspace; make the previously visible workspace
   visible on each monitor; focus the previously focused workspace.
-- **R-WM-4** Windows are matched by container id, falling back to X11 window id. Windows
-  that did not exist when the snapshot was taken are not touched. Workspaces and windows
-  that no longer exist are skipped without error.
+- **R-WM-4** Windows are matched by container id together with X11 window id, falling back
+  to X11 window id alone. A container id alone is not enough: i3 gives the container id of
+  a closed window to a new one. Windows that did not exist when the snapshot was taken are
+  not touched. Workspaces and windows that no longer exist are skipped without error; a
+  window whose workspace no longer exists stays where it is.
 - **R-WM-5** Restore parts can be switched off individually: `restore.workspaces`,
-  `restore.windows`, `restore.focus` (all default `true`).
+  `restore.windows`, `restore.focus` (all default `true`). `restore.workspaces` covers the
+  first and third step of R-WM-3, `restore.windows` the second, `restore.focus` the fourth.
+  When the fourth step plans no command, the focus returns to the output that had it before
+  the restore.
 - **R-WM-6** If i3 is not running, R-WM is skipped and everything else works.
 
 ### 4.5 Presets and chooser

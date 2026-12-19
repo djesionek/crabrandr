@@ -12,6 +12,7 @@
 //! [`fake::FakeWm`] is a scriptable backend for tests.
 
 pub mod fake;
+pub mod restore;
 
 use std::fmt;
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, TryRecvError};
