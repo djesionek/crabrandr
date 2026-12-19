@@ -66,11 +66,18 @@ Rules that follow from SPEC §3:
 - **Time is an input.** The debounce is a state machine that is handed events and the current
   time; the daemon drives it with a timer. No sleeping inside libraries.
 
-Sketch of the two seams (not binding; M1-06 and M3-03 define them):
+The two seams. `DisplayBackend` is defined in `crabrandr_core::backend` (M1-06), with an
+in-memory fake for tests in `crabrandr_core::backend::fake`; `WmIntegration` is still a
+sketch (not binding; M3-03 defines it). Both are object-safe and blocking; the display
+backend is `Send` so the daemon can run it on a worker thread.
 
 ```rust
-pub trait DisplayBackend {
-    fn query(&self) -> Result<Setup, BackendError>;
+pub trait DisplayBackend: Send {
+    /// Raw outputs: connector, connection, modes, current state, EDID bytes.
+    /// Core builds the `Setup` from them.
+    fn query(&self) -> Result<Vec<Output>, BackendError>;
+    /// Outputs the layout does not list are turned off. All-or-nothing (R-X11-3),
+    /// never zero enabled outputs (R-X11-5); a failure names output and step.
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError>;
     /// Own connection, own thread; a lost connection arrives as an `Err` item.
     fn subscribe(&self) -> Result<Receiver<Result<BackendEvent, BackendError>>, BackendError>;
