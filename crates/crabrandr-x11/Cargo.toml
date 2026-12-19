@@ -10,3 +10,5 @@ workspace = true
 
 [dependencies]
 crabrandr-core = { path = "../crabrandr-core" }
+thiserror = "2"
+x11rb = { version = "0.14", default-features = false, features = ["randr"] }

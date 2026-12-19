@@ -494,7 +494,7 @@ fn offers(output: &Output, requested: &RequestedMode) -> bool {
             && mode.interlaced == requested.interlaced
             && requested
                 .refresh
-                .is_none_or(|refresh| refresh == mode.refresh)
+                .is_none_or(|refresh| Some(refresh) == mode.refresh)
     })
 }
 
@@ -545,7 +545,7 @@ mod tests {
         Mode {
             width,
             height,
-            refresh: RefreshRate::from_millihertz(60_000).unwrap(),
+            refresh: RefreshRate::from_millihertz(60_000),
             interlaced: false,
         }
     }
@@ -758,6 +758,36 @@ mod tests {
             })
         );
         assert_eq!(backend.query().unwrap(), before);
+    }
+
+    #[test]
+    fn a_mode_without_rate_is_offered_only_to_requests_without_rate() {
+        let without_rate = Mode {
+            refresh: None,
+            ..mode(1280, 1024)
+        };
+        let mut panel = output("eDP-1", OutputConfig::Disabled);
+        panel.modes = vec![without_rate];
+        let display = FakeDisplay::new([panel]);
+        let mut backend = display.backend();
+        let OutputConfig::Enabled(mut settings) = enabled(0, true) else {
+            unreachable!()
+        };
+
+        settings.mode = mode(1280, 1024).into();
+        let with_rate = layout([("eDP-1", OutputConfig::Enabled(settings))]);
+        assert_eq!(
+            backend.apply(&with_rate),
+            Err(ApplyError::Rejected {
+                output: Some(connector("eDP-1")),
+                reason: "mode 1280x1024 not offered".into(),
+            })
+        );
+
+        settings.mode = without_rate.into();
+        assert_eq!(settings.mode.refresh, None);
+        let any_rate = layout([("eDP-1", OutputConfig::Enabled(settings))]);
+        assert_eq!(backend.apply(&any_rate), Ok(()));
     }
 
     #[test]

@@ -110,7 +110,11 @@ pub struct Mode {
     pub width: u32,
     /// Height in pixels, before rotation.
     pub height: u32,
-    pub refresh: RefreshRate,
+    /// The refresh rate, or `None` when the display system reports no timings for the
+    /// mode (Xvfb and some virtual outputs report a pixel clock of 0). Left out when
+    /// `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<RefreshRate>,
     /// Whether the mode is interlaced, so that 1920x1080i and 1920x1080 at the same rate
     /// are different modes. `false` when left out.
     #[serde(default)]
@@ -138,12 +142,13 @@ pub struct RequestedMode {
 }
 
 impl From<Mode> for RequestedMode {
-    /// Asks for exactly `mode`, refresh rate included.
+    /// Asks for exactly `mode`, refresh rate included. A mode without a rate asks for any
+    /// rate.
     fn from(mode: Mode) -> Self {
         Self {
             width: mode.width,
             height: mode.height,
-            refresh: Some(mode.refresh),
+            refresh: mode.refresh,
             interlaced: mode.interlaced,
         }
     }
@@ -470,7 +475,7 @@ mod tests {
         Mode {
             width,
             height,
-            refresh: RefreshRate::from_millihertz(millihertz).unwrap(),
+            refresh: Some(RefreshRate::from_millihertz(millihertz).unwrap()),
             interlaced: false,
         }
     }
@@ -573,6 +578,19 @@ mod tests {
             assert!(RefreshRate::from_hz(hz).is_err(), "{hz} accepted");
         }
         assert!(serde_json::from_str::<RefreshRate>("-1").is_err());
+    }
+
+    #[test]
+    fn mode_without_rate_leaves_the_rate_out() {
+        let without_rate = Mode {
+            refresh: None,
+            ..mode(1280, 1024, 60_000)
+        };
+        let json = serde_json::to_string(&without_rate).unwrap();
+        assert_eq!(json, r#"{"width":1280,"height":1024,"interlaced":false}"#);
+        assert_eq!(serde_json::from_str::<Mode>(&json).unwrap(), without_rate);
+        assert_ne!(without_rate, mode(1280, 1024, 60_000));
+        assert_eq!(RequestedMode::from(without_rate).refresh, None);
     }
 
     #[test]

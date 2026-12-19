@@ -79,7 +79,10 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 ### 4.1 Display backend (X11)
 
 - **R-X11-1** Query all outputs with connection state, available modes and refresh rates,
-  current mode, position, rotation, reflection, scale, primary flag and raw EDID.
+  current mode, position, rotation, reflection, scale, primary flag and raw EDID. A mode
+  whose timings give no refresh rate (Xvfb and some virtual outputs report a pixel clock
+  of 0) is still listed, without a rate. A query reports what the server knows and does not
+  make it re-probe its outputs.
 - **R-X11-2** Apply a layout natively through RandR, without calling the `xrandr` binary.
 - **R-X11-3** Apply is all-or-nothing from the user's point of view. A layout the display
   system cannot take (mode not offered, not enough CRTCs, screen larger than the maximum)

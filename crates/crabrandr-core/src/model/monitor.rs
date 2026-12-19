@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 ///   read, every block and no normalisation.
 /// - `fallback:` — SHA-256 of the ASCII bytes `fallback`, one zero byte, then
 ///   `<connector>`, a zero byte, and the preferred mode as `<w>x<h>@<millihertz>` (with `i`
-///   after the height if interlaced) or `none` if there is no preferred mode.
+///   after the height if interlaced; without `@<millihertz>` if the mode has no refresh
+///   rate) or `none` if there is no preferred mode.
 ///
 /// The fixed prefixes keep the two kinds from colliding. Computing the hash is done by
 /// `identity::identify`, not by this type.
