@@ -8,12 +8,8 @@ use std::time::Duration;
 
 use crabrandr_i3::{Client, DEFAULT_TIMEOUT, Error, Event, EventKind, Subscription};
 
-/// How long a test waits for something that must happen. It only stops a broken run from
-/// hanging: a passing run returns as soon as the event arrives and never approaches it.
-/// The scenarios need a few milliseconds of work, but on a machine under heavy load the
-/// scheduler alone can delay a thread or a spawned `i3` stand-in by seconds, so a tight
-/// bound would measure the load, not the code.
-const HANG_GUARD: Duration = Duration::from_secs(60);
+mod common;
+use common::{HANG_GUARD, join, within_guard};
 
 // The same framing as i3, written out independently of the crate's own code.
 fn send(s: &mut UnixStream, kind: u32, payload: &str) {
@@ -104,7 +100,7 @@ fn client_requests() {
     let outcomes = c.run_command("workspace 3").unwrap();
     assert!(outcomes[0].success && !outcomes[1].success);
     drop(c);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 #[test]
@@ -128,7 +124,7 @@ fn client_reconnects_after_restart() {
     // The old connection is dead; the query is retried on a new one.
     assert_eq!(c.get_workspaces().unwrap().len(), 2);
     drop(c);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 fn subscribe_reply(s: &mut UnixStream) {
@@ -165,20 +161,25 @@ fn subscription_delivers_events_and_reconnects() {
     let sub =
         Subscription::subscribe_at(&path, &[EventKind::Workspace, EventKind::Shutdown]).unwrap();
     let rx = sub.events();
-    let wait = HANG_GUARD;
     assert!(matches!(
-        rx.recv_timeout(wait).unwrap(),
+        within_guard(rx.recv_timeout(HANG_GUARD), "the workspace event"),
         Event::Workspace { .. }
     ));
     assert_eq!(
-        rx.recv_timeout(wait).unwrap(),
+        within_guard(rx.recv_timeout(HANG_GUARD), "the shutdown event"),
         Event::Shutdown {
             change: "restart".into()
         }
     );
-    assert_eq!(rx.recv_timeout(wait).unwrap(), Event::Reconnected);
     assert_eq!(
-        rx.recv_timeout(wait).unwrap(),
+        within_guard(rx.recv_timeout(HANG_GUARD), "the reconnect event"),
+        Event::Reconnected
+    );
+    assert_eq!(
+        within_guard(
+            rx.recv_timeout(HANG_GUARD),
+            "the output event after the reconnect"
+        ),
         Event::Output {
             change: "unspecified".into()
         }
@@ -188,7 +189,7 @@ fn subscription_delivers_events_and_reconnects() {
         Err(RecvTimeoutError::Timeout)
     );
     drop(sub); // stops the thread and closes the connection, which ends the server loop
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 /// `Client::connect` has no `I3SOCK` to fall back on, so it must look the path up again
@@ -226,7 +227,7 @@ fn client_path_is_looked_up_again_on_reconnect() {
         // The old connection is dead; the retry connects to the newly discovered socket.
         assert_eq!(c.get_workspaces().unwrap().len(), 2);
         drop(c);
-        server.join().unwrap();
+        join(server, "the fake i3 server thread");
         return;
     }
 
@@ -276,19 +277,24 @@ fn drop_returns_promptly_while_handshake_hangs() {
     });
     let sub =
         Subscription::subscribe_at(&path, &[EventKind::Workspace, EventKind::Shutdown]).unwrap();
-    blocked_rx.recv_timeout(HANG_GUARD).unwrap();
+    within_guard(
+        blocked_rx.recv_timeout(HANG_GUARD),
+        "the fake server to receive the reconnect's subscribe request",
+    );
     let start = std::time::Instant::now();
     drop(sub);
-    // Without the interrupt, drop waits for the handshake read to time out, which takes
-    // DEFAULT_TIMEOUT. With it, drop needs only a shutdown and a thread wake-up, so half
-    // of DEFAULT_TIMEOUT separates the two cases and leaves load room on the fast side.
+    // Without the interrupt, drop waits for the handshake read to time out, so it takes
+    // DEFAULT_TIMEOUT and a little more. With it, drop needs only a shutdown and a thread
+    // wake-up. The bound is the full timeout, not a fraction of it: a client that is
+    // correct but starved by load may need much more than a fraction, and only one that
+    // really waits for the read timeout cannot finish below it.
     assert!(
-        start.elapsed() < DEFAULT_TIMEOUT / 2,
+        start.elapsed() < DEFAULT_TIMEOUT,
         "drop took {:?}",
         start.elapsed()
     );
     done_tx.send(()).unwrap();
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 #[test]
@@ -306,7 +312,7 @@ fn client_times_out_when_i3_hangs() {
     c.set_timeout(Duration::from_millis(100));
     assert!(matches!(c.get_tree(), Err(Error::Timeout)));
     done_tx.send(()).unwrap();
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 #[test]
@@ -328,7 +334,10 @@ fn run_command_is_not_retried_after_connection_drop() {
     c.get_workspaces().unwrap();
     thread::sleep(Duration::from_millis(50));
     assert!(matches!(c.run_command("workspace 3"), Err(Error::Io(_))));
-    assert!(!server.join().unwrap(), "run_command was retried");
+    assert!(
+        !join(server, "the fake i3 server thread"),
+        "run_command was retried"
+    );
 }
 
 #[test]
@@ -359,7 +368,7 @@ fn frame_split_across_writes_is_read() {
     let mut c = Client::connect_to(&path).unwrap();
     assert_eq!(c.get_outputs().unwrap().len(), 3);
     drop(c);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 #[test]
@@ -376,11 +385,14 @@ fn unparsable_event_asks_for_resync() {
     let sub =
         Subscription::subscribe_at(&path, &[EventKind::Workspace, EventKind::Shutdown]).unwrap();
     assert_eq!(
-        sub.events().recv_timeout(HANG_GUARD).unwrap(),
+        within_guard(
+            sub.events().recv_timeout(HANG_GUARD),
+            "the Unparsed event for the broken payload"
+        ),
         Event::Unparsed { kind: 3 }
     );
     drop(sub);
-    server.join().unwrap();
+    join(server, "the fake i3 server thread");
 }
 
 /// Without `I3SOCK`, the path is looked up again on every reconnect. The scenario runs
@@ -412,11 +424,14 @@ fn discovered_path_is_looked_up_again_on_reconnect() {
         });
         let sub = Subscription::subscribe(&[EventKind::Workspace, EventKind::Shutdown]).unwrap();
         assert_eq!(
-            sub.events().recv_timeout(HANG_GUARD).unwrap(),
+            within_guard(
+                sub.events().recv_timeout(HANG_GUARD),
+                "the reconnect event on the second socket path"
+            ),
             Event::Reconnected
         );
         drop(sub);
-        server.join().unwrap();
+        join(server, "the fake i3 server thread");
         return;
     }
 
