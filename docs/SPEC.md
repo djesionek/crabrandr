@@ -169,9 +169,9 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - **R-WM-3** After a profile is applied and i3 reports its outputs as active, restore from
   that profile's snapshot, in this order: move each still-existing workspace to its monitor;
   move each still-existing window to its workspace; make the previously visible workspace
-  visible on each monitor; focus the previously focused workspace. A snapshot names
-  whichever output of a mirrored group i3 kept active, so a workspace on a mirrored monitor
-  goes to the output of that group i3 keeps active now.
+  visible on each monitor; focus the previously focused workspace. Of a group of mirrored
+  monitors i3 keeps one active, and a snapshot names whichever monitor it kept: a workspace
+  on a mirrored monitor goes to the monitor of that group that i3 keeps active now.
 - **R-WM-4** Windows are matched by X11 window id: no two live windows share one, and it
   survives an i3 restart. Container ids are not used for matching, since i3 can give the
   container id of a closed window to a new one. If the window with a snapshot window's X11

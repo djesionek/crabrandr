@@ -19,8 +19,9 @@
 //! - Steps 3 and 4 come last.
 //! - i3 closes a workspace that is hidden and empty. Showing a workspace that does not exist,
 //!   or moving a window into one, creates it on the focused output. So the plan focuses the
-//!   output a workspace belongs on before it shows the workspace in step 3, and before step 2
-//!   moves a window into a workspace that earlier commands may have emptied.
+//!   output a workspace belongs on before it shows the workspace in step 3, before step 2
+//!   moves a window into a workspace that earlier commands may have emptied, and before
+//!   step 4 focuses a workspace after earlier commands.
 //! - When a plan has commands but no step 4 command, because `restore.focus` is off, the
 //!   snapshot has no focused workspace or the focused workspace was skipped, it ends with
 //!   [`WmCommand::FocusOutput`] for the output that has the focus now. The focus stays on
@@ -129,7 +130,7 @@ pub fn plan_restore(
     if switches.workspaces {
         planner.show_workspaces();
     }
-    let focus_planned = switches.focus && planner.focus_workspace();
+    let focus_planned = switches.focus && planner.focus_workspace(switches.workspaces);
     let mut plan = planner.plan;
     if !focus_planned
         && !plan.commands.is_empty()
@@ -311,8 +312,10 @@ impl<'a> Planner<'a> {
     /// Step 4. Returns whether a focus command was planned. Nothing is reported when the
     /// snapshot has no focused workspace. A workspace whose monitor is not connected or not
     /// active is skipped, as in steps 1 and 3: it is not on a monitor of the snapshot, and
-    /// focusing it would show it over whatever is visible on the output it sits on.
-    fn focus_workspace(&mut self) -> bool {
+    /// focusing it would show it over whatever is visible on the output it sits on. After
+    /// earlier commands, the workspace's output is focused first: a command may have emptied
+    /// and so closed the workspace, and focusing it then creates it on the focused output.
+    fn focus_workspace(&mut self, workspaces_restored: bool) -> bool {
         let Some(workspace) = self.snapshot.workspaces.iter().find(|w| w.focused) else {
             return false;
         };
@@ -321,6 +324,13 @@ impl<'a> Planner<'a> {
                 SkipReason::AlreadyInPlace
             }
             Ok(_) => {
+                if !self.plan.commands.is_empty()
+                    && let Some(output) = self.home_of(&workspace.name, workspaces_restored)
+                {
+                    self.plan.commands.push(WmCommand::FocusOutput {
+                        output: output.clone(),
+                    });
+                }
                 self.plan.commands.push(WmCommand::FocusWorkspace {
                     workspace: workspace.name.clone(),
                 });
@@ -616,6 +626,7 @@ mod tests {
                 focus_ws("1"),
                 focus_out("eDP-1"),
                 focus_ws("2"),
+                focus_out("DP-1"),
                 focus_ws("1"),
             ]
         );
@@ -704,7 +715,7 @@ mod tests {
         });
         assert_eq!(
             plan.commands,
-            [window_moves(), vec![focus_ws("1")]].concat()
+            [window_moves(), vec![focus_out("eDP-1"), focus_ws("1")]].concat()
         );
         assert_eq!(plan.skipped, window_skips());
     }
@@ -717,7 +728,12 @@ mod tests {
         });
         assert_eq!(
             plan.commands,
-            [workspace_moves(), shows(), vec![focus_ws("1")]].concat()
+            [
+                workspace_moves(),
+                shows(),
+                vec![focus_out("DP-1"), focus_ws("1")]
+            ]
+            .concat()
         );
         assert_eq!(plan.skipped, workspace_skips());
     }
@@ -823,6 +839,7 @@ mod tests {
                 focus_ws("1"),
                 focus_out("DP-1"),
                 focus_ws("4"),
+                focus_out("eDP-1"),
                 focus_ws("1"),
             ]
         );
@@ -839,9 +856,43 @@ mod tests {
                 move_win(30, "2"),
                 focus_out("DP-1"),
                 move_win(31, "5"),
+                focus_out("eDP-1"),
                 focus_ws("1"),
             ]
         );
+    }
+
+    #[test]
+    fn focuses_the_output_before_a_workspace_earlier_commands_may_have_closed() {
+        // "3" had the focus and is hidden on DP-1 now, holding only W, which belongs on
+        // "1". Moving W empties "3" and i3 closes it: focusing "3" then creates it again on
+        // the focused output, so DP-1 is focused first.
+        let w = id(30, 300);
+        let snapshot = WmSnapshot {
+            workspaces: vec![
+                snap_ws("1", MonitorId::Internal, true, false),
+                snap_ws("3", external(), true, true),
+            ],
+            windows: vec![window(w, "1")],
+        };
+        let state = WmState {
+            workspaces: vec![
+                ws("1", "eDP-1", true, true),
+                ws("3", "DP-1", false, false),
+                ws("4", "DP-1", true, false),
+            ],
+            windows: vec![window(w, "3"), window(id(31, 301), "4")],
+        };
+        let switches = RestoreConfig {
+            workspaces: false,
+            ..ALL_ON
+        };
+        let plan = plan_with(&snapshot, &state, &docked(), &switches);
+        assert_eq!(
+            plan.commands,
+            [move_win(30, "1"), focus_out("DP-1"), focus_ws("3")]
+        );
+        assert_eq!(plan.skipped, []);
     }
 
     #[test]
