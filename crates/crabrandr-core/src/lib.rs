@@ -7,6 +7,7 @@
 pub mod backend;
 pub mod config;
 pub mod debounce;
+pub mod identity;
 pub mod internal;
 pub mod lid;
 pub mod model;

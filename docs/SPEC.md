@@ -96,11 +96,19 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 ### 4.2 Fingerprints and profiles
 
 - **R-PROF-1** A monitor is identified by its EDID (manufacturer, product code, serial
-  number; hash of the full EDID as the stored value). The connector name is not part of the
+  number; hash of the full EDID as the stored value: `edid:` plus the lowercase hex
+  SHA-256 of the bytes `edid`, a zero byte and the raw EDID as read, all blocks included). The connector name is not part of the
   identity, so the same monitor on another dock port is still the same monitor. The internal
   panel of a laptop (R-PROF-8) is the exception: its identity is the generic marker
   `internal`, whatever its EDID, so a profile works on any laptop. If the stored mode is not
-  offered by the panel at hand, its preferred mode is used.
+  offered by the panel at hand, its preferred mode is used. A monitor without a usable EDID
+  (missing, shorter than the base block, bad header) is identified by `fallback:<hash>`,
+  the lowercase hex SHA-256 of `fallback`, a zero byte, the connector name, a zero byte and
+  the preferred mode as `<w>x<h>@<millihertz>` (`i` after the height if interlaced, or
+  `none`); that identity is low-confidence, which
+  follows from the id itself. A bad base-block checksum alone does not make an EDID
+  unusable, and the full raw bytes are hashed; a backend should re-read the EDID once on a
+  bad checksum so transient corruption does not create a new identity.
 - **R-PROF-2** If two connected monitors have identical EDIDs (same model, no serial), they
   are disambiguated by connector name, and the profile records that it depends on connector
   names.
@@ -269,8 +277,8 @@ naming the key); `debounce_ms = 0` is valid and means no debounce.
 1. Dock reports outputs one by one → debounce (R-X11-4).
 2. Same monitor on a different connector → matched by EDID (R-PROF-1).
 3. Two identical monitors without serial numbers → connector fallback (R-PROF-2).
-4. Monitor without readable EDID (some KVMs, adapters) → identity falls back to connector
-   name plus preferred mode; profile is flagged as low-confidence.
+4. Monitor without readable EDID (some KVMs, adapters) → identity `fallback:<hash>` from
+   connector name plus preferred mode; profile is flagged as low-confidence (R-PROF-1).
 5. Profile wants a mode the monitor no longer offers → apply fails cleanly (R-X11-3), chooser opens.
 6. Lid closed while docked → own fingerprint (R-PROF-3); internal panel disabled by profile.
 7. Last external monitor unplugged while internal is disabled → never zero outputs

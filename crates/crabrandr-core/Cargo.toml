@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
 thiserror = "2"
 toml_edit = "0.25"
 
