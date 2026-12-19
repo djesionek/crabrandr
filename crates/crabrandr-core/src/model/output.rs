@@ -276,30 +276,58 @@ impl From<ScaleFactor> for f64 {
 ///
 /// In files it is written as `{ x, y }`; a single number is read as the same factor in
 /// both directions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(from = "ScaleRepr")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct Scale {
     pub x: ScaleFactor,
     pub y: ScaleFactor,
 }
 
-/// What a file may hold for a [`Scale`].
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ScaleRepr {
-    Uniform(ScaleFactor),
-    Pair { x: ScaleFactor, y: ScaleFactor },
+impl<'de> Deserialize<'de> for Scale {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ScaleVisitor)
+    }
 }
 
-impl From<ScaleRepr> for Scale {
-    fn from(repr: ScaleRepr) -> Self {
-        match repr {
-            ScaleRepr::Uniform(factor) => Self {
-                x: factor,
-                y: factor,
-            },
-            ScaleRepr::Pair { x, y } => Self { x, y },
+/// Reads a single number as a uniform scale, or a table with `x` and `y`. Both paths go
+/// through the validating constructors, so a bad factor names itself in the error.
+struct ScaleVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ScaleVisitor {
+    type Value = Scale;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a scale factor, or a table with `x` and `y` scale factors")
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, factor: f64) -> Result<Scale, E> {
+        Scale::uniform(factor).map_err(E::custom)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, factor: i64) -> Result<Scale, E> {
+        // Beyond 2^53 the cast rounds, but such a value is out of range either way.
+        self.visit_f64(factor as f64)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, factor: u64) -> Result<Scale, E> {
+        self.visit_f64(factor as f64)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Scale, A::Error> {
+        use serde::de::Error;
+        let (mut x, mut y) = (None, None);
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "x" if x.is_none() => x = Some(map.next_value::<ScaleFactor>()?),
+                "y" if y.is_none() => y = Some(map.next_value::<ScaleFactor>()?),
+                "x" => return Err(A::Error::duplicate_field("x")),
+                "y" => return Err(A::Error::duplicate_field("y")),
+                _ => return Err(A::Error::unknown_field(&key, &["x", "y"])),
+            }
         }
+        Ok(Scale {
+            x: x.ok_or_else(|| A::Error::missing_field("x"))?,
+            y: y.ok_or_else(|| A::Error::missing_field("y"))?,
+        })
     }
 }
 
@@ -670,7 +698,24 @@ mod tests {
         assert_eq!(doc.scale, Scale::uniform(2.0).unwrap());
         let doc: Doc = toml::from_str("scale = { x = 2, y = 1.5 }").unwrap();
         assert_eq!(doc.scale, Scale::new(2.0, 1.5).unwrap());
-        assert!(toml::from_str::<Doc>("scale = 0").is_err());
+        for (text, value) in [
+            ("scale = 0", "0"),
+            ("scale = -1", "-1"),
+            ("scale = 0.0", "0"),
+            ("scale = 40000.5", "40000.5"),
+            ("scale = { x = 0, y = 1 }", "0"),
+            ("scale = { x = 1, y = -2 }", "-2"),
+        ] {
+            let error = toml::from_str::<Doc>(text).unwrap_err().to_string();
+            assert!(error.contains("invalid scale factor"), "{text}: {error}");
+            assert!(error.contains(value), "{text}: {error}");
+        }
+        assert!(toml::from_str::<Doc>("scale = { x = 1 }").is_err());
+        let json_error = serde_json::from_str::<Scale>("0").unwrap_err().to_string();
+        assert!(
+            json_error.contains("invalid scale factor 0"),
+            "{json_error}"
+        );
     }
 
     #[test]
