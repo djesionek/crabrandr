@@ -9,6 +9,9 @@
 //! (`RRGetScreenResourcesCurrent`), which does not make the server re-probe its outputs.
 //! Probing is slow and can make screens flicker; a monitor the driver has not noticed yet
 //! shows up once the server reports it, which also sends a change event.
+//!
+//! [`subscribe`](DisplayBackend::subscribe) opens a second connection to the same display
+//! and hands it to the [`subscription`](crate::subscription) thread.
 
 use std::sync::OnceLock;
 
@@ -21,7 +24,7 @@ use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use crate::state::{CrtcInfo, ModeInfo, OutputInfo, Property, RandrState};
-use crate::translate;
+use crate::{subscription, translate};
 
 /// The oldest RandR version that has everything a query reads: the current screen
 /// resources without a re-probe, the primary output and CRTC transforms (RandR 1.3).
@@ -32,7 +35,7 @@ use crate::translate;
 const MIN_VERSION: (u32, u32) = (1, 3);
 
 /// How often a query reads the state before it gives up on the configuration settling.
-const ATTEMPTS: usize = 4;
+pub(crate) const ATTEMPTS: usize = 4;
 
 /// EDIDs are at most 256 blocks of 128 bytes; this reads that much in 32-bit units.
 const EDID_LENGTH: u32 = 256 * 128 / 4;
@@ -58,13 +61,14 @@ pub enum X11ConnectError {
 
 /// A RandR display backend on one X11 screen.
 ///
-/// Only [`query`](DisplayBackend::query) is implemented so far. [`apply`](DisplayBackend::apply)
-/// refuses every layout with [`ApplyError::Rejected`] before sending anything, and
-/// [`subscribe`](DisplayBackend::subscribe) fails with [`BackendError::Request`]; both
-/// errors say that the feature is not implemented yet.
+/// [`query`](DisplayBackend::query) and [`subscribe`](DisplayBackend::subscribe) are
+/// implemented. [`apply`](DisplayBackend::apply) is not yet: it refuses every layout with
+/// [`ApplyError::Rejected`] before sending anything, and the error says so.
 pub struct X11Backend {
-    connection: RustConnection,
-    root: xproto::Window,
+    pub(crate) connection: RustConnection,
+    pub(crate) root: xproto::Window,
+    /// The display connected to, so a subscription can open its own connection to it.
+    display: Option<String>,
     /// Set by the first call that loses the connection; every later call returns it.
     lost: OnceLock<BackendError>,
 }
@@ -73,7 +77,10 @@ impl X11Backend {
     /// Connects to `display`, or to `$DISPLAY` when `None`, and checks that the server
     /// offers RandR 1.3 or later.
     pub fn connect(display: Option<&str>) -> Result<Self, X11ConnectError> {
-        let (connection, screen) = x11rb::connect(display)?;
+        let display = display
+            .map(str::to_owned)
+            .or_else(|| std::env::var("DISPLAY").ok());
+        let (connection, screen) = x11rb::connect(display.as_deref())?;
         if connection
             .extension_information(randr::X11_EXTENSION_NAME)?
             .is_none()
@@ -93,6 +100,7 @@ impl X11Backend {
         Ok(Self {
             connection,
             root,
+            display,
             lost: OnceLock::new(),
         })
     }
@@ -131,7 +139,7 @@ impl X11Backend {
     /// One pass: the screen resources, everything they list, and the screen resources once
     /// more to see that nothing changed in between. Within a step the requests are
     /// pipelined.
-    fn read_state(&self) -> Result<Read, BackendError> {
+    pub(crate) fn read_state(&self) -> Result<Read, BackendError> {
         let conn = &self.connection;
         let edid_atom = conn.intern_atom(true, b"EDID").map_err(lost)?;
         let resources = conn
@@ -316,7 +324,7 @@ fn read_outputs(
 }
 
 /// The outcome of one pass over the RandR state.
-enum Read {
+pub(crate) enum Read {
     Done(RandrState),
     /// The configuration changed under the pass; the reason, should no pass succeed.
     Changed(String),
@@ -338,7 +346,7 @@ fn changed_or_failed(error: ReplyError) -> Result<Read, BackendError> {
     }
 }
 
-fn lost(error: ConnectionError) -> BackendError {
+pub(crate) fn lost(error: ConnectionError) -> BackendError {
     BackendError::ConnectionLost(error.to_string())
 }
 
@@ -366,12 +374,21 @@ impl DisplayBackend for X11Backend {
         })
     }
 
-    /// Not implemented yet: always fails.
+    /// Opens a second connection to the same display and reads RandR notifications from it
+    /// on a new thread; [`events`](crate::events) says what each one is reported as.
+    ///
+    /// Failing to set the subscription up is a [`BackendError::Request`]: it says nothing
+    /// about this backend's own connection.
     fn subscribe(&self) -> Result<EventReceiver, BackendError> {
-        self.guard(|| {
-            Err(BackendError::Request(
-                "RandR change events are not implemented yet".into(),
-            ))
+        self.guard(|| Ok(()))?;
+        let backend = Self::connect(self.display.as_deref()).map_err(|error| {
+            BackendError::Request(format!("cannot connect for change events: {error}"))
+        })?;
+        subscription::start(backend).map_err(|error| match error {
+            BackendError::ConnectionLost(reason) => BackendError::Request(format!(
+                "lost the connection for change events while setting it up: {reason}"
+            )),
+            error => error,
         })
     }
 }

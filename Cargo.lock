@@ -215,6 +215,7 @@ name = "crabrandr-x11"
 version = "0.0.0"
 dependencies = [
  "crabrandr-core",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",

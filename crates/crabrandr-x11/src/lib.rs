@@ -3,8 +3,10 @@
 
 mod backend;
 pub mod dump;
+pub mod events;
 pub mod plan;
 pub mod state;
+mod subscription;
 pub mod translate;
 
 pub use backend::{X11Backend, X11ConnectError};
