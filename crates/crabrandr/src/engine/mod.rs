@@ -1,0 +1,775 @@
+//! The apply engine: the one path every layout change takes (R-PROF-4, R-PROF-7,
+//! R-DMN-7). The CLI calls it now and the daemon later; the GUI reaches it through either.
+//!
+//! An apply goes: read the layout (a saved profile, an unbound layout, or a layout made
+//! elsewhere, such as by a preset or the editor), query the outputs, fingerprint the setup,
+//! resolve the layout's monitor identities to connectors (R-PROF-4), validate, apply, and
+//! save it as the profile for the setup's fingerprint (R-PROF-7). A trial apply (R-DMN-7,
+//! R-GUI-3) skips the save until it is confirmed, and is reverted on request or when the
+//! confirmation timeout passes; one trial runs at a time.
+//!
+//! The engine is written against a [`DisplayBackend`], the profile store's directory, a
+//! state directory and a [`Clock`]; it does no other I/O. The decisions it relies on are
+//! core's: [`Layout::resolve`], [`match_profile`], the [`Trial`] state machine and the
+//! [`recovery`] functions.
+//!
+//! # Crash safety
+//!
+//! Before each apply the engine writes an [`ApplyRecord`] (the layout before, the target)
+//! to the [`ApplyJournal`] in the state directory, and removes it once the outcome leaves
+//! the screen in a known state: `Ok`, or an error after which nothing changed or the
+//! previous layout was restored. A trial keeps its record until it is confirmed or
+//! reverted. Which errors keep the record is core's [`recovery::keeps_record`]. Two
+//! outcomes leave the screen unknown:
+//!
+//! - [`ApplyError::RollbackFailed`]: the engine runs [`Engine::recover`] at once with the
+//!   same backend, and reports what it did with the error.
+//! - [`ApplyError::Backend`] with [`BackendError::ConnectionLost`]: the backend is
+//!   finished, so the record stays. The caller connects a new backend and calls
+//!   [`Engine::recover`].
+//!
+//! [`Engine::recover`] is also what the caller runs at start: it handles a record left by
+//! a process that died during an apply, and switches an output on if none is. The same
+//! check for a dark screen runs after a revert that fails: the layout before the trial may
+//! be gone, such as when its monitor was unplugged during the trial.
+
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use crabrandr_core::{
+    backend::{ApplyError, BackendError, DisplayBackend},
+    config::Config,
+    fingerprint::SetupFingerprint,
+    identity::{MonitorIdentity, identify},
+    lid::LidReading,
+    model::{
+        Connection, ConnectorName, Fingerprint, Hooks, Layout, Output, OutputConfig, Profile,
+        ResolveError, ResolvedLayout, SetupError,
+    },
+    recovery::{self, ApplyJournal, ApplyRecord, Decision, JournalError, RecordKind},
+    store::{ProfileStore, StoreError, generated_name, match_profile},
+    trial::{Trial, TrialError},
+};
+
+/// Where the engine gets the current time from, so trials are tested without sleeping.
+pub trait Clock: Send {
+    fn now(&self) -> Instant;
+}
+
+/// The system's monotonic clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// The shortest confirmation timeout a trial gets (SPEC §5: `confirm_timeout_s` is at
+/// least 1).
+pub const MIN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The parts of the configuration the engine uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// Save applied layouts as profiles (R-PROF-7).
+    pub auto_save: bool,
+    /// Whether the lid state is part of the fingerprint (R-PROF-3).
+    pub lid_aware: bool,
+    /// How long a trial waits for a confirmation. Shorter values count as
+    /// [`MIN_CONFIRM_TIMEOUT`].
+    pub confirm_timeout: Duration,
+}
+
+impl Settings {
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            auto_save: config.auto_save,
+            lid_aware: config.lid_aware,
+            confirm_timeout: Duration::from_secs(config.confirm_timeout_s),
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self::from_config(&Config::default())
+    }
+}
+
+/// The layout to apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutSource {
+    /// A saved profile, by name.
+    Profile(String),
+    /// A layout not bound to a setup (R-MIG-3), by name.
+    Unbound(String),
+    /// A layout made elsewhere: by a preset (R-CHO-1), the editor or an import.
+    Layout(Layout),
+}
+
+/// One apply, as the user or the daemon asks for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyRequest {
+    pub source: LayoutSource,
+    /// Save the layout as the profile for the setup (R-PROF-7): `false` for `--no-save`
+    /// and for the daemon's own applies. Saving also needs [`Settings::auto_save`].
+    pub save: bool,
+    /// What the lid source reported; `None` when it could not be read, which counts as no
+    /// lid (R-PROF-3).
+    pub lid: Option<LidReading>,
+}
+
+/// Whether and where an applied layout was saved (R-PROF-7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveResult {
+    /// Not saved: the request or `auto_save` said not to.
+    Off,
+    /// The profile for the setup already held this layout; nothing was written.
+    Unchanged(String),
+    /// No profile matched the setup; this one was created.
+    Created(String),
+    /// The layout replaced that of this profile, the one matching the setup.
+    Replaced(String),
+}
+
+/// A finished apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// The fingerprint of the setup the layout was applied to.
+    pub fingerprint: Fingerprint,
+    /// The layout as applied, by connector.
+    pub layout: ResolvedLayout,
+    pub saved: SaveResult,
+    /// A problem with the record of the apply that did not make it fail, for the caller
+    /// to report as a warning.
+    pub record_problem: Option<RecordProblem>,
+}
+
+/// A problem with the record of an apply under way (the [`ApplyJournal`]) that the engine
+/// reports next to what it did, instead of letting it stop the work: the screen comes
+/// first.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RecordProblem {
+    /// The record could not be read at start: whether an apply was cut short is unknown,
+    /// so no layout was taken back; only the check for a dark screen ran.
+    #[error("the apply record could not be read: {0}")]
+    NotRead(String),
+    /// The record could not be removed. The next [`Engine::recover`] finds it; with the
+    /// same layout still on screen it drops it, but after a change made outside crabrandr
+    /// it would take the screen back to the layout the record names as the one before.
+    #[error("the apply record could not be removed: {0}")]
+    NotRemoved(String),
+}
+
+/// A trial that is running: applied, not saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrialStarted {
+    pub fingerprint: Fingerprint,
+    pub layout: ResolvedLayout,
+    /// When the trial is reverted unless confirmed before; call [`Engine::poll`] then.
+    pub deadline: Instant,
+}
+
+/// Why a trial was reverted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevertReason {
+    /// [`Engine::revert`] was called.
+    Requested,
+    /// The confirmation timeout passed.
+    Expired,
+}
+
+/// How a trial ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrialEnd {
+    /// Confirmed: the layout stays and was saved as an apply's would be.
+    Confirmed(SaveResult),
+    /// The layout before the trial is back.
+    Reverted(RevertReason),
+}
+
+/// What [`Engine::recover`] found and did, or, after a failed revert, what the check for a
+/// dark screen did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecoveryReport {
+    /// What the record of an apply under way led to; `None` when there was none, and after
+    /// a failed revert.
+    pub record: Option<RecordOutcome>,
+    /// The output switched on because no connected output was (SPEC §7 case 7), if any.
+    pub rescue: Option<Rescue>,
+    /// A problem reading or removing the record, reported after the rescue ran.
+    pub record_problem: Option<RecordProblem>,
+}
+
+/// What a record left by an apply that did not finish led to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordOutcome {
+    /// The record could not be read, and was removed; the message says why.
+    Unreadable(String),
+    /// The screen showed the apply's target: it got through.
+    TargetShown,
+    /// The screen showed the layout before: nothing to do.
+    PreviousShown,
+    /// The layout before was applied again, with this result. The record stays when
+    /// [`recovery::keeps_record`] says so, for the next recovery; the check for a dark
+    /// screen runs either way.
+    Reapplied(Result<(), ApplyError>),
+}
+
+/// An output switched on because no connected output was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rescue {
+    pub output: ConnectorName,
+    pub result: Result<(), ApplyError>,
+}
+
+/// Why the engine did not do what it was asked.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    /// A trial is running; confirm or revert it first. Nothing changed.
+    #[error("a trial apply is in progress; confirm or revert it first")]
+    TrialInProgress,
+    #[error("no trial apply is in progress")]
+    NoTrial,
+    /// The profile or layout to apply could not be read. Nothing changed.
+    #[error(transparent)]
+    Source(StoreError),
+    /// The outputs could not be queried. Nothing changed.
+    #[error("cannot query the outputs: {0}")]
+    Query(BackendError),
+    /// The setup could not be fingerprinted. Nothing changed.
+    #[error("cannot fingerprint the setup: {0}")]
+    Setup(SetupError),
+    /// The layout is not for this setup. Nothing changed.
+    #[error(transparent)]
+    Resolve(ResolveError),
+    /// The layout was not applied; [`ApplyError`] says what state the screen is in. After
+    /// [`ApplyError::RollbackFailed`] the engine ran [`Engine::recover`], and after a
+    /// revert that failed otherwise it ran the check for a dark screen (SPEC §7 case 7);
+    /// `recovery` is the result. `record_problem` is set when the record could not be
+    /// removed afterwards; it never hides the apply error.
+    #[error("{error}")]
+    Apply {
+        error: ApplyError,
+        recovery: Option<Box<Result<RecoveryReport, EngineError>>>,
+        record_problem: Option<RecordProblem>,
+    },
+    /// The layout is on screen but could not be saved.
+    #[error("the layout was applied but not saved: {0}")]
+    Save(StoreError),
+    /// The record of the apply under way could not be written (nothing was applied then),
+    /// or could not be removed after a confirm or a successful revert. On
+    /// [`Engine::confirm`] the trial then keeps running and nothing was saved, so a crash
+    /// cannot take back a layout reported as confirmed; after a revert the layout before
+    /// the trial is on screen. Everywhere else a problem with the record is a
+    /// [`RecordProblem`] reported next to the result.
+    #[error("apply record: {0}")]
+    Journal(JournalError),
+}
+
+impl EngineError {
+    fn apply(error: impl Into<ApplyError>) -> Self {
+        Self::Apply {
+            error: error.into(),
+            recovery: None,
+            record_problem: None,
+        }
+    }
+}
+
+/// Applies layouts. One engine per process: it holds the running trial. See the
+/// [module docs](self).
+pub struct Engine {
+    store: ProfileStore,
+    journal: ApplyJournal,
+    settings: Settings,
+    clock: Box<dyn Clock>,
+    trial: Trial<PendingTrial>,
+}
+
+/// What to save once the apply is done or the trial confirmed.
+#[derive(Debug, Clone)]
+struct PendingSave {
+    wanted: bool,
+    /// The profile applied, with its fingerprint, if the source was one.
+    source_profile: Option<(String, Fingerprint)>,
+    layout: Layout,
+    fingerprint: Fingerprint,
+    /// The connected monitors, for naming a new profile (R-PROF-6).
+    identities: Vec<MonitorIdentity>,
+}
+
+/// A layout checked and ready to apply.
+struct Prepared {
+    previous: ResolvedLayout,
+    target: ResolvedLayout,
+    save: PendingSave,
+}
+
+/// What to do after an apply failed and left the screen in a known state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterFailure {
+    /// Nothing: the screen is as it was before the apply (an apply or a trial apply).
+    LeaveAsIs,
+    /// Light the screen if it is dark: the layout that failed was meant to replace one
+    /// that may be gone, such as when a revert fails.
+    Rescue,
+}
+
+/// What a running trial needs to end.
+#[derive(Debug, Clone)]
+struct PendingTrial {
+    previous: ResolvedLayout,
+    save: PendingSave,
+}
+
+impl Engine {
+    /// An engine for the profile store in `store_root` that keeps its record of applies
+    /// under way in `state_dir`. Nothing is read or written until it is used.
+    pub fn new(
+        store_root: impl AsRef<Path>,
+        state_dir: impl AsRef<Path>,
+        settings: Settings,
+        clock: Box<dyn Clock>,
+    ) -> Self {
+        Self {
+            store: ProfileStore::new(store_root),
+            journal: ApplyJournal::new(state_dir),
+            settings,
+            clock,
+            trial: Trial::new(),
+        }
+    }
+
+    /// When the running trial is reverted unless confirmed, or `None` when none runs.
+    pub fn trial_deadline(&self) -> Option<Instant> {
+        self.trial.deadline()
+    }
+
+    /// Applies the requested layout and saves it per R-PROF-7. Refused while a trial runs.
+    pub fn apply(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        request: &ApplyRequest,
+    ) -> Result<Applied, EngineError> {
+        if self.trial.is_running() {
+            return Err(EngineError::TrialInProgress);
+        }
+        let prepared = self.prepare(&*backend, request)?;
+        self.execute(backend, RecordKind::Apply, &prepared, request.lid)?;
+        let record_problem = self.try_forget();
+        let saved = self.save(&prepared.save).map_err(EngineError::Save)?;
+        Ok(Applied {
+            fingerprint: prepared.save.fingerprint,
+            layout: prepared.target,
+            saved,
+            record_problem,
+        })
+    }
+
+    /// Applies the requested layout as a trial: nothing is saved until [`confirm`]; it is
+    /// taken back by [`revert`] or, once the deadline passed, by [`poll`]. Only one trial
+    /// runs at a time.
+    ///
+    /// [`confirm`]: Self::confirm
+    /// [`revert`]: Self::revert
+    /// [`poll`]: Self::poll
+    pub fn trial_apply(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        request: &ApplyRequest,
+    ) -> Result<TrialStarted, EngineError> {
+        if self.trial.is_running() {
+            return Err(EngineError::TrialInProgress);
+        }
+        let prepared = self.prepare(&*backend, request)?;
+        self.execute(backend, RecordKind::Trial, &prepared, request.lid)?;
+        let timeout = self.settings.confirm_timeout.max(MIN_CONFIRM_TIMEOUT);
+        let pending = PendingTrial {
+            previous: prepared.previous,
+            save: prepared.save,
+        };
+        let fingerprint = pending.save.fingerprint.clone();
+        let deadline = self
+            .trial
+            .start(self.clock.now(), timeout, pending)
+            .map_err(|_: TrialError| EngineError::TrialInProgress)?;
+        Ok(TrialStarted {
+            fingerprint,
+            layout: prepared.target,
+            deadline,
+        })
+    }
+
+    /// Keeps the running trial's layout and saves it as an apply would. A confirmation at
+    /// or after the deadline is too late: the trial is reverted instead.
+    ///
+    /// If the record of the trial cannot be removed, the trial keeps running, so a crash
+    /// cannot take back a layout reported as confirmed.
+    ///
+    /// `lid` is what the lid source reports now, for the check for a dark screen after a
+    /// failed revert ([`revert`](Self::revert)).
+    pub fn confirm(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Result<TrialEnd, EngineError> {
+        let now = self.clock.now();
+        let Some(deadline) = self.trial.deadline() else {
+            return Err(EngineError::NoTrial);
+        };
+        if now < deadline {
+            self.forget()?;
+        }
+        match self.trial.confirm(now) {
+            Ok(pending) => {
+                let saved = self.save(&pending.save).map_err(EngineError::Save)?;
+                Ok(TrialEnd::Confirmed(saved))
+            }
+            Err(TrialError::Expired) => {
+                let pending = self.trial.poll(now).expect("an expired trial is due");
+                self.take_back(backend, pending, RevertReason::Expired, lid)
+            }
+            Err(TrialError::NoTrial | TrialError::InProgress) => Err(EngineError::NoTrial),
+        }
+    }
+
+    /// Takes the running trial back: applies the layout from before it again.
+    ///
+    /// The trial ends whatever happens. If the layout before cannot be applied (say its
+    /// monitor was unplugged during the trial), the error says so and the trial layout is
+    /// left unsaved; if that leaves no connected output lit, one is switched on as
+    /// [`recover`](Self::recover) does, given `lid`, what the lid source reports now.
+    pub fn revert(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Result<TrialEnd, EngineError> {
+        let pending = self.trial.revert().map_err(|_| EngineError::NoTrial)?;
+        self.take_back(backend, pending, RevertReason::Requested, lid)
+    }
+
+    /// Reverts the running trial if its deadline has passed. `Ok(None)` while it has time
+    /// left or when none runs. The caller calls this when the timer it armed from
+    /// [`trial_deadline`](Self::trial_deadline) fires. A failed revert is handled as in
+    /// [`revert`](Self::revert).
+    pub fn poll(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Result<Option<TrialEnd>, EngineError> {
+        match self.trial.poll(self.clock.now()) {
+            None => Ok(None),
+            Some(pending) => self
+                .take_back(backend, pending, RevertReason::Expired, lid)
+                .map(Some),
+        }
+    }
+
+    /// Brings the screen into a known, lit state; to be called at start, and with a new
+    /// backend after a lost connection during an apply.
+    ///
+    /// 1. A record of an apply under way is settled by [`recovery::decide`]: an apply whose
+    ///    target is on screen counts as done, the layout before on screen as nothing to
+    ///    do; otherwise the layout before is applied again. A trial is always taken back.
+    ///    An unreadable record is removed. If applying the layout before fails, the record
+    ///    stays only when [`recovery::keeps_record`] says the screen is now unknown.
+    /// 2. Whatever the record said or the re-apply did, if no connected output is
+    ///    enabled, one is switched on ([`recovery::rescue_layout`]): the internal panel at
+    ///    its preferred mode unless `lid` says it is closed, else the first connected
+    ///    external output. `lid` is what the lid source reports now; `None` (unknown)
+    ///    counts as open.
+    ///
+    /// A running trial ends: its record is taken back with the rest. Nothing is saved.
+    pub fn recover(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Result<RecoveryReport, EngineError> {
+        self.trial = Trial::new();
+        let outputs = backend.query().map_err(EngineError::Query)?;
+        // Problems with the record never stop the rescue below: they are reported with it.
+        let mut record_problem = None;
+        let record = match self.journal.read() {
+            Ok(None) => None,
+            Err(JournalError::Invalid(message)) => {
+                record_problem = self.try_forget();
+                Some(RecordOutcome::Unreadable(message))
+            }
+            Err(error) => {
+                record_problem = Some(RecordProblem::NotRead(error.to_string()));
+                None
+            }
+            Ok(Some(record)) => Some(match recovery::decide(&record, &outputs) {
+                Decision::TargetShown => {
+                    record_problem = self.try_forget();
+                    RecordOutcome::TargetShown
+                }
+                Decision::PreviousShown => {
+                    record_problem = self.try_forget();
+                    RecordOutcome::PreviousShown
+                }
+                Decision::ReapplyPrevious => {
+                    let result = backend.apply(&record.previous);
+                    if let Err(error @ ApplyError::Backend(BackendError::ConnectionLost(_))) =
+                        &result
+                    {
+                        // The backend is finished: the record waits for a new one.
+                        return Err(EngineError::apply(error.clone()));
+                    }
+                    if !result.as_ref().is_err_and(recovery::keeps_record) {
+                        record_problem = self.try_forget();
+                    }
+                    RecordOutcome::Reapplied(result)
+                }
+            }),
+        };
+        let rescue = self.rescue(backend, lid)?;
+        Ok(RecoveryReport {
+            record,
+            rescue,
+            record_problem,
+        })
+    }
+
+    /// Queries, and switches one output on if no connected output is (SPEC §7 case 7).
+    fn rescue(
+        &self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Result<Option<Rescue>, EngineError> {
+        let outputs = backend.query().map_err(EngineError::Query)?;
+        Ok(recovery::rescue_layout(&outputs, lid).map(|layout| {
+            let output = layout
+                .outputs
+                .keys()
+                .next()
+                .expect("a rescue layout enables one output")
+                .clone();
+            Rescue {
+                output,
+                result: backend.apply(&layout),
+            }
+        }))
+    }
+
+    /// Reads the layout, queries the outputs and checks the layout against them.
+    fn prepare(
+        &self,
+        backend: &dyn DisplayBackend,
+        request: &ApplyRequest,
+    ) -> Result<Prepared, EngineError> {
+        let (layout, source_profile) = match &request.source {
+            LayoutSource::Profile(name) => {
+                let profile = self
+                    .store
+                    .profiles()
+                    .load(name)
+                    .map_err(EngineError::Source)?
+                    .value;
+                (profile.layout, Some((profile.name, profile.fingerprint)))
+            }
+            LayoutSource::Unbound(name) => {
+                let unbound = self
+                    .store
+                    .layouts()
+                    .load(name)
+                    .map_err(EngineError::Source)?
+                    .value;
+                (unbound.layout, None)
+            }
+            LayoutSource::Layout(layout) => (layout.clone(), None),
+        };
+        let outputs = backend.query().map_err(EngineError::Query)?;
+        let (setup, identities) = fingerprint(&outputs, request.lid, self.settings.lid_aware)?;
+        let target = layout.resolve(&setup.setup).map_err(EngineError::Resolve)?;
+        target.validate().map_err(EngineError::apply)?;
+        if !target.outputs.values().any(OutputConfig::is_enabled) {
+            return Err(EngineError::apply(ApplyError::NoEnabledOutput));
+        }
+        Ok(Prepared {
+            previous: recovery::current_layout(&outputs),
+            target,
+            save: PendingSave {
+                wanted: request.save,
+                source_profile,
+                layout,
+                fingerprint: setup.fingerprint,
+                identities,
+            },
+        })
+    }
+
+    /// Records the apply, then applies. On `Ok` the record stays for the caller to remove
+    /// (an apply) or keep (a trial).
+    fn execute(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        kind: RecordKind,
+        prepared: &Prepared,
+        lid: Option<LidReading>,
+    ) -> Result<(), EngineError> {
+        let record = ApplyRecord {
+            kind,
+            previous: prepared.previous.clone(),
+            target: prepared.target.clone(),
+        };
+        self.journal.write(&record).map_err(EngineError::Journal)?;
+        let result = backend.apply(&prepared.target);
+        self.settle(backend, result, lid, AfterFailure::LeaveAsIs)
+    }
+
+    /// Applies the layout from before the trial again and removes the trial's record.
+    fn take_back(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        pending: PendingTrial,
+        reason: RevertReason,
+        lid: Option<LidReading>,
+    ) -> Result<TrialEnd, EngineError> {
+        let result = backend.apply(&pending.previous);
+        self.settle(backend, result, lid, AfterFailure::Rescue)?;
+        self.forget()?;
+        Ok(TrialEnd::Reverted(reason))
+    }
+
+    /// Handles a failed apply while its record is in place. When the screen is in a known
+    /// state ([`recovery::keeps_record`] is false), with [`AfterFailure::Rescue`] a dark
+    /// screen is lit first, then the record is removed; a removal that fails is reported
+    /// with the apply error, never instead of it. Otherwise the record stays: after a
+    /// failed rollback the engine recovers at once; after a lost connection the backend is
+    /// finished and the record waits for [`Engine::recover`] with a new one.
+    fn settle(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        result: Result<(), ApplyError>,
+        lid: Option<LidReading>,
+        after: AfterFailure,
+    ) -> Result<(), EngineError> {
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let (recovery, record_problem) = if !recovery::keeps_record(&error) {
+            let recovery = match after {
+                AfterFailure::LeaveAsIs => None,
+                AfterFailure::Rescue => {
+                    Some(self.rescue(backend, lid).map(|rescue| RecoveryReport {
+                        record: None,
+                        rescue,
+                        record_problem: None,
+                    }))
+                }
+            };
+            (recovery, self.try_forget())
+        } else if matches!(error, ApplyError::RollbackFailed { .. }) {
+            (Some(self.recover(backend, lid)), None)
+        } else {
+            (None, None)
+        };
+        Err(EngineError::Apply {
+            error,
+            recovery: recovery.map(Box::new),
+            record_problem,
+        })
+    }
+
+    /// Removes the record of the apply under way.
+    fn forget(&self) -> Result<(), EngineError> {
+        self.journal.remove().map_err(EngineError::Journal)
+    }
+
+    /// Removes the record of the apply under way, giving back what went wrong instead of
+    /// failing.
+    fn try_forget(&self) -> Option<RecordProblem> {
+        self.journal
+            .remove()
+            .err()
+            .map(|error| RecordProblem::NotRemoved(error.to_string()))
+    }
+
+    /// Saves `pending.layout` as the profile for its fingerprint (R-PROF-7): into the
+    /// profile [`match_profile`] picks, or a new one named after the monitors (R-PROF-6).
+    fn save(&self, pending: &PendingSave) -> Result<SaveResult, StoreError> {
+        if !(self.settings.auto_save && pending.wanted) {
+            return Ok(SaveResult::Off);
+        }
+        if let Some((name, fingerprint)) = &pending.source_profile
+            && *fingerprint == pending.fingerprint
+        {
+            return Ok(SaveResult::Unchanged(name.clone()));
+        }
+        let profiles = self.store.profiles();
+        let mut listing = profiles.list()?;
+        let matched = match_profile(
+            listing.items.iter().map(|stored| &stored.value),
+            &pending.fingerprint,
+        )
+        .map(|profile| profile.name.clone());
+        let stored = matched.and_then(|name| {
+            listing
+                .items
+                .iter_mut()
+                .find(|stored| stored.value.name == name)
+        });
+        match stored {
+            Some(stored) if stored.value.layout == pending.layout => {
+                Ok(SaveResult::Unchanged(stored.value.name.clone()))
+            }
+            Some(stored) => {
+                stored.value.layout = pending.layout.clone();
+                profiles.save(stored)?;
+                Ok(SaveResult::Replaced(stored.value.name.clone()))
+            }
+            None => {
+                let name = profiles.unique_name(&generated_name(&pending.identities))?;
+                profiles.create(Profile {
+                    name: name.clone(),
+                    fingerprint: pending.fingerprint.clone(),
+                    layout: pending.layout.clone(),
+                    hooks: Hooks::default(),
+                })?;
+                Ok(SaveResult::Created(name))
+            }
+        }
+    }
+}
+
+/// The identity of every connected output and the setup's fingerprint.
+fn fingerprint(
+    outputs: &[Output],
+    lid: Option<LidReading>,
+    lid_aware: bool,
+) -> Result<(SetupFingerprint, Vec<MonitorIdentity>), EngineError> {
+    let connected: Vec<&Output> = outputs
+        .iter()
+        .filter(|output| output.connection == Connection::Connected)
+        .collect();
+    let identities: Vec<MonitorIdentity> = connected
+        .iter()
+        .map(|output| {
+            identify(
+                &output.connector,
+                output.edid.as_ref(),
+                output.preferred_mode.as_ref(),
+                output.connector.is_internal(),
+            )
+        })
+        .collect();
+    let setup = SetupFingerprint::compute(
+        identities
+            .iter()
+            .zip(&connected)
+            .map(|(identity, output)| (identity.id.clone(), output.connector.clone())),
+        LidReading::or_unavailable(lid),
+        lid_aware,
+    )
+    .map_err(EngineError::Setup)?;
+    Ok((setup, identities))
+}
+
+#[cfg(test)]
+mod tests;

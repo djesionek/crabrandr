@@ -13,7 +13,9 @@ pub mod identity;
 pub mod internal;
 pub mod lid;
 pub mod model;
+pub mod recovery;
 pub mod store;
+pub mod trial;
 pub mod wm;
 
 #[cfg(test)]

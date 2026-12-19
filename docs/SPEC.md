@@ -157,7 +157,12 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 - **R-DMN-7** While a daemon runs, CLI and GUI apply layouts through it instead of talking to
   the display backend themselves, so the daemon never mistakes their changes for external
   ones (§7 case 10). The daemon offers a trial apply that is saved only after confirmation
-  and can be reverted (used by R-GUI-3).
+  and can be reverted (used by R-GUI-3). One trial runs at a time, and no other apply runs
+  beside it. It is reverted when `confirm_timeout_s` passes without a confirmation; a
+  confirmation that arrives at or after the deadline is too late and reverts too. A trial
+  cut short by a crash is reverted at the next start (§7 case 11). If reverting fails (the
+  previous layout's monitor was unplugged during the trial, say), the trial ends unsaved,
+  the failure is reported, and the zero-outputs check of §7 case 7 runs.
 
 ### 4.4 Window manager integration (i3)
 
@@ -320,13 +325,43 @@ naming the key); `debounce_ms = 0` is valid and means no debounce.
 5. Profile wants a mode the monitor no longer offers → apply fails cleanly (R-X11-3), chooser opens.
 6. Lid closed while docked → own fingerprint (R-PROF-3); internal panel disabled by profile.
 7. Last external monitor unplugged while internal is disabled → never zero outputs
-   (R-X11-5): enable the internal panel with its preferred mode.
+   (R-X11-5): enable the internal panel with its preferred mode. With the lid closed, or
+   without a panel, enable the first connected external output by connector name instead
+   at its preferred mode (its first mode if it names none); a panel behind a closed lid is
+   enabled only when nothing else is connected. The output becomes the only, primary one.
+   With the lid closed, a lit panel does not count as a lit output while a connected
+   external output offers a mode: nobody sees it, so the external output is enabled and
+   the panel turned off.
+   An unknown lid state (no logind) counts as open here, unlike in the fingerprint
+   (R-PROF-3), so a laptop never stays dark for want of logind. The same check runs at
+   every start whatever else case 11 found, and after every failed revert of a trial
+   (R-DMN-7) or failed re-apply of a previous layout (case 11).
 8. i3 restarts in place → container ids change; windows are matched by X11 window id
    (R-WM-4).
 9. User moved windows deliberately while another profile was active → they return to the
    workspaces remembered for the profile being applied, unless `restore.windows = false`.
 10. Daemon and manual `xrandr`/ARandR use at the same time → daemon detects a layout it did
     not apply and, with `auto_save`, treats it as a user change for the current setup.
+11. crabrandr dies during an apply (killed, crashed, or the connection to the display
+    system is lost) → the screen may show part of the new layout, possibly with no output
+    lit, and the display system cannot tell. Before every apply crabrandr writes a small
+    record to `$XDG_STATE_HOME/crabrandr/apply-journal.toml`: the layout the screen showed
+    before and the layout being applied. It removes the record once the apply succeeded,
+    or failed in a way that left the screen as it was or restored it (R-X11-3); a trial
+    apply (R-DMN-7) keeps it until it is confirmed or reverted. If the record cannot be
+    removed after a successful apply, the layout is still saved and the problem is reported
+    as a warning, not as a failed apply. At the next start, and at once when restoring
+    fails during an apply, crabrandr queries the display. A record whose target layout is
+    fully on screen is dropped (the apply got through, but is not saved); one whose
+    previous layout is on screen is dropped; otherwise the previous layout is applied
+    again. A record of a trial counts as done only when the previous layout is on screen.
+    A record that cannot be read is dropped. If applying the previous layout again fails,
+    the failure is reported and the record is dropped when that left the screen as it was
+    (the previous layout cannot be had, such as when its monitor is gone); it is kept, for
+    the next start, when restoring failed too or the connection was lost. Either way case
+    7 applies next. A record that cannot be read or removed never keeps case 7 from
+    running: the problem is reported together with what case 7 did. After a failed apply
+    it is reported together with the apply's own error, never instead of it.
 
 ## 8. Open questions
 

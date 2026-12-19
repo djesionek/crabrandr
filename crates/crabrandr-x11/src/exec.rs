@@ -71,19 +71,15 @@
 //! grab guard ends the grab at once. [`ApplyError::RollbackFailed`] and a lost connection
 //! during the apply leave the same kind of state.
 //!
-//! The server alone cannot tell that an apply was cut short. Whoever applies layouts (the
-//! apply engine, and the daemon through it) should therefore, at the next start or the
-//! next call after such an error:
-//!
-//! 1. know that an apply was under way: write the queried layout before and the target
-//!    layout to a small record before applying, and remove it once `apply` returned
-//!    `Ok`, `StepFailed`, `Rejected` or `NoEnabledOutput`;
-//! 2. finding the record, or after `RollbackFailed`, query: if the screen shows the target,
-//!    finish (save, restore windows) as if the apply had succeeded; otherwise apply the
-//!    layout before again, the last known good one;
-//! 3. whatever the record says, if the query shows no enabled output, enable the internal
-//!    panel at its preferred mode (SPEC §7, edge case 7), or any connected output if there
-//!    is no panel.
+//! The server alone cannot tell that an apply was cut short. The apply engine in the
+//! `crabrandr` library therefore writes the queried layout before and the target layout to
+//! a small record before each apply, and removes it once `apply` returned `Ok`,
+//! `StepFailed`, `Rejected`, `NoEnabledOutput` or a `Request` error. At the next start, or
+//! at once after `RollbackFailed`, it queries: a record whose target is on screen counts as
+//! done, and unless the layout before is on screen, that one is applied again. Whatever
+//! the record says, if no connected output is enabled, it enables the internal panel at
+//! its preferred mode, or the first connected output if there is no panel (SPEC §7, edge
+//! cases 7 and 11).
 
 use crabrandr_core::backend::{ApplyError, ApplyStep, BackendError};
 use crabrandr_core::model::ConnectorName;
