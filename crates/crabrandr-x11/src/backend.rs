@@ -11,7 +11,7 @@
 //! shows up once the server reports it, which also sends a change event.
 //!
 //! [`subscribe`](DisplayBackend::subscribe) opens a second connection to the same display
-//! and hands it to the [`subscription`](crate::subscription) thread.
+//! and hands it to the [`subscription`] thread.
 
 use std::sync::OnceLock;
 

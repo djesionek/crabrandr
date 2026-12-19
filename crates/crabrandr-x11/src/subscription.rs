@@ -2,14 +2,19 @@
 //!
 //! The thread waits on the connection with a timeout of [`POLL_INTERVAL`], so it notices
 //! a dropped [`EventReceiver`] that soon even when no event arrives, and then closes the
-//! connection by dropping it. What an event means is decided in [`events`](crate::events);
+//! connection by dropping it. What an event means is decided in [`events`];
 //! the loop here only moves events and re-reads the outputs when asked to.
+//!
+//! A re-read that fails is tried again after a delay that doubles each time, starting at
+//! [`REREAD`]'s first delay. After [`REREAD`]'s attempts in a row have failed, the
+//! subscription can no longer tell what changed: it sends the last failure as an `Err`
+//! item and ends.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crabrandr_core::backend::{BackendError, BackendEvent, EventReceiver};
 use rustix::event::{PollFd, PollFlags, Timespec};
@@ -23,6 +28,22 @@ use crate::events::{self, Outputs};
 
 /// How long the thread waits for an event before it checks whether the receiver is gone.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How failed re-reads are retried: 100, 200, 400, 800 and 1600 ms apart, so the
+/// subscription gives up after about three seconds of failures in a row.
+const REREAD: Backoff = Backoff {
+    first: POLL_INTERVAL,
+    attempts: 6,
+};
+
+/// Retries with a doubling delay.
+#[derive(Debug, Clone, Copy)]
+struct Backoff {
+    /// The delay after the first failure.
+    first: Duration,
+    /// How many failures in a row end the retries.
+    attempts: u32,
+}
 
 /// The notifications the subscription selects.
 fn notify_mask() -> randr::NotifyMask {
@@ -41,17 +62,20 @@ trait Source: Send + 'static {
     /// Waits at most `timeout` for more to read.
     fn wait(&mut self, timeout: Duration) -> Result<(), BackendError>;
 
-    /// Reads every output again. `None` when no consistent read succeeded this time, as when
-    /// the configuration keeps changing or an output vanished mid-read; the error is
-    /// reserved for a lost connection.
-    fn read_outputs(&mut self) -> Result<Option<Outputs>, BackendError>;
+    /// Reads every output again. [`BackendError::Request`] when this read failed, as when
+    /// the configuration changed under it or an output vanished mid-read: worth another
+    /// try. [`BackendError::ConnectionLost`] ends the subscription.
+    fn read_outputs(&mut self) -> Result<Outputs, BackendError>;
 }
 
 /// Starts a subscription on `backend`, a connection of its own: selects the RandR
 /// notifications, reads the outputs, and hands both to a new thread.
 ///
-/// Notifications are selected before the outputs are read, so a change in between is
-/// reported, at worst twice.
+/// Notifications are selected before the outputs are read, so no change in between goes
+/// unreported. It may be reported as something milder than it was: a monitor plugged in
+/// between the two is already connected in the outputs read, so its notification arrives
+/// as [`BackendEvent::Changed`] rather than [`BackendEvent::Connected`]. A consumer that
+/// queries after subscribing sees the new state either way.
 pub(crate) fn start(backend: X11Backend) -> Result<EventReceiver, BackendError> {
     let conn = &backend.connection;
     let edid_atom = conn
@@ -69,14 +93,14 @@ pub(crate) fn start(backend: X11Backend) -> Result<EventReceiver, BackendError> 
         backend,
         hung_up: false,
     };
-    let outputs = (0..ATTEMPTS)
-        .find_map(|_| source.read_outputs().transpose())
-        .unwrap_or_else(|| {
-            Err(BackendError::Request(
-                "the configuration kept changing while the outputs were read".into(),
-            ))
-        })?;
-    spawn(source, outputs, edid_atom)
+    let mut outputs = source.read_outputs();
+    for _ in 1..ATTEMPTS {
+        match outputs {
+            Err(BackendError::Request(_)) => outputs = source.read_outputs(),
+            _ => break,
+        }
+    }
+    spawn(source, outputs?, edid_atom, REREAD)
 }
 
 fn setup_failed(what: &str, error: x11rb::errors::ReplyError) -> BackendError {
@@ -93,6 +117,7 @@ fn spawn(
     source: impl Source,
     outputs: Outputs,
     edid_atom: u32,
+    backoff: Backoff,
 ) -> Result<EventReceiver, BackendError> {
     let (sender, receiver) = mpsc::channel();
     let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
@@ -100,7 +125,7 @@ fn spawn(
     thread::Builder::new()
         .name("crabrandr-x11-events".into())
         .spawn(move || {
-            if let Err(error) = run(source, outputs, edid_atom, &sender, &stopped) {
+            if let Err(error) = run(source, outputs, edid_atom, backoff, &sender, &stopped) {
                 let _ = sender.send(Err(error));
             }
         })
@@ -119,40 +144,86 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Delivers events until the receiver is dropped (`Ok`) or the connection is lost (`Err`).
-/// Returning drops `source`, which closes the connection.
+/// Delivers events until the receiver is dropped (`Ok`), or until the connection is lost
+/// or re-reads keep failing (`Err`). Returning drops `source`, which closes the connection.
 fn run(
     mut source: impl Source,
     mut outputs: Outputs,
     edid_atom: u32,
+    backoff: Backoff,
     sender: &Sender<Result<BackendEvent, BackendError>>,
     stop: &AtomicBool,
 ) -> Result<(), BackendError> {
-    let mut reread = false;
+    let mut reread: Option<Pending> = None;
     while !stop.load(Ordering::Relaxed) {
         if let Some(event) = source.next_event()? {
             let translation = events::translate(&mut outputs, edid_atom, &event);
-            reread |= translation.reread;
+            if translation.reread && reread.is_none() {
+                reread = Some(Pending::now());
+            }
             if !send(sender, translation.events) {
                 return Ok(());
             }
             continue;
         }
-        // Without a consistent read the configuration is still moving and more events
-        // are on their way: `reread` stays set, so the next round reads again.
-        if reread && let Some(new) = source.read_outputs()? {
-            reread = false;
-            let changes = events::diff(&outputs, &new);
-            outputs = new;
-            if !send(sender, changes) {
-                return Ok(());
+        if let Some(pending) = &mut reread
+            && pending.due <= Instant::now()
+        {
+            match source.read_outputs() {
+                Ok(new) => {
+                    reread = None;
+                    let changes = events::diff(&outputs, &new);
+                    outputs = new;
+                    if !send(sender, changes) {
+                        return Ok(());
+                    }
+                    // Events may have come in while the outputs were read.
+                    continue;
+                }
+                Err(BackendError::Request(reason)) => pending.failed(backoff, reason)?,
+                Err(lost) => return Err(lost),
             }
-            // Events may have come in while the outputs were read.
-            continue;
         }
-        source.wait(POLL_INTERVAL)?;
+        let timeout = reread.as_ref().map_or(POLL_INTERVAL, |pending| {
+            pending
+                .due
+                .saturating_duration_since(Instant::now())
+                .min(POLL_INTERVAL)
+        });
+        source.wait(timeout)?;
     }
     Ok(())
+}
+
+/// A re-read the thread still has to do.
+struct Pending {
+    /// When to try.
+    due: Instant,
+    /// How many tries failed so far.
+    failures: u32,
+}
+
+impl Pending {
+    fn now() -> Self {
+        Self {
+            due: Instant::now(),
+            failures: 0,
+        }
+    }
+
+    /// Schedules the next try after a failed one, or gives up with `reason` once
+    /// `backoff.attempts` tries have failed.
+    fn failed(&mut self, backoff: Backoff, reason: String) -> Result<(), BackendError> {
+        self.failures += 1;
+        if self.failures >= backoff.attempts {
+            return Err(BackendError::Request(format!(
+                "cannot read the outputs again after {} attempts: {reason}",
+                self.failures
+            )));
+        }
+        self.due = Instant::now() + backoff.first * 2u32.pow(self.failures - 1);
+        Ok(())
+    }
 }
 
 /// Sends `events` in order; `false` once the receiver is gone.
@@ -198,11 +269,12 @@ impl Source for X11Source {
         }
     }
 
-    fn read_outputs(&mut self) -> Result<Option<Outputs>, BackendError> {
-        match self.backend.read_state() {
-            Ok(Read::Done(state)) => Ok(Some(events::known_outputs(&state))),
-            Ok(Read::Changed(_)) | Err(BackendError::Request(_)) => Ok(None),
-            Err(error) => Err(error),
+    fn read_outputs(&mut self) -> Result<Outputs, BackendError> {
+        match self.backend.read_state()? {
+            Read::Done(state) => Ok(events::known_outputs(&state)),
+            Read::Changed(reason) => Err(BackendError::Request(format!(
+                "the configuration changed while the outputs were read: {reason}"
+            ))),
         }
     }
 }
@@ -210,8 +282,8 @@ impl Source for X11Source {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::Mutex;
     use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
-    use std::time::Instant;
 
     use crabrandr_core::model::{Connection, ConnectorName};
     use x11rb::protocol::render;
@@ -221,17 +293,26 @@ mod tests {
 
     const RECV_TIMEOUT: Duration = Duration::from_secs(5);
 
+    /// Retries fast enough for tests.
+    const FAST: Backoff = Backoff {
+        first: Duration::from_millis(1),
+        attempts: 3,
+    };
+
     /// What a scripted source does at each call.
     enum Step {
         Event(Event),
-        Reread(Option<Outputs>),
+        /// A re-read: the outputs, or the reason of a failed request.
+        Reread(Result<Outputs, &'static str>),
         Lose(&'static str),
     }
 
-    /// Plays `steps`; once they run out it only waits. Sets `closed` when dropped.
+    /// Plays `steps`; once they run out it only waits. Sets `closed` when dropped and
+    /// records when it re-read.
     struct Scripted {
         steps: VecDeque<Step>,
         closed: Arc<AtomicBool>,
+        rereads: Arc<Mutex<Vec<Instant>>>,
     }
 
     impl Source for Scripted {
@@ -247,15 +328,16 @@ mod tests {
         }
 
         fn wait(&mut self, timeout: Duration) -> Result<(), BackendError> {
-            if self.steps.is_empty() {
-                thread::sleep(timeout);
-            }
+            thread::sleep(timeout);
             Ok(())
         }
 
-        fn read_outputs(&mut self) -> Result<Option<Outputs>, BackendError> {
+        fn read_outputs(&mut self) -> Result<Outputs, BackendError> {
+            self.rereads.lock().unwrap().push(Instant::now());
             match self.steps.pop_front() {
-                Some(Step::Reread(outputs)) => Ok(outputs),
+                Some(Step::Reread(outputs)) => {
+                    outputs.map_err(|reason| BackendError::Request(reason.into()))
+                }
                 _ => panic!("read the outputs out of script"),
             }
         }
@@ -268,12 +350,23 @@ mod tests {
     }
 
     fn start(steps: Vec<Step>) -> (EventReceiver, Arc<AtomicBool>) {
+        let (events, closed, _) = start_with(steps, FAST);
+        (events, closed)
+    }
+
+    fn start_with(
+        steps: Vec<Step>,
+        backoff: Backoff,
+    ) -> (EventReceiver, Arc<AtomicBool>, Arc<Mutex<Vec<Instant>>>) {
         let closed = Arc::new(AtomicBool::new(false));
+        let rereads = Arc::default();
         let source = Scripted {
             steps: steps.into(),
             closed: Arc::clone(&closed),
+            rereads: Arc::clone(&rereads),
         };
-        (spawn(source, docked(), 0).unwrap(), closed)
+        let events = spawn(source, docked(), 300, backoff).unwrap();
+        (events, closed, rereads)
     }
 
     fn docked() -> Outputs {
@@ -372,8 +465,8 @@ mod tests {
         // finds the new output; a second change of it is then known.
         let (events, _) = start(vec![
             Step::Event(plug(71)),
-            Step::Reread(None),
-            Step::Reread(Some(after)),
+            Step::Reread(Err("output 71 vanished")),
+            Step::Reread(Ok(after)),
             Step::Event(plug(71)),
         ]);
         assert_eq!(
@@ -384,5 +477,54 @@ mod tests {
             recv(&events),
             Ok(BackendEvent::Changed(ConnectorName::new("DP-1-1")))
         );
+    }
+
+    #[test]
+    fn rereads_that_keep_failing_end_with_an_error_item() {
+        let (events, closed) = start(vec![
+            Step::Event(plug(71)),
+            Step::Reread(Err("bad output")),
+            Step::Reread(Err("bad output")),
+            Step::Reread(Err("still bad")),
+        ]);
+        assert_eq!(
+            recv(&events),
+            Err(BackendError::Request(
+                "cannot read the outputs again after 3 attempts: still bad".into()
+            ))
+        );
+        assert_eq!(
+            events.recv_timeout(RECV_TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert!(closed.load(Ordering::Relaxed), "connection closed");
+    }
+
+    #[test]
+    fn failed_rereads_are_retried_with_a_doubling_delay() {
+        let backoff = Backoff {
+            first: Duration::from_millis(20),
+            attempts: 4,
+        };
+        let (events, _, rereads) = start_with(
+            vec![
+                Step::Event(plug(71)),
+                Step::Reread(Err("bad output")),
+                Step::Reread(Err("bad output")),
+                Step::Reread(Err("bad output")),
+                Step::Reread(Err("bad output")),
+            ],
+            backoff,
+        );
+        assert!(matches!(recv(&events), Err(BackendError::Request(_))));
+        let rereads = rereads.lock().unwrap();
+        assert_eq!(rereads.len(), 4);
+        for (index, pair) in rereads.windows(2).enumerate() {
+            let gap = pair[1] - pair[0];
+            assert!(
+                gap >= backoff.first * 2u32.pow(index as u32),
+                "gap {index}: {gap:?}"
+            );
+        }
     }
 }

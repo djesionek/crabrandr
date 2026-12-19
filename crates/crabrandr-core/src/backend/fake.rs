@@ -27,10 +27,6 @@ use crate::model::{
 /// The message of [`BackendError::ConnectionLost`] after [`FakeDisplay::drop_connection`].
 pub const CONNECTION_DROPPED: &str = "fake connection dropped";
 
-/// The message of the [`BackendError::ConnectionLost`] item every open subscription
-/// receives when the last [`FakeDisplay`] and [`FakeBackend`] of a display are dropped.
-pub const DISPLAY_DROPPED: &str = "fake display dropped";
-
 /// One step of an apply: what it does, and the output it belongs to, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
@@ -441,15 +437,6 @@ impl State {
     }
 }
 
-impl Drop for State {
-    fn drop(&mut self) {
-        for subscriber in self.subscribers.drain(..) {
-            // A receiver that is gone needs no notice.
-            let _ = subscriber.send(Err(lost(DISPLAY_DROPPED)));
-        }
-    }
-}
-
 fn lost(message: &str) -> BackendError {
     BackendError::ConnectionLost(message.to_owned())
 }
@@ -523,7 +510,9 @@ impl DisplayBackend for FakeBackend {
     fn subscribe(&self) -> Result<EventReceiver, BackendError> {
         let (sender, receiver) = mpsc::channel();
         self.connected()?.subscribers.push(sender);
-        Ok(EventReceiver::new(receiver, ()))
+        // Like a real subscription with its own connection, it keeps the display alive and
+        // outlives the backend that created it.
+        Ok(EventReceiver::new(receiver, Arc::clone(&self.state)))
     }
 }
 
@@ -1070,16 +1059,19 @@ mod tests {
     }
 
     #[test]
-    fn dropping_the_display_ends_subscriptions_with_an_error() {
+    fn a_subscription_outlives_its_backend() {
         let display = docked();
         let backend = display.backend();
         let events = backend.subscribe().unwrap();
         drop(backend);
-        // The display handle still holds the display: the subscription stays open.
-        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        display.disconnect(&connector("DP-1"));
+        assert_eq!(
+            events.try_recv(),
+            Ok(Ok(BackendEvent::Disconnected(connector("DP-1"))))
+        );
+        // The subscription keeps the display alive: dropping every handle ends nothing.
         drop(display);
-        assert_eq!(events.try_recv(), Ok(Err(lost(DISPLAY_DROPPED))));
-        assert_eq!(events.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
     }
 
     #[test]

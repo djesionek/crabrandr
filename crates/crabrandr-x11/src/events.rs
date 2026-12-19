@@ -21,8 +21,11 @@
 //! A screen change belongs to no output, and the core has no event for the screen as a
 //! whole. The server sends one ahead of the output and CRTC notifications of every
 //! configuration change, so it reports nothing by itself: it makes the subscription read
-//! the outputs again, and [`diff`] reports every output that differs from what the
-//! subscription knew. That catches any change whose own notification was missed.
+//! the outputs again, and [`diff`] reports outputs that came or went, changed connection
+//! state or moved to another CRTC since the subscription last knew them. A change of the
+//! screen size alone, such as `xrandr --fb`, therefore reports nothing: no output came,
+//! went or changed CRTC. Mode, position and rotation changes are not compared; they arrive
+//! through their own CRTC notifications.
 
 use std::collections::BTreeMap;
 
@@ -73,7 +76,8 @@ pub fn known_outputs(state: &RandrState) -> Outputs {
 
 /// Translates `event` and brings `outputs` up to date with it.
 ///
-/// `edid_atom` is the atom of the `EDID` output property, or 0 if the server has none.
+/// `edid_atom` is the atom of the `EDID` output property. The subscription interns it
+/// when it starts, so it exists even before any output has an EDID.
 pub fn translate(outputs: &mut Outputs, edid_atom: u32, event: &Event) -> Translation {
     match event {
         Event::RandrScreenChangeNotify(_) => reread(),
@@ -104,7 +108,7 @@ pub fn translate(outputs: &mut Outputs, edid_atom: u32, event: &Event) -> Transl
             }
             randr::Notify::OUTPUT_PROPERTY => {
                 let property = notify.u.as_op();
-                if edid_atom == 0 || property.atom != edid_atom {
+                if property.atom != edid_atom {
                     return Translation::default();
                 }
                 match outputs.get(&property.output) {
@@ -395,11 +399,6 @@ mod tests {
         let backlight = property_change(DP1, EDID + 1, xproto::Property::NEW_VALUE);
         assert_eq!(
             translate(&mut outputs, EDID, &backlight),
-            Translation::default()
-        );
-        let no_edid_atom = property_change(DP1, 0, xproto::Property::NEW_VALUE);
-        assert_eq!(
-            translate(&mut outputs, 0, &no_edid_atom),
             Translation::default()
         );
     }

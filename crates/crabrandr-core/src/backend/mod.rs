@@ -54,12 +54,18 @@ pub trait DisplayBackend: Send {
 
     /// Starts delivering change events (R-X11-4).
     ///
-    /// The subscription owns its connection and feeds the channel from its own thread. A
-    /// lost connection arrives as an `Err` item, after which the channel closes; it never
-    /// ends in silence. Dropping the [`EventReceiver`] ends the subscription: the thread
-    /// stops and the connection closes. A finished subscription is not resumed: subscribe
-    /// again, on a new backend if this one lost its connection. Events are not debounced:
-    /// that is core's job.
+    /// The subscription owns its connection and feeds the channel from its own thread.
+    /// Delivery never ends in silence: it ends with one `Err` item, after which the channel
+    /// closes. [`BackendError::ConnectionLost`] says the connection is gone;
+    /// [`BackendError::Request`] says the backend can no longer tell what changed, such as
+    /// when it keeps failing to read the outputs.
+    ///
+    /// A subscription outlives the backend that created it: dropping the backend neither
+    /// ends it nor closes its channel. Dropping the [`EventReceiver`] ends it: the thread
+    /// stops and the connection closes.
+    ///
+    /// A finished subscription is not resumed: subscribe again, on a new backend if this
+    /// one lost its connection. Events are not debounced: that is core's job.
     fn subscribe(&self) -> Result<EventReceiver, BackendError>;
 }
 
