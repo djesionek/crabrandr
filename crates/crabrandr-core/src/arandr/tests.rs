@@ -1,0 +1,205 @@
+use super::*;
+use crate::model::ScaleFactor;
+
+const DOCKED: &str = include_str!("../../tests/fixtures/arandr/docked.sh");
+const MESSY: &str = include_str!("../../tests/fixtures/arandr/messy.sh");
+
+fn connector(name: &str) -> ConnectorName {
+    ConnectorName::new(name)
+}
+
+fn settings(script: &ImportedScript, name: &str) -> OutputSettings {
+    *script.layout.outputs[&connector(name)]
+        .settings()
+        .unwrap_or_else(|| panic!("{name} is not enabled"))
+}
+
+fn warning_lines(script: &ImportedScript) -> Vec<usize> {
+    script.warnings.iter().map(|w| w.line).collect()
+}
+
+#[test]
+fn reads_every_option_from_a_continued_quoted_script() {
+    let script = parse_script(DOCKED);
+    assert_eq!(script.warnings, vec![]);
+    assert_eq!(script.layout.outputs.len(), 4);
+
+    let panel = settings(&script, "eDP-1");
+    assert_eq!(
+        panel.mode,
+        RequestedMode {
+            width: 1920,
+            height: 1080,
+            refresh: None,
+            interlaced: false
+        }
+    );
+    assert_eq!(panel.position, Position { x: 0, y: 1440 });
+    assert!(!panel.primary);
+
+    let main = settings(&script, "DP-1");
+    assert!(main.primary);
+    assert_eq!(main.mode.refresh, RefreshRate::from_hz(59.95).ok());
+    assert_eq!(main.position, Position { x: 1920, y: 0 });
+
+    let side = settings(&script, "HDMI-1");
+    assert_eq!(side.rotation, Rotation::Left);
+    assert_eq!(side.reflection, Reflection::X);
+    assert_eq!(side.scale, Scale::uniform(1.5).unwrap());
+    assert_eq!((side.mode.width, side.mode.height), (1080, 1920));
+
+    assert_eq!(
+        script.layout.outputs[&connector("DP-2")],
+        OutputConfig::Disabled
+    );
+}
+
+#[test]
+fn a_missing_rate_stays_missing() {
+    let script = parse_script("xrandr --output DP-1 --mode 1920x1080 --pos 0x0\n");
+    assert_eq!(settings(&script, "DP-1").mode.refresh, None);
+}
+
+#[test]
+fn rate_may_come_before_mode() {
+    let script = parse_script("xrandr --output DP-1 --rate 144 --mode 1920x1080i\n");
+    let mode = settings(&script, "DP-1").mode;
+    assert_eq!(mode.refresh, RefreshRate::from_millihertz(144_000));
+    assert!(mode.interlaced);
+}
+
+#[test]
+fn defaults_apply_to_unmentioned_options() {
+    let script = parse_script("xrandr --output DP-1 --mode 1920x1080\n");
+    let s = settings(&script, "DP-1");
+    assert_eq!(s.position, Position::default());
+    assert_eq!(s.rotation, Rotation::Normal);
+    assert_eq!(s.reflection, Reflection::Normal);
+    assert_eq!(s.scale, Scale::ONE);
+    assert!(!s.primary);
+}
+
+#[test]
+fn reads_each_rotation_reflection_and_negative_position() {
+    let script = parse_script(
+        "xrandr --output A --mode 1x1 --rotate right --reflect y --pos -10x-20 \\\n\
+         --output B --mode 1x1 --rotate inverted --reflect xy --scale 2x0.5\n",
+    );
+    let a = settings(&script, "A");
+    assert_eq!(a.rotation, Rotation::Right);
+    assert_eq!(a.reflection, Reflection::Y);
+    assert_eq!(a.position, Position { x: -10, y: -20 });
+    let b = settings(&script, "B");
+    assert_eq!(b.rotation, Rotation::Inverted);
+    assert_eq!(b.reflection, Reflection::Xy);
+    assert_eq!(
+        b.scale,
+        Scale {
+            x: ScaleFactor::from_f64(2.0).unwrap(),
+            y: ScaleFactor::from_f64(0.5).unwrap()
+        }
+    );
+    assert_eq!(script.warnings, vec![]);
+}
+
+#[test]
+fn off_wins_over_other_options_and_a_later_call_replaces_an_earlier_one() {
+    let script = parse_script(
+        "xrandr --output A --mode 1920x1080 --pos 0x0\n\
+         xrandr --output A --off && xrandr --output B --mode 800x600 --off\n\
+         xrandr --output B --mode 640x480\n",
+    );
+    assert_eq!(
+        script.layout.outputs[&connector("A")],
+        OutputConfig::Disabled
+    );
+    assert_eq!(settings(&script, "B").mode.width, 640);
+}
+
+#[test]
+fn only_the_last_primary_stays_primary() {
+    let script =
+        parse_script("xrandr --output A --mode 1x1 --primary --output B --mode 1x1 --primary\n");
+    assert!(!settings(&script, "A").primary);
+    assert!(settings(&script, "B").primary);
+}
+
+#[test]
+fn accepts_a_path_to_xrandr_and_a_comment_after_the_command() {
+    let script = parse_script("/usr/bin/xrandr --output A --mode 1x1 # keep this\n");
+    assert_eq!(script.warnings, vec![]);
+    assert!(script.layout.outputs.contains_key(&connector("A")));
+}
+
+#[test]
+fn quotes_and_escapes_form_one_word() {
+    let script = parse_script("xrandr --output 'My\\ Out' --mode \"1920\"x\"1080\"\n");
+    assert!(script.layout.outputs.contains_key(&connector("My\\ Out")));
+    let script = parse_script("xrandr --output My\\ Out --mode 1x1\n");
+    assert!(script.layout.outputs.contains_key(&connector("My Out")));
+}
+
+#[test]
+fn crlf_scripts_work() {
+    let script = parse_script("#!/bin/sh\r\nxrandr --output A --mode 1x1 \\\r\n --off\r\n");
+    assert_eq!(script.warnings, vec![]);
+    assert_eq!(
+        script.layout.outputs[&connector("A")],
+        OutputConfig::Disabled
+    );
+}
+
+#[test]
+fn uninterpretable_lines_become_warnings_with_line_numbers() {
+    let script = parse_script(MESSY);
+    let got: Vec<(usize, &str)> = script
+        .warnings
+        .iter()
+        .map(|w| (w.line, w.message.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (2, "not an xrandr command: sleep"),
+            (3, "unsupported xrandr option --gamma ignored"),
+            (3, "cannot interpret --rotate sideways"),
+            (4, "unsupported xrandr option --auto ignored"),
+            (
+                4,
+                "output HDMI-1 has no --mode, so it is skipped; xrandr would pick a mode from \
+                 the live screen"
+            ),
+            (4, "unsupported xrandr option --frobnicate ignored"),
+            (5, "cannot interpret --rate fast"),
+            (5, "cannot interpret --scale 0x2"),
+            (
+                6,
+                "unterminated \" quote; the rest of the script is part of one word"
+            ),
+            (6, "not an xrandr command: echo"),
+        ]
+    );
+    // What could be read is still returned.
+    assert_eq!(settings(&script, "DP-1").mode.width, 1920);
+    assert_eq!(settings(&script, "DP-2").mode.refresh, None);
+    assert!(!script.layout.outputs.contains_key(&connector("HDMI-1")));
+}
+
+#[test]
+fn warning_line_follows_continuations() {
+    let script = parse_script("xrandr --output A --mode 1x1 \\\n  --bogus \\\n  --off\n");
+    assert_eq!(warning_lines(&script), vec![2]);
+}
+
+#[test]
+fn option_without_value_or_output_is_reported() {
+    let script = parse_script("xrandr --mode 1x1 --output\nxrandr --output A --pos\n");
+    assert_eq!(warning_lines(&script), vec![1, 1, 2, 2]);
+    assert!(script.layout.outputs.is_empty());
+}
+
+#[test]
+fn comments_blank_lines_and_shebang_are_not_warnings() {
+    let script = parse_script("#!/bin/sh\n\n# nothing here\n");
+    assert_eq!(script, ImportedScript::default());
+}
