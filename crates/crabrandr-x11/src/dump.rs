@@ -215,7 +215,7 @@ fn rebuild_display_descriptor(d: &mut [u8]) {
         // CVT timing codes: a version byte, then four 3-byte codes whose bits 1-0 of the
         // second byte and bit 7 of the third are reserved.
         0xF8 => {
-            for code in d[6..18].chunks_exact_mut(3) {
+            for code in d[6..18].as_chunks_mut::<3>().0 {
                 code[1] &= 0xFC;
                 code[2] &= 0x7F;
             }
@@ -417,7 +417,8 @@ mod tests {
     #[test]
     fn redaction_keeps_allowed_descriptors_and_timings() {
         // The other tags are rewritten: see the tests of their free bytes.
-        for tag in [0xFC] {
+        {
+            let tag = 0xFC;
             let state = state_of(vec![Some(synthetic_edid(1, Some((tag, "KEEP")), 0))]);
             let redacted = redact(&state);
             assert_eq!(
@@ -582,8 +583,8 @@ mod tests {
         let out = redacted_descriptor(descriptor(0xF8, &body));
         assert_eq!(out[4], 0);
         assert_eq!(out[5], 1);
-        for code in out[6..].chunks_exact(3) {
-            assert_eq!(code, [0xFF, 0xFC, 0x7F]);
+        for code in out[6..].as_chunks::<3>().0 {
+            assert_eq!(code, &[0xFF, 0xFC, 0x7F]);
         }
     }
 
