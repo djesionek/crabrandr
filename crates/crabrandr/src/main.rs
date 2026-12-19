@@ -41,7 +41,7 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     if let Command::Daemon(daemon_args) = &cli.command {
-        return finish(run_daemon(daemon_args));
+        return finish_daemon(run_daemon(daemon_args));
     }
     finish(real_main(&cli))
 }
@@ -52,6 +52,22 @@ fn finish(result: anyhow::Result<()>) -> ExitCode {
         Err(error) => {
             eprintln!("{}", cli::error_line(&error));
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Like `finish`, but a second daemon gets its own status (see `daemon::EXIT_ALREADY_RUNNING`).
+fn finish_daemon(result: anyhow::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", cli::error_line(&error));
+            match error.downcast_ref::<daemon::StartError>() {
+                Some(daemon::StartError::AlreadyRunning(_)) => {
+                    ExitCode::from(daemon::EXIT_ALREADY_RUNNING)
+                }
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }

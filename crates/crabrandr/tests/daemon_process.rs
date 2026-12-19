@@ -170,7 +170,11 @@ fn a_second_daemon_exits_with_an_error_and_leaves_the_first_alone() {
         .read_to_string(&mut stderr)
         .unwrap();
     let status = second.wait().unwrap();
-    assert_eq!(status.code(), Some(1), "{status}");
+    assert_eq!(
+        status.code(),
+        Some(crabrandr::daemon::EXIT_ALREADY_RUNNING.into()),
+        "{status}"
+    );
     assert!(stderr.contains("already running"), "{stderr}");
     assert!(socket.exists(), "the refused daemon removed the socket");
 

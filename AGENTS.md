@@ -48,6 +48,7 @@ crates/
   crabrandr-i3/     i3 IPC integration
   crabrandr/        CLI + daemon binary
   crabrandr-gui/    iced editor, chooser, tray
+dist/               packaging files, e.g. the systemd user unit (dist/systemd/)
 docs/               SPEC.md, ROADMAP.md, IMPLEMENTATION.md
 ```
 

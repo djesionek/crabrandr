@@ -18,36 +18,47 @@ scripts around it.
 
 The daemon is `crabrandr daemon`. It runs in the foreground, logs to stderr, places its
 socket under `$XDG_RUNTIME_DIR`, and exits cleanly on SIGTERM. It needs an X11 session:
-`DISPLAY` and `XAUTHORITY` must be set in the environment it runs in. Start it from the
+`DISPLAY` and `XAUTHORITY` must be set in the environment it runs in, so start it from the
 graphical session, not from a plain login shell.
 
-There are two ways to start it with i3. Both work; pick one.
+The daemon runs one instance at a time. A second `crabrandr daemon` on the same socket
+refuses to start, prints `another daemon is already running`, and exits with status 3. The
+first daemon is not affected.
+
+There are two ways to start it with i3. Use one of them. Using both is harmless, because
+the second start is refused, but pointless.
 
 ### Recommended: systemd user unit
 
 The unit file is [`dist/systemd/crabrandr.service`](dist/systemd/crabrandr.service). Copy it
-to `~/.config/systemd/user/`, then:
+to `~/.config/systemd/user/`, then run `systemctl --user daemon-reload`.
 
-```sh
-systemctl --user daemon-reload
-```
-
-Add these lines to the i3 config (`~/.config/i3/config`). i3 does not start
-`graphical-session.target`, so the unit is started by hand from i3. The import passes the
-X11 variables from i3's environment to the user manager, and the start runs after it:
+Start it with the i3 config (`~/.config/i3/config`). i3 does not start
+`graphical-session.target`, so the unit must be started from i3 itself. The import passes
+i3's `DISPLAY` and `XAUTHORITY` to the user manager before the unit starts:
 
 ```
 exec --no-startup-id systemctl --user import-environment DISPLAY XAUTHORITY && systemctl --user start crabrandr.service
 ```
 
-The unit only starts when `DISPLAY` is set, so it never runs outside a graphical session.
-It restarts after a failure every two seconds, and systemd never gives up on it, so it keeps
-retrying while X is not up yet. Logs go to the journal (`journalctl --user -u crabrandr`),
-and `systemctl --user stop crabrandr` stops it.
+On a desktop that does start `graphical-session.target`, run
+`systemctl --user enable crabrandr.service` once instead. The unit then starts with the
+session and stops with it. Under i3, `enable` alone does nothing: keep the i3 line.
 
-**Why this is the recommended route:** the daemon is then supervised, its logs are kept, and
-stop, restart and status use the same commands on every desktop. It also starts with
-`graphical-session.target` on desktops that start that target, with no extra configuration.
+**What happens at the end of the session:** where `graphical-session.target` is started, the
+unit stops when that target stops. Under i3 the target never starts, so the daemon keeps
+running until you stop it, or until your user manager stops at logout. The user manager
+stops at logout unless lingering is enabled (`loginctl enable-linger`); with lingering, the
+daemon keeps running after X has gone. Run `systemctl --user stop crabrandr` to stop it at
+any time.
+
+The unit restarts the daemon after a crash, but at most 5 times within 60 seconds. After
+that systemd stops trying, and `systemctl --user status crabrandr` shows the unit as failed.
+A second instance, refused with status 3, is not restarted. Logs go to the journal:
+`journalctl --user -u crabrandr`.
+
+**Why this is the recommended route:** the daemon is supervised, its logs are kept, and
+stop, restart and status use the same commands on every desktop.
 
 ### Simple: i3 `exec`
 
