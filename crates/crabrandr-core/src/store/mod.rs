@@ -33,6 +33,7 @@ use toml_edit::DocumentMut;
 
 use crate::model::{Fingerprint, Layout, Profile};
 
+pub(crate) use name::validate as validate_name;
 pub use name::{MAX_NAME_LEN, generated_name};
 
 /// Directory of profile files inside the store directory.
@@ -408,7 +409,7 @@ fn io_error(path: &Path, source: io::Error) -> StoreError {
 }
 
 /// Whether something, a dangling symbolic link included, is at `path`.
-fn exists(path: &Path) -> io::Result<bool> {
+pub(crate) fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -417,7 +418,7 @@ fn exists(path: &Path) -> io::Result<bool> {
 }
 
 /// Renames `from` to `to`, failing with `AlreadyExists` instead of replacing `to`.
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use rustix::{
@@ -440,7 +441,7 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// Writes `text` to `target` through a temporary file next to it, so a reader sees the old
 /// file or the new one, never half of it. A symlink is followed and its target replaced;
 /// the mode of an existing file is kept.
-fn write_atomic(target: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_atomic(target: &Path, text: &str) -> io::Result<()> {
     use io::Write;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 

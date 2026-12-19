@@ -12,6 +12,7 @@
 //! [`fake::FakeWm`] is a scriptable backend for tests.
 
 pub mod fake;
+pub mod persist;
 pub mod restore;
 pub mod snapshot;
 
