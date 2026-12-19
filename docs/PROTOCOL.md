@@ -72,9 +72,11 @@ A target is `{"kind": "profile", "name": "..."}`, `{"kind": "preset", "name": ".
 `pause` answers once the paused state is in force: new applies are refused from then on and
 an apply already running has finished, or after 30 seconds with an `internal` error (the
 daemon is paused all the same). Pausing a paused daemon, or resuming an active one, is not an
-error. The paused state is kept in a file next to the socket and survives a daemon restart
-within the login session. If the file cannot be written or removed, the answer is an
-`internal` error and the state is unchanged.
+error. The paused state is kept in the file `crabrandr.paused` next to the socket and survives a
+daemon restart within the login session. If the file cannot be written or removed, the answer
+is an `internal` error naming its path, and the state is unchanged. If a `resume` arrives
+while a `pause` waits, the `pause` is answered with `invalid_state`: the daemon is active.
+A client waits for the answer to `pause` for its usual timeout plus those 30 seconds.
 
 `setup` in `status` is the setup the daemon last read; it is `null` while the daemon has not
 read the display. `profile` is null when no saved profile matches.

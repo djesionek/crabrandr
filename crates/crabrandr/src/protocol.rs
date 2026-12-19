@@ -25,6 +25,10 @@ pub const MAX_CONNECTIONS: usize = 64;
 /// connections cannot hold every slot.
 pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The longest the daemon holds the answer to `pause` while an apply is running. A client
+/// waits this long on top of its usual timeout for that answer.
+pub const PAUSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How long the daemon keeps writing queued answers to a client that has closed its sending
 /// side (half-close) before it gives up on it.
 pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);

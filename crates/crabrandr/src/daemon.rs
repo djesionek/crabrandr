@@ -43,7 +43,8 @@ use crate::{
     paths::{self, RuntimeDirError},
     protocol::{
         Call, DRAIN_TIMEOUT, ErrorCode, Event, HelloResult, IDLE_TIMEOUT, MAX_CONNECTIONS,
-        MAX_LINE_BYTES, OUTBOUND_QUEUE, Response, StatusResult, SupportedVersions, parse_request,
+        MAX_LINE_BYTES, OUTBOUND_QUEUE, PAUSE_WAIT, Response, StatusResult, SupportedVersions,
+        parse_request,
     },
 };
 
@@ -404,7 +405,7 @@ async fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
                 trial: false,
             },
         ),
-        Call::Pause(_) => pause_answer(id, shared.pause.pause(pause::DRAIN_TIMEOUT).await),
+        Call::Pause(_) => pause_answer(id, shared.pause.pause(PAUSE_WAIT).await),
         Call::Resume(_) => pause_answer(id, shared.pause.resume()),
         Call::Subscribe(_) => {
             let subscribe = !state.subscribed;
@@ -425,14 +426,23 @@ async fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
 fn pause_answer(id: u64, result: Result<(), PauseError>) -> Response {
     match result {
         Ok(()) => Response::ok(id, &crate::protocol::Empty {}),
-        Err(PauseError::Persist(error)) => {
-            tracing::error!(%error, "cannot keep the pause state in its file");
+        Err(PauseError::Persist { path, source }) => {
+            tracing::error!(path = %path.display(), error = %source, "cannot keep the pause state in its file");
             Response::error(
                 Some(id),
                 ErrorCode::Internal,
-                format!("cannot save the pause state: {error}; the state did not change"),
+                format!(
+                    "cannot save the pause state in {}: {source}; the state did not change \
+                     (remove that path if it is in the way)",
+                    path.display()
+                ),
             )
         }
+        Err(PauseError::ResumedMeanwhile) => Response::error(
+            Some(id),
+            ErrorCode::InvalidState,
+            "the daemon was resumed while this pause waited; it is active",
+        ),
         Err(PauseError::ApplyStillRunning) => Response::error(
             Some(id),
             ErrorCode::Internal,

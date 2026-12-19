@@ -843,6 +843,14 @@ fn detached_shared() -> Shared {
 fn in_virtual_time<F: std::future::Future>(
     scenario: impl FnOnce(UnixStreamPair) -> F,
 ) -> F::Output {
+    in_virtual_time_with(detached_shared(), scenario)
+}
+
+/// [`in_virtual_time`] with the connection's shared state given.
+fn in_virtual_time_with<F: std::future::Future>(
+    shared: Shared,
+    scenario: impl FnOnce(UnixStreamPair) -> F,
+) -> F::Output {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -857,7 +865,7 @@ fn in_virtual_time<F: std::future::Future>(
         // The deadline starts at accept, which is now.
         let served = tokio::spawn(connection(
             server_end,
-            detached_shared(),
+            shared,
             IDLE_TIMEOUT,
             permit,
         ));
@@ -1139,19 +1147,64 @@ fn an_unreadable_pause_file_means_paused() {
 }
 
 #[test]
-fn resume_that_cannot_be_saved_leaves_the_state_alone() {
+fn an_empty_directory_at_the_pause_file_path_does_not_block_resume() {
     let tmp = TempDir::new();
-    // A directory where the state file goes: it cannot be replaced by a file.
     fs::create_dir(tmp.path().join("crabrandr.paused")).unwrap();
-    let daemon = TestDaemon::start(&tmp.socket());
-    // Starting treats the unreadable path as paused; resuming then cannot remove it.
-    let daemon = daemon.unwrap();
+    // The unreadable path counts as paused; resume clears the empty directory.
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
     assert!(daemon.pause.is_paused());
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    assert!(call(&mut raw, 2, "resume")["result"].is_object());
+    assert!(!status_paused(&mut raw, 3));
+    assert!(!tmp.path().join("crabrandr.paused").exists());
+    // And pausing works again, with a file.
+    call(&mut raw, 4, "pause");
+    assert!(tmp.path().join("crabrandr.paused").is_file());
+    daemon.stop();
+}
+
+#[test]
+fn a_directory_with_content_at_the_pause_file_path_is_named_in_the_error() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("crabrandr.paused");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("keep"), "mine").unwrap();
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
     let mut raw = Raw::connect(&tmp.socket());
     raw.hello();
     let answer = call(&mut raw, 2, "resume");
     assert_eq!(error_code(&answer), "internal");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains(path.to_str().unwrap()), "{message}");
     assert!(status_paused(&mut raw, 3), "the state did not change");
+    assert!(
+        path.join("keep").exists(),
+        "someone else's files are left alone"
+    );
+    daemon.stop();
+}
+
+#[test]
+fn a_failed_save_names_the_path_and_leaves_no_temporary_file() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("crabrandr.paused");
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    // A non-empty directory where the file goes makes the rename fail.
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("keep"), "mine").unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    let answer = call(&mut raw, 2, "pause");
+    assert_eq!(error_code(&answer), "internal");
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(path.to_str().unwrap())
+    );
+    assert!(!status_paused(&mut raw, 3), "the state did not change");
+    assert!(!tmp.path().join("crabrandr.paused.tmp").exists());
     daemon.stop();
 }
 
@@ -1299,4 +1352,47 @@ fn the_answer_to_pause_waits_for_the_running_apply() {
     drop(permit);
     assert_eq!(raw.recv().unwrap(), json!({"id": 2, "result": {}}));
     daemon.stop();
+}
+
+#[test]
+fn a_resume_during_a_pause_wait_is_not_answered_with_a_pause() {
+    virtual_runtime().block_on(async {
+        let state = PauseState::in_memory(Events::default());
+        let permit = state.permit().unwrap();
+        let pausing = tokio::spawn({
+            let state = state.clone();
+            async move { state.pause(Duration::from_secs(30)).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(state.is_paused());
+        state.resume().unwrap();
+        drop(permit);
+        let result = pausing.await.unwrap();
+        assert!(
+            matches!(result, Err(PauseError::ResumedMeanwhile)),
+            "{result:?}"
+        );
+        assert!(!state.is_paused());
+    });
+}
+
+#[test]
+fn a_pause_held_back_by_a_running_apply_is_answered_after_the_usual_client_timeout() {
+    // The client waits `pause_timeout` for this answer, more than the daemon's cap.
+    assert!(crate::client::pause_timeout(crate::client::IO_TIMEOUT) > PAUSE_WAIT);
+    let shared = detached_shared();
+    let pause = shared.pause.clone();
+    in_virtual_time_with(shared, |mut conn| async move {
+        let permit = pause.permit().expect("active");
+        conn.send(hello_request()).await;
+        conn.answer().await.unwrap();
+        conn.send(json!({"id": 2, "method": "pause"})).await;
+        // Past the usual 5 s of the client, the apply still runs: no answer yet.
+        let early = tokio::time::timeout(crate::client::IO_TIMEOUT * 2, conn.answer()).await;
+        assert!(early.is_err(), "answered while an apply was running");
+        assert!(pause.is_paused());
+        drop(permit);
+        let answer = conn.answer().await.unwrap();
+        assert_eq!(answer, json!({"id": 2, "result": {}}));
+    });
 }

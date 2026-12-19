@@ -15,8 +15,8 @@ use serde_json::Value;
 use crate::{
     paths::{self, RuntimeDirError},
     protocol::{
-        Call, Event, HelloParams, HelloResult, MAX_LINE_BYTES, NoParams, Request, Response,
-        StatusResult,
+        Call, Event, HelloParams, HelloResult, MAX_LINE_BYTES, NoParams, PAUSE_WAIT, Request,
+        Response, StatusResult,
     },
 };
 
@@ -27,6 +27,7 @@ pub struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next_id: u64,
+    timeout: Duration,
     /// Events that arrived while waiting for an answer.
     events: VecDeque<Event>,
 }
@@ -68,6 +69,7 @@ impl Client {
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
             next_id: 1,
+            timeout,
             events: VecDeque::new(),
         }))
     }
@@ -88,6 +90,19 @@ impl Client {
     /// Sends one request and returns its `result`; an error answer becomes an `Err`. Events
     /// that arrive first are kept for [`Client::next_event`].
     pub fn call(&mut self, call: Call) -> anyhow::Result<Value> {
+        self.call_within(call, self.timeout)
+    }
+
+    /// [`Client::call`] with `timeout` as the wait for the answer.
+    fn call_within(&mut self, call: Call, timeout: Duration) -> anyhow::Result<Value> {
+        self.writer.set_read_timeout(Some(timeout))?;
+        let result = self.call_inner(call);
+        // The reader is a clone of the same socket; restore the usual wait.
+        self.writer.set_read_timeout(Some(self.timeout))?;
+        result
+    }
+
+    fn call_inner(&mut self, call: Call) -> anyhow::Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let mut line = serde_json::to_vec(&Request { id, call })?;
@@ -129,7 +144,9 @@ impl Client {
     /// `pause`: the daemon stops applying layouts by itself. Pausing a paused daemon is not
     /// an error.
     pub fn pause(&mut self) -> anyhow::Result<()> {
-        self.call(Call::Pause(NoParams {}))?;
+        // The daemon answers only once a running apply is done.
+        let wait = pause_timeout(self.timeout);
+        self.call_within(Call::Pause(NoParams {}), wait)?;
         Ok(())
     }
 
@@ -158,6 +175,12 @@ impl Client {
             bail!("the daemon sent an answer where an event was expected")
         }
     }
+}
+
+/// How long a client with the usual `timeout` waits for the answer to `pause`: the daemon
+/// may hold it for [`PAUSE_WAIT`] while an apply finishes.
+pub fn pause_timeout(timeout: Duration) -> Duration {
+    timeout + PAUSE_WAIT
 }
 
 /// What `status` shows about the daemon.

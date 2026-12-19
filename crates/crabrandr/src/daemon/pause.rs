@@ -9,7 +9,7 @@
 //!   has set the state, `permit` answers `None`. An apply that already holds a permit runs
 //!   to its end.
 //! - The answer to `pause` is sent only after the paused state is in force: `pause` waits
-//!   until every outstanding permit is back, at most [`DRAIN_TIMEOUT`] (the bound that
+//!   until every outstanding permit is back, at most [`PAUSE_WAIT`](crate::protocol::PAUSE_WAIT) (the bound that
 //!   stands for the apply's own timeout). Reading a flag and applying afterwards would race
 //!   with `pause`; the permit makes check and apply one step.
 //!
@@ -32,16 +32,15 @@ use crate::protocol::Event;
 
 use super::Events;
 
-/// The longest `pause` waits for a running apply to finish.
-pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Why pausing or resuming did not complete.
 #[derive(Debug)]
 pub enum PauseError {
     /// The state file could not be written or removed; the state did not change.
-    Persist(io::Error),
+    Persist { path: PathBuf, source: io::Error },
     /// The state is paused (and stays so), but an apply was still running after the wait.
     ApplyStillRunning,
+    /// A `resume` came while `pause` waited: the daemon is active, not paused.
+    ResumedMeanwhile,
 }
 
 struct Inner {
@@ -138,7 +137,10 @@ impl PauseState {
             if inner.since.is_none() {
                 let since = now();
                 if let Some(path) = &self.0.file {
-                    write_file(path, since).map_err(PauseError::Persist)?;
+                    write_file(path, since).map_err(|source| PauseError::Persist {
+                        path: path.clone(),
+                        source,
+                    })?;
                 }
                 inner.since = Some(since);
                 tracing::info!("paused");
@@ -146,7 +148,12 @@ impl PauseState {
             }
         }
         let mut running = self.0.running.subscribe();
-        match tokio::time::timeout(wait, running.wait_for(|n| *n == 0)).await {
+        let drained = tokio::time::timeout(wait, running.wait_for(|n| *n == 0)).await;
+        // A resume may have come meanwhile: the answer is about the state now.
+        if !self.is_paused() {
+            return Err(PauseError::ResumedMeanwhile);
+        }
+        match drained {
             Ok(_) => Ok(()),
             Err(_) => Err(PauseError::ApplyStillRunning),
         }
@@ -157,11 +164,10 @@ impl PauseState {
         let mut inner = self.0.inner.lock().unwrap();
         if inner.since.is_some() {
             if let Some(path) = &self.0.file {
-                match fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(PauseError::Persist(error)),
-                }
+                remove_file(path).map_err(|source| PauseError::Persist {
+                    path: path.clone(),
+                    source,
+                })?;
             }
             inner.since = None;
             tracing::info!("resumed");
@@ -174,6 +180,28 @@ impl PauseState {
 /// Writes the file whole or not at all.
 fn write_file(path: &std::path::Path, since: u64) -> io::Result<()> {
     let temp = path.with_extension("paused.tmp");
-    fs::write(&temp, format!("{since}\n"))?;
-    fs::rename(&temp, path)
+    let result = fs::write(&temp, format!("{since}\n")).and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Removes whatever is at `path`: a file, a link, or an empty directory. Nothing there is
+/// fine. A directory with content is left alone: it is not ours to delete.
+fn remove_file(path: &std::path::Path) -> io::Result<()> {
+    let is_dir = match fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let removed = if is_dir {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    };
+    match removed {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }

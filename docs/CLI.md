@@ -88,12 +88,15 @@ still the one this daemon created. The daemon serves at most 64 clients at once.
 overridden (R-DMN-5); `crabrandr resume` lets it go on. The daemon still notices display
 changes while paused, it just does not act on them. Both talk to the daemon only, so they
 need no X display. Pausing a paused daemon (or resuming an active one) is not an error. The
-state is kept in a small file next to the daemon's socket in the runtime directory, so it
-survives a daemon restart or crash within the login session (a restart never silently resumes
+state is kept in a small file, `crabrandr.paused`, next to the daemon's socket in the
+runtime directory, so it survives a daemon restart or crash within the login session (a restart never silently resumes
 applying) and ends with the session, when the system clears that directory. `status` shows it
 (`daemon.paused`, and since when in `daemon.paused_since`). `pause` returns once the paused
 state is in force: an apply that is already running finishes first. If it does not finish
-within 30 seconds, `pause` fails with an error, but the daemon starts no new apply.
+within 30 seconds, `pause` fails with an error, but the daemon starts no new apply (the CLI
+waits that long for the answer). If a `resume` arrives while `pause` waits, `pause` fails: the
+daemon is active. `resume` removes the file, or an empty directory in its place; if the path
+holds something else, the error names the path to remove by hand.
 
 With no daemon running, they exit with 1 and `crabrandr: no daemon is running`. Output is one
 line of text, or with `--json`:
