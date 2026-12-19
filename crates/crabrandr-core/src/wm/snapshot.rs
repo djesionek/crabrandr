@@ -1,20 +1,21 @@
 //! Snapshot tracking with the output guard (R-WM-1, R-WM-2).
 //!
 //! While a profile is active, every workspace or window change gives the daemon a new
-//! [`WmState`]. [`update_snapshot`] decides whether that state may replace the profile's
-//! [`WmSnapshot`]: only while the window manager's outputs are exactly the outputs the
-//! active profile turns on. When an output disappears, i3 moves its workspaces to the
-//! outputs that remain; that evacuated arrangement must not overwrite the snapshot, or the
-//! restore after re-plugging would have nothing to put back.
+//! [`WmState`]. [`SnapshotTracker::update`] decides whether that state may replace the
+//! profile's [`WmSnapshot`]. Its guard takes a state only while the window manager's outputs
+//! are exactly the outputs the active profile turns on. When an output disappears, i3 moves
+//! its workspaces to the outputs that remain; that evacuated arrangement must not overwrite
+//! the snapshot, or the restore after re-plugging would have nothing to put back.
 //!
-//! That guard judges a single moment. When an output drops out and comes back before the
+//! The guard judges a single moment. When an output drops out and comes back before the
 //! daemon looks, i3's outputs match the profile again while the workspaces are still
 //! evacuated. [`SnapshotTracker`] therefore latches the guard: it suspends updates on every
 //! output change, setup change and apply, says when a restore is due, and resumes only once
-//! a restore has put the snapshot's arrangement back (R-WM-2, R-WM-3).
+//! a restore has put the snapshot's arrangement back (R-WM-2, R-WM-3). The guard is not
+//! public, so nothing can record a state past the latch.
 //!
-//! Both are pure: the daemon queries the window manager and the display backend, hands the
-//! results in and keeps what comes back. The tracker also states what the daemon must
+//! The tracker is pure: the daemon queries the window manager and the display backend,
+//! hands the results in and keeps what comes back. It also states what the daemon must
 //! deliver before an update: see [Reading the state](SnapshotTracker#reading-the-state).
 
 use std::collections::BTreeSet;
@@ -22,7 +23,7 @@ use std::collections::BTreeSet;
 use super::{CommandOutcome, WmError, WmEvent, WmOutput, WmSnapshot, WmState, WorkspaceSnapshot};
 use crate::model::{ConnectorName, Layout, MonitorId, Position, Setup};
 
-/// What [`update_snapshot`] decided.
+/// What [`SnapshotTracker::update`] decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotUpdate {
     /// The state is the profile's and differs from the previous snapshot: keep this one.
@@ -39,8 +40,9 @@ pub enum IgnoreReason {
     /// The [`SnapshotTracker`] is suspended: the outputs, the setup or the layout changed
     /// and no restore has completed since.
     AwaitingRestore,
-    /// The tracker was suspended after the state was read (and has resumed since): the
-    /// state may show an output change the tracker had not yet heard of.
+    /// The tracker was suspended or resumed after the state was read: the state may show an
+    /// output change the tracker had not yet heard of, or the arrangement a restore has
+    /// replaced since.
     StaleRead,
     /// A monitor the profile turns on is not in the current setup: the setup has changed
     /// and the profile is no longer the one that fits it.
@@ -66,35 +68,12 @@ pub enum IgnoreReason {
     OutputWithoutWorkspace(ConnectorName),
 }
 
-/// Decides whether `state` replaces the snapshot `previous` of the active profile
-/// (R-WM-1, R-WM-2).
+/// The guard of [`SnapshotTracker::update`], without the latch (R-WM-1, R-WM-2).
 ///
-/// `outputs` and `state` are what the window manager reports; `setup` is the current
-/// setup and `profile` the active profile's layout. The state is recorded only when all
-/// of these hold:
-///
-/// - every monitor `profile` turns on is connected in `setup`;
-/// - the window manager's active outputs are exactly those monitors' connectors, except
-///   that monitors the profile places at the same position mirror each other, and of
-///   their outputs exactly one is active: i3 keeps only one output of them;
-/// - every workspace is on an active output, and each active output shows a workspace.
-///
-/// The last rule covers a window manager whose output list and workspaces were queried on
-/// either side of an output change: a stale output list then still matches, but the
-/// workspaces already show the evacuation.
-///
-/// In the snapshot each workspace is placed on the monitor its connector carries in
-/// `setup`, so that a monitor that comes back on another connector still gets its
-/// workspaces (SPEC §7 case 2). When monitors mirror each other, the workspaces are placed
-/// on the monitor whose output the window manager kept active. Windows are kept as
-/// reported.
-///
-/// The guard only sees the moment it is called: a monitor that drops out and comes back
-/// before the caller looks leaves the outputs matching and the workspaces evacuated, and
-/// that arrangement passes. The daemon calls this through [`SnapshotTracker::update`],
-/// which holds updates back until a restore has run and rejects states read before a
-/// suspension.
-pub fn update_snapshot(
+/// Crate-private: the guard only sees the moment it is called, and a monitor that drops out
+/// and comes back before the caller looks leaves the outputs matching and the workspaces
+/// evacuated, which passes. Only the tracker may call it.
+pub(crate) fn update_snapshot(
     previous: &WmSnapshot,
     outputs: &[WmOutput],
     state: &WmState,
@@ -108,7 +87,7 @@ pub fn update_snapshot(
     }
 }
 
-/// The latch over [`update_snapshot`] (R-WM-2): whether the arrangement i3 shows may still be
+/// The latch over the output guard (R-WM-2): whether the arrangement i3 shows may still be
 /// the user's, or may be one i3 made by itself.
 ///
 /// When an output disappears, i3 moves its workspaces to the outputs that remain. If the
@@ -125,12 +104,13 @@ pub fn update_snapshot(
 /// - before every apply touches the display, through [`on_apply`](Self::on_apply).
 ///
 /// While suspended, [`restore_due`](Self::restore_due) tells the daemon when to restore
-/// (R-WM-3). It resumes when a restore that began after the last suspension has run to the
-/// end: [`begin_restore`](Self::begin_restore) hands out a [`RestoreTicket`] and
-/// [`finish_restore`](Self::finish_restore) takes it back with the restore's result. A
-/// restore that began earlier was planned for an arrangement that has changed since, and
-/// does not count; one cut off because the window manager could not be reached does not
-/// count either, so a half-restored arrangement is never recorded.
+/// (R-WM-3) and hands out a [`RestoreTicket`] for that restore. The tracker resumes when
+/// [`finish_restore`](Self::finish_restore) takes the ticket back with the restore's
+/// result, provided the restore ran to the end and nothing suspended the tracker after the
+/// ticket was issued. A restore that began earlier was planned for an arrangement that has
+/// changed since, and does not count; one cut off because the window manager could not be
+/// reached does not count either, so a half-restored arrangement is never recorded. Only a
+/// due restore yields a ticket, so nothing else can resume the tracker.
 ///
 /// A new tracker is suspended, so the daemon restores before it first tracks.
 ///
@@ -140,8 +120,9 @@ pub fn update_snapshot(
 /// daemon reads the state when it handles an event, not as it was when the event was sent.
 /// After an output drops out and comes back, the first evacuation event can therefore meet
 /// a state that is already back to the profile's outputs, with the workspaces still
-/// evacuated, while the output events that will suspend the tracker are still queued. To
-/// keep that state out:
+/// evacuated, while the output events that will suspend the tracker are still queued. A
+/// state read while the tracker is suspended can be the same evacuated arrangement, and a
+/// restore may replace it before the update is applied. To keep such states out:
 ///
 /// 1. take a [`ReadTicket`] with [`begin_read`](Self::begin_read) before reading the
 ///    outputs and the state;
@@ -150,12 +131,13 @@ pub fn update_snapshot(
 ///    received by then to [`on_setup_change`](Self::on_setup_change). For i3 this needs a
 ///    barrier, such as a tick event sent after the read: once it arrives, every earlier
 ///    event has been delivered;
-/// 3. pass the ticket to [`update`](Self::update). Any suspension since the ticket was
-///    issued invalidates it, and the state is ignored.
+/// 3. pass the ticket to [`update`](Self::update). Any suspension or resume since the
+///    ticket was issued invalidates it, and the state is ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnapshotTracker {
-    /// Counts suspensions, so that a ticket tells whether one happened after it was issued.
-    suspensions: u64,
+    /// Advanced on every suspension and every resume, so that a ticket tells whether either
+    /// happened after it was issued.
+    generation: u64,
     tracking: bool,
 }
 
@@ -164,9 +146,9 @@ pub struct SnapshotTracker {
 #[must_use = "pass the ticket to update with the state read after it"]
 pub struct ReadTicket(u64);
 
-/// Proof that a restore began at a given point; see [`SnapshotTracker::begin_restore`].
+/// Proof that a due restore began at a given point; see [`SnapshotTracker::restore_due`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use = "hand the ticket back to finish_restore once the restore has run"]
+#[must_use = "run the restore, then hand the ticket back to finish_restore"]
 pub struct RestoreTicket(u64);
 
 impl SnapshotTracker {
@@ -200,39 +182,38 @@ impl SnapshotTracker {
         self.suspend();
     }
 
-    /// Whether the active profile's snapshot should be restored now (R-WM-3): the tracker
-    /// is suspended, the display has settled, a profile is active, and the window manager
-    /// is reachable and reports that profile's outputs as active.
+    /// Whether the active profile's snapshot should be restored now (R-WM-3), and if so the
+    /// ticket for that restore: the tracker is suspended, the display has settled, a
+    /// profile is active, and the window manager is reachable and reports that profile's
+    /// outputs as active.
     ///
     /// - `display_settled`: no display change is waiting for the debounce.
     /// - `setup`: the current setup.
     /// - `profile`: the active profile's layout, or `None` if no profile is active.
     /// - `wm_outputs`: the window manager's outputs, or `None` if it cannot be reached.
     ///
-    /// The profile's outputs are active under the same rule [`update_snapshot`] applies,
-    /// mirrored monitors included. Whether a layout had to be applied does not matter.
-    /// The daemon asks again whenever one of these may have changed: when the debounce
-    /// settles, after an apply, on window manager events and when it connects to the
-    /// window manager. The answer stays `true` until a restore has finished.
+    /// The profile's outputs are active under the same rule the guard of
+    /// [`update`](Self::update) applies, mirrored monitors included. Whether a layout had
+    /// to be applied does not matter. The daemon asks again whenever one of these may have
+    /// changed: when the debounce settles, after an apply, on window manager events and
+    /// when it connects to the window manager. The answer stays `Some` until a restore has
+    /// finished. Run the restore, then hand the ticket to
+    /// [`finish_restore`](Self::finish_restore) with its result.
     pub fn restore_due(
         &self,
         display_settled: bool,
         setup: &Setup,
         profile: Option<&Layout>,
         wm_outputs: Option<&[WmOutput]>,
-    ) -> bool {
+    ) -> Option<RestoreTicket> {
         match (self.tracking, display_settled, profile, wm_outputs) {
             (false, true, Some(profile), Some(outputs)) => {
-                profile_outputs_active(outputs, setup, profile).is_ok()
+                profile_outputs_active(outputs, setup, profile)
+                    .ok()
+                    .map(|_| RestoreTicket(self.generation))
             }
-            _ => false,
+            _ => None,
         }
-    }
-
-    /// Starts a restore. Hand the ticket to [`finish_restore`](Self::finish_restore) with
-    /// the restore's result.
-    pub fn begin_restore(&self) -> RestoreTicket {
-        RestoreTicket(self.suspensions)
     }
 
     /// Ends a restore and resumes tracking if it ran to the end and nothing suspended the
@@ -245,13 +226,17 @@ impl SnapshotTracker {
     /// (R-WM-5). An `Err` means the window manager could not be reached and some commands
     /// may not have run: the arrangement may be half restored, so the tracker stays
     /// suspended and [`restore_due`](Self::restore_due) asks for the restore again.
+    ///
+    /// Resuming invalidates every [`ReadTicket`] issued before: states read while the
+    /// tracker was suspended may show the arrangement the restore has just replaced.
     pub fn finish_restore(
         &mut self,
         ticket: RestoreTicket,
         executed: &Result<Vec<CommandOutcome>, WmError>,
     ) -> bool {
-        let resumed = executed.is_ok() && ticket.0 == self.suspensions;
+        let resumed = executed.is_ok() && ticket.0 == self.generation;
         if resumed {
+            self.generation = self.generation.wrapping_add(1);
             self.tracking = true;
         }
         resumed
@@ -260,16 +245,37 @@ impl SnapshotTracker {
     /// Starts reading the window manager's outputs and state for [`update`](Self::update).
     /// Take the ticket before the read; see [Reading the state](Self#reading-the-state).
     pub fn begin_read(&self) -> ReadTicket {
-        ReadTicket(self.suspensions)
+        ReadTicket(self.generation)
     }
 
-    /// [`update_snapshot`] for outputs and a state read after `ticket` was issued.
+    /// Decides whether `state`, read after `ticket` was issued, replaces the snapshot
+    /// `previous` of the active profile (R-WM-1, R-WM-2).
     ///
     /// Ignored with [`IgnoreReason::AwaitingRestore`] while suspended, and with
-    /// [`IgnoreReason::StaleRead`] when the tracker was suspended after `ticket` was
-    /// issued. The caller must have handed every window manager event sent before the
-    /// read to [`on_wm_event`](Self::on_wm_event) first; see
+    /// [`IgnoreReason::StaleRead`] when the tracker was suspended or resumed after
+    /// `ticket` was issued. The caller must have handed every window manager event sent
+    /// before the read to [`on_wm_event`](Self::on_wm_event) first; see
     /// [Reading the state](Self#reading-the-state).
+    ///
+    /// Otherwise the guard decides. `outputs` and `state` are what the window manager
+    /// reports; `setup` is the current setup and `profile` the active profile's layout.
+    /// The state is recorded only when all of these hold:
+    ///
+    /// - every monitor `profile` turns on is connected in `setup`;
+    /// - the window manager's active outputs are exactly those monitors' connectors, except
+    ///   that monitors the profile places at the same position mirror each other, and of
+    ///   their outputs exactly one is active: i3 keeps only one output of them;
+    /// - every workspace is on an active output, and each active output shows a workspace.
+    ///
+    /// The last rule covers a window manager whose output list and workspaces were queried
+    /// on either side of an output change: a stale output list then still matches, but the
+    /// workspaces already show the evacuation.
+    ///
+    /// In the snapshot each workspace is placed on the monitor its connector carries in
+    /// `setup`, so that a monitor that comes back on another connector still gets its
+    /// workspaces (SPEC §7 case 2). When monitors mirror each other, the workspaces are
+    /// placed on the monitor whose output the window manager kept active. Windows are kept
+    /// as reported.
     pub fn update(
         &self,
         ticket: ReadTicket,
@@ -281,7 +287,7 @@ impl SnapshotTracker {
     ) -> SnapshotUpdate {
         if !self.tracking {
             SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
-        } else if ticket.0 != self.suspensions {
+        } else if ticket.0 != self.generation {
             SnapshotUpdate::Ignored(IgnoreReason::StaleRead)
         } else {
             update_snapshot(previous, outputs, state, setup, profile)
@@ -289,7 +295,7 @@ impl SnapshotTracker {
     }
 
     fn suspend(&mut self) {
-        self.suspensions = self.suspensions.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
         self.tracking = false;
     }
 }
@@ -914,10 +920,22 @@ mod tests {
         Ok(vec![CommandOutcome::Succeeded])
     }
 
+    /// The ticket [`SnapshotTracker::restore_due`] hands out docked, for the docked profile.
+    fn due_restore(tracker: &SnapshotTracker) -> RestoreTicket {
+        tracker
+            .restore_due(
+                true,
+                &docked_setup(),
+                Some(&docked_profile()),
+                Some(&outputs(&[PANEL, DOCK], &[])),
+            )
+            .expect("restore due")
+    }
+
     /// A tracker that has finished a restore, as after the daemon's start.
     fn tracking() -> SnapshotTracker {
         let mut tracker = SnapshotTracker::new();
-        let ticket = tracker.begin_restore();
+        let ticket = due_restore(&tracker);
         assert!(tracker.finish_restore(ticket, &ran()));
         tracker
     }
@@ -957,7 +975,7 @@ mod tests {
             SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
         );
 
-        let ticket = tracker.begin_restore();
+        let ticket = due_restore(&tracker);
         assert!(tracker.finish_restore(ticket, &ran()));
         assert!(tracker.is_tracking());
         assert!(matches!(docked(&tracker), SnapshotUpdate::Updated(_)));
@@ -1014,12 +1032,12 @@ mod tests {
     fn restore_begun_before_a_suspension_does_not_resume() {
         // Profile A is restored; while its restore runs, the user applies profile B.
         let mut tracker = SnapshotTracker::new();
-        let restore_a = tracker.begin_restore();
+        let restore_a = due_restore(&tracker);
         tracker.on_apply();
         assert!(!tracker.finish_restore(restore_a, &ran()));
         assert!(!tracker.is_tracking());
 
-        let restore_b = tracker.begin_restore();
+        let restore_b = due_restore(&tracker);
         assert!(tracker.finish_restore(restore_b, &ran()));
         assert!(tracker.is_tracking());
     }
@@ -1074,7 +1092,7 @@ mod tests {
         // active, so the daemon restores it, and only then tracks again.
         tracker.on_setup_change();
         tracker.on_setup_change();
-        let ticket = tracker.begin_restore();
+        let ticket = due_restore(&tracker);
         assert!(tracker.finish_restore(ticket, &ran()));
         assert_eq!(
             tracker.update(
@@ -1119,7 +1137,7 @@ mod tests {
         let mut tracker = tracking();
         let read = tracker.begin_read();
         tracker.on_wm_event(WmEvent::OutputsChanged);
-        let ticket = tracker.begin_restore();
+        let ticket = due_restore(&tracker);
         assert!(tracker.finish_restore(ticket, &ran()));
         assert!(tracker.is_tracking());
         assert_eq!(
@@ -1133,6 +1151,76 @@ mod tests {
             ),
             SnapshotUpdate::Ignored(IgnoreReason::StaleRead)
         );
+    }
+
+    #[test]
+    fn read_while_suspended_is_stale_after_the_restore() {
+        // After an unplug and replug the tracker is suspended. The daemon handles a
+        // workspace event and reads the evacuated state with the profile's outputs back;
+        // the restore then runs and finishes before that update is applied. The state shows
+        // the arrangement the restore has just replaced.
+        let mut workspaces = evacuated_workspaces();
+        workspaces.push(ws("5", DOCK, "visible"));
+        let evacuated = state(workspaces);
+        let docked_outputs = outputs(&[PANEL, DOCK], &[]);
+        let snapshot = docked_snapshot();
+
+        let mut tracker = tracking();
+        tracker.on_wm_event(WmEvent::OutputsChanged);
+        tracker.on_wm_event(WmEvent::WorkspacesChanged);
+        let read = tracker.begin_read();
+        let ticket = due_restore(&tracker);
+        assert!(tracker.finish_restore(ticket, &ran()));
+        assert!(tracker.is_tracking());
+        assert_eq!(
+            tracker.update(
+                read,
+                &snapshot,
+                &docked_outputs,
+                &evacuated,
+                &docked_setup(),
+                &docked_profile(),
+            ),
+            SnapshotUpdate::Ignored(IgnoreReason::StaleRead)
+        );
+
+        // A state read after the restore is taken.
+        assert_eq!(
+            tracker.update(
+                tracker.begin_read(),
+                &snapshot,
+                &docked_outputs,
+                &docked_state(),
+                &docked_setup(),
+                &docked_profile(),
+            ),
+            SnapshotUpdate::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_due_restore_resumes_once() {
+        // Two tickets from the same due restore: the first to finish resumes, and the
+        // second, finishing while tracking, changes nothing.
+        let mut tracker = SnapshotTracker::new();
+        let first = due_restore(&tracker);
+        let second = due_restore(&tracker);
+        assert!(tracker.finish_restore(first, &ran()));
+        let read = tracker.begin_read();
+        assert!(!tracker.finish_restore(second, &ran()));
+        assert!(tracker.is_tracking());
+        assert!(matches!(
+            tracker.update(
+                read,
+                &WmSnapshot::default(),
+                &outputs(&[PANEL, DOCK], &[]),
+                &docked_state(),
+                &docked_setup(),
+                &docked_profile(),
+            ),
+            SnapshotUpdate::Updated(_)
+        ));
+        assert!(!due(&tracker, true, Some(&outputs(&[PANEL, DOCK], &[]))));
     }
 
     #[test]
@@ -1187,7 +1275,7 @@ mod tests {
         let mut tracker = tracking();
         tracker.on_setup_change();
         tracker.on_apply();
-        let ticket = tracker.begin_restore();
+        let ticket = due_restore(&tracker);
         tracker.on_wm_event(WmEvent::OutputsChanged);
         tracker.on_wm_event(WmEvent::WorkspacesChanged);
         assert_eq!(
@@ -1203,7 +1291,7 @@ mod tests {
         );
         // i3 only reported DP-1 after this restore was planned: it does not release.
         assert!(!tracker.finish_restore(ticket, &ran()));
-        let ticket = tracker.begin_restore();
+        let ticket = due_restore(&tracker);
         assert!(tracker.finish_restore(ticket, &ran()));
         assert!(tracker.is_tracking());
     }
@@ -1273,7 +1361,9 @@ mod tests {
 
     /// Asks [`SnapshotTracker::restore_due`] for the docked profile and setup.
     fn due(tracker: &SnapshotTracker, settled: bool, wm: Option<&[WmOutput]>) -> bool {
-        tracker.restore_due(settled, &docked_setup(), Some(&docked_profile()), wm)
+        tracker
+            .restore_due(settled, &docked_setup(), Some(&docked_profile()), wm)
+            .is_some()
     }
 
     #[test]
@@ -1285,7 +1375,9 @@ mod tests {
         assert!(!due(&tracking(), true, Some(&docked)), "already tracking");
         assert!(!due(&tracker, false, Some(&docked)), "display not settled");
         assert!(
-            !tracker.restore_due(true, &docked_setup(), None, Some(&docked)),
+            tracker
+                .restore_due(true, &docked_setup(), None, Some(&docked))
+                .is_none(),
             "no profile active"
         );
         assert!(!due(&tracker, true, None), "window manager not reachable");
@@ -1294,12 +1386,14 @@ mod tests {
             "profile's outputs not active yet"
         );
         assert!(
-            !tracker.restore_due(
-                true,
-                &laptop_setup(),
-                Some(&docked_profile()),
-                Some(&docked)
-            ),
+            tracker
+                .restore_due(
+                    true,
+                    &laptop_setup(),
+                    Some(&docked_profile()),
+                    Some(&docked)
+                )
+                .is_none(),
             "profile monitor not connected"
         );
     }
@@ -1310,8 +1404,11 @@ mod tests {
             outputs: [(MonitorId::Internal, enabled(0)), (external(), enabled(0))].into(),
         };
         let tracker = SnapshotTracker::new();
-        let due =
-            |wm: &[WmOutput]| tracker.restore_due(true, &docked_setup(), Some(&profile), Some(wm));
+        let due = |wm: &[WmOutput]| {
+            tracker
+                .restore_due(true, &docked_setup(), Some(&profile), Some(wm))
+                .is_some()
+        };
         assert!(due(&outputs(&[PANEL], &[DOCK])));
         assert!(!due(&outputs(&[PANEL, DOCK], &[])));
     }
@@ -1345,7 +1442,7 @@ mod tests {
         let docked = outputs(&[PANEL, DOCK], &[]);
         assert!(due(&tracker, true, Some(&docked)));
 
-        let ticket = tracker.begin_restore();
+        let ticket = due_restore(&tracker);
         assert!(tracker.finish_restore(ticket, &ran()));
         assert!(!due(&tracker, true, Some(&docked)));
     }
@@ -1372,7 +1469,7 @@ mod tests {
         let mut tracker = SnapshotTracker::new();
         tracker.on_apply();
         assert!(due(&tracker, true, Some(&docked)));
-        let ticket = tracker.begin_restore();
+        let ticket = due_restore(&tracker);
         fake.fail_next(Call::Execute, WmError::Connection("broken pipe".to_owned()));
         let executed = wm.execute(&restore);
         assert!(executed.is_err());
@@ -1401,7 +1498,7 @@ mod tests {
         // releases the latch.
         assert!(!due(&tracker, true, None));
         assert!(due(&tracker, true, Some(&docked)));
-        let ticket = tracker.begin_restore();
+        let ticket = due_restore(&tracker);
         let executed = wm.execute(&restore);
         assert!(tracker.finish_restore(ticket, &executed));
         assert!(tracker.is_tracking());
@@ -1411,7 +1508,7 @@ mod tests {
     fn restore_with_failed_commands_has_run() {
         // A workspace that is gone makes its command fail (R-WM-4); the restore still ran.
         let mut tracker = SnapshotTracker::new();
-        let ticket = tracker.begin_restore();
+        let ticket = due_restore(&tracker);
         let executed = Ok(vec![
             CommandOutcome::Succeeded,
             CommandOutcome::Failed {
