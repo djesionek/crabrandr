@@ -104,7 +104,7 @@ impl Config {
         set_uint(root, "", "debounce_ms", &mut c.debounce_ms)?;
         set_bool(root, "", "auto_save", &mut c.auto_save)?;
         set_bool(root, "", "lid_aware", &mut c.lid_aware)?;
-        set_uint(root, "", "confirm_timeout_s", &mut c.confirm_timeout_s)?;
+        set_uint_min(root, "", "confirm_timeout_s", 1, &mut c.confirm_timeout_s)?;
         set_bool(root, "", "tray", &mut c.tray)?;
         if let Some(item) = root.get("on_unknown_setup") {
             c.on_unknown_setup = parse_on_unknown(item)?;
@@ -117,7 +117,13 @@ impl Config {
         if let Some(t) = sub_table(root, "hooks")? {
             set_strings(t, "hooks.", "pre_apply", &mut c.hooks.pre_apply)?;
             set_strings(t, "hooks.", "post_apply", &mut c.hooks.post_apply)?;
-            set_uint(t, "hooks.", "hook_timeout_s", &mut c.hooks.hook_timeout_s)?;
+            set_uint_min(
+                t,
+                "hooks.",
+                "hook_timeout_s",
+                1,
+                &mut c.hooks.hook_timeout_s,
+            )?;
         }
         Ok(c)
     }
@@ -164,11 +170,27 @@ fn set_bool(t: &Table, prefix: &str, name: &str, out: &mut bool) -> Result<(), C
 }
 
 fn set_uint(t: &Table, prefix: &str, name: &str, out: &mut u64) -> Result<(), ConfigError> {
+    set_uint_min(t, prefix, name, 0, out)
+}
+
+fn set_uint_min(
+    t: &Table,
+    prefix: &str,
+    name: &str,
+    min: u64,
+    out: &mut u64,
+) -> Result<(), ConfigError> {
     if let Some(item) = t.get(name) {
+        let expected = if min == 0 {
+            "a non-negative integer"
+        } else {
+            "an integer of at least 1"
+        };
         *out = item
             .as_integer()
             .and_then(|i| u64::try_from(i).ok())
-            .ok_or_else(|| invalid(prefix, name, "a non-negative integer", item))?;
+            .filter(|v| *v >= min)
+            .ok_or_else(|| invalid(prefix, name, expected, item))?;
     }
     Ok(())
 }
@@ -234,11 +256,19 @@ mod tests {
 
     #[test]
     fn load_reads_file() {
-        let path =
-            std::env::temp_dir().join(format!("crabrandr-config-{}.toml", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "crabrandr-config-load-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
         fs::write(&path, "debounce_ms = 100\n").unwrap();
         let c = Config::load(&path);
-        fs::remove_file(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
         assert_eq!(c.unwrap().debounce_ms, 100);
     }
 
@@ -292,8 +322,38 @@ mod tests {
             e.contains("`hooks.pre_apply`") && e.contains("array of strings"),
             "{e}"
         );
+        let e = err("confirm_timeout_s = 0");
+        assert!(
+            e.contains("`confirm_timeout_s`") && e.contains("at least 1"),
+            "{e}"
+        );
+        let e = err("[hooks]\nhook_timeout_s = 0");
+        assert!(
+            e.contains("`hooks.hook_timeout_s`") && e.contains("at least 1"),
+            "{e}"
+        );
+        let e = err("[hooks]\nhook_timeout_s = -1");
+        assert!(
+            e.contains("`hooks.hook_timeout_s`") && e.contains("at least 1"),
+            "{e}"
+        );
+        let e = err("[restore]\nworkspaces = \"on\"");
+        assert!(e.contains("`restore.workspaces`"), "{e}");
+        let e = err("[restore]\nfocus = 0");
+        assert!(e.contains("`restore.focus`"), "{e}");
         let e = err("hooks = 3");
         assert!(e.contains("`hooks`") && e.contains("a table"), "{e}");
+    }
+
+    #[test]
+    fn zero_debounce_is_valid_and_minimum_timeouts_accepted() {
+        let c =
+            Config::parse("debounce_ms = 0\nconfirm_timeout_s = 1\n[hooks]\nhook_timeout_s = 1")
+                .unwrap();
+        assert_eq!(
+            (c.debounce_ms, c.confirm_timeout_s, c.hooks.hook_timeout_s),
+            (0, 1, 1)
+        );
     }
 
     #[test]
