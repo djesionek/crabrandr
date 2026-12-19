@@ -98,13 +98,17 @@ pub trait WmIntegration {
 }
 
 // core, pure. `WmState` places workspaces on connectors, `WmSnapshot` on monitors; the
-// `Setup` translates between the two. `profile` is the active profile's layout. With
-// mirrored outputs the snapshot names whichever clone the window manager kept active.
+// `Setup` translates between the two. `profile` is the active profile's layout. When
+// monitors mirror each other, the snapshot names the monitor whose output the window
+// manager kept active.
 fn update_snapshot(previous: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout) -> SnapshotUpdate;
-// The latch over it (R-WM-2): suspended on an output change, a setup change or an apply,
-// resumed by a restore that began after the last suspension. The daemon calls
-// `SnapshotTracker::update`, which has the same parameters.
-struct SnapshotTracker; // on_wm_event, on_setup_change, on_apply, begin_restore, finish_restore, update
+// The latch over it (R-WM-2): suspended on an output change, a resync, a setup change or
+// an apply; `restore_due` says when to restore (R-WM-3); resumed by a restore that began
+// after the last suspension and ran to the end. The daemon calls
+// `SnapshotTracker::update`, which has the same parameters as `update_snapshot`.
+struct SnapshotTracker; // on_wm_event, on_setup_change, on_apply, restore_due, begin_restore, finish_restore, update
+fn restore_due(&self, display_settled: bool, setup: &Setup, profile: Option<&Layout>, wm_outputs: Option<&[WmOutput]>) -> bool;
+fn finish_restore(&mut self, ticket: RestoreTicket, executed: &Result<Vec<CommandOutcome>, WmError>) -> bool;
 fn plan_restore(snapshot: &WmSnapshot, state: &WmState, setup: &Setup, switches: &RestoreSwitches) -> RestorePlan;
 ```
 

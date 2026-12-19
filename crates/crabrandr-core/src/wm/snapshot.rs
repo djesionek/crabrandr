@@ -10,15 +10,15 @@
 //! That guard judges a single moment. When an output drops out and comes back before the
 //! daemon looks, i3's outputs match the profile again while the workspaces are still
 //! evacuated. [`SnapshotTracker`] therefore latches the guard: it suspends updates on every
-//! output change, setup change and apply, and resumes only once a restore has put the
-//! snapshot's arrangement back (R-WM-2, R-WM-3).
+//! output change, setup change and apply, says when a restore is due, and resumes only once
+//! a restore has put the snapshot's arrangement back (R-WM-2, R-WM-3).
 //!
 //! Both are pure: the daemon queries the window manager and the display backend, hands the
 //! results in and keeps what comes back.
 
 use std::collections::BTreeSet;
 
-use super::{WmEvent, WmOutput, WmSnapshot, WmState, WorkspaceSnapshot};
+use super::{CommandOutcome, WmError, WmEvent, WmOutput, WmSnapshot, WmState, WorkspaceSnapshot};
 use crate::model::{ConnectorName, Layout, MonitorId, Position, Setup};
 
 /// What [`update_snapshot`] decided.
@@ -71,8 +71,8 @@ pub enum IgnoreReason {
 ///
 /// - every monitor `profile` turns on is connected in `setup`;
 /// - the window manager's active outputs are exactly those monitors' connectors, except
-///   that of monitors placed at the same position (mirrored) exactly one is active: i3
-///   treats outputs that share a top-left corner as clones and keeps only one of them;
+///   that monitors the profile places at the same position mirror each other, and of
+///   their outputs exactly one is active: i3 keeps only one output of them;
 /// - every workspace is on an active output, and each active output shows a workspace.
 ///
 /// The last rule covers a window manager whose output list and workspaces were queried on
@@ -81,8 +81,9 @@ pub enum IgnoreReason {
 ///
 /// In the snapshot each workspace is placed on the monitor its connector carries in
 /// `setup`, so that a monitor that comes back on another connector still gets its
-/// workspaces (SPEC §7 case 2). With mirrored monitors, the workspaces are placed on the
-/// monitor of whichever clone the window manager kept active. Windows are kept as reported.
+/// workspaces (SPEC §7 case 2). When monitors mirror each other, the workspaces are placed
+/// on the monitor whose output the window manager kept active. Windows are kept as
+/// reported.
 ///
 /// The guard only sees the moment it is called: a monitor that drops out and comes back
 /// before the caller looks leaves the outputs matching and the workspaces evacuated, and
@@ -112,17 +113,19 @@ pub fn update_snapshot(
 /// The tracker therefore suspends updates whenever the arrangement may have been changed
 /// for the user:
 ///
-/// - on [`WmEvent::OutputsChanged`], through [`on_wm_event`](Self::on_wm_event);
+/// - on [`WmEvent::OutputsChanged`], and on [`WmEvent::Resync`] because the missed events
+///   may include an output change, through [`on_wm_event`](Self::on_wm_event);
 /// - on every change the display backend reports, as it arrives and before the debounce
 ///   settles, through [`on_setup_change`](Self::on_setup_change);
 /// - before every apply touches the display, through [`on_apply`](Self::on_apply).
 ///
-/// It resumes when a restore (R-WM-3) that began after the last suspension has finished:
-/// [`begin_restore`](Self::begin_restore) hands out a [`RestoreTicket`] and
-/// [`finish_restore`](Self::finish_restore) takes it back. A restore that began earlier was
-/// planned for an arrangement that has changed since, and does not count. Since a restore
-/// runs on start and after every settled setup change that ends with a profile active
-/// (R-WM-3), every suspension is followed by one.
+/// While suspended, [`restore_due`](Self::restore_due) tells the daemon when to restore
+/// (R-WM-3). It resumes when a restore that began after the last suspension has run to the
+/// end: [`begin_restore`](Self::begin_restore) hands out a [`RestoreTicket`] and
+/// [`finish_restore`](Self::finish_restore) takes it back with the restore's result. A
+/// restore that began earlier was planned for an arrangement that has changed since, and
+/// does not count; one cut off because the window manager could not be reached does not
+/// count either, so a half-restored arrangement is never recorded.
 ///
 /// A new tracker is suspended, so the daemon restores before it first tracks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -148,10 +151,10 @@ impl SnapshotTracker {
         self.tracking
     }
 
-    /// Takes note of a window manager event. [`WmEvent::OutputsChanged`] suspends; other
-    /// events change nothing here.
+    /// Takes note of a window manager event. [`WmEvent::OutputsChanged`] and
+    /// [`WmEvent::Resync`] suspend; other events change nothing here.
     pub fn on_wm_event(&mut self, event: WmEvent) {
-        if event == WmEvent::OutputsChanged {
+        if matches!(event, WmEvent::OutputsChanged | WmEvent::Resync) {
             self.suspend();
         }
     }
@@ -168,24 +171,61 @@ impl SnapshotTracker {
         self.suspend();
     }
 
-    /// Starts a restore. Hand the ticket to [`finish_restore`](Self::finish_restore) once
-    /// the restore has run.
+    /// Whether the active profile's snapshot should be restored now (R-WM-3): the tracker
+    /// is suspended, the display has settled, a profile is active, and the window manager
+    /// is reachable and reports that profile's outputs as active.
+    ///
+    /// - `display_settled`: no display change is waiting for the debounce.
+    /// - `setup`: the current setup.
+    /// - `profile`: the active profile's layout, or `None` if no profile is active.
+    /// - `wm_outputs`: the window manager's outputs, or `None` if it cannot be reached.
+    ///
+    /// The profile's outputs are active under the same rule [`update_snapshot`] applies,
+    /// mirrored monitors included. Whether a layout had to be applied does not matter.
+    /// The daemon asks again whenever one of these may have changed: when the debounce
+    /// settles, after an apply, on window manager events and when it connects to the
+    /// window manager. The answer stays `true` until a restore has finished.
+    pub fn restore_due(
+        &self,
+        display_settled: bool,
+        setup: &Setup,
+        profile: Option<&Layout>,
+        wm_outputs: Option<&[WmOutput]>,
+    ) -> bool {
+        match (self.tracking, display_settled, profile, wm_outputs) {
+            (false, true, Some(profile), Some(outputs)) => {
+                profile_outputs_active(outputs, setup, profile).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    /// Starts a restore. Hand the ticket to [`finish_restore`](Self::finish_restore) with
+    /// the restore's result.
     pub fn begin_restore(&self) -> RestoreTicket {
         RestoreTicket(self.suspensions)
     }
 
-    /// Ends a restore and resumes tracking, unless something suspended the tracker after
-    /// `ticket` was issued. Returns whether tracking resumed.
+    /// Ends a restore and resumes tracking if it ran to the end and nothing suspended the
+    /// tracker after `ticket` was issued. Returns whether tracking resumed.
     ///
-    /// A restore has run when its commands were executed, also when parts of it are
-    /// switched off (R-WM-5) or single commands failed because a workspace or window was
-    /// gone (R-WM-4). One that could not reach the window manager has not run.
-    pub fn finish_restore(&mut self, ticket: RestoreTicket) -> bool {
-        let current = ticket.0 == self.suspensions;
-        if current {
+    /// `executed` is what [`WmIntegration::execute`](super::WmIntegration::execute)
+    /// returned for the restore's commands; a restore with nothing to do passes `Ok` with
+    /// no outcomes. Single failed commands, as for a workspace or window that is gone
+    /// (R-WM-4), still count as run, and so do restore parts that are switched off
+    /// (R-WM-5). An `Err` means the window manager could not be reached and some commands
+    /// may not have run: the arrangement may be half restored, so the tracker stays
+    /// suspended and [`restore_due`](Self::restore_due) asks for the restore again.
+    pub fn finish_restore(
+        &mut self,
+        ticket: RestoreTicket,
+        executed: &Result<Vec<CommandOutcome>, WmError>,
+    ) -> bool {
+        let resumed = executed.is_ok() && ticket.0 == self.suspensions;
+        if resumed {
             self.tracking = true;
         }
-        current
+        resumed
     }
 
     /// [`update_snapshot`], while tracking; [`IgnoreReason::AwaitingRestore`] while
@@ -218,8 +258,51 @@ fn snapshot_of(
     setup: &Setup,
     profile: &Layout,
 ) -> Result<WmSnapshot, IgnoreReason> {
-    // The connectors the profile turns on, grouped by position: of a group of mirrored
-    // outputs, the window manager keeps one active.
+    let active = profile_outputs_active(outputs, setup, profile)?;
+
+    let mut workspaces = Vec::with_capacity(state.workspaces.len());
+    for workspace in &state.workspaces {
+        let monitor = active
+            .contains(&workspace.output)
+            .then(|| setup.monitor_of(&workspace.output))
+            .flatten()
+            .ok_or_else(|| IgnoreReason::WorkspaceOffProfile {
+                workspace: workspace.name.clone(),
+                output: workspace.output.clone(),
+            })?;
+        workspaces.push(WorkspaceSnapshot {
+            name: workspace.name.clone(),
+            monitor: monitor.clone(),
+            visible: workspace.visible,
+            focused: workspace.focused,
+        });
+    }
+
+    if let Some(bare) = active.iter().find(|connector| {
+        !state
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.visible && &workspace.output == *connector)
+    }) {
+        return Err(IgnoreReason::OutputWithoutWorkspace(bare.clone()));
+    }
+
+    Ok(WmSnapshot {
+        workspaces,
+        windows: state.windows.clone(),
+    })
+}
+
+/// The window manager's active outputs, if they are the ones `profile` turns on in `setup`:
+/// one connector per enabled monitor, except that monitors placed at the same position
+/// mirror each other and i3 keeps only one output of them active.
+fn profile_outputs_active(
+    outputs: &[WmOutput],
+    setup: &Setup,
+    profile: &Layout,
+) -> Result<BTreeSet<ConnectorName>, IgnoreReason> {
+    // The connectors the profile turns on, grouped by position: a group holds the outputs
+    // of monitors that mirror each other.
     let mut connectors = BTreeSet::new();
     let mut groups: Vec<(Position, BTreeSet<ConnectorName>)> = Vec::new();
     for (monitor, config) in &profile.outputs {
@@ -255,38 +338,7 @@ fn snapshot_of(
             active,
         });
     }
-
-    let mut workspaces = Vec::with_capacity(state.workspaces.len());
-    for workspace in &state.workspaces {
-        let monitor = active
-            .contains(&workspace.output)
-            .then(|| setup.monitor_of(&workspace.output))
-            .flatten()
-            .ok_or_else(|| IgnoreReason::WorkspaceOffProfile {
-                workspace: workspace.name.clone(),
-                output: workspace.output.clone(),
-            })?;
-        workspaces.push(WorkspaceSnapshot {
-            name: workspace.name.clone(),
-            monitor: monitor.clone(),
-            visible: workspace.visible,
-            focused: workspace.focused,
-        });
-    }
-
-    if let Some(bare) = active.iter().find(|connector| {
-        !state
-            .workspaces
-            .iter()
-            .any(|workspace| workspace.visible && &workspace.output == *connector)
-    }) {
-        return Err(IgnoreReason::OutputWithoutWorkspace(bare.clone()));
-    }
-
-    Ok(WmSnapshot {
-        workspaces,
-        windows: state.windows.clone(),
-    })
+    Ok(active)
 }
 
 #[cfg(test)]
@@ -296,7 +348,10 @@ mod tests {
         LidState, OutputConfig, OutputSettings, Position, Reflection, RequestedMode, Rotation,
         Scale,
     };
-    use crate::wm::{ContainerId, Window, WindowId, WorkspaceState, X11WindowId};
+    use crate::wm::fake::{Call, FakeWm};
+    use crate::wm::{
+        ContainerId, Window, WindowId, WmCommand, WmIntegration, WorkspaceState, X11WindowId,
+    };
 
     const PANEL: &str = "eDP-1";
     const DOCK: &str = "DP-1";
@@ -551,7 +606,7 @@ mod tests {
 
     #[test]
     fn mirrored_monitors_need_exactly_one_active_output() {
-        // Mirror: both monitors at the origin. i3 treats them as clones and keeps one.
+        // Both monitors at the origin mirror each other; i3 keeps only one output of them.
         let profile = Layout {
             outputs: [(MonitorId::Internal, enabled(0)), (external(), enabled(0))].into(),
         };
@@ -811,11 +866,16 @@ mod tests {
         }
     }
 
+    /// What a restore whose commands all ran returns from `execute`.
+    fn ran() -> Result<Vec<CommandOutcome>, WmError> {
+        Ok(vec![CommandOutcome::Succeeded])
+    }
+
     /// A tracker that has finished a restore, as after the daemon's start.
     fn tracking() -> SnapshotTracker {
         let mut tracker = SnapshotTracker::new();
         let ticket = tracker.begin_restore();
-        assert!(tracker.finish_restore(ticket));
+        assert!(tracker.finish_restore(ticket, &ran()));
         tracker
     }
 
@@ -852,7 +912,7 @@ mod tests {
         );
 
         let ticket = tracker.begin_restore();
-        assert!(tracker.finish_restore(ticket));
+        assert!(tracker.finish_restore(ticket, &ran()));
         assert!(tracker.is_tracking());
         assert!(matches!(docked(&tracker), SnapshotUpdate::Updated(_)));
     }
@@ -878,8 +938,9 @@ mod tests {
     #[test]
     fn output_events_setup_changes_and_applies_suspend() {
         type Suspend = fn(&mut SnapshotTracker);
-        let suspensions: [(&str, Suspend); 3] = [
+        let suspensions: [(&str, Suspend); 4] = [
             ("output event", |t| t.on_wm_event(WmEvent::OutputsChanged)),
+            ("resync", |t| t.on_wm_event(WmEvent::Resync)),
             ("setup change", SnapshotTracker::on_setup_change),
             ("apply", SnapshotTracker::on_apply),
         ];
@@ -895,7 +956,6 @@ mod tests {
             WmEvent::WindowsChanged,
             WmEvent::Restarting,
             WmEvent::Exiting,
-            WmEvent::Resync,
         ] {
             tracker.on_wm_event(event);
             assert!(tracker.is_tracking(), "{event:?}");
@@ -908,11 +968,11 @@ mod tests {
         let mut tracker = SnapshotTracker::new();
         let restore_a = tracker.begin_restore();
         tracker.on_apply();
-        assert!(!tracker.finish_restore(restore_a));
+        assert!(!tracker.finish_restore(restore_a, &ran()));
         assert!(!tracker.is_tracking());
 
         let restore_b = tracker.begin_restore();
-        assert!(tracker.finish_restore(restore_b));
+        assert!(tracker.finish_restore(restore_b, &ran()));
         assert!(tracker.is_tracking());
     }
 
@@ -954,7 +1014,7 @@ mod tests {
         // The debounce settles on the setup it started from; the docked profile is still
         // active, so the daemon restores it, and only then tracks again.
         let ticket = tracker.begin_restore();
-        assert!(tracker.finish_restore(ticket));
+        assert!(tracker.finish_restore(ticket, &ran()));
         assert_eq!(
             tracker.update(
                 &snapshot,
@@ -1026,9 +1086,9 @@ mod tests {
             SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
         );
         // i3 only reported DP-1 after this restore was planned: it does not release.
-        assert!(!tracker.finish_restore(ticket));
+        assert!(!tracker.finish_restore(ticket, &ran()));
         let ticket = tracker.begin_restore();
-        assert!(tracker.finish_restore(ticket));
+        assert!(tracker.finish_restore(ticket, &ran()));
         assert!(tracker.is_tracking());
     }
 
@@ -1092,5 +1152,154 @@ mod tests {
                 .all(|w| w.monitor == MonitorId::Internal)
         );
         assert_eq!(snapshot.windows.len(), 4);
+    }
+
+    /// Asks [`SnapshotTracker::restore_due`] for the docked profile and setup.
+    fn due(tracker: &SnapshotTracker, settled: bool, wm: Option<&[WmOutput]>) -> bool {
+        tracker.restore_due(settled, &docked_setup(), Some(&docked_profile()), wm)
+    }
+
+    #[test]
+    fn restore_is_due_only_when_every_condition_holds() {
+        let docked = outputs(&[PANEL, DOCK], &[]);
+        let tracker = SnapshotTracker::new();
+        assert!(due(&tracker, true, Some(&docked)));
+
+        assert!(!due(&tracking(), true, Some(&docked)), "already tracking");
+        assert!(!due(&tracker, false, Some(&docked)), "display not settled");
+        assert!(
+            !tracker.restore_due(true, &docked_setup(), None, Some(&docked)),
+            "no profile active"
+        );
+        assert!(!due(&tracker, true, None), "window manager not reachable");
+        assert!(
+            !due(&tracker, true, Some(&outputs(&[PANEL], &[DOCK]))),
+            "profile's outputs not active yet"
+        );
+        assert!(
+            !tracker.restore_due(
+                true,
+                &laptop_setup(),
+                Some(&docked_profile()),
+                Some(&docked)
+            ),
+            "profile monitor not connected"
+        );
+    }
+
+    #[test]
+    fn restore_is_due_for_mirrored_monitors_with_one_output_active() {
+        let profile = Layout {
+            outputs: [(MonitorId::Internal, enabled(0)), (external(), enabled(0))].into(),
+        };
+        let tracker = SnapshotTracker::new();
+        let due =
+            |wm: &[WmOutput]| tracker.restore_due(true, &docked_setup(), Some(&profile), Some(wm));
+        assert!(due(&outputs(&[PANEL], &[DOCK])));
+        assert!(!due(&outputs(&[PANEL, DOCK], &[])));
+    }
+
+    #[test]
+    fn restore_on_start_waits_for_the_window_manager() {
+        // The service starts before i3: nothing to restore yet, and nothing is recorded.
+        let tracker = SnapshotTracker::new();
+        assert!(!due(&tracker, true, None));
+        assert_eq!(
+            tracker.update(
+                &WmSnapshot::default(),
+                &outputs(&[PANEL, DOCK], &[]),
+                &docked_state(),
+                &docked_setup(),
+                &docked_profile()
+            ),
+            SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
+        );
+        // i3 comes up with the profile's outputs: the restore is due.
+        assert!(due(&tracker, true, Some(&outputs(&[PANEL, DOCK], &[]))));
+    }
+
+    #[test]
+    fn output_event_without_a_display_change_makes_a_restore_due() {
+        // i3 also reports output property changes (a backlight change, say) with no
+        // display event. Nothing settles, as nothing was pending; the restore is due.
+        let mut tracker = tracking();
+        tracker.on_wm_event(WmEvent::OutputsChanged);
+        let docked = outputs(&[PANEL, DOCK], &[]);
+        assert!(due(&tracker, true, Some(&docked)));
+
+        let ticket = tracker.begin_restore();
+        assert!(tracker.finish_restore(ticket, &ran()));
+        assert!(!due(&tracker, true, Some(&docked)));
+    }
+
+    #[test]
+    fn restore_cut_off_by_a_connection_error_has_not_run() {
+        let snapshot = pre_unplug_snapshot();
+        let docked = outputs(&[PANEL, DOCK], &[]);
+        let fake = FakeWm::with_state(docked.clone(), state(evacuated_workspaces()));
+        let mut wm = fake.clone();
+        let restore = [
+            WmCommand::MoveWorkspaceToOutput {
+                workspace: "3".to_owned(),
+                output: connector(DOCK),
+            },
+            WmCommand::MoveWorkspaceToOutput {
+                workspace: "4".to_owned(),
+                output: connector(DOCK),
+            },
+        ];
+
+        // Back in the dock: the restore is due and starts, but the connection to i3 breaks
+        // in the middle. Workspace 3 has moved back, workspace 4 has not.
+        let mut tracker = SnapshotTracker::new();
+        tracker.on_apply();
+        assert!(due(&tracker, true, Some(&docked)));
+        let ticket = tracker.begin_restore();
+        fake.fail_next(Call::Execute, WmError::Connection("broken pipe".to_owned()));
+        let executed = wm.execute(&restore);
+        assert!(executed.is_err());
+        assert!(!tracker.finish_restore(ticket, &executed));
+        assert!(!tracker.is_tracking());
+
+        let half_restored = state(vec![
+            ws("1", PANEL, "visible"),
+            ws("2", PANEL, ""),
+            ws("3", DOCK, "focused"),
+            ws("4", PANEL, ""),
+        ]);
+        assert_eq!(
+            tracker.update(
+                &snapshot,
+                &docked,
+                &half_restored,
+                &docked_setup(),
+                &docked_profile()
+            ),
+            SnapshotUpdate::Ignored(IgnoreReason::AwaitingRestore)
+        );
+
+        // Not due while i3 is unreachable; due again once it answers, and that restore
+        // releases the latch.
+        assert!(!due(&tracker, true, None));
+        assert!(due(&tracker, true, Some(&docked)));
+        let ticket = tracker.begin_restore();
+        let executed = wm.execute(&restore);
+        assert!(tracker.finish_restore(ticket, &executed));
+        assert!(tracker.is_tracking());
+    }
+
+    #[test]
+    fn restore_with_failed_commands_has_run() {
+        // A workspace that is gone makes its command fail (R-WM-4); the restore still ran.
+        let mut tracker = SnapshotTracker::new();
+        let ticket = tracker.begin_restore();
+        let executed = Ok(vec![
+            CommandOutcome::Succeeded,
+            CommandOutcome::Failed {
+                reason: "no such workspace".to_owned(),
+            },
+        ]);
+        assert!(tracker.finish_restore(ticket, &executed));
+        assert!(tracker.is_tracking());
     }
 }
