@@ -81,8 +81,12 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 - **R-X11-1** Query all outputs with connection state, available modes and refresh rates,
   current mode, position, rotation, reflection, scale, primary flag and raw EDID.
 - **R-X11-2** Apply a layout natively through RandR, without calling the `xrandr` binary.
-- **R-X11-3** Apply is all-or-nothing from the user's point of view: if any step fails,
-  the previous layout is restored and the error names the output and the step.
+- **R-X11-3** Apply is all-or-nothing from the user's point of view. A layout the display
+  system cannot take (mode not offered, not enough CRTCs) is rejected before anything
+  changes. If a step fails, the previous layout is restored and the error names the step
+  and, for a step that belongs to one output, that output (a screen size change belongs to
+  none). If restoring fails too, or the connection is lost during the apply, the error says
+  so: the layout may then be partly applied.
 - **R-X11-4** Emit an event when outputs are connected, disconnected or changed. Events are
   debounced (default 500 ms, configurable) because docks report outputs one after another.
 - **R-X11-5** Never apply a layout that leaves zero enabled outputs. Such a request is

@@ -1,8 +1,16 @@
-//! An in-memory [`DisplayBackend`] for tests, scripted from the test.
+//! An in-memory display system for tests, scripted from the test.
 //!
-//! Clones share state: hand one clone to the code under test and script the other.
-//! Outputs can be connected, disconnected and removed, the next apply can be made to fail at
-//! a chosen output and step, and the connection can be dropped.
+//! [`FakeDisplay`] is the display system and the script handle; [`FakeDisplay::backend`]
+//! opens a connection to it, a [`FakeBackend`], to hand to the code under test. Outputs
+//! can be connected, disconnected and removed; an apply can be made to fail at any step,
+//! to fail its rollback too, or to lose the connection; the connection can be dropped.
+//!
+//! An apply runs the steps [`FakeDisplay::steps`] lists, changing the state one step at a
+//! time and reporting each change as a real display system would. A rollback restores the
+//! state from before the apply and reports those changes too.
+//!
+//! The model is simple: every CRTC is free, the screen has no size limit, and a requested
+//! mode must match an offered mode exactly (refresh rate in millihertz, if requested).
 
 use std::{
     collections::BTreeMap,
@@ -10,52 +18,119 @@ use std::{
 };
 
 use super::{ApplyError, ApplyStep, BackendError, BackendEvent, DisplayBackend, EventReceiver};
-use crate::model::{Connection, ConnectorName, Output, OutputConfig, ResolvedLayout};
+use crate::model::{
+    Connection, ConnectorName, Output, OutputConfig, OutputSettings, RequestedMode, ResolvedLayout,
+};
 
-/// The message every error carries while the fake's connection is down.
-const CONNECTION_LOST: &str = "fake connection dropped";
+/// The message of [`BackendError::ConnectionLost`] after [`FakeDisplay::drop_connection`].
+pub const CONNECTION_DROPPED: &str = "fake connection dropped";
 
-/// An in-memory display backend. See the [module docs](self).
-#[derive(Debug, Clone, Default)]
-pub struct FakeBackend {
+/// The message of the [`BackendError::ConnectionLost`] item every open subscription
+/// receives when the last [`FakeDisplay`] and [`FakeBackend`] of a display are dropped.
+pub const DISPLAY_DROPPED: &str = "fake display dropped";
+
+/// One step of an apply: what it does, and the output it belongs to, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub output: Option<ConnectorName>,
+    pub kind: ApplyStep,
+}
+
+impl Step {
+    /// A step that belongs to `output`.
+    pub fn on(output: ConnectorName, kind: ApplyStep) -> Self {
+        Self {
+            output: Some(output),
+            kind,
+        }
+    }
+
+    /// A step that belongs to no output.
+    pub fn global(kind: ApplyStep) -> Self {
+        Self { output: None, kind }
+    }
+}
+
+/// An in-memory display system and the handle that scripts it. Clones share the display.
+/// See the [module docs](self).
+#[derive(Debug, Clone)]
+pub struct FakeDisplay {
     state: Arc<Mutex<State>>,
 }
 
-#[derive(Debug, Default)]
-struct State {
-    outputs: BTreeMap<ConnectorName, Output>,
-    subscribers: Vec<mpsc::Sender<Result<BackendEvent, BackendError>>>,
-    failure: Option<ScriptedFailure>,
-    applied: Vec<ResolvedLayout>,
-    disconnected: bool,
+/// A connection to a [`FakeDisplay`]. Once its connection is dropped it stays unusable, as
+/// [`DisplayBackend`] requires; open a new one with [`FakeDisplay::backend`].
+#[derive(Debug)]
+pub struct FakeBackend {
+    state: Arc<Mutex<State>>,
+    connection: u64,
 }
 
 #[derive(Debug)]
-struct ScriptedFailure {
-    output: ConnectorName,
-    step: ApplyStep,
-    reason: String,
+struct State {
+    /// Configurations are kept with `primary` false; `primary` says which output is.
+    outputs: BTreeMap<ConnectorName, Output>,
+    primary: Option<ConnectorName>,
+    subscribers: Vec<mpsc::Sender<Result<BackendEvent, BackendError>>>,
+    /// The connection backends opened now get; dropping the connection moves it on.
+    connection: u64,
+    fault: Option<(Step, Fault)>,
+    rollback_failure: Option<String>,
+    applied: Vec<ResolvedLayout>,
 }
 
-impl FakeBackend {
-    /// A backend that knows `outputs`, connected or not.
+#[derive(Debug)]
+enum Fault {
+    Fail(String),
+    DropConnection,
+}
+
+impl FakeDisplay {
+    /// A display that knows `outputs`, connected or not. If several are enabled as
+    /// primary, the first is.
     pub fn new(outputs: impl IntoIterator<Item = Output>) -> Self {
+        let mut primary = None;
         let outputs = outputs
             .into_iter()
-            .map(|output| (output.connector.clone(), output))
+            .map(|mut output| {
+                if let OutputConfig::Enabled(settings) = &mut output.current {
+                    if settings.primary && primary.is_none() {
+                        primary = Some(output.connector.clone());
+                    }
+                    settings.primary = false;
+                }
+                (output.connector.clone(), output)
+            })
             .collect();
         Self {
             state: Arc::new(Mutex::new(State {
                 outputs,
-                ..State::default()
+                primary,
+                subscribers: Vec::new(),
+                connection: 0,
+                fault: None,
+                rollback_failure: None,
+                applied: Vec::new(),
             })),
         }
     }
 
+    /// Opens a new connection to this display.
+    pub fn backend(&self) -> FakeBackend {
+        FakeBackend {
+            connection: self.lock().connection,
+            state: Arc::clone(&self.state),
+        }
+    }
+
     /// Plugs a monitor in: adds `output`, or replaces the output on its connector, marks it
-    /// connected and reports [`BackendEvent::Connected`].
+    /// connected and reports [`BackendEvent::Connected`]. The output does not become
+    /// primary.
     pub fn connect(&self, mut output: Output) {
         output.connection = Connection::Connected;
+        if let OutputConfig::Enabled(settings) = &mut output.current {
+            settings.primary = false;
+        }
         let connector = output.connector.clone();
         let mut state = self.lock();
         state.outputs.insert(connector.clone(), output);
@@ -67,13 +142,13 @@ impl FakeBackend {
     ///
     /// # Panics
     ///
-    /// If the backend has no output named `connector`.
+    /// If the display has no output named `connector`.
     pub fn disconnect(&self, connector: &ConnectorName) {
         let mut state = self.lock();
         let output = state
             .outputs
             .get_mut(connector)
-            .unwrap_or_else(|| panic!("fake backend has no output {connector}"));
+            .unwrap_or_else(|| panic!("fake display has no output {connector}"));
         output.connection = Connection::Disconnected;
         output.modes.clear();
         output.preferred_mode = None;
@@ -86,44 +161,66 @@ impl FakeBackend {
     ///
     /// # Panics
     ///
-    /// If the backend has no output named `connector`.
+    /// If the display has no output named `connector`.
     pub fn remove(&self, connector: &ConnectorName) {
         let mut state = self.lock();
         if state.outputs.remove(connector).is_none() {
-            panic!("fake backend has no output {connector}");
+            panic!("fake display has no output {connector}");
+        }
+        if state.primary.as_ref() == Some(connector) {
+            state.primary = None;
         }
         state.emit(BackendEvent::Disconnected(connector.clone()));
     }
 
-    /// Makes the next apply that reaches `step` on `output` fail there with `reason`. That
-    /// apply then changes nothing, as a backend that rolled back. The failure fires once.
+    /// The steps an apply of `layout` would run now, in order:
     ///
-    /// Each apply runs these steps: [`ApplyStep::Disable`] for every enabled output it turns
-    /// off, then for every output it enables [`ApplyStep::Configure`], [`ApplyStep::Scale`]
-    /// and, for the primary output, [`ApplyStep::Primary`].
-    pub fn fail_apply_at(&self, output: ConnectorName, step: ApplyStep, reason: impl Into<String>) {
-        self.lock().failure = Some(ScriptedFailure {
-            output,
-            step,
-            reason: reason.into(),
-        });
+    /// 1. [`ApplyStep::Disable`] for every enabled output whose configuration changes,
+    ///    including those that are enabled again afterwards;
+    /// 2. one [`ApplyStep::ScreenSize`], if any output changes;
+    /// 3. [`ApplyStep::Scale`], then [`ApplyStep::Configure`], for every output the layout
+    ///    enables with a new configuration;
+    /// 4. [`ApplyStep::Primary`], if the primary output changes: on the new primary output,
+    ///    or on none to clear it.
+    ///
+    /// Empty for a layout that changes nothing or that apply would reject.
+    pub fn steps(&self, layout: &ResolvedLayout) -> Vec<Step> {
+        let state = self.lock();
+        if state.validate(layout).is_err() {
+            return Vec::new();
+        }
+        state.steps(layout)
+    }
+
+    /// Makes the next apply that reaches `step` fail there with `reason`, after running the
+    /// steps before it. That apply then rolls back, unless
+    /// [`fail_rollback`](Self::fail_rollback) is armed. Fires once; replaces an earlier
+    /// [`fail_apply_at`](Self::fail_apply_at) or
+    /// [`drop_connection_at`](Self::drop_connection_at).
+    pub fn fail_apply_at(&self, step: Step, reason: impl Into<String>) {
+        self.lock().fault = Some((step, Fault::Fail(reason.into())));
+    }
+
+    /// Makes the next apply that reaches `step` lose the connection there, as
+    /// [`drop_connection`](Self::drop_connection) does, after running the steps before it.
+    /// No rollback happens: the layout stays partly applied. Fires once; replaces an earlier
+    /// [`fail_apply_at`](Self::fail_apply_at) or
+    /// [`drop_connection_at`](Self::drop_connection_at).
+    pub fn drop_connection_at(&self, step: Step) {
+        self.lock().fault = Some((step, Fault::DropConnection));
+    }
+
+    /// Makes the next rollback fail with `reason`: the apply returns
+    /// [`ApplyError::RollbackFailed`] and the layout stays partly applied. Fires once.
+    pub fn fail_rollback(&self, reason: impl Into<String>) {
+        self.lock().rollback_failure = Some(reason.into());
     }
 
     /// Drops the connection: every subscription receives a
-    /// [`BackendError::ConnectionLost`] item and then closes; queries, applies and new
-    /// subscriptions fail with that error until [`reconnect`](Self::reconnect).
+    /// [`BackendError::ConnectionLost`] item and then closes, and every backend opened so
+    /// far fails with that error from now on. Backends opened afterwards work.
     pub fn drop_connection(&self) {
-        let mut state = self.lock();
-        state.disconnected = true;
-        for subscriber in state.subscribers.drain(..) {
-            // A receiver that is gone needs no notice.
-            let _ = subscriber.send(Err(connection_lost()));
-        }
-    }
-
-    /// Makes the backend reachable again after [`drop_connection`](Self::drop_connection).
-    pub fn reconnect(&self) {
-        self.lock().disconnected = false;
+        self.lock().drop_connection();
     }
 
     /// The layouts applied successfully so far, oldest first.
@@ -132,9 +229,13 @@ impl FakeBackend {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        // A test that panicked while holding the lock leaves consistent state behind.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
+}
+
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    // A test that panicked while holding the lock leaves consistent state behind.
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl State {
@@ -143,100 +244,239 @@ impl State {
             .retain(|subscriber| subscriber.send(Ok(event.clone())).is_ok());
     }
 
-    fn check_connection(&self) -> Result<(), BackendError> {
-        if self.disconnected {
-            Err(connection_lost())
-        } else {
-            Ok(())
+    fn drop_connection(&mut self) {
+        self.connection += 1;
+        for subscriber in self.subscribers.drain(..) {
+            // A receiver that is gone needs no notice.
+            let _ = subscriber.send(Err(lost(CONNECTION_DROPPED)));
         }
     }
 
-    /// The steps applying `layout` takes, in order.
-    fn steps(&self, layout: &ResolvedLayout) -> Vec<(ConnectorName, ApplyStep)> {
-        let turned_off = self.outputs.iter().filter(|(connector, output)| {
-            output.current.is_enabled()
-                && !layout
-                    .outputs
-                    .get(*connector)
-                    .is_some_and(OutputConfig::is_enabled)
-        });
-        let disables = turned_off.map(|(connector, _)| (connector.clone(), ApplyStep::Disable));
-        let enables = layout.outputs.iter().flat_map(|(connector, config)| {
-            let steps: &[ApplyStep] = match config.settings() {
-                None => &[],
-                Some(settings) if settings.primary => {
-                    &[ApplyStep::Configure, ApplyStep::Scale, ApplyStep::Primary]
-                }
-                Some(_) => &[ApplyStep::Configure, ApplyStep::Scale],
+    /// The outputs as a query reports them, with the primary flag set.
+    fn view(&self) -> BTreeMap<ConnectorName, Output> {
+        let mut outputs = self.outputs.clone();
+        if let Some(primary) = &self.primary
+            && let Some(OutputConfig::Enabled(settings)) =
+                outputs.get_mut(primary).map(|output| &mut output.current)
+        {
+            settings.primary = true;
+        }
+        outputs
+    }
+
+    /// The primary output as a query reports it.
+    fn effective_primary(&self) -> Option<&ConnectorName> {
+        self.primary
+            .as_ref()
+            .filter(|primary| self.outputs[*primary].current.is_enabled())
+    }
+
+    fn validate(&self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        for (connector, config) in &layout.outputs {
+            let output = self
+                .outputs
+                .get(connector)
+                .ok_or_else(|| rejected(connector, "no such output".to_owned()))?;
+            if let Some(settings) = config.settings()
+                && !offers(output, &settings.mode)
+            {
+                let mode = settings.mode;
+                let reason = format!("mode {}x{} not offered", mode.width, mode.height);
+                return Err(rejected(connector, reason));
+            }
+        }
+        if layout.outputs.values().any(OutputConfig::is_enabled) {
+            Ok(())
+        } else {
+            Err(ApplyError::NoEnabledOutput)
+        }
+    }
+
+    /// What `layout` sets `connector` to, with `primary` false.
+    fn target(layout: &ResolvedLayout, connector: &ConnectorName) -> OutputConfig {
+        match layout.outputs.get(connector) {
+            None | Some(OutputConfig::Disabled) => OutputConfig::Disabled,
+            Some(OutputConfig::Enabled(settings)) => OutputConfig::Enabled(OutputSettings {
+                primary: false,
+                ..*settings
+            }),
+        }
+    }
+
+    fn steps(&self, layout: &ResolvedLayout) -> Vec<Step> {
+        let changed: Vec<(&ConnectorName, &Output)> = self
+            .outputs
+            .iter()
+            .filter(|(connector, output)| output.current != Self::target(layout, connector))
+            .collect();
+        let mut steps: Vec<Step> = changed
+            .iter()
+            .filter(|(_, output)| output.current.is_enabled())
+            .map(|(connector, _)| Step::on((*connector).clone(), ApplyStep::Disable))
+            .collect();
+        if !changed.is_empty() {
+            steps.push(Step::global(ApplyStep::ScreenSize));
+        }
+        for (connector, _) in &changed {
+            if Self::target(layout, connector).is_enabled() {
+                steps.push(Step::on((*connector).clone(), ApplyStep::Scale));
+                steps.push(Step::on((*connector).clone(), ApplyStep::Configure));
+            }
+        }
+        let new_primary = layout
+            .outputs
+            .iter()
+            .find(|(_, config)| config.settings().is_some_and(|settings| settings.primary))
+            .map(|(connector, _)| connector.clone());
+        if new_primary.as_ref() != self.effective_primary() {
+            steps.push(Step {
+                output: new_primary,
+                kind: ApplyStep::Primary,
+            });
+        }
+        steps
+    }
+
+    /// Runs `step` and reports every output whose queried state it changed.
+    fn run(&mut self, step: &Step, layout: &ResolvedLayout) {
+        let before = self.view();
+        match (step.kind, &step.output) {
+            (ApplyStep::Disable, Some(connector)) => {
+                self.output_mut(connector).current = OutputConfig::Disabled;
+            }
+            (ApplyStep::Configure, Some(connector)) => {
+                self.output_mut(connector).current = Self::target(layout, connector);
+            }
+            (ApplyStep::Primary, output) => self.primary.clone_from(output),
+            // The scale is set on a disabled output and the screen size is not modelled:
+            // neither changes what a query reports.
+            _ => {}
+        }
+        self.report_changes(&before);
+    }
+
+    fn output_mut(&mut self, connector: &ConnectorName) -> &mut Output {
+        self.outputs
+            .get_mut(connector)
+            .expect("steps name only known outputs")
+    }
+
+    /// Reports every output whose queried state differs from `before`.
+    fn report_changes(&mut self, before: &BTreeMap<ConnectorName, Output>) {
+        let changed: Vec<ConnectorName> = self
+            .view()
+            .into_iter()
+            .filter(|(connector, output)| before.get(connector) != Some(output))
+            .map(|(connector, _)| connector)
+            .collect();
+        for connector in changed {
+            self.emit(BackendEvent::Changed(connector));
+        }
+    }
+
+    fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        self.validate(layout)?;
+        let saved = (self.outputs.clone(), self.primary.clone());
+        for step in self.steps(layout) {
+            if self.fault.as_ref().is_some_and(|(at, _)| *at == step) {
+                let (_, fault) = self.fault.take().expect("checked above");
+                return Err(self.fault_at(step, fault, saved));
+            }
+            self.run(&step, layout);
+        }
+        self.applied.push(layout.clone());
+        Ok(())
+    }
+
+    /// Ends an apply at `step` with `fault`; `saved` is the state from before the apply.
+    fn fault_at(
+        &mut self,
+        step: Step,
+        fault: Fault,
+        saved: (BTreeMap<ConnectorName, Output>, Option<ConnectorName>),
+    ) -> ApplyError {
+        let reason = match fault {
+            Fault::DropConnection => {
+                self.drop_connection();
+                return lost(CONNECTION_DROPPED).into();
+            }
+            Fault::Fail(reason) => reason,
+        };
+        if let Some(rollback_reason) = self.rollback_failure.take() {
+            return ApplyError::RollbackFailed {
+                output: step.output,
+                step: step.kind,
+                reason,
+                rollback_reason,
             };
-            steps.iter().map(|step| (connector.clone(), *step))
-        });
-        disables.chain(enables).collect()
+        }
+        let before = self.view();
+        (self.outputs, self.primary) = saved;
+        self.report_changes(&before);
+        ApplyError::StepFailed {
+            output: step.output,
+            step: step.kind,
+            reason,
+        }
     }
 }
 
-fn connection_lost() -> BackendError {
-    BackendError::ConnectionLost(CONNECTION_LOST.to_owned())
+impl Drop for State {
+    fn drop(&mut self) {
+        for subscriber in self.subscribers.drain(..) {
+            // A receiver that is gone needs no notice.
+            let _ = subscriber.send(Err(lost(DISPLAY_DROPPED)));
+        }
+    }
+}
+
+fn lost(message: &str) -> BackendError {
+    BackendError::ConnectionLost(message.to_owned())
+}
+
+fn rejected(connector: &ConnectorName, reason: String) -> ApplyError {
+    ApplyError::Rejected {
+        output: connector.clone(),
+        reason,
+    }
+}
+
+/// Whether `output` offers `requested`. A refresh rate, if requested, must match exactly.
+fn offers(output: &Output, requested: &RequestedMode) -> bool {
+    output.modes.iter().any(|mode| {
+        mode.width == requested.width
+            && mode.height == requested.height
+            && mode.interlaced == requested.interlaced
+            && requested
+                .refresh
+                .is_none_or(|refresh| refresh == mode.refresh)
+    })
+}
+
+impl FakeBackend {
+    /// The shared state, or the lost connection if this backend's connection was dropped.
+    fn connected(&self) -> Result<MutexGuard<'_, State>, BackendError> {
+        let state = lock(&self.state);
+        if state.connection == self.connection {
+            Ok(state)
+        } else {
+            Err(lost(CONNECTION_DROPPED))
+        }
+    }
 }
 
 impl DisplayBackend for FakeBackend {
     fn query(&self) -> Result<Vec<Output>, BackendError> {
-        let state = self.lock();
-        state.check_connection()?;
-        Ok(state.outputs.values().cloned().collect())
+        Ok(self.connected()?.view().into_values().collect())
     }
 
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
-        let mut state = self.lock();
-        state.check_connection()?;
-        if let Some(unknown) = layout
-            .outputs
-            .keys()
-            .find(|connector| !state.outputs.contains_key(*connector))
-        {
-            return Err(ApplyError::UnknownOutput(unknown.clone()));
-        }
-        if !layout.outputs.values().any(OutputConfig::is_enabled) {
-            return Err(ApplyError::NoEnabledOutput);
-        }
-
-        if let Some(failure) = &state.failure
-            && state
-                .steps(layout)
-                .contains(&(failure.output.clone(), failure.step))
-        {
-            let failure = state.failure.take().expect("checked above");
-            return Err(ApplyError::StepFailed {
-                output: failure.output,
-                step: failure.step,
-                reason: failure.reason,
-            });
-        }
-
-        let mut changed = Vec::new();
-        for (connector, output) in &mut state.outputs {
-            let config = layout
-                .outputs
-                .get(connector)
-                .copied()
-                .unwrap_or(OutputConfig::Disabled);
-            if output.current != config {
-                output.current = config;
-                changed.push(connector.clone());
-            }
-        }
-        for connector in changed {
-            state.emit(BackendEvent::Changed(connector));
-        }
-        state.applied.push(layout.clone());
-        Ok(())
+        self.connected()?.apply(layout)
     }
 
     fn subscribe(&self) -> Result<EventReceiver, BackendError> {
-        let mut state = self.lock();
-        state.check_connection()?;
         let (sender, receiver) = mpsc::channel();
-        state.subscribers.push(sender);
+        self.connected()?.subscribers.push(sender);
         Ok(receiver)
     }
 }
@@ -246,12 +486,14 @@ mod tests {
     use std::sync::mpsc::TryRecvError;
 
     use super::*;
-    use crate::model::{
-        Edid, Mode, OutputSettings, Position, Reflection, RefreshRate, Rotation, Scale,
-    };
+    use crate::model::{Edid, Mode, Position, Reflection, RefreshRate, Rotation, Scale};
 
     fn connector(name: &str) -> ConnectorName {
         ConnectorName::new(name)
+    }
+
+    fn on(name: &str, kind: ApplyStep) -> Step {
+        Step::on(connector(name), kind)
     }
 
     fn mode(width: u32, height: u32) -> Mode {
@@ -263,9 +505,9 @@ mod tests {
         }
     }
 
-    fn enabled(width: u32, height: u32, x: i32, primary: bool) -> OutputConfig {
+    fn enabled(x: i32, primary: bool) -> OutputConfig {
         OutputConfig::Enabled(OutputSettings {
-            mode: mode(width, height).into(),
+            mode: mode(1920, 1080).into(),
             position: Position { x, y: 0 },
             rotation: Rotation::Normal,
             reflection: Reflection::Normal,
@@ -285,22 +527,36 @@ mod tests {
         }
     }
 
-    /// A laptop panel that is on and a docked monitor that is off.
-    fn laptop_and_monitor() -> FakeBackend {
-        FakeBackend::new([
-            output("eDP-1", enabled(1920, 1080, 0, true)),
-            output("DP-1", OutputConfig::Disabled),
+    fn layout<const N: usize>(outputs: [(&str, OutputConfig); N]) -> ResolvedLayout {
+        ResolvedLayout {
+            outputs: outputs
+                .into_iter()
+                .map(|(name, config)| (connector(name), config))
+                .collect(),
+        }
+    }
+
+    /// A monitor on the left as primary and a laptop panel to its right.
+    fn docked() -> FakeDisplay {
+        FakeDisplay::new([
+            output("DP-1", enabled(0, true)),
+            output("eDP-1", enabled(1920, false)),
         ])
     }
 
-    /// Panel on the left as primary, monitor to its right.
-    fn extended() -> ResolvedLayout {
-        ResolvedLayout {
-            outputs: BTreeMap::from([
-                (connector("eDP-1"), enabled(1920, 1080, 0, true)),
-                (connector("DP-1"), enabled(1920, 1080, 1920, false)),
-            ]),
-        }
+    /// The layout [`docked`] has.
+    fn docked_layout() -> ResolvedLayout {
+        layout([("DP-1", enabled(0, true)), ("eDP-1", enabled(1920, false))])
+    }
+
+    /// The panel moves to the left and becomes primary, the monitor goes off.
+    fn undocked() -> ResolvedLayout {
+        layout([("eDP-1", enabled(0, true))])
+    }
+
+    /// Both stay on; the panel moves to the left and the monitor to its right.
+    fn swapped() -> ResolvedLayout {
+        layout([("eDP-1", enabled(0, false)), ("DP-1", enabled(1920, true))])
     }
 
     fn current(backend: &FakeBackend, name: &str) -> OutputConfig {
@@ -317,219 +573,386 @@ mod tests {
         receiver.try_iter().collect()
     }
 
+    fn changed(names: &[&str]) -> Vec<Result<BackendEvent, BackendError>> {
+        names
+            .iter()
+            .map(|name| Ok(BackendEvent::Changed(connector(name))))
+            .collect()
+    }
+
     #[test]
-    fn query_reports_every_output_in_connector_order() {
-        let outputs = laptop_and_monitor().query().unwrap();
+    fn query_reports_every_output_in_connector_order_with_primary() {
+        let outputs = docked().backend().query().unwrap();
         let names: Vec<_> = outputs.iter().map(|o| o.connector.as_str()).collect();
         assert_eq!(names, ["DP-1", "eDP-1"]);
+        assert_eq!(outputs[0].current, enabled(0, true));
+        assert_eq!(outputs[1].current, enabled(1920, false));
     }
 
     #[test]
     fn apply_sets_listed_outputs_and_turns_the_rest_off() {
-        let mut backend = laptop_and_monitor();
-        let only_monitor = ResolvedLayout {
-            outputs: BTreeMap::from([(connector("DP-1"), enabled(1920, 1080, 0, true))]),
-        };
-        backend.apply(&only_monitor).unwrap();
-        assert_eq!(current(&backend, "DP-1"), enabled(1920, 1080, 0, true));
-        assert_eq!(current(&backend, "eDP-1"), OutputConfig::Disabled);
-        assert_eq!(backend.applied(), [only_monitor]);
+        let display = docked();
+        let mut backend = display.backend();
+        backend.apply(&undocked()).unwrap();
+        assert_eq!(current(&backend, "eDP-1"), enabled(0, true));
+        assert_eq!(current(&backend, "DP-1"), OutputConfig::Disabled);
+        assert_eq!(display.applied(), [undocked()]);
     }
 
     #[test]
-    fn apply_reports_changed_outputs_to_subscribers() {
-        let mut backend = laptop_and_monitor();
+    fn steps_follow_a_randr_request_sequence() {
+        assert_eq!(
+            docked().steps(&undocked()),
+            [
+                on("DP-1", ApplyStep::Disable),
+                on("eDP-1", ApplyStep::Disable),
+                Step::global(ApplyStep::ScreenSize),
+                on("eDP-1", ApplyStep::Scale),
+                on("eDP-1", ApplyStep::Configure),
+                on("eDP-1", ApplyStep::Primary),
+            ]
+        );
+    }
+
+    #[test]
+    fn steps_disable_outputs_that_stay_enabled_and_clear_primary() {
+        let no_primary = layout([("DP-1", enabled(1920, false)), ("eDP-1", enabled(0, false))]);
+        assert_eq!(
+            docked().steps(&no_primary),
+            [
+                on("DP-1", ApplyStep::Disable),
+                on("eDP-1", ApplyStep::Disable),
+                Step::global(ApplyStep::ScreenSize),
+                on("DP-1", ApplyStep::Scale),
+                on("DP-1", ApplyStep::Configure),
+                on("eDP-1", ApplyStep::Scale),
+                on("eDP-1", ApplyStep::Configure),
+                Step::global(ApplyStep::Primary),
+            ]
+        );
+    }
+
+    #[test]
+    fn steps_leave_unchanged_outputs_alone() {
+        let display = docked();
+        assert!(display.steps(&docked_layout()).is_empty());
+        let panel_off = layout([("DP-1", enabled(0, true))]);
+        assert_eq!(
+            display.steps(&panel_off),
+            [
+                on("eDP-1", ApplyStep::Disable),
+                Step::global(ApplyStep::ScreenSize)
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_reports_every_change_a_step_makes() {
+        let display = docked();
+        let mut backend = display.backend();
         let events = backend.subscribe().unwrap();
-        backend.apply(&extended()).unwrap();
+        backend.apply(&undocked()).unwrap();
+        // Disable DP-1, disable eDP-1, configure eDP-1, make eDP-1 primary.
         assert_eq!(
             drain(&events),
-            [Ok(BackendEvent::Changed(connector("DP-1")))]
+            changed(&["DP-1", "eDP-1", "eDP-1", "eDP-1"])
         );
     }
 
     #[test]
     fn apply_rejects_a_layout_without_enabled_outputs() {
-        let mut backend = laptop_and_monitor();
-        let all_off = ResolvedLayout {
-            outputs: BTreeMap::from([(connector("eDP-1"), OutputConfig::Disabled)]),
-        };
+        let display = docked();
+        let mut backend = display.backend();
+        let before = backend.query().unwrap();
+        let all_off = layout([("eDP-1", OutputConfig::Disabled)]);
         assert_eq!(backend.apply(&all_off), Err(ApplyError::NoEnabledOutput));
         assert_eq!(
             backend.apply(&ResolvedLayout::default()),
             Err(ApplyError::NoEnabledOutput)
         );
-        assert_eq!(current(&backend, "eDP-1"), enabled(1920, 1080, 0, true));
-        assert!(backend.applied().is_empty());
+        assert_eq!(backend.query().unwrap(), before);
+        assert!(display.applied().is_empty());
+        assert!(display.steps(&all_off).is_empty());
     }
 
     #[test]
-    fn apply_rejects_an_unknown_connector() {
-        let mut backend = laptop_and_monitor();
-        let layout = ResolvedLayout {
-            outputs: BTreeMap::from([(connector("HDMI-1"), enabled(1920, 1080, 0, true))]),
-        };
-        assert_eq!(
-            backend.apply(&layout),
-            Err(ApplyError::UnknownOutput(connector("HDMI-1")))
-        );
-    }
-
-    #[test]
-    fn scripted_failure_names_output_and_step_and_changes_nothing() {
-        let mut backend = laptop_and_monitor();
+    fn apply_rejects_an_unknown_connector_before_changing_anything() {
+        let display = docked();
+        let mut backend = display.backend();
         let events = backend.subscribe().unwrap();
-        let before = backend.query().unwrap();
-        backend.fail_apply_at(connector("DP-1"), ApplyStep::Scale, "transform rejected");
-
+        let with_hdmi = layout([
+            ("eDP-1", enabled(0, true)),
+            ("HDMI-1", enabled(1920, false)),
+        ]);
         assert_eq!(
-            backend.apply(&extended()),
-            Err(ApplyError::StepFailed {
-                output: connector("DP-1"),
-                step: ApplyStep::Scale,
-                reason: "transform rejected".into(),
+            backend.apply(&with_hdmi),
+            Err(ApplyError::Rejected {
+                output: connector("HDMI-1"),
+                reason: "no such output".into(),
+            })
+        );
+        assert!(drain(&events).is_empty());
+    }
+
+    #[test]
+    fn apply_rejects_a_mode_the_output_does_not_offer() {
+        let display = docked();
+        let mut backend = display.backend();
+        let before = backend.query().unwrap();
+        let OutputConfig::Enabled(mut settings) = enabled(0, true) else {
+            unreachable!()
+        };
+        settings.mode.width = 3840;
+        settings.mode.height = 2160;
+        let too_big = layout([("eDP-1", OutputConfig::Enabled(settings))]);
+        assert_eq!(
+            backend.apply(&too_big),
+            Err(ApplyError::Rejected {
+                output: connector("eDP-1"),
+                reason: "mode 3840x2160 not offered".into(),
             })
         );
         assert_eq!(backend.query().unwrap(), before);
-        assert!(drain(&events).is_empty());
-        assert!(backend.applied().is_empty());
+    }
 
-        // The failure fires once.
-        backend.apply(&extended()).unwrap();
-        assert_eq!(current(&backend, "DP-1"), enabled(1920, 1080, 1920, false));
+    #[test]
+    fn a_failure_at_every_step_rolls_back_and_names_the_step() {
+        for target in [undocked(), swapped()] {
+            for (index, step) in docked().steps(&target).into_iter().enumerate() {
+                let display = docked();
+                let mut backend = display.backend();
+                let events = backend.subscribe().unwrap();
+                let before = backend.query().unwrap();
+                display.fail_apply_at(step.clone(), "refused");
+
+                assert_eq!(
+                    backend.apply(&target),
+                    Err(ApplyError::StepFailed {
+                        output: step.output.clone(),
+                        step: step.kind,
+                        reason: "refused".into(),
+                    }),
+                    "failure at {step:?}"
+                );
+                assert_eq!(backend.query().unwrap(), before, "state after {step:?}");
+                assert!(display.applied().is_empty());
+                // The steps before the failing one (the first is a disable) and the
+                // rollback were reported as changes.
+                let events = drain(&events);
+                assert_eq!(events.is_empty(), index == 0, "events for {step:?}");
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| matches!(event, Ok(BackendEvent::Changed(_))))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_is_reported_as_changes() {
+        let display = docked();
+        let mut backend = display.backend();
+        let events = backend.subscribe().unwrap();
+        display.fail_apply_at(Step::global(ApplyStep::ScreenSize), "too large");
+        assert!(backend.apply(&undocked()).is_err());
+        // Two disables, then the rollback turns both back on.
+        assert_eq!(drain(&events), changed(&["DP-1", "eDP-1", "DP-1", "eDP-1"]));
+    }
+
+    #[test]
+    fn scripted_failure_fires_once() {
+        let display = docked();
+        let mut backend = display.backend();
+        display.fail_apply_at(on("eDP-1", ApplyStep::Configure), "refused");
+        assert!(backend.apply(&undocked()).is_err());
+        backend.apply(&undocked()).unwrap();
+        assert_eq!(current(&backend, "eDP-1"), enabled(0, true));
     }
 
     #[test]
     fn scripted_failure_waits_for_an_apply_that_reaches_its_step() {
-        let mut backend = laptop_and_monitor();
-        backend.fail_apply_at(connector("eDP-1"), ApplyStep::Disable, "busy");
-        // Keeps the panel on: no disable step, so this apply succeeds.
-        backend.apply(&extended()).unwrap();
-
-        let only_monitor = ResolvedLayout {
-            outputs: BTreeMap::from([(connector("DP-1"), enabled(1920, 1080, 0, true))]),
-        };
-        assert_eq!(
-            backend.apply(&only_monitor),
-            Err(ApplyError::StepFailed {
-                output: connector("eDP-1"),
-                step: ApplyStep::Disable,
-                reason: "busy".into(),
-            })
-        );
-    }
-
-    #[test]
-    fn primary_step_runs_only_for_the_primary_output() {
-        let mut backend = laptop_and_monitor();
-        backend.fail_apply_at(connector("DP-1"), ApplyStep::Primary, "never reached");
-        backend.apply(&extended()).unwrap();
-
-        backend.fail_apply_at(connector("eDP-1"), ApplyStep::Primary, "refused");
+        let display = docked();
+        let mut backend = display.backend();
+        display.fail_apply_at(on("DP-1", ApplyStep::Scale), "refused");
+        // DP-1 goes off: no scale step for it, so this apply succeeds.
+        backend.apply(&undocked()).unwrap();
         assert!(matches!(
-            backend.apply(&extended()),
+            backend.apply(&docked_layout()),
             Err(ApplyError::StepFailed {
-                step: ApplyStep::Primary,
+                step: ApplyStep::Scale,
                 ..
             })
         ));
     }
 
     #[test]
+    fn failed_rollback_leaves_the_layout_partly_applied() {
+        let display = docked();
+        let mut backend = display.backend();
+        display.fail_apply_at(on("eDP-1", ApplyStep::Primary), "refused");
+        display.fail_rollback("bad match");
+        assert_eq!(
+            backend.apply(&undocked()),
+            Err(ApplyError::RollbackFailed {
+                output: Some(connector("eDP-1")),
+                step: ApplyStep::Primary,
+                reason: "refused".into(),
+                rollback_reason: "bad match".into(),
+            })
+        );
+        // Every step before the primary one ran.
+        assert_eq!(current(&backend, "DP-1"), OutputConfig::Disabled);
+        assert_eq!(current(&backend, "eDP-1"), enabled(0, false));
+
+        // The rollback failure fires once.
+        display.fail_apply_at(on("DP-1", ApplyStep::Configure), "refused");
+        let before = backend.query().unwrap();
+        assert!(matches!(
+            backend.apply(&docked_layout()),
+            Err(ApplyError::StepFailed { .. })
+        ));
+        assert_eq!(backend.query().unwrap(), before);
+    }
+
+    #[test]
+    fn connection_lost_during_apply_leaves_the_layout_partly_applied() {
+        let display = docked();
+        let mut backend = display.backend();
+        let events = backend.subscribe().unwrap();
+        display.drop_connection_at(on("eDP-1", ApplyStep::Scale));
+
+        assert_eq!(
+            backend.apply(&undocked()),
+            Err(ApplyError::Backend(lost(CONNECTION_DROPPED)))
+        );
+        assert_eq!(
+            drain(&events),
+            [
+                Ok(BackendEvent::Changed(connector("DP-1"))),
+                Ok(BackendEvent::Changed(connector("eDP-1"))),
+                Err(lost(CONNECTION_DROPPED)),
+            ]
+        );
+        assert_eq!(events.try_recv(), Err(TryRecvError::Disconnected));
+
+        let fresh = display.backend();
+        assert_eq!(current(&fresh, "DP-1"), OutputConfig::Disabled);
+        assert_eq!(current(&fresh, "eDP-1"), OutputConfig::Disabled);
+    }
+
+    #[test]
     fn outputs_appear_and_disappear() {
-        let backend = laptop_and_monitor();
+        let display = docked();
+        let backend = display.backend();
         let events = backend.subscribe().unwrap();
 
-        backend.connect(Output {
+        display.connect(Output {
             connection: Connection::Disconnected,
             ..output("HDMI-1", OutputConfig::Disabled)
         });
-        backend.disconnect(&connector("DP-1"));
-        backend.remove(&connector("HDMI-1"));
+        display.disconnect(&connector("eDP-1"));
+        display.remove(&connector("HDMI-1"));
 
         assert_eq!(
             drain(&events),
             [
                 Ok(BackendEvent::Connected(connector("HDMI-1"))),
-                Ok(BackendEvent::Disconnected(connector("DP-1"))),
+                Ok(BackendEvent::Disconnected(connector("eDP-1"))),
                 Ok(BackendEvent::Disconnected(connector("HDMI-1"))),
             ]
         );
         let outputs = backend.query().unwrap();
         assert_eq!(outputs.len(), 2);
-        let dp = outputs.iter().find(|o| o.connector == connector("DP-1"));
-        let dp = dp.unwrap();
-        assert_eq!(dp.connection, Connection::Disconnected);
-        assert!(dp.modes.is_empty() && dp.preferred_mode.is_none() && dp.edid.is_none());
+        let panel = outputs.iter().find(|o| o.connector == connector("eDP-1"));
+        let panel = panel.unwrap();
+        assert_eq!(panel.connection, Connection::Disconnected);
+        assert!(panel.modes.is_empty() && panel.preferred_mode.is_none() && panel.edid.is_none());
+        // X11 keeps the CRTC of an unplugged output until a layout turns it off.
+        assert_eq!(panel.current, enabled(1920, false));
     }
 
     #[test]
     fn connect_marks_the_output_connected() {
-        let backend = laptop_and_monitor();
-        backend.connect(Output {
+        let display = docked();
+        display.connect(Output {
             connection: Connection::Disconnected,
             ..output("HDMI-1", OutputConfig::Disabled)
         });
-        let outputs = backend.query().unwrap();
+        let outputs = display.backend().query().unwrap();
         let hdmi = outputs.iter().find(|o| o.connector == connector("HDMI-1"));
         assert_eq!(hdmi.unwrap().connection, Connection::Connected);
     }
 
     #[test]
-    fn disconnected_output_keeps_its_configuration() {
-        let backend = laptop_and_monitor();
-        backend.disconnect(&connector("eDP-1"));
-        assert_eq!(current(&backend, "eDP-1"), enabled(1920, 1080, 0, true));
+    fn removing_the_primary_output_clears_primary() {
+        let display = docked();
+        display.remove(&connector("DP-1"));
+        let mut backend = display.backend();
+        assert_eq!(current(&backend, "eDP-1"), enabled(1920, false));
+        let panel_primary = layout([("eDP-1", enabled(1920, true))]);
+        assert_eq!(
+            display.steps(&panel_primary),
+            [on("eDP-1", ApplyStep::Primary)]
+        );
+        backend.apply(&panel_primary).unwrap();
+        assert_eq!(current(&backend, "eDP-1"), enabled(1920, true));
     }
 
     #[test]
-    fn dropped_connection_arrives_as_an_error_item_then_the_channel_closes() {
-        let mut backend = laptop_and_monitor();
+    fn dropped_connection_ends_every_backend_for_good() {
+        let display = docked();
+        let mut backend = display.backend();
         let events = backend.subscribe().unwrap();
-        backend.drop_connection();
+        display.drop_connection();
 
-        assert_eq!(
-            events.try_recv(),
-            Ok(Err(BackendError::ConnectionLost(CONNECTION_LOST.into())))
-        );
+        assert_eq!(events.try_recv(), Ok(Err(lost(CONNECTION_DROPPED))));
         assert_eq!(events.try_recv(), Err(TryRecvError::Disconnected));
-
-        assert!(matches!(
-            backend.query(),
-            Err(BackendError::ConnectionLost(_))
-        ));
-        assert!(matches!(
-            backend.apply(&extended()),
-            Err(ApplyError::Backend(BackendError::ConnectionLost(_)))
-        ));
+        assert_eq!(backend.query(), Err(lost(CONNECTION_DROPPED)));
+        assert_eq!(
+            backend.apply(&undocked()),
+            Err(ApplyError::Backend(lost(CONNECTION_DROPPED)))
+        );
         assert!(matches!(
             backend.subscribe(),
             Err(BackendError::ConnectionLost(_))
         ));
 
-        backend.reconnect();
-        let events = backend.subscribe().unwrap();
-        backend.apply(&extended()).unwrap();
-        assert_eq!(
-            drain(&events),
-            [Ok(BackendEvent::Changed(connector("DP-1")))]
-        );
+        let mut fresh = display.backend();
+        let events = fresh.subscribe().unwrap();
+        fresh.apply(&undocked()).unwrap();
+        assert!(!drain(&events).is_empty());
+        assert_eq!(backend.query(), Err(lost(CONNECTION_DROPPED)));
     }
 
     #[test]
-    fn clones_share_state() {
-        let script = laptop_and_monitor();
-        let mut under_test: Box<dyn DisplayBackend> = Box::new(script.clone());
-        script.fail_apply_at(connector("DP-1"), ApplyStep::Configure, "no CRTC");
-        assert!(under_test.apply(&extended()).is_err());
-        script.remove(&connector("DP-1"));
+    fn dropping_the_display_ends_subscriptions_with_an_error() {
+        let display = docked();
+        let backend = display.backend();
+        let events = backend.subscribe().unwrap();
+        drop(backend);
+        // The display handle still holds the display: the subscription stays open.
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        drop(display);
+        assert_eq!(events.try_recv(), Ok(Err(lost(DISPLAY_DROPPED))));
+        assert_eq!(events.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn display_and_backend_share_state() {
+        let display = docked();
+        let mut under_test: Box<dyn DisplayBackend> = Box::new(display.backend());
+        display.fail_apply_at(on("eDP-1", ApplyStep::Configure), "no CRTC");
+        assert!(under_test.apply(&undocked()).is_err());
+        display.remove(&connector("eDP-1"));
         assert_eq!(under_test.query().unwrap().len(), 1);
     }
 
     #[test]
     fn subscription_closed_by_its_receiver_is_dropped() {
-        let backend = laptop_and_monitor();
-        drop(backend.subscribe().unwrap());
-        backend.disconnect(&connector("DP-1"));
-        assert!(backend.lock().subscribers.is_empty());
+        let display = docked();
+        drop(display.backend().subscribe().unwrap());
+        display.disconnect(&connector("DP-1"));
+        assert!(display.lock().subscribers.is_empty());
     }
 }

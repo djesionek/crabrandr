@@ -69,15 +69,19 @@ Rules that follow from SPEC §3:
 The two seams. `DisplayBackend` is defined in `crabrandr_core::backend` (M1-06), with an
 in-memory fake for tests in `crabrandr_core::backend::fake`; `WmIntegration` is still a
 sketch (not binding; M3-03 defines it). Both are object-safe and blocking; the display
-backend is `Send` so the daemon can run it on a worker thread.
+backend is `Send` so the daemon can run it on a worker thread. A display backend that lost
+its connection stays unusable; reconnecting means creating a new one. Callers subscribe
+before the first query, so no change falls between the two.
 
 ```rust
 pub trait DisplayBackend: Send {
     /// Raw outputs: connector, connection, modes, current state, EDID bytes.
     /// Core builds the `Setup` from them.
     fn query(&self) -> Result<Vec<Output>, BackendError>;
-    /// Outputs the layout does not list are turned off. All-or-nothing (R-X11-3),
-    /// never zero enabled outputs (R-X11-5); a failure names output and step.
+    /// Outputs the layout does not list are turned off (R-X11-3, R-X11-5). The error says
+    /// what state the screen is in: unchanged (`NoEnabledOutput`, `Rejected`), restored
+    /// (`StepFailed`), or unknown (`RollbackFailed`, a connection lost during the apply).
+    /// Failed steps name the step and, if it belongs to one, the output.
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError>;
     /// Own connection, own thread; a lost connection arrives as an `Err` item.
     fn subscribe(&self) -> Result<Receiver<Result<BackendEvent, BackendError>>, BackendError>;
