@@ -285,6 +285,7 @@ mod tests {
             rotation: ROTATE_0,
             rotations: ROTATE_0,
             transform: CrtcInfo::IDENTITY,
+            transforms: true,
         }
     }
 

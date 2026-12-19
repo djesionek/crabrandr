@@ -223,8 +223,8 @@ impl X11Backend {
             if let Some(read) = stale(info.status) {
                 return Ok(read);
             }
-            let transform = match transform.reply() {
-                Ok(transform) => transform.current_transform,
+            let (transform, transforms) = match transform.reply() {
+                Ok(transform) => (transform.current_transform, transform.has_transforms),
                 Err(error) => return changed_or_failed(error),
             };
             crtcs.push(CrtcInfo {
@@ -247,6 +247,7 @@ impl X11Backend {
                     transform.matrix32,
                     transform.matrix33,
                 ],
+                transforms,
             });
         }
 

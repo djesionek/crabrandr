@@ -91,6 +91,8 @@ pub struct CrtcInfo {
     pub rotations: u16,
     /// The current transform, row by row, in 16.16 fixed point.
     pub transform: [i32; 9],
+    /// Whether the CRTC supports transforms; one that does not refuses even the identity.
+    pub transforms: bool,
 }
 
 impl CrtcInfo {

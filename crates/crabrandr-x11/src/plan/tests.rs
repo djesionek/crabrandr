@@ -96,6 +96,7 @@ fn crtc_off(id: u32) -> CrtcInfo {
         rotation: ROTATE_0,
         rotations: ALL_ROTATIONS,
         transform: CrtcInfo::IDENTITY,
+        transforms: true,
     }
 }
 
@@ -329,6 +330,10 @@ impl Server {
                 },
                 ApplyStep::Scale,
             ) => {
+                assert!(
+                    self.crtc(*crtc).transforms,
+                    "BadValue: no transform support"
+                );
                 let identity = *transform == CrtcInfo::IDENTITY;
                 assert_eq!(*filter == Filter::Nearest, identity, "{planned:?}");
                 self.pending.insert(*crtc, *transform);
@@ -390,11 +395,12 @@ impl Server {
     }
 
     fn configure(&mut self, config: &CrtcConfig) {
-        let transform = self
-            .pending
-            .remove(&config.crtc)
-            .expect("a configure comes right after its transform");
         let crtc = *self.crtc(config.crtc);
+        let transform = match self.pending.remove(&config.crtc) {
+            Some(transform) => transform,
+            None if !crtc.transforms => crtc.transform,
+            None => panic!("a configure comes right after its transform"),
+        };
         assert_ne!(config.mode, 0);
         assert_eq!(
             crtc.rotations & config.rotation,
@@ -1512,4 +1518,96 @@ fn physical_size_keeps_the_dpi() {
 fn filter_names() {
     assert_eq!(Filter::Nearest.name(), b"nearest");
     assert_eq!(Filter::Bilinear.name(), b"bilinear");
+}
+
+// Transform support, idempotence.
+
+#[test]
+fn crtc_without_transform_support_gets_no_transform() {
+    // Xvfb's CRTCs refuse every transform, the identity included.
+    let (mut state, screen) = single();
+    for crtc in &mut state.crtcs {
+        crtc.transforms = false;
+    }
+    let requests = run((state.clone(), screen), &dual_layout());
+    assert_eq!(
+        steps(&requests),
+        [
+            (ScreenSize, None, 0),
+            (Configure, Some("DP-1"), C1),
+            (Primary, Some("DP-1"), 0),
+        ]
+    );
+
+    let scaled = layout(&[(
+        "eDP-1",
+        Some(OutputSettings {
+            scale: Scale::uniform(2.0).unwrap(),
+            ..settings(1920, 1080, 0, 0)
+        }),
+    )]);
+    let error = plan_error((state, screen), &scaled);
+    assert_eq!(
+        error,
+        PlanError::ScaleNotSupported(ConnectorName::new("eDP-1"))
+    );
+    assert_eq!(error.to_string(), "eDP-1: no CRTC supports scaling");
+}
+
+#[test]
+fn scaled_output_gets_a_crtc_with_transform_support() {
+    let (mut state, screen) = single();
+    state.crtcs[1].transforms = false;
+    let requests = run(
+        (state, screen),
+        &layout(&[
+            ("eDP-1", Some(settings(1920, 1080, 0, 0))),
+            (
+                "DP-1",
+                Some(OutputSettings {
+                    scale: Scale::uniform(1.5).unwrap(),
+                    ..settings(2560, 1440, 1920, 0)
+                }),
+            ),
+        ]),
+    );
+    assert_eq!(configs(&requests)[0].crtc, C2);
+}
+
+#[test]
+fn equal_mode_id_shown_now_is_kept() {
+    // The panel shows the higher of two ids for the same mode, neither preferred.
+    let mut state = machine();
+    state.outputs[0].modes = vec![M720, M1080, M1080_ALT];
+    light(
+        &mut state,
+        EDP,
+        C0,
+        M1080_ALT,
+        (0, 0),
+        ROTATE_0,
+        CrtcInfo::IDENTITY,
+    );
+    let same = layout(&[(
+        "eDP-1",
+        Some(OutputSettings {
+            mode: request(1920, 1080, Some(60_000)),
+            ..settings(0, 0, 0, 0)
+        }),
+    )]);
+    assert_eq!(run((state, screen(1920, 1080)), &same), vec![]);
+}
+
+#[test]
+fn existing_mirror_on_one_crtc_is_left_alone() {
+    // The panel and DP-1 share C0 as clones, with C1 and C2 free.
+    let (mut state, screen) = single();
+    state.outputs[1].crtc = C0;
+    state.outputs[0].clones = vec![DP1];
+    state.outputs[1].clones = vec![EDP];
+    let mirror = layout(&[
+        ("eDP-1", Some(settings(1920, 1080, 0, 0))),
+        ("DP-1", Some(settings(1920, 1080, 0, 0))),
+    ]);
+    assert_eq!(run((state, screen), &mirror), vec![]);
 }

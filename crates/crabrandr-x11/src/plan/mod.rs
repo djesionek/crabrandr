@@ -13,20 +13,26 @@
 //!   size and scan type, and its refresh rate if it names one. A request without a rate
 //!   takes a mode the output prefers, else the highest rate (a mode without timings ranks
 //!   lowest). Several mode ids can translate to the same core mode (same size and rate,
-//!   different sync flags); then the id the output lists as preferred wins, then the lowest
-//!   id. So the choice depends only on the state, never on the order of a hash map.
+//!   different sync flags); then the id the output shows now wins, so an unchanged output
+//!   is not set again, then the id the output lists as preferred, then the lowest id. So
+//!   the choice depends only on the state, never on the order of a hash map.
 //! - **Footprint.** The part of the screen an output covers is its mode, with width and
 //!   height swapped for a rotation of 90° or 270°, times its scale per screen axis, rounded
-//!   up to whole pixels. RandR applies the CRTC transform before rotation and reflection,
-//!   so the scale factors belong to the screen's axes, as `xrandr --scale` sets them.
+//!   up to whole pixels. The scale factors belong to the screen's axes, as `xrandr
+//!   --scale` sets them: the server maps the rotated mode through the client's transform
+//!   into the screen, and bounds the result in the same way.
 //! - **Scale.** It is sent as the diagonal of the CRTC transform, nothing else: filter
 //!   `bilinear` when scaled, `nearest` when not. A transform only takes effect with the
-//!   next `RRSetCrtcConfig` of the CRTC, so every configure is preceded by its transform,
+//!   next `RRSetCrtcConfig` of the CRTC, so every configure of a CRTC that supports
+//!   transforms is preceded by its transform,
 //!   which also overrides a pending transform another client may have left behind.
+//!   A CRTC without transform support refuses any transform, so it gets none and cannot
+//!   show a scaled output.
 //! - **CRTCs.** Each enabled output gets a CRTC it can use (possible CRTCs) that supports its
-//!   rotation and reflection. Of all assignments, the plan takes one that shares the fewest
-//!   CRTCs between outputs, then moves the fewest outputs off the CRTC they are on, since a
-//!   move flickers; ties go to the first in the server's CRTC order, current CRTC first.
+//!   rotation and reflection, and transforms if it is scaled. Of all assignments, the plan
+//!   takes one that moves the fewest outputs off the CRTC they are on, since a move
+//!   flickers, then shares the fewest CRTCs between outputs; ties go to the first in the
+//!   server's CRTC order, current CRTC first.
 //!   Two outputs share a CRTC only when they show the same mode id, position, rotation,
 //!   reflection and scale and each lists the other as a clone.
 //! - **Screen.** The new size is the bounding box of the enabled outputs, at least the
@@ -77,7 +83,7 @@ use std::fmt;
 use crabrandr_core::backend::{ApplyError, ApplyStep};
 use crabrandr_core::model::{
     ConnectorName, OutputConfig, OutputSettings, Position, Reflection, RequestedMode,
-    ResolvedLayout, Rotation, ScaleFactor,
+    ResolvedLayout, Rotation, Scale, ScaleFactor,
 };
 use x11rb::protocol::randr;
 
@@ -178,6 +184,8 @@ pub enum PlanError {
         rotation: Rotation,
         reflection: Reflection,
     },
+    /// The output is scaled, and none of its CRTCs supports transforms.
+    ScaleNotSupported(ConnectorName),
     /// The outputs before this one, in the server's order, use up every CRTC it can use.
     NotEnoughCrtcs(ConnectorName),
     /// More than one output is primary; names the second.
@@ -205,6 +213,7 @@ impl PlanError {
             | Self::PositionOutOfRange { output, .. }
             | Self::NoCrtc(output)
             | Self::RotationNotSupported { output, .. }
+            | Self::ScaleNotSupported(output)
             | Self::NotEnoughCrtcs(output)
             | Self::SeveralPrimaries { second: output, .. } => Some(output),
             Self::State(TranslateError::UnknownMode { output, .. })
@@ -237,6 +246,7 @@ impl PlanError {
                 rotation_name(*rotation),
                 reflection_name(*reflection)
             ),
+            Self::ScaleNotSupported(_) => "no CRTC supports scaling".into(),
             Self::NotEnoughCrtcs(_) => "not enough CRTCs".into(),
             Self::SeveralPrimaries { first, .. } => format!("{first} is primary too"),
             Self::ScreenTooLarge {
@@ -466,7 +476,12 @@ fn target(
     name: ConnectorName,
     settings: &OutputSettings,
 ) -> Result<Target, PlanError> {
-    let mode = select_mode(state, info, &name, &settings.mode)?;
+    let shown = state
+        .crtcs
+        .iter()
+        .find(|crtc| info.crtc != 0 && crtc.id == info.crtc && crtc.mode != 0)
+        .map(|crtc| crtc.mode);
+    let mode = select_mode(state, info, &name, &settings.mode, shown)?;
     let position_out_of_range = || PlanError::PositionOutOfRange {
         output: name.clone(),
         position: settings.position,
@@ -512,6 +527,11 @@ fn target(
             reflection: settings.reflection,
         });
     }
+    let scaled_output = settings.scale != Scale::ONE;
+    candidates.retain(|&index| state.crtcs[index].transforms || !scaled_output);
+    if candidates.is_empty() {
+        return Err(PlanError::ScaleNotSupported(name));
+    }
     // The current CRTC first, then the server's order.
     candidates.sort_unstable_by_key(|&index| (Some(index) != current, index));
     candidates.dedup();
@@ -533,14 +553,17 @@ fn target(
     })
 }
 
-/// The mode id `requested` selects among the modes `info` offers; see the module docs.
+/// The mode id `requested` selects among the modes `info` offers, `shown` being the one it
+/// shows now; see the module docs.
 fn select_mode<'a>(
     state: &'a RandrState,
     info: &OutputInfo,
     name: &ConnectorName,
     requested: &RequestedMode,
+    shown: Option<u32>,
 ) -> Result<&'a ModeInfo, PlanError> {
-    let mut best = None;
+    let mut best: Option<(_, &ModeInfo)> = None;
+    let mut equal_to_shown = None;
     for (index, &id) in info.modes.iter().enumerate() {
         let mode = state
             .modes
@@ -559,17 +582,23 @@ fn select_mode<'a>(
         if !matches {
             continue;
         }
+        if Some(id) == shown {
+            equal_to_shown = Some((core, mode));
+        }
         let preferred = index < usize::from(info.num_preferred);
         let key = (preferred, core.refresh, std::cmp::Reverse(id));
         if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
             best = Some((key, mode));
         }
     }
-    best.map(|(_, mode)| mode)
-        .ok_or_else(|| PlanError::ModeNotOffered {
-            output: name.clone(),
-            mode: *requested,
-        })
+    let best = best.map(|(_, mode)| match equal_to_shown {
+        Some((core, shown)) if core == core_mode(mode) => shown,
+        _ => mode,
+    });
+    best.ok_or_else(|| PlanError::ModeNotOffered {
+        output: name.clone(),
+        mode: *requested,
+    })
 }
 
 fn rotation_bits(rotation: Rotation, reflection: Reflection) -> u16 {
@@ -601,10 +630,14 @@ fn scaled(pixels: u16, factor: ScaleFactor) -> u64 {
     (u64::from(pixels) * u64::from(factor.to_fixed())).div_ceil(1 << 16)
 }
 
-/// A CRTC assignment and how good it is: (CRTCs shared, outputs moved). Lower is better.
+/// A CRTC assignment and how good it is: (outputs moved, CRTCs shared). Lower is better.
 type Cost = (usize, usize);
 
 /// The best CRTC per target, as indices into the state's CRTCs; `None` if there is none.
+///
+/// An exhaustive search, pruned by the best cost so far: a screen has a handful of CRTCs
+/// and outputs, and without sharing at most `CRTCs! / (CRTCs - outputs)!` assignments
+/// exist.
 fn assign(targets: &[Target]) -> Option<Vec<usize>> {
     struct Search<'a> {
         targets: &'a [Target],
@@ -634,7 +667,7 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
                     _ => continue,
                 };
                 let moved = usize::from(target.current.is_some_and(|current| current != crtc));
-                let cost = (cost.0 + shared, cost.1 + moved);
+                let cost = (cost.0 + moved, cost.1 + shared);
                 // Keeps the first of equally good assignments.
                 if self.best.as_ref().is_some_and(|(best, _)| cost >= *best) {
                     continue;
@@ -969,20 +1002,24 @@ fn configure(
         return;
     };
     let crtc = state.crtcs[index].id;
-    let filter = if then.transform == CrtcInfo::IDENTITY {
-        Filter::Nearest
-    } else {
-        Filter::Bilinear
-    };
-    requests.push(PlannedRequest {
-        step: ApplyStep::Scale,
-        output: then.name.clone(),
-        request: Request::SetCrtcTransform {
-            crtc,
-            transform: then.transform,
-            filter,
-        },
-    });
+    // A CRTC without transform support refuses even the identity; it shows no scaled
+    // output, so it needs none.
+    if state.crtcs[index].transforms {
+        let filter = if then.transform == CrtcInfo::IDENTITY {
+            Filter::Nearest
+        } else {
+            Filter::Bilinear
+        };
+        requests.push(PlannedRequest {
+            step: ApplyStep::Scale,
+            output: then.name.clone(),
+            request: Request::SetCrtcTransform {
+                crtc,
+                transform: then.transform,
+                filter,
+            },
+        });
+    }
     requests.push(PlannedRequest {
         step: ApplyStep::Configure,
         output: then.name.clone(),
