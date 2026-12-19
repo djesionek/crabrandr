@@ -93,6 +93,7 @@
 //!   root screen's size in millimetres): no RandR request returns it without making the
 //!   server re-probe its outputs.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use crabrandr_core::backend::{ApplyError, ApplyStep};
@@ -676,7 +677,9 @@ type Cost = (usize, usize);
 /// A search over all assignments in the server's order, current CRTC first, so the first
 /// of equally good ones wins. Two cuts keep it short: a subtree is left when the outputs
 /// still to place that can share with no one do not each find a free CRTC (a matching),
-/// and once an assignment is found, when a lower bound on what the outputs still to place
+/// when an equivalent position (the same targets on the CRTCs, up to which CRTC holds
+/// which target that can share with no one) was searched without finding an assignment, and
+/// once an assignment is found, when a lower bound on what the outputs still to place
 /// will cost (those whose current CRTC is out of reach move, those beyond the free CRTCs
 /// share) cannot beat it.
 fn assign(targets: &[Target]) -> Option<Vec<usize>> {
@@ -688,6 +691,9 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
         users: Vec<Vec<usize>>,
         chosen: Vec<usize>,
         best: Option<(Cost, Vec<usize>)>,
+        /// Positions, as [`signature`](Self::signature) reads them, from which no
+        /// assignment exists.
+        failed: HashSet<(usize, Vec<Vec<usize>>)>,
     }
 
     impl Search<'_> {
@@ -707,6 +713,25 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
                             .chain([target]),
                     )
                     .is_empty())
+        }
+
+        /// What the targets from the next one on can tell apart about the CRTCs: per CRTC
+        /// the targets on it, or a marker for a CRTC with a target that can share with
+        /// none, which no later target can join, whichever it is. Two positions of equal
+        /// signature leave the same assignments to the rest.
+        fn signature(&self) -> Vec<Vec<usize>> {
+            self.users
+                .iter()
+                .map(|users| {
+                    if users.iter().any(|&user| self.loner[user]) {
+                        vec![usize::MAX]
+                    } else {
+                        let mut users = users.clone();
+                        users.sort_unstable();
+                        users
+                    }
+                })
+                .collect()
         }
 
         /// A lower bound on the cost of placing the targets from `next` on.
@@ -754,6 +779,10 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
             if !self.loners_fit(next) {
                 return;
             }
+            let position = (next, self.signature());
+            if self.failed.contains(&position) {
+                return;
+            }
             if let Some((best, _)) = &self.best {
                 let bound = self.bound(next);
                 if (cost.0 + bound.0, cost.1 + bound.1) >= *best {
@@ -777,6 +806,10 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
                 self.chosen.pop();
                 self.users[crtc].pop();
             }
+            // Without an assignment so far, no cost cut was made, so the subtree has none.
+            if self.best.is_none() {
+                self.failed.insert(position);
+            }
         }
     }
 
@@ -792,6 +825,7 @@ fn assign(targets: &[Target]) -> Option<Vec<usize>> {
         users: vec![Vec::new(); crtc_count(targets)],
         chosen: Vec::with_capacity(targets.len()),
         best: None,
+        failed: HashSet::new(),
     };
     search.run((0, 0));
     search.best.map(|(_, chosen)| chosen)
