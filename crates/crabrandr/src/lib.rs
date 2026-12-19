@@ -2,6 +2,8 @@
 //! and its client, and the lid state source. The `crabrandr` binary is the CLI
 //! and daemon (`crabrandr daemon`).
 
+pub mod lid;
+
 #[cfg(test)]
 mod tests {
     #[test]
