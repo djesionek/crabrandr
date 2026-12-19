@@ -1,15 +1,16 @@
 # Working on crabrandr
 
 Instructions for coding agents and human contributors. Read this first, then
-[docs/SPEC.md](docs/SPEC.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+[docs/SPEC.md](docs/SPEC.md), [docs/ROADMAP.md](docs/ROADMAP.md) and
+[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
 
 ## What this is
 
 crabrandr is a display layout manager for X11 in Rust: ARandR's editor plus automatic
 per-monitor-setup profiles, i3 workspace/window restore and a quick chooser.
 
-**Status:** specification only. No code exists yet. The next step is milestone M0 in the
-roadmap.
+**Status:** specification and plan only. No code exists yet. Work is tracked as GitHub
+issues whose titles start with a plan ID (`M0-01`, …); the next step is milestone M0.
 
 ## The spec is the source of truth
 
@@ -20,8 +21,8 @@ roadmap.
 - "Decisions already made" (SPEC §1) are settled. Do not reopen them without being asked.
 - "Open questions" (SPEC §8) are not settled. Do not pick an answer silently: raise it, or
   propose one in a PR that also updates §8.
-- Work in roadmap order (M0 → M6). Do not start a later milestone's feature because it looks
-  easy.
+- Work in roadmap order (M0 → M6), on issues whose dependencies are closed
+  (IMPLEMENTATION §3). Do not start a later milestone's feature because it looks easy.
 
 ## Hard rules
 
@@ -47,7 +48,7 @@ crates/
   crabrandr-i3/     i3 IPC integration
   crabrandr/        CLI + daemon binary
   crabrandr-gui/    iced editor, chooser, tray
-docs/               SPEC.md, ROADMAP.md
+docs/               SPEC.md, ROADMAP.md, IMPLEMENTATION.md
 ```
 
 One repository, one Cargo workspace.
@@ -75,4 +76,5 @@ cargo test --workspace
 
 - Small commits, imperative subject, requirement ID where one applies.
 - One milestone item per PR where possible.
-- Update `docs/ROADMAP.md` when a milestone item is finished.
+- Progress is tracked in issues: close the issue from the PR (`Closes #n`). Change
+  `docs/ROADMAP.md` and `docs/IMPLEMENTATION.md` only when scope or order changes.

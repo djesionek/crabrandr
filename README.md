@@ -12,6 +12,7 @@ scripts around it.
 
 - [Specification](docs/SPEC.md)
 - [Roadmap](docs/ROADMAP.md)
+- [Implementation plan](docs/IMPLEMENTATION.md)
 
 ## License
 

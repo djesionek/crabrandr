@@ -56,17 +56,17 @@ A Cargo workspace. Names are provisional.
 
 | Crate | Kind | Responsibility |
 |---|---|---|
-| `crabrandr-core` | lib | Data model, fingerprinting, profile matching, presets, ARandR script parse/emit, config and profile file formats. No I/O to X11 or i3; fully unit-testable. |
+| `crabrandr-core` | lib | Data model, fingerprinting, profile matching, presets, debounce, snapshot and restore planning, ARandR script parse/emit, config and profile file formats. All decisions are made here. No I/O to X11, i3 or D-Bus; fully unit-testable. |
 | `crabrandr-x11` | lib | Implements the core's `DisplayBackend` trait on RandR: query outputs/modes/EDID, apply a layout, subscribe to hotplug events. |
-| `crabrandr-i3` | lib | Implements the core's `WmIntegration` trait on the i3 IPC: track state, snapshot, restore. |
-| `crabrandr` | bin | CLI and daemon (`crabrandr daemon`). |
-| `crabrandr-gui` | bin | iced application: editor, chooser popup, tray icon. Talks to the daemon when it runs, works standalone when it does not. |
+| `crabrandr-i3` | lib | Implements the core's `WmIntegration` trait on the i3 IPC: report workspace and window state, deliver events, execute the commands the core planned. |
+| `crabrandr` | lib + bin | Library: the apply engine (resolve, validate, hooks, apply, save), the daemon protocol and its client, the lid state source. Binary: CLI and daemon (`crabrandr daemon`). |
+| `crabrandr-gui` | bin | iced application: editor, chooser popup, tray icon. Uses the `crabrandr` library: talks to the daemon when it runs, runs the engine itself when it does not. |
 
 The two traits are the seam for later backends (`crabrandr-sway`, other window managers).
 The core must not contain X11 or i3 types.
 
 Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr.sock`
-(protocol: newline-delimited JSON; details are an implementation issue, not part of this spec).
+(protocol: see open question Q6).
 
 ## 4. Functional requirements
 
@@ -92,6 +92,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   names.
 - **R-PROF-3** A setup's fingerprint is the sorted set of its monitor identities. On laptops
   the lid state (open/closed) is part of the fingerprint when `lid_aware = true` (default).
+  Lid state is not RandR data; it is read from logind, and a lid change counts as a setup
+  change even when no RandR event accompanies it.
 - **R-PROF-4** A profile stores its layout by monitor identity, not connector name, and is
   resolved to connector names when applied.
 - **R-PROF-5** Profiles are TOML files in `$XDG_CONFIG_HOME/crabrandr/profiles/`, one per
@@ -101,6 +103,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 - **R-PROF-7** When a layout is applied by the user (editor, chooser or CLI) it is saved as
   the profile for the current fingerprint, replacing the previous one. This can be turned off
   globally (`auto_save = false`) and per apply (`--no-save`).
+- **R-PROF-8** The internal panel of a laptop is recognised by its connector type (eDP,
+  LVDS, DSI). Presets and the zero-outputs rule (R-X11-5) rely on this.
 
 ### 4.3 Daemon
 
@@ -111,11 +115,16 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 - **R-DMN-3** The daemon does nothing if the current layout already equals the profile's.
 - **R-DMN-4** Hooks: per profile and globally, `pre_apply` and `post_apply` commands. They
   receive the profile name and fingerprint in environment variables. A failing or hanging
-  hook (timeout default 10 s) is logged and does not block the apply.
+  hook (timeout default 10 s) is logged and does not block the apply. Hooks run on every
+  apply of a profile, whether the daemon, the CLI or the GUI started it.
 - **R-DMN-5** The daemon can be paused and resumed (`crabrandr pause|resume`), so manual
   experiments are not overridden.
 - **R-DMN-6** Runs as a systemd user service or from the WM's autostart; a unit file ships
   with the project.
+- **R-DMN-7** While a daemon runs, CLI and GUI apply layouts through it instead of talking to
+  the display backend themselves, so the daemon never mistakes their changes for external
+  ones (§7 case 10). The daemon offers a trial apply that is saved only after confirmation
+  and can be reverted (used by R-GUI-3).
 
 ### 4.4 Window manager integration (i3)
 
@@ -179,13 +188,14 @@ Subcommands of `crabrandr`:
 |---|---|
 | `status` | Current setup, fingerprint, matching profile, daemon state |
 | `list` | Saved profiles; marks the one matching the current setup |
-| `apply <profile>` | Apply a saved profile |
+| `apply <name>` | Apply a saved profile or an unbound layout (R-MIG-3) |
 | `preset <name>` | Apply a preset |
 | `save [name]` | Save the current layout as profile for the current setup |
 | `chooser` | Open the chooser popup |
 | `import <script.sh>` / `export [profile]` | ARandR script conversion |
 | `daemon` | Run the daemon in the foreground |
 | `pause` / `resume` | Control automatic applying |
+| `debug dump` | Write the complete RandR state to a file, for bug reports and test fixtures. Contains no hostname, user name or paths. |
 
 - **R-CLI-1** Every command supports `--json` for machine-readable output.
 - **R-CLI-2** Exit code 0 on success, non-zero with a one-line error on stderr otherwise.
@@ -267,10 +277,12 @@ hook_timeout_s = 10
   to their docked workspaces on re-dock. That is the chosen behaviour, but it will surprise
   some users — keep the default `restore.windows = true`, or make it opt-in?
 - **Q4 — Scale.** RandR scaling (`--scale`) vs. per-monitor DPI hints (Xft.dpi can only be
-  global). v1 proposal: expose RandR scale only, document the limitation.
+  global). v1 proposal: expose RandR scale only, document the limitation. Decide before M1:
+  it shapes the layout model.
 - **Q5 — Identical-EDID laptops in a fleet.** Should profiles be portable between machines
   (shared dotfiles)? Affects whether the internal panel's EDID or a generic "internal" marker
-  is used in fingerprints.
+  is used in fingerprints. Decide before M1: it fixes the fingerprint format, and changing
+  that later invalidates stored profiles.
 - **Q6 — Daemon ↔ GUI protocol.** JSON over a Unix socket is assumed; D-Bus would allow
   activation and integration with other tools. Decide before M2.
 
