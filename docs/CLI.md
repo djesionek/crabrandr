@@ -1,8 +1,8 @@
 # Command line
 
 `crabrandr <command> [--json]`. Commands work without a daemon (R-CLI-1, R-CLI-2). `status`,
-`list`, `apply`, `preset` and `save` need a reachable X display: they read the connected monitors to
-compute the current fingerprint.
+`list`, `apply`, `preset`, `save`, `import` and `export` need a reachable X display: they read the
+connected monitors to compute the current fingerprint or to name the outputs.
 
 Only `apply`, `preset` and `save` need the state directory (`$XDG_STATE_HOME/crabrandr` or
 `$HOME/.local/state/crabrandr`); without either variable they fail, and `status` and `list`
@@ -209,6 +209,71 @@ Output is one line; with `--json`:
 | `profile` | string | Name of the profile holding the layout. |
 | `result` | string | `created`, `replaced`, or `unchanged` (it held this layout already). |
 | `renamed_from` | string | Only when `name` renamed the profile of this setup: its old name. |
+
+## `import`
+
+`crabrandr import <script> [--name <name>]` reads an ARandR script (R-MIG-1) and stores it.
+`<script>` is a file, or `-` for standard input; at most 1 MiB of UTF-8 text. The script is
+only parsed: it is never run, and no path or command in it is used. The command changes no
+display.
+
+If every output the script enables is connected, the layout is bound to the connected
+monitors and saved as the profile for the current setup (R-MIG-3), as `save` does: a new
+profile, named `--name` or after the monitors' models, or, when the setup has a profile
+already, that profile with its layout replaced and its hooks kept (`result` says which).
+`--name` then fails, because it cannot say which of the two is meant. Outputs of the script
+that are off and not connected are left out. A profile file that cannot be read stops the
+command, as with `save`.
+
+Otherwise, when the script enables an output that is not connected, the layout is stored as
+an unbound layout (R-MIG-3), and the output says so. It is called `--name`, or the file's
+name without its extension; reading standard input needs `--name`. Connected outputs keep
+the identity of their monitor, the others get one made from the connector alone, so applying
+the layout fails with a message naming the monitor until it is assigned to monitors. An
+existing profile or layout is never overwritten: the command fails if the name is taken.
+
+Anything in the script that is not understood is reported as a warning with its line
+(R-MIG-1) and the rest is imported. The command fails, changing nothing, when the script
+enables no output or cannot be applied (an output at a negative position); the error names
+the first line it could not read.
+
+Output is a line on what was stored and one `Warning: line <n>: <message>` line per warning;
+with `--json`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string | `profile` (bound to the current setup) or `layout` (unbound). |
+| `name` | string | Name of the profile or layout. |
+| `result` | string | Only for `profile`: `created`, `replaced`, or `unchanged` (it held this layout already). |
+| `fingerprint` | string | Only for `profile`: fingerprint of the setup it is bound to. |
+| `warnings` | array | Parts of the script that were not understood, below. |
+
+Each warning:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `line` | number | 1-based line of the script. |
+| `message` | string | What was not understood. |
+
+## `export`
+
+`crabrandr export [name] [-o <file>]` writes a script that ARandR can open again (R-MIG-2).
+Without `name` it is the layout the connected monitors show now; with it, the saved profile
+called `name` or, when there is none, the unbound layout of that name (a profile wins),
+written for the connectors its monitors are on now. It fails, writing nothing, when a monitor
+of that layout is not connected, or when it has more than one primary output, which a script
+cannot say. It only reads the display and the store.
+
+The script goes to standard output, or with `-o` to a new file, which is created with the
+default permissions, not executable (SPEC does not ask for it). An existing file, also a
+symbolic link, is never overwritten: the command fails.
+
+With `--json`, the output is one object, and the script is not printed raw:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `script` | string | The script. |
+| `file` | string | Only with `-o`: the path as given. |
 
 ## `daemon`
 

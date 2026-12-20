@@ -1,0 +1,193 @@
+//! `crabrandr import` and `crabrandr export`: ARandR script conversion (SPEC §4.8, R-MIG-1
+//! to R-MIG-3). The decisions are the engine's ([`Engine::import_script`],
+//! [`Engine::export_script`]); this reads the script or the display, calls it and prints.
+//! A script is only ever parsed: it is never run, and no path in it is opened.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    path::Path,
+};
+
+use anyhow::{Context, bail};
+use serde::Serialize;
+
+use crate::engine::{Engine, ImportedAs, SaveKind, Settings, SystemClock};
+
+use super::{Env, ExportArgs, ImportArgs};
+
+/// The most of a script `import` reads. Real scripts are a few hundred bytes.
+pub(super) const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
+
+#[derive(Serialize)]
+struct ImportJson {
+    /// `profile` (bound to the current setup) or `layout` (unbound).
+    kind: &'static str,
+    /// Name of the profile or layout.
+    name: String,
+    /// Only for `profile`: `created`, `replaced` or `unchanged`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'static str>,
+    /// Only for `profile`: fingerprint of the setup it is bound to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+    warnings: Vec<WarningJson>,
+}
+
+#[derive(Serialize)]
+struct WarningJson {
+    line: usize,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct ExportJson {
+    /// The script.
+    script: String,
+    /// Only when it was written to a file: the path as given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+}
+
+/// Reads at most [`MAX_SCRIPT_BYTES`] as UTF-8 text.
+pub(super) fn read_script(reader: impl Read) -> anyhow::Result<String> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_SCRIPT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SCRIPT_BYTES {
+        bail!("the script is larger than {MAX_SCRIPT_BYTES} bytes; it is not an ARandR script");
+    }
+    String::from_utf8(bytes).context("the script is not valid UTF-8 text")
+}
+
+fn engine(env: &Env) -> Engine {
+    // Neither command reads or writes the record of applies, so they need no state
+    // directory; the engine just wants a place to name.
+    Engine::new(
+        env.store_root,
+        env.state_dir.unwrap_or(env.store_root),
+        Settings {
+            lid_aware: env.lid_aware,
+            ..Settings::default()
+        },
+        Box::new(SystemClock),
+    )
+}
+
+pub(super) fn run_import(
+    args: &ImportArgs,
+    json: bool,
+    env: &Env,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let (text, stem) = if args.script == "-" {
+        (read_script(io::stdin().lock())?, None)
+    } else {
+        let path = Path::new(&args.script);
+        let file = fs::File::open(path).with_context(|| format!("cannot read {}", args.script))?;
+        let text = read_script(file).with_context(|| format!("cannot read {}", args.script))?;
+        (text, path.file_stem().and_then(|s| s.to_str()))
+    };
+    let outputs = env.backend.query()?;
+    let imported =
+        engine(env).import_script(&outputs, env.lid, &text, args.name.as_deref(), stem)?;
+    if json {
+        let (kind, name, result, fingerprint) = match &imported.stored {
+            ImportedAs::Profile {
+                fingerprint,
+                result,
+                name,
+            } => (
+                "profile",
+                name,
+                Some(save_result(*result)),
+                Some(fingerprint.to_string()),
+            ),
+            ImportedAs::Layout { name } => ("layout", name, None, None),
+        };
+        let shown = ImportJson {
+            kind,
+            name: name.clone(),
+            result,
+            fingerprint,
+            warnings: imported
+                .warnings
+                .iter()
+                .map(|w| WarningJson {
+                    line: w.line,
+                    message: w.message.clone(),
+                })
+                .collect(),
+        };
+        serde_json::to_writer_pretty(&mut *out, &shown)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    match &imported.stored {
+        ImportedAs::Profile { result, name, .. } => match result {
+            SaveKind::Created => writeln!(
+                out,
+                "Imported the script as the new profile `{name}` for the current setup."
+            )?,
+            SaveKind::Replaced => writeln!(
+                out,
+                "Replaced the layout of profile `{name}` with the script's."
+            )?,
+            SaveKind::Unchanged => {
+                writeln!(out, "Profile `{name}` holds the script's layout already.")?
+            }
+        },
+        ImportedAs::Layout { name } => writeln!(
+            out,
+            "The script does not match the connected monitors, so it is stored as the unbound \
+             layout `{name}`."
+        )?,
+    }
+    for w in &imported.warnings {
+        writeln!(out, "Warning: line {}: {}", w.line, w.message)?;
+    }
+    Ok(())
+}
+
+fn save_result(result: SaveKind) -> &'static str {
+    match result {
+        SaveKind::Created => "created",
+        SaveKind::Replaced => "replaced",
+        SaveKind::Unchanged => "unchanged",
+    }
+}
+
+pub(super) fn run_export(
+    args: &ExportArgs,
+    json: bool,
+    env: &Env,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let outputs = env.backend.query()?;
+    let script = engine(env).export_script(&outputs, env.lid, args.profile.as_deref())?;
+    if let Some(path) = &args.output {
+        // `create_new` refuses an existing file, also a symbolic link.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::AlreadyExists => anyhow::anyhow!(
+                    "{} exists already; choose another file or remove it first",
+                    path.display()
+                ),
+                _ => anyhow::Error::new(error).context(format!("cannot create {}", path.display())),
+            })?;
+        file.write_all(script.as_bytes())
+            .with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    let file = args.output.as_ref().map(|p| p.display().to_string());
+    if json {
+        serde_json::to_writer_pretty(&mut *out, &ExportJson { script, file })?;
+        writeln!(out)?;
+    } else if let Some(file) = file {
+        writeln!(out, "Wrote the script to {file}.")?;
+    } else {
+        out.write_all(script.as_bytes())?;
+    }
+    Ok(())
+}

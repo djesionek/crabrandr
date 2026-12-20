@@ -2019,3 +2019,5 @@ fn a_layout_write_that_fails_renames_nothing() {
         ("mine", &panel_only())
     );
 }
+
+mod migrate;

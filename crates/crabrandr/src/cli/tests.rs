@@ -773,4 +773,5 @@ fn unix_seconds_read_as_utc() {
 }
 
 mod apply_save;
+mod migrate;
 mod preset;
