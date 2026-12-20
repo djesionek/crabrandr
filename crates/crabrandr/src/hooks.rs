@@ -6,12 +6,14 @@
 //!
 //! # What runs
 //!
-//! `pre_apply` hooks run before the layout is applied, `post_apply` hooks after it was
-//! applied (and saved, or the save failed). Within an event the global hooks (`[hooks]` in
-//! the configuration) run first, then those of the profile applied, each list in order,
-//! one at a time. If the apply fails, no `post_apply` hook runs. Trial applies run the
-//! hooks too: `pre_apply` before the trial starts, `post_apply` once its layout is on
-//! screen; confirming or reverting a trial runs none.
+//! `pre_apply` hooks run before the layout is applied, `post_apply` hooks once the layout
+//! is on screen, also when only saving the profile failed. Within an event the global hooks
+//! (`[hooks]` in the configuration) run first, then those of the profile applied, each list
+//! in order, one at a time. If the apply itself fails, no `post_apply` hook runs. A trial
+//! apply runs both: `pre_apply` before the trial starts, `post_apply` once its layout is on
+//! screen. Confirming or reverting a trial, and crash recovery, run none. `pre_apply` can
+//! have run without an apply following: the apply may be refused after the hooks (the
+//! pause gate says no, or a check fails once the hooks have run).
 //!
 //! # How a hook runs
 //!
@@ -26,9 +28,14 @@
 //!
 //! - its own process group, so a timeout kills the whole tree (SIGKILL to the group);
 //! - stdin closed (`/dev/null`);
-//! - stdout and stderr captured, at most [`OUTPUT_CAP`] bytes each, and logged;
+//! - stdout and stderr captured, at most [`OUTPUT_CAP`] bytes each, and logged at debug
+//!   level only (it may hold secrets); the info line carries the hook kind, the program
+//!   name, the exit status and the duration, never the arguments;
 //! - a cleaned environment: nothing is inherited except the variables of [`INHERITED_ENV`]
-//!   and every `LC_*` variable, plus the `CRABRANDR_*` variables below;
+//!   and every `LC_*` variable, plus the `CRABRANDR_*` variables below. The environment is
+//!   read as raw bytes: a variable that is not valid UTF-8 is never an error; if its name
+//!   is not allowed it is ignored, and if an allowed one has a value that is not UTF-8 that
+//!   variable is left out (and noted in the debug log);
 //! - the timeout of `hooks.hook_timeout_s` (at least [`MIN_HOOK_TIMEOUT`]), for each hook
 //!   separately.
 //!
@@ -40,24 +47,35 @@
 //!
 //! The working directory is the one the process was started in.
 //!
+//! A program name without a slash is looked up in the `PATH` passed to the hook: the `PATH`
+//! of the process that applies (the daemon, the CLI or the GUI), not a login shell's. A hook
+//! that needs more says so with an absolute path.
+//!
 //! A hook that detaches a child of its own (`setsid`, a daemon) escapes the kill; one that
 //! merely backgrounds a job stays in the group and is killed only if the hook itself times
 //! out.
+//!
+//! # Time bounds
+//!
+//! A hook takes at most its timeout plus [`OUTPUT_GRACE`] (0.5 s) plus the poll step of
+//! [`POLL`] (5 ms). After the hook process ended, or was killed on the timeout, its output
+//! pipes are read for at most [`OUTPUT_GRACE`] more: a background child that keeps them
+//! open (`sh -c 'x &'`) does not hold the apply up beyond that. Then our ends are closed,
+//! no thread or file descriptor is left behind, and whatever was read so far is kept and
+//! logged. (Only if the kernel does not reap a killed process does the wait extend, by at
+//! most [`REAP_GRACE`] of 5 s.)
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     io::{self, Read},
-    os::unix::process::CommandExt,
+    os::{fd::AsFd, unix::process::CommandExt},
     process::{Command, Stdio},
-    sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use crabrandr_core::{
-    config::Config,
-    model::{Fingerprint, Hooks},
-};
+use crabrandr_core::model::{Fingerprint, Hooks};
 
 /// The most of a hook's stdout and of its stderr that is kept (and logged).
 pub const OUTPUT_CAP: usize = 16 * 1024;
@@ -89,7 +107,10 @@ pub const INHERITED_ENV: &[&str] = &[
 /// How long the real runner waits for a killed process group to be reaped, and for the
 /// output pipes to close after the process ended. Hang guards, not tuning.
 const REAP_GRACE: Duration = Duration::from_secs(5);
-const OUTPUT_GRACE: Duration = Duration::from_millis(500);
+/// See the module docs, "Time bounds".
+pub const OUTPUT_GRACE: Duration = Duration::from_millis(500);
+/// How often the real runner looks at the process and its pipes.
+pub const POLL: Duration = Duration::from_millis(5);
 
 /// Which hook list runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,18 +217,6 @@ impl HookExec {
         }
     }
 
-    /// The global hooks and the timeout from the configuration, run as real processes.
-    pub fn from_config(config: &Config) -> Self {
-        Self::new(
-            Hooks {
-                pre_apply: config.hooks.pre_apply.clone(),
-                post_apply: config.hooks.post_apply.clone(),
-            },
-            Duration::from_secs(config.hooks.hook_timeout_s),
-            Box::new(SystemRunner),
-        )
-    }
-
     /// Whether `event` has anything to run for a profile with these hooks.
     pub fn has_any(&self, event: HookEvent, profile: Option<&Hooks>) -> bool {
         !list(&self.global, event).is_empty()
@@ -225,11 +234,28 @@ impl HookExec {
         profile: Option<&Hooks>,
         context: HookContext<'_>,
     ) -> Vec<HookOutcome> {
-        let env = hook_env(std::env::vars(), event, context);
-        let commands = list(&self.global, event)
+        self.run_with_env(std::env::vars_os(), event, profile, context)
+    }
+
+    /// [`run`](Self::run) with the parent environment given, for tests. Returns at once,
+    /// without looking at the environment, when there is nothing to run.
+    pub(crate) fn run_with_env(
+        &self,
+        parent_env: impl IntoIterator<Item = (OsString, OsString)>,
+        event: HookEvent,
+        profile: Option<&Hooks>,
+        context: HookContext<'_>,
+    ) -> Vec<HookOutcome> {
+        let commands: Vec<&String> = list(&self.global, event)
             .iter()
-            .chain(profile.map(|hooks| list(hooks, event)).unwrap_or_default());
+            .chain(profile.map(|hooks| list(hooks, event)).unwrap_or_default())
+            .collect();
+        if commands.is_empty() {
+            return Vec::new();
+        }
+        let env = hook_env(parent_env, event, context);
         commands
+            .into_iter()
             .map(|command| self.run_one(event, command, &env))
             .collect()
     }
@@ -240,10 +266,13 @@ impl HookExec {
         command: &str,
         env: &BTreeMap<String, String>,
     ) -> HookOutcome {
+        let started = Instant::now();
+        let mut program_name = String::new();
         let status = match split_command(command) {
             Err(why) => HookStatus::Invalid(why),
             Ok(mut words) => {
                 let program = words.remove(0);
+                program_name.clone_from(&program);
                 let spec = CommandSpec {
                     program,
                     args: words,
@@ -252,7 +281,7 @@ impl HookExec {
                 match self.runner.run(&spec, self.timeout) {
                     Err(error) => HookStatus::SpawnFailed(error.to_string()),
                     Ok(result) => {
-                        log_output(event, command, &result);
+                        log_output(event, &program_name, &result);
                         match result.finish {
                             Finish::Exited(Some(0)) => HookStatus::Succeeded,
                             Finish::Exited(code) => HookStatus::Failed(code),
@@ -263,29 +292,49 @@ impl HookExec {
             }
         };
         let event = event.as_str();
+        let program = program_name.as_str();
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match &status {
-            HookStatus::Succeeded => tracing::info!(event, command, "hook finished"),
+            HookStatus::Succeeded => {
+                tracing::info!(
+                    event,
+                    program,
+                    status = "exit 0",
+                    duration_ms,
+                    "hook finished"
+                );
+            }
             HookStatus::Failed(Some(code)) => {
-                tracing::warn!(event, command, code, "hook failed; the apply goes on");
+                tracing::warn!(
+                    event,
+                    program,
+                    status = %format!("exit {code}"),
+                    duration_ms,
+                    "hook failed; the apply goes on"
+                );
             }
             HookStatus::Failed(None) => {
                 tracing::warn!(
                     event,
-                    command,
+                    program,
+                    status = "ended by a signal",
+                    duration_ms,
                     "hook was ended by a signal; the apply goes on"
                 );
             }
             HookStatus::TimedOut => tracing::warn!(
                 event,
-                command,
+                program,
+                status = "timed out",
                 timeout_s = self.timeout.as_secs(),
+                duration_ms,
                 "hook timed out and was killed; the apply goes on"
             ),
             HookStatus::SpawnFailed(why) => {
-                tracing::warn!(event, command, %why, "hook could not be started; the apply goes on");
+                tracing::warn!(event, program, %why, "hook could not be started; the apply goes on");
             }
             HookStatus::Invalid(why) => {
-                tracing::warn!(event, command, %why, "hook is not a valid command; skipped");
+                tracing::warn!(event, %why, "hook is not a valid command; skipped");
             }
         }
         HookOutcome {
@@ -302,12 +351,13 @@ fn list(hooks: &Hooks, event: HookEvent) -> &[String] {
     }
 }
 
-fn log_output(event: HookEvent, command: &str, result: &ProcessResult) {
+/// Hook output may contain secrets: debug level only.
+fn log_output(event: HookEvent, program: &str, result: &ProcessResult) {
     for (stream, bytes) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
         if !bytes.is_empty() {
-            tracing::info!(
+            tracing::debug!(
                 event = event.as_str(),
-                command,
+                program,
                 stream,
                 truncated = result.truncated,
                 output = %String::from_utf8_lossy(bytes),
@@ -318,16 +368,28 @@ fn log_output(event: HookEvent, command: &str, result: &ProcessResult) {
 }
 
 /// The environment of a hook: the allowed part of `parent`, then the `CRABRANDR_*`
-/// variables.
+/// variables. Entries that are not valid UTF-8 are dropped (see the module docs).
 pub fn hook_env(
-    parent: impl IntoIterator<Item = (String, String)>,
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
     event: HookEvent,
     context: HookContext<'_>,
 ) -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = parent
-        .into_iter()
-        .filter(|(name, _)| INHERITED_ENV.contains(&name.as_str()) || name.starts_with("LC_"))
-        .collect();
+    let mut env = BTreeMap::new();
+    for (name, value) in parent {
+        let Some(name) = name.to_str() else { continue };
+        if !(INHERITED_ENV.contains(&name) || name.starts_with("LC_")) {
+            continue;
+        }
+        match value.into_string() {
+            Ok(value) => {
+                env.insert(name.to_owned(), value);
+            }
+            Err(_) => tracing::debug!(
+                name,
+                "environment variable is not UTF-8; not passed to hooks"
+            ),
+        }
+    }
     env.insert("CRABRANDR_HOOK".into(), event.as_str().into());
     env.insert(
         "CRABRANDR_FINGERPRINT".into(),
@@ -407,6 +469,9 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
 }
 
 /// Runs processes for real: see the [module docs](self) for what each one gets.
+///
+/// One thread does everything: the pipes are non-blocking and are read between short sleeps
+/// ([`POLL`]) while the process is waited for, so nothing outlives the call.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemRunner;
 
@@ -425,78 +490,104 @@ impl ProcessRunner for SystemRunner {
         let group = rustix::process::Pid::from_raw(
             i32::try_from(child.id()).expect("a process id fits an i32"),
         );
-        let stdout = child.stdout.take().map(read_capped_in_thread);
-        let stderr = child.stderr.take().map(read_capped_in_thread);
+        let mut stdout = Capture::new(child.stdout.take());
+        let mut stderr = Capture::new(child.stderr.take());
 
-        // A thread owns the child and reaps it, so this one can wait with a timeout.
-        let (done_tx, done_rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = done_tx.send(child.wait());
-        });
-
-        let finish = match done_rx.recv_timeout(timeout) {
-            Ok(status) => Finish::Exited(status?.code()),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        let deadline = Instant::now() + timeout;
+        let finish = loop {
+            stdout.drain();
+            stderr.drain();
+            if let Some(status) = child.try_wait()? {
+                break Finish::Exited(status.code());
+            }
+            if Instant::now() >= deadline {
                 if let Some(group) = group {
                     // The group may be gone already (it ended just now): nothing to kill.
                     let _ =
                         rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
                 }
                 // Reaped once killed; bounded in case something unkillable holds it.
-                let _ = done_rx.recv_timeout(REAP_GRACE);
-                Finish::TimedOut
+                let reap_by = Instant::now() + REAP_GRACE;
+                while child.try_wait()?.is_none() && Instant::now() < reap_by {
+                    thread::sleep(POLL);
+                }
+                break Finish::TimedOut;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::other(
-                    "the process waiter ended without a status",
-                ));
-            }
+            thread::sleep(POLL);
         };
-        // A process left running in the background may keep the pipes open: do not wait
-        // for them beyond a grace period.
-        let (stdout, cut_out) = collect(stdout);
-        let (stderr, cut_err) = collect(stderr);
+        // A process left running in the background may keep the pipes open: read what
+        // comes for a grace period, then close our ends.
+        let grace_end = Instant::now() + OUTPUT_GRACE;
+        loop {
+            stdout.drain();
+            stderr.drain();
+            if (stdout.is_closed() && stderr.is_closed()) || Instant::now() >= grace_end {
+                break;
+            }
+            thread::sleep(POLL);
+        }
         Ok(ProcessResult {
             finish,
-            stdout,
-            stderr,
-            truncated: cut_out || cut_err,
+            truncated: stdout.truncated || stderr.truncated,
+            stdout: stdout.kept,
+            stderr: stderr.kept,
         })
     }
 }
 
-type Captured = (Vec<u8>, bool);
-
-fn read_capped_in_thread(pipe: impl Read + Send + 'static) -> mpsc::Receiver<Captured> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(read_capped(pipe, OUTPUT_CAP));
-    });
-    rx
+/// One non-blocking output pipe and what was read from it. Dropping it closes the pipe.
+struct Capture<R> {
+    pipe: Option<R>,
+    kept: Vec<u8>,
+    truncated: bool,
 }
 
-/// Reads to the end, keeping the first `cap` bytes; the rest is read and dropped so the
-/// writer never blocks on a full pipe.
-fn read_capped(mut pipe: impl Read, cap: usize) -> Captured {
-    let mut kept = Vec::new();
-    let mut truncated = false;
-    let mut chunk = [0u8; 4096];
-    loop {
-        match pipe.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let room = cap - kept.len();
-                kept.extend_from_slice(&chunk[..n.min(room)]);
-                truncated |= n > room;
+impl<R: Read + AsFd> Capture<R> {
+    fn new(pipe: Option<R>) -> Self {
+        // If it cannot be made non-blocking it is not read at all: better no output than a
+        // hang.
+        let pipe =
+            pipe.filter(|pipe| rustix::fs::fcntl_setfl(pipe, rustix::fs::OFlags::NONBLOCK).is_ok());
+        Self {
+            pipe,
+            kept: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.pipe.is_none()
+    }
+
+    /// Reads what is there now, keeping the first [`OUTPUT_CAP`] bytes; the rest is read
+    /// and dropped so the writer never blocks on a full pipe. The pipe is closed at its
+    /// end or on an error.
+    fn drain(&mut self) {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return;
+        };
+        let mut chunk = [0u8; 4096];
+        // Bounded, so a writer that never pauses cannot keep us here.
+        for _ in 0..64 {
+            match pipe.read(&mut chunk) {
+                Ok(0) => {
+                    self.pipe = None;
+                    return;
+                }
+                Ok(n) => {
+                    let room = OUTPUT_CAP - self.kept.len();
+                    self.kept.extend_from_slice(&chunk[..n.min(room)]);
+                    self.truncated |= n > room;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    self.pipe = None;
+                    return;
+                }
             }
         }
     }
-    (kept, truncated)
-}
-
-fn collect(rx: Option<mpsc::Receiver<Captured>>) -> Captured {
-    rx.and_then(|rx| rx.recv_timeout(OUTPUT_GRACE).ok())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

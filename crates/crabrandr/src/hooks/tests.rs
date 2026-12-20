@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     fs,
     sync::{Arc, Mutex},
     time::Instant,
@@ -136,7 +137,7 @@ fn the_environment_is_cleaned_and_carries_the_apply() {
         ("LD_PRELOAD", "evil.so"),
         ("CRABRANDR_PROFILE", "forged"),
     ]
-    .map(|(k, v)| (k.to_string(), v.to_string()));
+    .map(|(k, v)| (OsString::from(k), OsString::from(v)));
     let fingerprint = Fingerprint::new("fp-1");
     let env = hook_env(parent, HookEvent::PostApply, context(&fingerprint));
     let expected: BTreeMap<String, String> = [
@@ -247,13 +248,36 @@ fn has_any_looks_at_both_lists_of_the_event() {
 }
 
 #[test]
-fn the_exec_is_built_from_the_configuration() {
-    let config =
-        Config::parse("[hooks]\npre_apply = [\"a\"]\npost_apply = [\"b\"]\nhook_timeout_s = 3")
-            .unwrap();
-    let exec = HookExec::from_config(&config);
-    assert_eq!(exec.global, hooks(&["a"], &["b"]));
-    assert_eq!(exec.timeout, Duration::from_secs(3));
+fn a_non_utf8_environment_entry_is_dropped_not_a_panic() {
+    use std::os::unix::ffi::OsStringExt;
+    let runner = FakeRunner::default();
+    let exec = exec(hooks(&["g"], &[]), 10, &runner);
+    let fingerprint = Fingerprint::new("fp");
+    let parent = vec![
+        // Allowed name, value not UTF-8: left out.
+        (OsString::from("HOME"), OsString::from_vec(vec![b'/', 0xff])),
+        // Name not UTF-8: ignored.
+        (OsString::from_vec(vec![0xfe, b'X']), OsString::from("v")),
+        (OsString::from("PATH"), OsString::from("/bin")),
+    ];
+    let outcomes = exec.run_with_env(parent, HookEvent::PreApply, None, context(&fingerprint));
+    assert_eq!(statuses(&outcomes), [HookStatus::Succeeded]);
+    let calls = runner.calls.lock().unwrap();
+    let env = &calls[0].0.env;
+    assert_eq!(env.get("PATH").map(String::as_str), Some("/bin"));
+    assert!(!env.contains_key("HOME"));
+    assert_eq!(env.len(), 4); // PATH and the three CRABRANDR_* variables
+}
+
+#[test]
+fn nothing_to_run_returns_without_reading_the_environment() {
+    let runner = FakeRunner::default();
+    let exec = exec(hooks(&[], &["g"]), 10, &runner);
+    let fingerprint = Fingerprint::new("fp");
+    let parent = std::iter::from_fn(|| panic!("the environment was read"));
+    let outcomes = exec.run_with_env(parent, HookEvent::PreApply, None, context(&fingerprint));
+    assert!(outcomes.is_empty());
+    assert!(runner.programs().is_empty());
 }
 
 // --- real processes ----------------------------------------------------------------------
@@ -339,6 +363,52 @@ fn is_gone(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// Kills the process whose pid a test script wrote to `pidfile`, when the test ends (also
+/// when it fails), so no `sleep` outlives a test.
+struct KillPidOnDrop(std::path::PathBuf);
+
+impl Drop for KillPidOnDrop {
+    fn drop(&mut self) {
+        let pid = fs::read_to_string(&self.0)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw);
+        if let Some(pid) = pid {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+#[test]
+fn a_background_child_holding_the_pipes_does_not_hold_up_the_hook() {
+    if !sh_available() {
+        eprintln!("skipped: no /bin/sh");
+        return;
+    }
+    let dir = TempDir::new();
+    let pidfile = dir.path().join("bg.pid");
+    let _cleanup = KillPidOnDrop(pidfile.clone());
+    // The shell exits at once; its `sleep` inherits stdout and stderr and keeps them open.
+    let spec = real_spec(
+        &format!(
+            "echo partial; echo warn >&2; sleep 600 & echo $! > '{}'",
+            pidfile.display()
+        ),
+        &[],
+    );
+    let start = Instant::now();
+    let result = SystemRunner.run(&spec, HANG_GUARD).unwrap();
+    let took = start.elapsed();
+    assert_eq!(result.finish, Finish::Exited(Some(0)));
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "partial\n");
+    assert_eq!(String::from_utf8_lossy(&result.stderr), "warn\n");
+    // The bound is OUTPUT_GRACE; allow a slow machine a wide margin, far below the sleep.
+    assert!(
+        took < OUTPUT_GRACE + Duration::from_secs(10),
+        "took {took:?}"
+    );
+}
+
 #[test]
 fn a_timeout_kills_the_whole_process_tree() {
     if !sh_available() || !std::path::Path::new("/proc/self/stat").exists() {
@@ -357,6 +427,7 @@ fn a_timeout_kills_the_whole_process_tree() {
         ),
     )
     .unwrap();
+    let _cleanup = KillPidOnDrop(pidfile.clone());
     let spec = CommandSpec {
         program: "/bin/sh".into(),
         args: vec![script.display().to_string()],
@@ -380,6 +451,6 @@ fn a_timeout_kills_the_whole_process_tree() {
             start.elapsed() < HANG_GUARD,
             "the background child {pid} of a timed-out hook is still running"
         );
-        thread::yield_now();
+        thread::sleep(Duration::from_millis(10));
     }
 }
