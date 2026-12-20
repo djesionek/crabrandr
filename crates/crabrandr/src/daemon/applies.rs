@@ -41,15 +41,24 @@
 //! be reached (or whose revert lost the connection) is *revert pending*. The daemon tries to
 //! connect every [`REVERT_RETRY`] until it can, and the recovery then takes the trial back
 //! (`trial_ended` with `timed_out`). The trial is over only when the recovery says the
-//! layout before it is back and no output is left dark; otherwise (the record unreadable or
-//! gone, the layout before refused, a request failing) the connection is dropped again and
-//! the revert stays pending for the next try. Meanwhile `status` reports the trial as
-//! running and `revert_pending`, and a request to apply answers what is in the way.
+//! layout before it is back and no output is left dark; otherwise (the record cannot be
+//! read for an I/O error, the layout before refused, a request failing) the connection is
+//! dropped again and the revert stays pending for the next try. Meanwhile `status` reports
+//! the trial as running and `revert_pending`, and a request to apply answers what is in the
+//! way.
+//!
+//! A record that can never tell the layout before (gone, not a file, or not a record this
+//! program can use) does not leave the revert pending for ever: no try could take the trial
+//! back, and the user could apply nothing. The trial ends as one whose revert failed
+//! (R-DMN-7): unsaved, its layout still shown, `trial_ended` with `revert_failed` and why,
+//! after the recovery ran the check for a dark screen. Applies are accepted again.
 //!
 //! A `revert` that arrives after the daemon took a trial back at its deadline (pending or
 //! not), with nothing applied since, is answered with success and a warning that says the
-//! trial was already taken back: the user gets what they asked for. A `revert` with no
-//! trial behind it otherwise is `invalid_state`.
+//! trial was already taken back: the user gets what they asked for. One that arrives after
+//! a trial ended without its revert answers `internal`: the trial's layout is still shown,
+//! and why; `status` says so too (`revert_failed`). A `revert` with no trial behind it
+//! otherwise is `invalid_state`.
 
 use std::{
     path::PathBuf,
@@ -145,6 +154,9 @@ struct Worker {
     /// While a revert is pending: an earlier try brought the layout before the trial back,
     /// but something else (an output left dark) kept the revert pending.
     previous_back: bool,
+    /// The last trial could not be taken back and never will be, and nothing was applied
+    /// since: why. A `revert` answers it as an error; `status` shows it.
+    revert_failed: Option<String>,
     /// Events from reconnecting (a trial taken back by the recovery), for the call that
     /// reconnected to publish.
     events: Vec<Event>,
@@ -174,23 +186,40 @@ impl Worker {
         }
         // The recovery was to take back the trial, whether it ran in this daemon or its
         // revert was pending. The engine forgot the trial either way.
-        if let Err(why) = self.trial_back(&recovered) {
-            // The trial's layout may still be shown: the revert stays pending, and the next
-            // try connects again and runs the recovery again.
-            tracing::error!(%why, "the trial could not be taken back; trying again");
-            self.revert_pending = true;
-            return Err(format!("the trial could not be taken back: {why}"));
+        match self.trial_back(&recovered) {
+            Ok(()) => {}
+            Err(NotBack::Transient(why)) => {
+                // The trial's layout may still be shown: the revert stays pending, and the
+                // next try connects again and runs the recovery again.
+                tracing::error!(%why, "the trial could not be taken back; trying again");
+                self.revert_pending = true;
+                return Err(format!("the trial could not be taken back: {why}"));
+            }
+            Err(NotBack::Permanent(why)) => {
+                // Nothing tells the layout before any more: the trial ends unsaved with its
+                // layout on screen, as after a failed revert (R-DMN-7). The recovery ran
+                // the check for a dark screen (SPEC §7 case 7); applies are accepted again.
+                tracing::error!(%why, "the trial cannot be taken back; its layout stays");
+                self.events.push(Event::TrialEnded {
+                    outcome: TrialOutcome::RevertFailed,
+                    message: Some(why.clone()),
+                });
+                self.revert_failed = Some(why);
+                self.timed_out = false;
+                self.revert_pending = false;
+                self.previous_back = false;
+                self.backend = Some(backend);
+                return Ok(());
+            }
         }
         let timed_out =
             self.revert_pending || trial.is_none_or(|deadline| self.clock.now() >= deadline);
         self.timed_out = timed_out;
-        self.events.push(Event::TrialEnded {
-            outcome: if timed_out {
-                TrialOutcome::TimedOut
-            } else {
-                TrialOutcome::Reverted
-            },
-        });
+        self.events.push(Event::trial_ended(if timed_out {
+            TrialOutcome::TimedOut
+        } else {
+            TrialOutcome::Reverted
+        }));
         self.revert_pending = false;
         self.previous_back = false;
         self.backend = Some(backend);
@@ -199,15 +228,16 @@ impl Worker {
 
     /// Whether a recovery run to take back a trial brought the layout before it back: the
     /// record said so (now or in an earlier try, which then removed the record), and no
-    /// output is left dark. The error says what is in the way.
+    /// output is left dark. The error says what is in the way, and whether a later try can
+    /// get past it.
     fn trial_back(
         &mut self,
         recovered: &Result<RecoveryReport, EngineError>,
-    ) -> Result<(), String> {
+    ) -> Result<(), NotBack> {
         let (report, error) = match recovered {
             Ok(report) => (report, None),
             Err(EngineError::RescueQuery { error, settled }) => (&**settled, Some(error)),
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(NotBack::Transient(error.to_string())),
         };
         if matches!(
             report.record,
@@ -217,19 +247,66 @@ impl Worker {
         }
         let (notes, failed) = crate::client::recovery_notes(report);
         if let Some(error) = error {
-            return Err(format!("cannot check that an output is lit: {error}"));
+            return Err(NotBack::Transient(format!(
+                "cannot check that an output is lit: {error}"
+            )));
         }
-        if failed {
-            return Err(notes.join("; "));
-        }
-        if !self.previous_back {
-            return Err(if notes.is_empty() {
-                "its record is gone".to_owned()
+        if self.previous_back {
+            return if failed {
+                Err(NotBack::Transient(notes.join("; ")))
             } else {
-                notes.join("; ")
-            });
+                Ok(())
+            };
         }
-        Ok(())
+        if let Some(why) = self.record_lost(report) {
+            // The check for a dark screen ran; what it did goes with the reason, and so
+            // does a record that could not be removed.
+            let (rest, _) = crate::client::recovery_notes(&RecoveryReport {
+                record: None,
+                rescue: report.rescue.clone(),
+                record_problem: report
+                    .record_problem
+                    .clone()
+                    .filter(|problem| matches!(problem, RecordProblem::NotRemoved(_))),
+            });
+            let mut message = format!("the layout before it is unknown: {why}");
+            for note in rest {
+                message.push_str("; ");
+                message.push_str(&note);
+            }
+            return Err(NotBack::Permanent(message));
+        }
+        Err(NotBack::Transient(if notes.is_empty() {
+            "the layout before it is not on screen".to_owned()
+        } else {
+            notes.join("; ")
+        }))
+    }
+
+    /// Why the record of the trial can never tell the layout before it, when it cannot: it
+    /// is gone, not a file, or holds no record this program can use. A record that could
+    /// not be read for another reason (an I/O error) may be read at the next try: `None`.
+    fn record_lost(&self, report: &RecoveryReport) -> Option<String> {
+        match (&report.record, &report.record_problem) {
+            (Some(RecordOutcome::Unreadable(why)), _) => {
+                Some(format!("its record is unusable: {why}"))
+            }
+            (None, None) => Some("its record is gone".to_owned()),
+            (None, Some(RecordProblem::NotRead(_))) => {
+                let path = self.engine.record_path();
+                let metadata = std::fs::metadata(path).ok()?;
+                (!metadata.is_file())
+                    .then(|| format!("its record {} is not a file", path.display()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Something was applied (or tried) since the last trial: a late `revert` has nothing
+    /// to say about it any more.
+    fn forget_last_trial(&mut self) {
+        self.timed_out = false;
+        self.revert_failed = None;
     }
 
     /// The engine and the connection, after [`ensure_backend`](Self::ensure_backend).
@@ -250,6 +327,14 @@ impl Worker {
             self.backend = None;
         }
     }
+}
+
+/// Why a recovery run to take back a trial did not bring the layout before it back.
+enum NotBack {
+    /// A later try may: the revert stays pending.
+    Transient(String),
+    /// No later try can: nothing tells the layout before any more.
+    Permanent(String),
 }
 
 /// Whether the error says the backend is finished.
@@ -297,6 +382,8 @@ struct TrialSlot {
     deadline: Option<Instant>,
     /// The worker's `revert_pending`, readable without waiting for the engine.
     revert_pending: bool,
+    /// The worker's `revert_failed`, likewise.
+    revert_failed: Option<String>,
     timer: Option<AbortHandle>,
 }
 
@@ -359,6 +446,7 @@ impl Applies {
             revert_pending: false,
             timed_out: false,
             previous_back: false,
+            revert_failed: None,
             events: Vec::new(),
         };
         let applies = Self {
@@ -398,6 +486,12 @@ impl Applies {
         self.trial.lock().unwrap().revert_pending
     }
 
+    /// Why the last trial could not be taken back and never will be, while nothing was
+    /// applied since: its layout is still shown.
+    pub fn revert_failed(&self) -> Option<String> {
+        self.trial.lock().unwrap().revert_failed.clone()
+    }
+
     /// `apply`. Carried out while the daemon is paused: pause stops only what the daemon
     /// does by itself.
     pub async fn apply(&self, id: u64, params: ApplyParams) -> Response {
@@ -410,7 +504,7 @@ impl Applies {
             if let Err(error) = worker.ensure_backend() {
                 return Outcome::answer(no_display(id, error));
             }
-            worker.timed_out = false;
+            worker.forget_last_trial();
             let lid = (worker.lid)();
             let (engine, backend) = worker.parts();
             let request = ApplyRequest {
@@ -473,7 +567,7 @@ impl Applies {
                     result,
                     Err(EngineError::NotStarted | EngineError::TrialInProgress)
                 ) {
-                    worker.timed_out = false;
+                    worker.forget_last_trial();
                 }
                 let applied = Event::Applied {
                     by: Actor::Daemon,
@@ -523,7 +617,7 @@ impl Applies {
             };
             let result = engine.trial_apply_for(backend, &request, timeout);
             if !matches!(result, Err(EngineError::TrialInProgress)) {
-                worker.timed_out = false;
+                worker.forget_last_trial();
             }
             worker.check_connection(&result);
             match result {
@@ -548,9 +642,7 @@ impl Applies {
             let (engine, backend) = worker.parts();
             let result = engine.confirm(backend, lid);
             worker.check_connection(&result);
-            let timed_out = Event::TrialEnded {
-                outcome: TrialOutcome::TimedOut,
-            };
+            let timed_out = Event::trial_ended(TrialOutcome::TimedOut);
             match result {
                 Ok(TrialEnd::Confirmed(saved, problems)) => {
                     let fingerprint = worker.trial_fingerprint.take().unwrap_or_default();
@@ -558,9 +650,7 @@ impl Applies {
                         id,
                         &apply_result(&saved, fingerprint, &problems),
                     ))
-                    .with(Event::TrialEnded {
-                        outcome: TrialOutcome::Confirmed,
-                    })
+                    .with(Event::trial_ended(TrialOutcome::Confirmed))
                 }
                 Ok(TrialEnd::Reverted { record_problem, .. }) => {
                     worker.timed_out = true;
@@ -578,9 +668,7 @@ impl Applies {
                     ErrorCode::Internal,
                     format!("the trial was confirmed but its layout not saved: {error}"),
                 ))
-                .with(Event::TrialEnded {
-                    outcome: TrialOutcome::Confirmed,
-                }),
+                .with(Event::trial_ended(TrialOutcome::Confirmed)),
                 // Only taking back a late trial applies anything here.
                 Err(error @ EngineError::Apply { .. }) if !connection_lost(&error) => {
                     failed(id, &error).with(timed_out)
@@ -601,9 +689,7 @@ impl Applies {
             let (engine, backend) = worker.parts();
             let result = engine.revert(backend, lid);
             worker.check_connection(&result);
-            let reverted = Event::TrialEnded {
-                outcome: TrialOutcome::Reverted,
-            };
+            let reverted = Event::trial_ended(TrialOutcome::Reverted);
             match result {
                 Ok(end) => {
                     let warnings = match end {
@@ -619,6 +705,15 @@ impl Applies {
                 Err(EngineError::NoTrial) if worker.timed_out => {
                     let warnings = vec![LATE_REVERT.to_owned()];
                     Outcome::answer(Response::ok(id, &RevertResult { warnings }))
+                }
+                // The trial ended without its revert: its layout is still shown.
+                Err(EngineError::NoTrial) if worker.revert_failed.is_some() => {
+                    let why = worker.revert_failed.as_deref().unwrap_or_default();
+                    Outcome::answer(Response::error(
+                        Some(id),
+                        ErrorCode::Internal,
+                        format!("{REVERT_FAILED}: {why}"),
+                    ))
                 }
                 Err(error @ EngineError::Apply { .. }) if !connection_lost(&error) => {
                     failed(id, &error).with(reverted)
@@ -647,9 +742,7 @@ impl Applies {
             let (engine, backend) = worker.parts();
             let result = engine.poll(backend, lid);
             worker.check_connection(&result);
-            let timed_out = Event::TrialEnded {
-                outcome: TrialOutcome::TimedOut,
-            };
+            let timed_out = Event::trial_ended(TrialOutcome::TimedOut);
             let outcome = match result {
                 Ok(None) => Outcome::answer_none(),
                 Ok(Some(end)) => {
@@ -767,6 +860,7 @@ impl Applies {
         let deadline = worker.engine.trial_deadline();
         let mut slot = self.trial.lock().unwrap();
         slot.revert_pending = worker.revert_pending;
+        slot.revert_failed.clone_from(&worker.revert_failed);
         if worker.revert_pending && newly {
             let this = self.clone();
             tokio::spawn(async move { this.retry_revert().await });
@@ -784,12 +878,7 @@ impl Applies {
                     .any(|event| matches!(event, Event::TrialEnded { .. }))
             {
                 // Before the start of a trial that may follow in the same call.
-                events.insert(
-                    0,
-                    Event::TrialEnded {
-                        outcome: TrialOutcome::Reverted,
-                    },
-                );
+                events.insert(0, Event::trial_ended(TrialOutcome::Reverted));
             }
         }
         slot.deadline = deadline;
@@ -805,6 +894,10 @@ impl Applies {
         }
     }
 }
+
+/// The error of a `revert` that comes after a trial ended without its revert.
+const REVERT_FAILED: &str =
+    "the trial layout is still shown: its time was up but it could not be taken back";
 
 /// The warning of a `revert` that comes after the trial was taken back at its deadline.
 const LATE_REVERT: &str = "the trial was already taken back: its time was up";

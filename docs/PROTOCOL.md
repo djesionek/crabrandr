@@ -59,7 +59,7 @@ the range the daemon speaks. Both are 1 today.
 | Method | Params | Result |
 |---|---|---|
 | `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>"}` |
-| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool, "revert_pending": true (only while a revert is pending)}` |
+| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool, "revert_pending": true (only while a revert is pending), "revert_failed": string (only after a trial that could not be taken back, until something is applied)}` |
 | `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | an apply result (below) |
 | `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}`, the timeout the daemon uses: at least 1 |
 | `confirm` | `{}` | an apply result |
@@ -111,11 +111,20 @@ connection, is *revert pending*: `status` shows `"trial": true, "revert_pending"
 daemon tries to reach the display every 2 seconds, and each time it can, takes the trial
 back with the recovery of SPEC §7 case 11. Only when that brings the layout before the trial
 back, with an output lit, is the trial over: the daemon sends `trial_ended` with `timed_out`.
-Otherwise (the record of the trial cannot be read or is gone, the layout before cannot be
-applied, no output can be lit, a request fails) the revert stays pending and the daemon tries
-again 2 seconds later. A request that reaches the display first does the same before its own
-work; while the revert stays pending, the four methods answer `internal` with what is in the
-way.
+Otherwise (the record of the trial cannot be read because of an I/O error, the layout before
+cannot be applied, no output can be lit, a request fails) the revert stays pending and the
+daemon tries again 2 seconds later. A request that reaches the display first does the same
+before its own work; while the revert stays pending, the four methods answer `internal` with
+what is in the way.
+
+A record that can never tell the layout before (it is gone, it is not a file, or it holds no
+record crabrandr can use) does not keep the revert pending, since no later try could take
+the trial back and every apply would be refused. The trial ends as one whose revert failed
+(SPEC R-DMN-7): unsaved, its layout still on screen, with the zero-outputs check of SPEC §7
+case 7 run. The daemon sends `trial_ended` with `revert_failed` and a `message` that says
+why (and what the check switched on), and accepts applies again. Until something is
+applied, `status` carries that message as `revert_failed`, and a `revert` answers `internal`
+with a message that says the trial layout is still shown and why.
 
 Pause (R-DMN-5) stops only what the daemon applies by itself. `apply`, `trial_apply`,
 `confirm` and `revert` are what a user asked for: they are carried out while the daemon is
@@ -151,7 +160,7 @@ Events, `{"event": "<name>", ...}`:
 | `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request) | A layout was applied (`daemon`: by the daemon itself, never while paused) |
 | `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed |
 | `trial_started` | `timeout_secs` | A trial began |
-| `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`) | A trial ended |
+| `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`, `revert_failed`), `message` (only with `revert_failed`: why the trial could not be taken back) | A trial ended (`revert_failed`: its time was up, but its layout is still shown, unsaved) |
 | `paused`, `resumed` | none | The daemon state changed (not sent for a `pause` of a paused daemon, or a `resume` of an active one) |
 
 **Apply failures (R-X11-3).** The `data` of an `apply_failed` error and the fields of an

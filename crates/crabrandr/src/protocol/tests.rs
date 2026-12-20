@@ -239,6 +239,7 @@ fn ok_response_shapes() {
                     paused_since: None,
                     trial: true,
                     revert_pending: true,
+                    revert_failed: None,
                 },
             ),
             json!({"id": 2, "result": {
@@ -254,9 +255,25 @@ fn ok_response_shapes() {
                     paused_since: Some(1_700_000_000),
                     trial: false,
                     revert_pending: false,
+                    revert_failed: None,
                 },
             ),
             json!({"id": 3, "result": {"setup": null, "paused": true, "paused_since": 1_700_000_000, "trial": false}}),
+        ),
+        (
+            Response::ok(
+                5,
+                &StatusResult {
+                    setup: None,
+                    paused: false,
+                    paused_since: None,
+                    trial: false,
+                    revert_pending: false,
+                    revert_failed: Some("its record is gone".into()),
+                },
+            ),
+            json!({"id": 5, "result": {"setup": null, "paused": false, "trial": false,
+                "revert_failed": "its record is gone"}}),
         ),
         (
             Response::ok(
@@ -414,22 +431,24 @@ fn event_shapes() {
             json!({"event": "trial_started", "timeout_secs": 15}),
         ),
         (
-            Event::TrialEnded {
-                outcome: TrialOutcome::TimedOut,
-            },
+            Event::trial_ended(TrialOutcome::TimedOut),
             json!({"event": "trial_ended", "outcome": "timed_out"}),
         ),
         (
-            Event::TrialEnded {
-                outcome: TrialOutcome::Confirmed,
-            },
+            Event::trial_ended(TrialOutcome::Confirmed),
             json!({"event": "trial_ended", "outcome": "confirmed"}),
         ),
         (
-            Event::TrialEnded {
-                outcome: TrialOutcome::Reverted,
-            },
+            Event::trial_ended(TrialOutcome::Reverted),
             json!({"event": "trial_ended", "outcome": "reverted"}),
+        ),
+        (
+            Event::TrialEnded {
+                outcome: TrialOutcome::RevertFailed,
+                message: Some("its record is gone".into()),
+            },
+            json!({"event": "trial_ended", "outcome": "revert_failed",
+                "message": "its record is gone"}),
         ),
         (Event::Paused, json!({"event": "paused"})),
         (Event::Resumed, json!({"event": "resumed"})),

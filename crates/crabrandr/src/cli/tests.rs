@@ -628,6 +628,40 @@ fn status_reports_a_running_daemon() {
     assert_eq!(v["daemon"]["running"], false);
 }
 
+#[test]
+fn the_daemon_line_says_how_the_last_trial_stands() {
+    let line = |trial, revert_pending, revert_failed: Option<&str>| {
+        status::daemon_line(&Ok(Some(crate::client::RunningDaemon {
+            version: "1".into(),
+            status: crate::protocol::StatusResult {
+                setup: None,
+                paused: false,
+                paused_since: None,
+                trial,
+                revert_pending,
+                revert_failed: revert_failed.map(Into::into),
+            },
+        })))
+    };
+    assert_eq!(
+        line(false, false, None),
+        "Daemon: running (version 1), active"
+    );
+    assert_eq!(
+        line(true, false, None),
+        "Daemon: running (version 1), active, trial apply pending"
+    );
+    assert_eq!(
+        line(true, true, None),
+        "Daemon: running (version 1), active, trial apply timed out, revert pending"
+    );
+    assert_eq!(
+        line(false, false, Some("its record is gone")),
+        "Daemon: running (version 1), active, trial apply timed out, not taken back \
+         (its record is gone)"
+    );
+}
+
 /// Runs `status` against a daemon problem and checks that the display part is still there
 /// and the command still succeeds. Returns the text and the `daemon` JSON object.
 fn status_despite(socket: &std::path::Path) -> (String, Value) {

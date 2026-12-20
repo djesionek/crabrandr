@@ -171,6 +171,10 @@ pub struct StatusResult {
     /// happens as soon as it can. Sent only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revert_pending: bool,
+    /// The last trial could not be taken back and never will be (its record is gone or
+    /// unusable): its layout is still shown. Says why; sent until something is applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert_failed: Option<String>,
 }
 
 /// The result of `apply`, and of a `confirm` that kept the trial's layout.
@@ -437,6 +441,9 @@ pub enum TrialOutcome {
     Confirmed,
     Reverted,
     TimedOut,
+    /// The trial's time was up, but it could not be taken back and never will be: its
+    /// layout is still shown, unsaved. The event's `message` says why.
+    RevertFailed,
 }
 
 /// A message the daemon sends on a subscribed connection. It has no `id`. A client reads an
@@ -465,12 +472,25 @@ pub enum Event {
     },
     TrialEnded {
         outcome: TrialOutcome,
+        /// Why, for [`TrialOutcome::RevertFailed`]; absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     Paused,
     Resumed,
     /// Any event type this build does not know. The daemon never sends it.
     #[serde(other)]
     Unknown,
+}
+
+impl Event {
+    /// `trial_ended` with `outcome` and no message.
+    pub fn trial_ended(outcome: TrialOutcome) -> Self {
+        Self::TrialEnded {
+            outcome,
+            message: None,
+        }
+    }
 }
 
 /// Why a request line could not become a [`Request`].

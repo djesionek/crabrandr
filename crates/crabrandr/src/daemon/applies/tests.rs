@@ -11,7 +11,7 @@ use crabrandr_core::{
         ApplyStep,
         fake::{FakeDisplay, Step},
     },
-    model::{ConnectorName, Layout, ResolvedLayout},
+    model::{ConnectorName, Layout, OutputConfig, ResolvedLayout},
     recovery::{self, JOURNAL_FILE},
     store::ProfileStore,
 };
@@ -821,9 +821,171 @@ async fn assert_taken_back(daemon: &mut Daemon, display: &FakeDisplay) {
     );
 }
 
-/// A pending revert whose record is spoiled by `spoil` before the display is back, then
-/// restored: until then the trial is not taken back.
-fn a_pending_revert_waits_for_its_record(spoil: impl FnOnce(&std::path::Path), why: &str) {
+/// The panel alone, as [`laptop_resolved`] shows it.
+fn laptop() -> Layout {
+    Layout {
+        outputs: [(
+            crabrandr_core::model::MonitorId::Internal,
+            crate::testutil::enabled(0, true),
+        )]
+        .into(),
+    }
+}
+
+/// After a pending revert met a record that can never tell the layout before (`why`): the
+/// trial ended unsaved with `revert_failed`, never `timed_out` or `reverted`, and `status`
+/// and a later `revert` say its layout is still shown. Returns the event's message.
+async fn assert_revert_failed(daemon: &mut Daemon, dir: &TempDir, why: &str) -> String {
+    let event = daemon.next_event().await;
+    assert_eq!(event["event"], "trial_ended", "{event}");
+    assert_eq!(event["outcome"], "revert_failed", "{event}");
+    let message = event["message"].as_str().unwrap().to_owned();
+    assert!(message.contains(why), "{message}");
+    tokio::time::sleep(REVERT_RETRY * 3).await;
+    let events = daemon.events();
+    assert!(
+        !events.iter().any(|event| event["event"] == "trial_ended"),
+        "{events:?}"
+    );
+    assert!(!daemon.applies.revert_pending());
+    assert!(!daemon.applies.trial_running());
+    assert_eq!(daemon.applies.revert_failed().as_deref(), Some(&*message));
+    assert!(profile_names(dir).is_empty(), "the trial is not saved");
+
+    let answer = json_of(daemon.applies.revert(7).await);
+    assert_eq!(error_code(&answer), "internal", "{answer}");
+    assert_eq!(
+        answer["error"]["message"],
+        format!("{REVERT_FAILED}: {message}"),
+        "{answer}"
+    );
+    assert!(daemon.applies.revert_failed().is_some());
+    message
+}
+
+/// After [`assert_revert_failed`]: an apply is accepted, and ends what `revert` said.
+async fn assert_applies_again(daemon: &Daemon, display: &FakeDisplay) {
+    let answer = daemon.apply(laptop()).await;
+    assert_eq!(answer["result"]["saved"], true, "{answer}");
+    assert_eq!(daemon.applies.revert_failed(), None);
+    let applied = display.applied();
+    assert!(applied.last().is_some_and(|layout| shows(display, layout)));
+    let answer = json_of(daemon.applies.revert(8).await);
+    assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+}
+
+/// A pending revert whose record `spoil` makes useless for good before the display is
+/// back: the trial ends with its layout shown, and the daemon takes applies again.
+fn a_pending_revert_without_a_usable_record_ends_the_trial(
+    spoil: impl FnOnce(&std::path::Path),
+    why: &str,
+) {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    let journal = dir.path().join("state").join(JOURNAL_FILE);
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        spoil(&journal);
+        reachable.store(true, SeqCst);
+
+        assert_revert_failed(&mut daemon, &dir, why).await;
+        assert!(
+            shows(&display, &extended_resolved()),
+            "the trial is still shown"
+        );
+        assert_applies_again(&daemon, &display).await;
+    });
+}
+
+#[test]
+fn a_pending_revert_whose_record_is_gone_ends_the_trial() {
+    a_pending_revert_without_a_usable_record_ends_the_trial(
+        |journal| std::fs::remove_file(journal).unwrap(),
+        "the layout before it is unknown: its record is gone",
+    );
+}
+
+#[test]
+fn a_pending_revert_whose_record_is_not_parsable_ends_the_trial() {
+    a_pending_revert_without_a_usable_record_ends_the_trial(
+        |journal| std::fs::write(journal, "not a record").unwrap(),
+        "the layout before it is unknown: its record is unusable",
+    );
+}
+
+#[test]
+fn a_pending_revert_whose_record_is_a_directory_ends_the_trial() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    let journal = dir.path().join("state").join(JOURNAL_FILE);
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        reachable.store(true, SeqCst);
+
+        assert_revert_failed(&mut daemon, &dir, "is not a file").await;
+        assert!(
+            shows(&display, &extended_resolved()),
+            "the trial is still shown"
+        );
+        // The daemon takes the apply, but without a record nothing is applied (R-X11-3),
+        // and the answer names what is in the way.
+        let answer = daemon.apply(laptop()).await;
+        assert_eq!(error_code(&answer), "internal", "{answer}");
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&*journal.to_string_lossy()) && message.contains("directory"),
+            "{message}"
+        );
+        assert!(shows(&display, &extended_resolved()));
+
+        std::fs::remove_dir(&journal).unwrap();
+        assert_applies_again(&daemon, &display).await;
+    });
+}
+
+#[test]
+fn a_trial_that_cannot_be_taken_back_still_gets_an_output_lit() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    let journal = dir.path().join("state").join(JOURNAL_FILE);
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        std::fs::remove_file(&journal).unwrap();
+        // While the display is away, the panel goes off and the external monitor, then
+        // the only output lit, goes.
+        let external_only = ResolvedLayout {
+            outputs: [
+                (ConnectorName::new("eDP-1"), OutputConfig::Disabled),
+                (
+                    ConnectorName::new("DP-1"),
+                    crate::testutil::enabled(0, true),
+                ),
+            ]
+            .into(),
+        };
+        display.backend().apply(&external_only).unwrap();
+        display.remove(&ConnectorName::new("DP-1"));
+        reachable.store(true, SeqCst);
+
+        let message = assert_revert_failed(&mut daemon, &dir, "its record is gone").await;
+        assert!(
+            message.ends_with("; no output was lit; switched on eDP-1"),
+            "{message}"
+        );
+        assert_applies_again(&daemon, &display).await;
+    });
+}
+
+#[test]
+fn a_pending_revert_whose_record_cannot_be_read_waits_and_refuses_applies() {
     let dir = TempDir::new();
     let display = laptop_only();
     let reachable = Arc::new(AtomicBool::new(true));
@@ -832,50 +994,31 @@ fn a_pending_revert_waits_for_its_record(spoil: impl FnOnce(&std::path::Path), w
     in_virtual_time(async {
         let mut daemon = pending_revert(config, &display, &reachable).await;
         let record = std::fs::read(&journal).unwrap();
-        spoil(&journal);
+        // A link to itself: reading fails with an I/O error, as it does for root too.
+        std::fs::remove_file(&journal).unwrap();
+        std::os::unix::fs::symlink(&journal, &journal).unwrap();
         reachable.store(true, SeqCst);
 
-        assert_still_pending(&mut daemon, why).await;
+        assert_still_pending(&mut daemon, "the apply record could not be read").await;
         assert!(
             shows(&display, &extended_resolved()),
             "the trial is still shown"
         );
+        let answer = daemon.apply(laptop()).await;
+        assert_eq!(error_code(&answer), "internal", "{answer}");
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("the trial could not be taken back: "),
+            "{message}"
+        );
+        assert!(shows(&display, &extended_resolved()));
+        assert_eq!(daemon.applies.revert_failed(), None);
 
-        if journal.is_dir() {
-            std::fs::remove_dir(&journal).unwrap();
-        }
+        std::fs::remove_file(&journal).unwrap();
         std::fs::write(&journal, record).unwrap();
         assert_taken_back(&mut daemon, &display).await;
         assert!(!journal_exists(&dir));
     });
-}
-
-#[test]
-fn a_pending_revert_whose_record_is_unreadable_stays_pending() {
-    a_pending_revert_waits_for_its_record(
-        |journal| std::fs::write(journal, "not a record").unwrap(),
-        // The first try removed the unreadable record.
-        "its record is gone",
-    );
-}
-
-#[test]
-fn a_pending_revert_whose_record_is_a_directory_stays_pending() {
-    a_pending_revert_waits_for_its_record(
-        |journal| {
-            std::fs::remove_file(journal).unwrap();
-            std::fs::create_dir(journal).unwrap();
-        },
-        "apply record",
-    );
-}
-
-#[test]
-fn a_pending_revert_whose_record_is_gone_stays_pending() {
-    a_pending_revert_waits_for_its_record(
-        |journal| std::fs::remove_file(journal).unwrap(),
-        "its record is gone",
-    );
 }
 
 #[test]

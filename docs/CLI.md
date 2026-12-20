@@ -66,7 +66,9 @@ the runtime directory is owned by someone else or open to others (it must be mod
 `running` is false and `error` says why. The text output ends with a `Daemon:` line:
 `not running`, `running (version …), active|paused since <time>`, or `unknown (<reason>)`;
 `, trial apply pending` follows while a trial waits for `confirm` or `revert`, and
-`, trial apply timed out, revert pending` while a revert is pending. The exit code
+`, trial apply timed out, revert pending` while a revert is pending, and
+`, trial apply timed out, not taken back (<why>)` after a trial whose layout could not be
+taken back, until something is applied. The exit code
 stays 0 unless the display part fails.
 
 | Field | Type | Meaning |
@@ -78,6 +80,7 @@ stays 0 unless the display part fails.
 | `paused_since` | number | Only while paused: Unix time in seconds when it was paused. The text output shows it in UTC. |
 | `trial` | bool | A trial apply waits for `confirm` or `revert`, or for its revert (`revert_pending`). |
 | `revert_pending` | bool | Only when true: the trial's time is up and it is not taken back yet, because the daemon cannot reach the display or taking it back failed; the daemon tries again every 2 seconds. |
+| `revert_failed` | string | Only after a trial whose time was up but which can never be taken back (its record is gone or unusable), until something is applied: why. Its layout is still shown, unsaved. |
 
 ## `apply`
 

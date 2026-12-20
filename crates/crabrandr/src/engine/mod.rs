@@ -487,6 +487,11 @@ impl Engine {
         self
     }
 
+    /// Where the record of an apply under way is kept.
+    pub fn record_path(&self) -> &std::path::Path {
+        self.journal.path()
+    }
+
     /// When the running trial is reverted unless confirmed, or `None` when none runs.
     pub fn trial_deadline(&self) -> Option<Instant> {
         self.trial.deadline()
