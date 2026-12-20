@@ -489,12 +489,18 @@ fn without_a_process_descriptor_the_exit_is_noticed_while_a_background_child_hol
         group,
         None,
         (&mut stdout, &mut stderr),
-        Instant::now() + Duration::from_secs(60),
+        Instant::now() + Duration::from_secs(10),
     )
     .unwrap();
     assert_eq!(finish, Finish::Exited(Some(0)));
+    // The background `sleep` still holds both pipes: the exit was noticed without them
+    // closing, which is what the short wake-up is for.
     assert!(
-        start.elapsed() < Duration::from_secs(20),
+        !stdout.is_closed() && !stderr.is_closed(),
+        "the pipes were closed when the exit was noticed"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
         "took {:?}",
         start.elapsed()
     );
@@ -630,6 +636,128 @@ fn a_non_utf8_environment_value_does_not_panic_the_real_hook_path() {
         "the helper failed ({status}):\n{out}\n{err}"
     );
     // The filter must have matched the helper, or this proves nothing.
+    assert!(
+        out.contains("1 passed"),
+        "the helper did not run:\n{out}\n{err}"
+    );
+}
+
+/// Set in the environment of the re-run test binary, see below.
+const SIGCHLD_MARKER: &str = "CRABRANDR_HOOKS_TEST_SIGCHLD_IGNORED";
+const SIGCHLD_HELPER_NAME: &str = "hooks::tests::helper_runs_a_hook_while_sigchld_is_ignored";
+
+/// Whether SIGCHLD (signal 17) is ignored in this process, from `SigIgn` in `/proc`.
+fn sigchld_is_ignored() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigIgn:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        })
+        .is_some_and(|mask| mask & (1 << (17 - 1)) != 0)
+}
+
+/// Not a test of its own: the child half of
+/// `a_hook_ends_without_hanging_when_sigchld_is_inherited_as_ignored`. Run normally it
+/// does nothing; re-run with SIGCHLD ignored it runs real hooks.
+#[test]
+fn helper_runs_a_hook_while_sigchld_is_ignored() {
+    if std::env::var_os(SIGCHLD_MARKER).is_none() {
+        return;
+    }
+    assert!(sigchld_is_ignored(), "SIGCHLD is not ignored in the helper");
+    let dir = TempDir::new();
+    let pidfile = dir.path().join("bg.pid");
+    let _cleanup = KillPidOnDrop(pidfile.clone());
+    // The shell exits at once and leaves a background child in the group.
+    let spec = real_spec(
+        &format!("sleep 600 & echo $! > '{}'", pidfile.display()),
+        &[],
+    );
+    let start = Instant::now();
+    // The kernel reaps the shell, so waiting for it fails with ECHILD: the run must end
+    // with that error, quickly, and not hang or report a made-up exit status.
+    let error = SystemRunner
+        .run(&spec, HANG_GUARD)
+        .expect_err("the exit status is lost when the kernel reaps the child");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(rustix::io::Errno::CHILD.raw_os_error())
+    );
+    assert!(start.elapsed() < HANG_GUARD, "took {:?}", start.elapsed());
+
+    // The group was killed on the way out: no background child is left.
+    let pid: u32 = fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let wait_start = Instant::now();
+    while !is_gone(pid) {
+        assert!(
+            wait_start.elapsed() < HANG_GUARD,
+            "the background child {pid} is still running"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_hook_ends_without_hanging_when_sigchld_is_inherited_as_ignored() {
+    if !sh_available()
+        || !std::path::Path::new("/proc/self/stat").exists()
+        || !std::path::Path::new("/bin/bash").exists()
+    {
+        eprintln!("skipped: needs /bin/sh, /bin/bash and /proc");
+        return;
+    }
+    // Ignoring a signal is inherited across exec, so the test binary is re-run through a
+    // shell that ignores SIGCHLD: this process's own disposition stays untouched.
+    let mut child = Command::new("/bin/bash")
+        .args([
+            "-c",
+            "trap '' CHLD; exec \"$0\" --exact \"$1\" --nocapture --test-threads=1",
+            std::env::current_exe().unwrap().to_str().unwrap(),
+            SIGCHLD_HELPER_NAME,
+        ])
+        .env(SIGCHLD_MARKER, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > HANG_GUARD * 2 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the re-run test binary did not finish");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(
+        status.success(),
+        "the helper failed ({status}):\n{out}\n{err}"
+    );
     assert!(
         out.contains("1 passed"),
         "the helper did not run:\n{out}\n{err}"

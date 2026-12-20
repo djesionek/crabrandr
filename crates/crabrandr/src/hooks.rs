@@ -583,10 +583,17 @@ fn await_finish(
         if now >= deadline {
             // Killing by group id is safe only because nothing in this crate reaps children
             // elsewhere (no `wait(-1)`, no other `Child` waited for behind our back) and
-            // SIGCHLD is never ignored: an unreaped or failed-to-wait child stays a zombie
-            // that holds its pid (and so the group id), so the id cannot be reused by an
-            // unrelated process before this kill. The same holds for the kill after a
-            // failed wait above.
+            // SIGCHLD is not ignored by this crate's own code: an unreaped or failed-to-wait
+            // child stays a zombie that holds its pid (and so the group id), so the id
+            // cannot be reused by an unrelated process before this kill. The same holds
+            // for the kill after a failed wait above.
+            //
+            // That reasoning breaks if SIGCHLD is inherited as ignored (a parent started
+            // us that way): the kernel then reaps the child at once, `try_wait` fails with
+            // ECHILD and the group id is free for reuse. Resetting the disposition needs
+            // `sigaction` (or `pre_exec`), which is `unsafe`; no safe API for it is in the
+            // dependency tree (`rustix` has none), so it is not done. The exposure is the
+            // short window between the exit and the kill after a failed wait.
             kill_group(group);
             // Reaped once killed; bounded in case something unkillable holds it.
             let reap_by = Instant::now() + REAP_GRACE;
@@ -639,7 +646,7 @@ fn wait_ready(
         Wake::Process(None) => timeout.min(POLL_FALLBACK),
         Wake::Pipes => timeout,
     };
-    let timeout_for_sleep = timeout;
+    let sleep_if_poll_fails = timeout;
     let timeout = rustix::event::Timespec {
         tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
         tv_nsec: i64::from(timeout.subsec_nanos()),
@@ -647,7 +654,7 @@ fn wait_ready(
     match rustix::event::poll(&mut fds, Some(&timeout)) {
         Ok(_) | Err(rustix::io::Errno::INTR) => {}
         // Failing at once, again and again, would make the callers spin until their deadline.
-        Err(_) => std::thread::sleep(timeout_for_sleep.min(POLL_FALLBACK)),
+        Err(_) => std::thread::sleep(sleep_if_poll_fails.min(POLL_FALLBACK)),
     }
 }
 
