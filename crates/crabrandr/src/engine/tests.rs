@@ -1468,6 +1468,7 @@ mod hooks {
         released: Arc<AtomicBool>,
         calls: Arc<Mutex<Vec<Call>>>,
         finish: Arc<Mutex<Finish>>,
+        timeouts: Arc<Mutex<Vec<Duration>>>,
     }
 
     impl Recorder {
@@ -1477,6 +1478,7 @@ mod hooks {
                 released: Arc::new(AtomicBool::new(false)),
                 calls: Arc::default(),
                 finish: Arc::new(Mutex::new(Finish::Exited(Some(0)))),
+                timeouts: Arc::default(),
             }
         }
 
@@ -1490,7 +1492,8 @@ mod hooks {
     }
 
     impl ProcessRunner for Recorder {
-        fn run(&self, spec: &CommandSpec, _timeout: Duration) -> io::Result<ProcessResult> {
+        fn run(&self, spec: &CommandSpec, timeout: Duration) -> io::Result<ProcessResult> {
+            self.timeouts.lock().unwrap().push(timeout);
             self.calls.lock().unwrap().push(Call {
                 program: spec.program.clone(),
                 event: spec.env["CRABRANDR_HOOK"].clone(),
@@ -1539,6 +1542,32 @@ mod hooks {
                 hooks,
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_configured_hook_timeout_of_zero_reaches_the_runner_as_at_least_one_second() {
+        let mut f = Fixture::new(laptop_only());
+        let recorder = Recorder::new(&f.display);
+        let config = crabrandr_core::config::HooksConfig {
+            pre_apply: vec!["pre".into()],
+            post_apply: Vec::new(),
+            hook_timeout_s: 0,
+        };
+        f.engine = Engine::configured(
+            f.dir.path().join("config"),
+            f.dir.path().join("state"),
+            Settings::default(),
+            Box::new(f.clock.clone()),
+            &config,
+            Box::new(recorder.clone()),
+        );
+
+        f.apply(LayoutSource::Layout(extended())).unwrap();
+
+        assert_eq!(
+            *recorder.timeouts.lock().unwrap(),
+            [crate::hooks::MIN_HOOK_TIMEOUT]
+        );
     }
 
     #[test]
