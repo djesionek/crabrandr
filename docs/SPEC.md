@@ -192,7 +192,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   previous layout's monitor was unplugged during the trial, say), the trial ends unsaved,
   the failure is reported, and the zero-outputs check of §7 case 7 runs. A trial whose time
   is up while the display cannot be reached is reverted as soon as it can be reached again;
-  until then `status` reports the revert as pending. A revert asked for after the trial was
+  until the layout before it is back, `status` reports the revert as pending and the daemon
+  keeps trying. A revert asked for after the trial was
   already taken back because its time was up succeeds and says so, as long as nothing was
   applied since; otherwise a revert without a trial is refused. Saving the layout on screen
   (`crabrandr save`) changes no display, so it does not go through the daemon: it writes the

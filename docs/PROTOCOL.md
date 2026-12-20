@@ -108,9 +108,14 @@ connection cut short.
 
 A trial whose time is up while the daemon cannot reach the display, or whose revert lost the
 connection, is *revert pending*: `status` shows `"trial": true, "revert_pending": true`. The
-daemon tries to reach the display every 2 seconds, and as soon as it can, takes the trial
-back (with the recovery of SPEC §7 case 11) and sends `trial_ended` with `timed_out`. A
-request that reaches the display first does the same before its own work.
+daemon tries to reach the display every 2 seconds, and each time it can, takes the trial
+back with the recovery of SPEC §7 case 11. Only when that brings the layout before the trial
+back, with an output lit, is the trial over: the daemon sends `trial_ended` with `timed_out`.
+Otherwise (the record of the trial cannot be read or is gone, the layout before cannot be
+applied, no output can be lit, a request fails) the revert stays pending and the daemon tries
+again 2 seconds later. A request that reaches the display first does the same before its own
+work; while the revert stays pending, the four methods answer `internal` with what is in the
+way.
 
 Pause (R-DMN-5) stops only what the daemon applies by itself. `apply`, `trial_apply`,
 `confirm` and `revert` are what a user asked for: they are carried out while the daemon is

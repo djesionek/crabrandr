@@ -40,8 +40,11 @@
 //! One case does not wait for that loop: a trial whose time is up while the display cannot
 //! be reached (or whose revert lost the connection) is *revert pending*. The daemon tries to
 //! connect every [`REVERT_RETRY`] until it can, and the recovery then takes the trial back
-//! (`trial_ended` with `timed_out`). Meanwhile `status` reports the trial as running and
-//! `revert_pending`.
+//! (`trial_ended` with `timed_out`). The trial is over only when the recovery says the
+//! layout before it is back and no output is left dark; otherwise (the record unreadable or
+//! gone, the layout before refused, a request failing) the connection is dropped again and
+//! the revert stays pending for the next try. Meanwhile `status` reports the trial as
+//! running and `revert_pending`, and a request to apply answers what is in the way.
 //!
 //! A `revert` that arrives after the daemon took a trial back at its deadline (pending or
 //! not), with nothing applied since, is answered with success and a warning that says the
@@ -69,7 +72,7 @@ use crate::{
     client::error_message,
     engine::{
         Applied, ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT,
-        RecordProblem, RecoveryReport, SaveResult, Settings, TrialEnd,
+        RecordOutcome, RecordProblem, RecoveryReport, SaveResult, Settings, TrialEnd,
     },
     hooks::ProcessRunner,
     protocol::{
@@ -139,6 +142,9 @@ struct Worker {
     /// The last trial was taken back because its time was up, and nothing was applied
     /// since: a `revert` that comes late succeeds and says so.
     timed_out: bool,
+    /// While a revert is pending: an earlier try brought the layout before the trial back,
+    /// but something else (an output left dark) kept the revert pending.
+    previous_back: bool,
     /// Events from reconnecting (a trial taken back by the recovery), for the call that
     /// reconnected to publish.
     events: Vec<Event>,
@@ -152,7 +158,7 @@ impl Worker {
             return Ok(());
         }
         let mut backend =
-            (self.connect)().map_err(|error| format!("cannot reach the display: {error:#}"))?;
+            (self.connect)().map_err(|error| format!("cannot reach the display: {error}"))?;
         let lid = (self.lid)();
         let trial = self.engine.trial_deadline();
         let recovered = self.engine.recover(&mut *backend, lid);
@@ -162,23 +168,67 @@ impl Worker {
         {
             return Err(format!("cannot reach the display: {error}"));
         }
-        // The recovery took back the trial, whether it ran in this daemon or was pending.
-        if trial.is_some() || self.revert_pending {
-            let expired = trial.is_none_or(|deadline| self.clock.now() >= deadline);
-            self.timed_out = (self.revert_pending || expired)
-                && recovered
-                    .as_ref()
-                    .is_ok_and(|report| !crate::client::recovery_notes(report).1);
-            self.events.push(Event::TrialEnded {
-                outcome: if self.revert_pending || expired {
-                    TrialOutcome::TimedOut
-                } else {
-                    TrialOutcome::Reverted
-                },
-            });
-            self.revert_pending = false;
+        if trial.is_none() && !self.revert_pending {
+            self.backend = Some(backend);
+            return Ok(());
         }
+        // The recovery was to take back the trial, whether it ran in this daemon or its
+        // revert was pending. The engine forgot the trial either way.
+        if let Err(why) = self.trial_back(&recovered) {
+            // The trial's layout may still be shown: the revert stays pending, and the next
+            // try connects again and runs the recovery again.
+            tracing::error!(%why, "the trial could not be taken back; trying again");
+            self.revert_pending = true;
+            return Err(format!("the trial could not be taken back: {why}"));
+        }
+        let timed_out =
+            self.revert_pending || trial.is_none_or(|deadline| self.clock.now() >= deadline);
+        self.timed_out = timed_out;
+        self.events.push(Event::TrialEnded {
+            outcome: if timed_out {
+                TrialOutcome::TimedOut
+            } else {
+                TrialOutcome::Reverted
+            },
+        });
+        self.revert_pending = false;
+        self.previous_back = false;
         self.backend = Some(backend);
+        Ok(())
+    }
+
+    /// Whether a recovery run to take back a trial brought the layout before it back: the
+    /// record said so (now or in an earlier try, which then removed the record), and no
+    /// output is left dark. The error says what is in the way.
+    fn trial_back(
+        &mut self,
+        recovered: &Result<RecoveryReport, EngineError>,
+    ) -> Result<(), String> {
+        let (report, error) = match recovered {
+            Ok(report) => (report, None),
+            Err(EngineError::RescueQuery { error, settled }) => (&**settled, Some(error)),
+            Err(error) => return Err(error.to_string()),
+        };
+        if matches!(
+            report.record,
+            Some(RecordOutcome::PreviousShown | RecordOutcome::Reapplied(Ok(())))
+        ) {
+            self.previous_back = true;
+        }
+        let (notes, failed) = crate::client::recovery_notes(report);
+        if let Some(error) = error {
+            return Err(format!("cannot check that an output is lit: {error}"));
+        }
+        if failed {
+            return Err(notes.join("; "));
+        }
+        if !self.previous_back {
+            return Err(if notes.is_empty() {
+                "its record is gone".to_owned()
+            } else {
+                notes.join("; ")
+            });
+        }
         Ok(())
     }
 
@@ -308,6 +358,7 @@ impl Applies {
             trial_fingerprint: None,
             revert_pending: false,
             timed_out: false,
+            previous_back: false,
             events: Vec::new(),
         };
         let applies = Self {

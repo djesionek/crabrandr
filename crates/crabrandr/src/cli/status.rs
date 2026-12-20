@@ -204,7 +204,7 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
                 None => "active".to_owned(),
             },
             if d.status.revert_pending {
-                ", trial apply timed out, revert pending until the display is reachable"
+                ", trial apply timed out, revert pending"
             } else if d.status.trial {
                 ", trial apply pending"
             } else {

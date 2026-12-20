@@ -717,6 +717,264 @@ fn a_revert_after_the_time_was_up_succeeds_until_something_else_is_applied() {
     });
 }
 
+/// A backend whose `query` fails with a request error (the connection stays up) when it is
+/// the `fail_on`-th query on this connection; 0 fails none.
+struct FailingQuery {
+    inner: Box<dyn DisplayBackend>,
+    queries: AtomicUsize,
+    fail_on: Arc<AtomicUsize>,
+}
+
+impl DisplayBackend for FailingQuery {
+    fn query(&self) -> Result<Vec<crabrandr_core::model::Output>, BackendError> {
+        let number = self.queries.fetch_add(1, SeqCst) + 1;
+        if number == self.fail_on.load(SeqCst) {
+            return Err(BackendError::Request(
+                "the test fails this query".to_owned(),
+            ));
+        }
+        self.inner.query()
+    }
+
+    fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        self.inner.apply(layout)
+    }
+
+    fn subscribe(&self) -> Result<crabrandr_core::backend::EventReceiver, BackendError> {
+        self.inner.subscribe()
+    }
+}
+
+/// [`flaky_config`] whose connections fail the `fail_on`-th query ([`FailingQuery`]).
+fn failing_query_config(
+    dir: &TempDir,
+    display: &FakeDisplay,
+    reachable: Arc<AtomicBool>,
+    fail_on: Arc<AtomicUsize>,
+) -> DisplayConfig {
+    let mut config = flaky_config(dir, display, reachable, Arc::default());
+    let mut connect = config.connect;
+    config.connect = Box::new(move || {
+        let inner = connect()?;
+        Ok(Box::new(FailingQuery {
+            inner,
+            queries: AtomicUsize::new(0),
+            fail_on: fail_on.clone(),
+        }) as Box<dyn DisplayBackend>)
+    });
+    config
+}
+
+/// Runs a trial whose time is up while the display is away, so its revert is pending, and
+/// returns the daemon with the display reachable again (`reachable`).
+async fn pending_revert(
+    config: DisplayConfig,
+    display: &FakeDisplay,
+    reachable: &AtomicBool,
+) -> Daemon {
+    let mut daemon = Daemon::start_with(config).await;
+    daemon.trial(10).await;
+    assert_eq!(daemon.next_event().await["event"], "trial_started");
+    reachable.store(false, SeqCst);
+    display.drop_connection();
+    assert_eq!(daemon.next_event().await["event"], "apply_failed");
+    assert!(daemon.applies.revert_pending());
+    daemon
+}
+
+/// After a pending revert's recovery did not bring the layout before back: the revert is
+/// still pending and the daemon keeps trying, no `trial_ended` went out, and a `revert`
+/// answers what is in the way (`why`) instead of "already taken back".
+async fn assert_still_pending(daemon: &mut Daemon, why: &str) {
+    tokio::time::sleep(REVERT_RETRY * 3).await;
+    assert!(daemon.applies.revert_pending());
+    assert!(daemon.applies.trial_running());
+    let events = daemon.events();
+    assert!(
+        !events.iter().any(|event| event["event"] == "trial_ended"),
+        "{events:?}"
+    );
+    let answer = json_of(daemon.applies.revert(7).await);
+    assert_eq!(error_code(&answer), "internal", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("the trial could not be taken back: ") && message.contains(why),
+        "{message}"
+    );
+    assert!(daemon.applies.revert_pending());
+}
+
+/// Once the way is clear, the next try takes the trial back, and a late `revert` says so.
+async fn assert_taken_back(daemon: &mut Daemon, display: &FakeDisplay) {
+    assert_eq!(
+        daemon.next_event().await,
+        json!({"event": "trial_ended", "outcome": "timed_out"})
+    );
+    assert!(!daemon.applies.revert_pending());
+    assert!(!daemon.applies.trial_running());
+    assert!(shows(display, &laptop_resolved()));
+    let answer = json_of(daemon.applies.revert(8).await);
+    assert_eq!(
+        answer["result"]["warnings"],
+        json!([LATE_REVERT]),
+        "{answer}"
+    );
+}
+
+/// A pending revert whose record is spoiled by `spoil` before the display is back, then
+/// restored: until then the trial is not taken back.
+fn a_pending_revert_waits_for_its_record(spoil: impl FnOnce(&std::path::Path), why: &str) {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    let journal = dir.path().join("state").join(JOURNAL_FILE);
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        let record = std::fs::read(&journal).unwrap();
+        spoil(&journal);
+        reachable.store(true, SeqCst);
+
+        assert_still_pending(&mut daemon, why).await;
+        assert!(
+            shows(&display, &extended_resolved()),
+            "the trial is still shown"
+        );
+
+        if journal.is_dir() {
+            std::fs::remove_dir(&journal).unwrap();
+        }
+        std::fs::write(&journal, record).unwrap();
+        assert_taken_back(&mut daemon, &display).await;
+        assert!(!journal_exists(&dir));
+    });
+}
+
+#[test]
+fn a_pending_revert_whose_record_is_unreadable_stays_pending() {
+    a_pending_revert_waits_for_its_record(
+        |journal| std::fs::write(journal, "not a record").unwrap(),
+        // The first try removed the unreadable record.
+        "its record is gone",
+    );
+}
+
+#[test]
+fn a_pending_revert_whose_record_is_a_directory_stays_pending() {
+    a_pending_revert_waits_for_its_record(
+        |journal| {
+            std::fs::remove_file(journal).unwrap();
+            std::fs::create_dir(journal).unwrap();
+        },
+        "apply record",
+    );
+}
+
+#[test]
+fn a_pending_revert_whose_record_is_gone_stays_pending() {
+    a_pending_revert_waits_for_its_record(
+        |journal| std::fs::remove_file(journal).unwrap(),
+        "its record is gone",
+    );
+}
+
+#[test]
+fn a_pending_revert_whose_recovery_fails_stays_pending_and_is_tried_again() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let fail_on = Arc::new(AtomicUsize::new(0));
+    let config = failing_query_config(&dir, &display, reachable.clone(), fail_on.clone());
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        fail_on.store(1, SeqCst);
+        reachable.store(true, SeqCst);
+
+        assert_still_pending(&mut daemon, "the test fails this query").await;
+        assert!(
+            shows(&display, &extended_resolved()),
+            "the trial is still shown"
+        );
+        assert!(journal_exists(&dir));
+
+        fail_on.store(0, SeqCst);
+        assert_taken_back(&mut daemon, &display).await;
+        assert!(!journal_exists(&dir));
+    });
+}
+
+#[test]
+fn a_pending_revert_is_over_only_once_an_output_is_known_lit() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let fail_on = Arc::new(AtomicUsize::new(0));
+    let config = failing_query_config(&dir, &display, reachable.clone(), fail_on.clone());
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        // The record is used and removed; the check for a dark screen cannot query.
+        fail_on.store(2, SeqCst);
+        reachable.store(true, SeqCst);
+
+        assert_still_pending(&mut daemon, "cannot check that an output is lit").await;
+        assert!(
+            shows(&display, &laptop_resolved()),
+            "the layout before is back"
+        );
+        assert!(!journal_exists(&dir));
+
+        // Without the record, the next try still knows the layout before came back.
+        fail_on.store(0, SeqCst);
+        assert_taken_back(&mut daemon, &display).await;
+    });
+}
+
+#[test]
+fn a_new_trial_ends_what_a_late_revert_may_take_back() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(5).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        assert_eq!(
+            daemon.next_event().await,
+            json!({"event": "trial_ended", "outcome": "timed_out"})
+        );
+        daemon.trial(5).await;
+        let answer = json_of(daemon.applies.confirm(3).await);
+        assert_eq!(answer["result"]["saved"], true, "{answer}");
+
+        let answer = json_of(daemon.applies.revert(4).await);
+        assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+        assert!(shows(&display, &extended_resolved()));
+    });
+}
+
+#[test]
+fn an_apply_of_the_daemon_ends_what_a_late_revert_may_take_back() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(5).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        assert_eq!(
+            daemon.next_event().await,
+            json!({"event": "trial_ended", "outcome": "timed_out"})
+        );
+        daemon
+            .applies
+            .apply_automatic(LayoutSource::Layout(extended()), true)
+            .await
+            .unwrap();
+
+        let answer = json_of(daemon.applies.revert(4).await);
+        assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+        assert!(shows(&display, &extended_resolved()));
+    });
+}
+
 // --- The client side ---------------------------------------------------------------------
 
 /// The store and state directories in `dir`, as [`display_config`] places them.
@@ -1002,4 +1260,95 @@ fn the_hook_wait_counts_the_global_hooks_and_the_profile_with_the_most() {
         Duration::from_secs(65),
         "without any hook the wait is the one before hooks counted"
     );
+}
+
+#[test]
+fn a_client_that_stops_waiting_says_the_daemon_may_still_apply() {
+    let runtime = TempDir::new();
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let recorder = HookRecorder::default();
+    let mut config = display_config(dir.path(), &display);
+    // The daemon runs hooks the client does not know of: its configuration changed since.
+    config.hooks = HooksConfig {
+        pre_apply: vec!["slow-pre".into()],
+        post_apply: vec!["slow-post".into()],
+        hook_timeout_s: 1,
+    };
+    config.runner = Box::new(SlowHooks(Duration::from_millis(600), recorder.clone()));
+    let daemon = TestDaemon::start_with_display(&runtime.socket(), config).unwrap();
+    let mut route =
+        client::route_with_timeout(Some(&runtime.socket()), Duration::from_millis(200)).unwrap();
+    let Route::Daemon(client) = &mut route else {
+        panic!("the daemon should take the apply");
+    };
+    // The client waits 0.2 s + 2 x 0.1 s; the daemon's hooks take 1.2 s.
+    client.set_apply_bound(Duration::from_millis(100));
+    let other = laptop_only();
+    let mut unused = other.backend();
+    let dirs = dirs(&dir);
+    let error = route
+        .apply(&request(extended()), direct(&dirs, &mut unused))
+        .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "the daemon did not answer within 1 s; it may still apply the layout, \
+         see `crabrandr status`"
+    );
+
+    // And it does.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while recorder.calls().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon did not apply"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let running = client::daemon_state(&runtime.socket()).unwrap().unwrap();
+    assert!(!running.status.trial);
+    assert!(shows(&display, &extended_resolved()));
+    assert_eq!(profile_names(&dir).len(), 1);
+    daemon.stop();
+}
+
+#[test]
+fn a_huge_hook_timeout_makes_a_long_wait_not_a_panic() {
+    let dir = TempDir::new();
+    let hooks = HooksConfig {
+        pre_apply: vec!["one".into()],
+        post_apply: Vec::new(),
+        hook_timeout_s: u64::MAX,
+    };
+    let wait = client::hook_wait(&hooks, &dir.path().join("config"));
+    assert!(wait >= Duration::from_secs(u64::MAX), "{wait:?}");
+    assert_eq!(
+        client::apply_timeout(client::IO_TIMEOUT, wait, PAUSE_WAIT),
+        Duration::MAX
+    );
+    let hooks = HooksConfig {
+        hook_timeout_s: i64::MAX as u64,
+        ..hooks
+    };
+    let wait = client::hook_wait(&hooks, &dir.path().join("config"));
+    assert_eq!(
+        client::apply_timeout(client::IO_TIMEOUT, wait, PAUSE_WAIT),
+        Duration::MAX
+    );
+
+    // A client with that wait still talks to the daemon.
+    let runtime = TempDir::new();
+    let display = laptop_only();
+    let daemon =
+        TestDaemon::start_with_display(&runtime.socket(), display_config(dir.path(), &display))
+            .unwrap();
+    let mut client = Client::connect(&runtime.socket()).unwrap().unwrap();
+    client.hello().unwrap();
+    client.set_hook_wait(Duration::MAX);
+    let result = client
+        .apply(Target::Layout { layout: extended() }, false)
+        .unwrap();
+    assert!(!result.saved);
+    assert!(shows(&display, &extended_resolved()));
+    daemon.stop();
 }

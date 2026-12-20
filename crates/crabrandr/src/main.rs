@@ -131,7 +131,9 @@ fn real_main(cli: &Cli) -> anyhow::Result<()> {
     let config = Config::load(&root.join("config.toml")).context("cannot load config.toml")?;
     // Only `apply` and `save` need it, and they say so when it is missing.
     let state_dir = paths::state_dir_from_env();
-    let mut backend = X11Backend::connect(None).context("cannot connect to the X server")?;
+    // The error's own line says what failed and why ("cannot connect to the X server: …");
+    // it also carries the reason as its source, which `{:#}` would print a second time.
+    let mut backend = X11Backend::connect(None).map_err(|error| anyhow::anyhow!("{error}"))?;
     // Without logind the lid state is unknown, which is not an error.
     let lid: Option<LidReading> = LogindLidSource::connect()
         .and_then(|source| source.current())

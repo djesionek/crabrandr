@@ -66,8 +66,7 @@ the runtime directory is owned by someone else or open to others (it must be mod
 `running` is false and `error` says why. The text output ends with a `Daemon:` line:
 `not running`, `running (version …), active|paused since <time>`, or `unknown (<reason>)`;
 `, trial apply pending` follows while a trial waits for `confirm` or `revert`, and
-`, trial apply timed out, revert pending until the display is reachable` while a revert is
-pending. The exit code
+`, trial apply timed out, revert pending` while a revert is pending. The exit code
 stays 0 unless the display part fails.
 
 | Field | Type | Meaning |
@@ -78,7 +77,7 @@ stays 0 unless the display part fails.
 | `paused` | bool | The daemon is paused (R-DMN-5). |
 | `paused_since` | number | Only while paused: Unix time in seconds when it was paused. The text output shows it in UTC. |
 | `trial` | bool | A trial apply waits for `confirm` or `revert`, or for its revert (`revert_pending`). |
-| `revert_pending` | bool | Only when true: the trial's time is up, and the daemon takes it back as soon as it can reach the display again. |
+| `revert_pending` | bool | Only when true: the trial's time is up and it is not taken back yet, because the daemon cannot reach the display or taking it back failed; the daemon tries again every 2 seconds. |
 
 ## `apply`
 
@@ -118,7 +117,11 @@ the daemon runs ahead of it: 30 seconds for the apply, plus, for each hook, `hoo
 (at least 1) and 0.5 seconds. The hooks counted are the global ones before and after the
 layout, from `config.toml` as the CLI reads it, and those of the saved profile that has the
 most. Without hooks that is 65 seconds; with two global hooks and the default timeout of 10
-seconds, 107.
+seconds, 107. The wait assumes that the daemon runs the hooks `config.toml` holds now (the
+daemon reads it at its start, so a daemon started with other hooks may need longer) and that
+at most one apply is queued ahead. When the wait runs out the command fails with
+``the daemon did not answer within N s; it may still apply the layout, see `crabrandr status` ``:
+the daemon goes on with the apply, and `crabrandr status` shows the layout once it is applied.
 The check for a daemon is a snapshot: a daemon that starts just after it is not seen by that
 apply. There is no trial apply (confirm or revert) on the command line: R-DMN-7 gives that
 to the daemon, because only a process that keeps running can hold the timer.

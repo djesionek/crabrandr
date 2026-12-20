@@ -231,10 +231,22 @@ impl Client {
         self.apply_call(Call::Revert(NoParams {}))
     }
 
-    /// A call that may apply a layout, so may wait for an apply to finish.
+    /// A call that may apply a layout, so may wait for an apply to finish. When the wait
+    /// runs out, the error says that the daemon may still apply: the wait is a bound
+    /// worked out here ([`apply_timeout`]), and the daemon may need longer.
     fn apply_call<T: DeserializeOwned>(&mut self, call: Call) -> anyhow::Result<T> {
         let wait = apply_timeout(self.timeout, self.hook_wait, self.apply_bound);
-        let result = self.call_within(call, wait)?;
+        let result = self.call_within(call, wait).map_err(|error| {
+            if timed_out(&error) {
+                anyhow::anyhow!(
+                    "the daemon did not answer within {} s; it may still apply the layout, \
+                     see `crabrandr status`",
+                    whole_seconds(wait)
+                )
+            } else {
+                error
+            }
+        })?;
         serde_json::from_value(result).context("unreadable daemon answer")
     }
 
@@ -259,6 +271,23 @@ impl Client {
     }
 }
 
+/// Whether `error` is a wait for the daemon that ran out.
+fn timed_out(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+        })
+    })
+}
+
+/// `duration` in seconds, rounded up.
+fn whole_seconds(duration: Duration) -> u64 {
+    duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
+}
+
 /// How long a client with the usual `timeout` waits for the answer to `pause`: the daemon
 /// may hold it for [`PAUSE_WAIT`] while an apply finishes.
 pub fn pause_timeout(timeout: Duration) -> Duration {
@@ -268,8 +297,11 @@ pub fn pause_timeout(timeout: Duration) -> Duration {
 /// How long a client with the usual `timeout` waits for the answer to a request that may
 /// apply: the apply itself and one queued before it, each its hooks (`hook_wait`, see
 /// [`hook_wait`]) plus `apply_bound` for the rest ([`PAUSE_WAIT`], as `pause` assumes).
+/// It assumes the daemon's hooks are those of the configuration file as it is now (the
+/// daemon reads it at its start) and at most one apply queued ahead. Saturates instead of
+/// overflowing for a huge `hook_timeout_s`.
 pub fn apply_timeout(timeout: Duration, hook_wait: Duration, apply_bound: Duration) -> Duration {
-    timeout + (hook_wait + apply_bound) * 2
+    timeout.saturating_add(hook_wait.saturating_add(apply_bound).saturating_mul(2))
 }
 
 /// The longest the hooks of one apply may take (R-DMN-4): every global hook (`hooks`) and
@@ -293,7 +325,9 @@ pub fn hook_wait(hooks: &HooksConfig, store_root: &Path) -> Duration {
         })
         .unwrap_or(0);
     let count = hooks.pre_apply.len() + hooks.post_apply.len() + profile_hooks;
-    let each = Duration::from_secs(hooks.hook_timeout_s).max(MIN_HOOK_TIMEOUT) + OUTPUT_GRACE;
+    let each = Duration::from_secs(hooks.hook_timeout_s)
+        .max(MIN_HOOK_TIMEOUT)
+        .saturating_add(OUTPUT_GRACE);
     each.saturating_mul(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
