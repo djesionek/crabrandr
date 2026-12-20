@@ -15,10 +15,12 @@ StartLimitBurst=5
 Type=simple
 ExecStart=/usr/bin/crabrandr daemon
 # Restart after a crash. Exit status 3 means another daemon already holds the socket: that
-# is not a crash, so it is not restarted, and it is reported as a clean exit.
+# is not a crash, so it is not restarted, and it is reported as a clean exit. Exit status 4
+# means config.toml cannot be loaded: a restart cannot fix that, so it is not restarted, and
+# the unit shows as failed until the file is fixed.
 Restart=on-failure
 RestartSec=2
-RestartPreventExitStatus=3
+RestartPreventExitStatus=3 4
 SuccessExitStatus=3
 
 [Install]

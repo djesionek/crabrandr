@@ -43,8 +43,10 @@ These hold for every version of the protocol:
    old daemon therefore never ignores a new safety flag.
 2. **Unknown methods** answer `unknown_method`.
 3. **Clients tolerate the unknown**: an error code they do not know is read as a generic
-   failure (`unknown` in the Rust type), an event type they do not know is skipped, and
-   fields they do not know in events and results are ignored.
+   failure (`unknown` in the Rust type), an event type they do not know is skipped, fields
+   they do not know in events and results are ignored, and a value they do not know of an
+   enumerated field (such as the `outcome` of `trial_ended`) is read as unknown, not as an
+   error. A daemon may therefore add such a value without a version bump.
 4. **Results may gain fields.** Existing fields keep name, type and meaning.
 5. **Anything else needs a version bump**, negotiated in `hello`: removing or changing a
    field, a new required param, a changed meaning.
@@ -59,24 +61,105 @@ the range the daemon speaks. Both are 1 today.
 | Method | Params | Result |
 |---|---|---|
 | `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>"}` |
-| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool}` |
-| `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | `{"saved": bool}` |
-| `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}` |
-| `confirm`, `revert` | `{}` | `{}` |
+| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool, "revert_pending": true (only while a revert is pending), "revert_failed": string (only after a trial that could not be taken back, until something is applied)}` |
+| `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | an apply result (below) |
+| `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}`, the timeout the daemon uses: at least 1 |
+| `confirm` | `{}` | an apply result |
+| `revert` | `{}` | `{"warnings": [...]}`, `warnings` only when there are any |
 | `pause`, `resume` | `{}` | `{}` |
 | `subscribe` | `{}` | `{}`, then events on this connection |
 
 A target is `{"kind": "profile", "name": "..."}`, `{"kind": "preset", "name": "..."}` or
 `{"kind": "layout", "layout": <a layout object, the JSON form of core's `Layout`>}`.
 
-`pause` answers once the paused state is in force: new applies are refused from then on and
-an apply already running has finished, or after 30 seconds with an `internal` error (the
-daemon is paused all the same). Pausing a paused daemon, or resuming an active one, is not an
-error. The paused state is kept in the file `crabrandr.paused` next to the socket and survives a
-daemon restart within the login session. If the file cannot be written or removed, the answer
-is an `internal` error naming its path, and the state is unchanged. If a `resume` arrives
-while a `pause` waits, the `pause` is answered with `invalid_state`: the daemon is active.
-A client waits for the answer to `pause` for its usual timeout plus those 30 seconds.
+An apply result is `{"saved": bool, "profile": "...", "save": "...", "fingerprint": "...",
+"warnings": [...]}`. `saved` says the layout is the profile for the setup now (R-PROF-7):
+written now, or that profile held it already. `profile` names that profile and `save` says
+how (`unchanged`, `created` or `replaced`); both only when `saved`. `fingerprint` is that of
+the setup the layout was applied to. `warnings` lists problems that did not make the request
+fail, one line each, such as an apply record that could not be removed; it is absent when
+there are none.
+
+## Applies (R-DMN-7)
+
+`apply` applies a layout and, with `save` and `auto_save` on, saves it for the setup.
+`trial_apply` applies one without saving: `confirm` keeps and saves it as `apply` would,
+`revert` takes it back, and the daemon takes it back by itself once `timeout_secs` passed. A
+`confirm` that arrives at or after that deadline is too late: the trial is taken back and the
+answer is `invalid_state`. One trial runs at a time, and no other apply runs beside it:
+`apply` and `trial_apply` during a trial, and `confirm` or `revert` without one, fail with
+`invalid_state`. One exception: a `revert` after the trial was taken back because its time was
+up (also once a pending revert went through), with nothing applied since, succeeds, with the
+warning `the trial was already taken back: its time was up`; it applies nothing and sends no
+event. The trial is kept in the apply record (SPEC §7 case 11), so a daemon that
+goes down during a trial takes it back at its next start, before it serves anyone. Applies
+run one at a time in the order they arrive. A client waits for the answer to a request that
+may apply for its usual timeout plus twice what one apply may take: the 30 seconds of `pause`
+below, plus every hook the apply may run, each for `hook_timeout_s` (at least 1) and 0.5
+seconds. The daemon runs the hooks of every apply (R-DMN-4), and twice covers an apply queued
+ahead.
+
+A target of kind `preset` answers `not_implemented`: the daemon does not make presets by name
+yet. `crabrandr preset` makes the layout itself and sends it as a `layout` target. A request that
+fails before or while applying answers `apply_failed` with the apply failure as `data` and
+sends an `apply_failed` event; a layout that was applied but could not be saved answers
+`internal` (the `applied` event is sent all the same). When the daemon cannot reach the
+display, these four methods answer `internal` with a message that says so; the daemon keeps
+serving and connects again with the next request, taking back first whatever the lost
+connection cut short.
+
+A trial whose time is up while the daemon cannot reach the display, or whose revert lost the
+connection, is *revert pending*: `status` shows `"trial": true, "revert_pending": true`. The
+daemon tries to reach the display every 2 seconds, and each time it can, takes the trial
+back with the recovery of SPEC §7 case 11. Only when that brings the layout before the trial
+back, with an output lit, is the trial over: the daemon sends `trial_ended` with `timed_out`.
+Otherwise (the record of the trial cannot be read because of an I/O error, the layout before
+was applied again but the screen is left unknown, no output can be lit, a request fails) the
+revert stays pending and the daemon tries again 2 seconds later. A request that reaches the
+display first does the same before its own work; while the revert stays pending, the four
+methods answer `internal` with what is in the way. While the display cannot be reached the
+daemon keeps trying without a limit.
+
+A try that shows no later try can take the trial back does not keep the revert pending,
+since every apply would be refused: the record is gone, it is not a file, its path runs
+through a file, it holds no record crabrandr can use, or the layout before was applied
+again, failed, and the record was dropped. Nor does a record that stayed unreadable
+because of an I/O error for a minute from the first try that could not read it (time, not
+tries: a burst of requests does not shorten it); it is left where it is. The trial then
+ends as one whose revert failed (SPEC R-DMN-7): unsaved, its layout still on screen, with the
+zero-outputs check of SPEC §7 case 7 run. The daemon sends `trial_ended` with
+`revert_failed` and a `message` that says why (and what the check switched on), and accepts
+applies again.
+
+A revert that fails while the display can be reached (on `revert`, at the deadline, or on a
+`confirm` that came too late) ends the trial the same way: the request, if any, answers
+`apply_failed`, and the daemon sends `apply_failed`, then `trial_ended` with
+`revert_failed`. The exception is a revert whose rollback failed: the daemon then takes the
+trial back from its record at once, as after a lost connection, and sends `reverted` or
+`timed_out` if that brings the layout before back, leaves the revert pending if a later try
+may, or sends `revert_failed` with why if no later try can.
+
+After a trial ended with `revert_failed`, until something is applied (an apply refused before
+anything changed does not count), `status` carries the message as `revert_failed`, and a
+`revert` or `confirm` answers `internal` with a message that says the trial layout is still
+shown and why. A record left in place (one that could not be read) that a later connection's
+recovery uses ends this state too: the screen no longer shows the trial.
+
+Pause (R-DMN-5) stops only what the daemon applies by itself. `apply`, `trial_apply`,
+`confirm` and `revert` are what a user asked for: they are carried out while the daemon is
+paused, and `pause` does not wait for them, nor for a running trial, which is still taken
+back when its time is up. All applies, the daemon's own and the requested ones, run one at
+a time.
+
+`pause` answers once the paused state is in force: the daemon starts no apply of its own
+from then on, and one already running has finished, or after 30 seconds with an `internal`
+error (the daemon is paused all the same). Pausing a paused daemon, or resuming an active
+one, is not an error. The paused state is kept in the file `crabrandr.paused` next to the
+socket and survives a daemon restart within the login session. If the file cannot be written
+or removed, the answer is an `internal` error naming its path, and the state is unchanged.
+If a `resume` arrives while a `pause` waits, the `pause` is answered with `invalid_state`:
+the daemon is active. A client waits for the answer to `pause` for its usual timeout plus
+those 30 seconds.
 
 `setup` in `status` is the setup the daemon last read; it is `null` while the daemon has not
 read the display. `profile` is null when no saved profile matches.
@@ -93,10 +176,10 @@ Events, `{"event": "<name>", ...}`:
 | Event | Fields | Sent when |
 |---|---|---|
 | `setup_changed` | `setup` (as in `status`) | A debounced setup change was detected |
-| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null) | A layout was applied |
+| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request) | A layout was applied (`daemon`: by the daemon itself, never while paused) |
 | `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed |
 | `trial_started` | `timeout_secs` | A trial began |
-| `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`) | A trial ended |
+| `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`, `revert_failed`), `message` (only with `revert_failed`: why the trial could not be taken back) | A trial ended (`reverted`, `timed_out`: the layout before it is back; `revert_failed`: it was to be taken back, but its layout is still shown, unsaved) |
 | `paused`, `resumed` | none | The daemon state changed (not sent for a `pause` of a paused daemon, or a `resume` of an active one) |
 
 **Apply failures (R-X11-3).** The `data` of an `apply_failed` error and the fields of an
@@ -132,7 +215,7 @@ descriptors while accepting, it logs the failure, waits 100 ms and keeps serving
 
 ## What the daemon does today
 
-The skeleton (M2-03) answers `hello`, `status` (always `setup: null`, no trial),
-`subscribe`, `pause` and `resume`. The other methods are defined but answer
-`not_implemented` until their issues land: `apply`, `trial_apply`, `confirm`, `revert`
-(M2-04). Events come with M2-05 onwards; only `paused` and `resumed` are sent so far.
+The daemon answers every method above. `setup` in `status` stays `null` until the
+match-and-apply loop (M2-05) reads the display; that loop also brings the `setup_changed`
+event and applies by the daemon itself. Requests to apply send `applied`, `apply_failed`,
+`trial_started` and `trial_ended`; `pause` and `resume` send `paused` and `resumed`.

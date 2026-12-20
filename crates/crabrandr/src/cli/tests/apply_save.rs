@@ -701,43 +701,84 @@ fn an_apply_that_cannot_settle_the_old_one_stops() {
 }
 
 #[test]
-fn a_running_daemon_means_no_direct_apply() {
+fn with_a_daemon_running_apply_goes_through_it_with_the_same_output() {
     let tmp = TempDir::new();
     let display = desk();
     let fp = current_fingerprint(&display, &tmp.0);
     create_profile(&tmp.0, "solo", &fp, panel_only(&display, &tmp.0));
-    let sockets = crate::testutil::TempDir::new();
-    let daemon = crate::testutil::TestDaemon::start(&sockets.socket()).unwrap();
-    let before = on_screen(&display);
-
-    let (result, out) = run_with(
-        &["apply", "solo"],
-        &display,
+    let unplugged: MonitorId = format!("edid:{}", "e".repeat(64)).parse().unwrap();
+    create_layout(
         &tmp.0,
-        true,
-        Some(&sockets.socket()),
+        "elsewhere",
+        Layout {
+            outputs: [
+                (MonitorId::Internal, enabled(0, true)),
+                (unplugged, enabled(1920, false)),
+            ]
+            .into(),
+        },
     );
-    let line = error_line(&result.unwrap_err());
-    assert!(
-        line.contains("a daemon (version") && line.contains("not supported yet"),
-        "{line}"
+    let sockets = crate::testutil::TempDir::new();
+    let socket = sockets.socket();
+    let mut config = crate::testutil::display_config(&tmp.0, &display);
+    config.store_root = tmp.0.clone();
+    config.state_dir = tmp.0.join("state");
+    let daemon = crate::testutil::TestDaemon::start_with_display(&socket, config).unwrap();
+    // The CLI's own display connection stays unused while the daemon applies.
+    let unused = desk();
+    let commands: [&[&str]; 3] = [
+        &["apply", "solo"],
+        &["apply", "solo", "--json"],
+        &["apply", "elsewhere"],
+    ];
+    let outputs = |display: &FakeDisplay| {
+        commands.map(|args| {
+            let (result, out) = run_with(args, display, &tmp.0, true, Some(&socket));
+            (result.map_err(|error| error_line(&error)), out)
+        })
+    };
+    let through_daemon = outputs(&unused);
+    assert!(unused.applied().is_empty());
+    assert_eq!(on_screen(&display), panel_only_on_screen());
+    assert_eq!(
+        display.applied().len(),
+        2,
+        "the daemon applied `solo` twice"
     );
-    assert!(out.is_empty());
-    assert_eq!(on_screen(&display), before);
-    assert!(display.applied().is_empty());
-    assert!(!journal_path(&tmp.0).exists());
     daemon.stop();
 
-    // With the daemon gone, the same command applies.
-    let (result, _) = run_with(
-        &["apply", "solo"],
-        &display,
-        &tmp.0,
-        true,
-        Some(&sockets.socket()),
+    let direct = outputs(&display);
+    assert_eq!(display.applied().len(), 4, "applied in-process");
+    assert_eq!(through_daemon, direct);
+    assert_eq!(
+        direct[0],
+        (
+            Ok(()),
+            "Applied profile `solo`.\nProfile for this setup: `solo`.\n".to_owned()
+        )
     );
+    let json: Value = serde_json::from_str(&direct[1].1).unwrap();
+    assert_eq!(json["fingerprint"], fp.as_str());
+    let line = direct[2].0.as_ref().unwrap_err();
+    assert!(
+        line.contains("is in the layout but not connected"),
+        "{line}"
+    );
+    assert!(direct[2].1.is_empty());
+}
+
+#[test]
+fn save_works_beside_a_running_daemon() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let sockets = crate::testutil::TempDir::new();
+    let daemon = crate::testutil::TestDaemon::start(&sockets.socket()).unwrap();
+    let (result, out) = run_with(&["save"], &display, &tmp.0, true, Some(&sockets.socket()));
     result.unwrap();
-    assert_eq!(on_screen(&display), panel_only_on_screen());
+    assert!(out.contains("Saved the current layout"), "{out}");
+    assert_eq!(profiles(&tmp.0).len(), 1);
+    assert!(display.applied().is_empty());
+    daemon.stop();
 }
 
 #[test]

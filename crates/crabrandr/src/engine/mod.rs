@@ -1,5 +1,6 @@
 //! The apply engine: the one path every layout change takes (R-PROF-4, R-PROF-7,
-//! R-DMN-7). The CLI calls it now and the daemon later; the GUI reaches it through either.
+//! R-DMN-7). The daemon runs it, and so do the CLI and the GUI when no daemon runs; the
+//! client in [`crate::client`] picks the way.
 //!
 //! An apply goes: read the layout (a saved profile, an unbound layout, or a layout made
 //! elsewhere, such as by a preset or the editor), query the outputs, fingerprint the setup,
@@ -282,7 +283,12 @@ pub enum TrialEnd {
     /// [`RecordProblem::NotSaved`] among the problems, as for an apply.
     Confirmed(SaveResult, Vec<RecordProblem>),
     /// The layout before the trial is back.
-    Reverted(RevertReason),
+    Reverted {
+        reason: RevertReason,
+        /// The record of the trial could not be removed, for the caller to report as a
+        /// warning: the revert itself succeeded.
+        record_problem: Option<RecordProblem>,
+    },
 }
 
 /// What [`Engine::recover`] found and did, or, after a failed revert, what the check for a
@@ -358,13 +364,20 @@ pub enum EngineError {
     #[error("the layout was applied but not saved: {0}")]
     Save(StoreError),
     /// The record of the apply under way could not be written (nothing was applied then),
-    /// or could not be removed after a confirm or a successful revert. On
-    /// [`Engine::confirm`] the trial then keeps running and nothing was saved, so a crash
-    /// cannot take back a layout reported as confirmed; after a revert the layout before
-    /// the trial is on screen. Everywhere else a problem with the record is a
-    /// [`RecordProblem`] reported next to the result.
+    /// or could not be removed after a confirm. On [`Engine::confirm`] the trial then keeps
+    /// running and nothing was saved, so a crash cannot take back a layout reported as
+    /// confirmed. Everywhere else a problem with the record is a [`RecordProblem`] reported
+    /// next to the result.
     #[error("apply record: {0}")]
     Journal(JournalError),
+    /// [`Engine::recover`] settled the record, but the outputs could not be queried again
+    /// for the check for a dark screen, so it did not run. `settled` is what the recovery
+    /// did before; its `rescue` is `None`.
+    #[error("cannot query the outputs to check for a dark screen: {error}")]
+    RescueQuery {
+        error: BackendError,
+        settled: Box<RecoveryReport>,
+    },
 }
 
 impl EngineError {
@@ -466,11 +479,17 @@ impl Engine {
     }
 
     /// Runs `hooks` around every apply and trial apply (R-DMN-4), besides the hooks of the
-    /// profile applied. An engine has no global hooks until this is called.
+    /// profile applied. An engine has no global hooks until this is called; outside the
+    /// engine's tests, [`configured`](Self::configured) is the way to give it hooks.
     #[must_use]
-    pub fn with_hooks(mut self, hooks: HookExec) -> Self {
+    fn with_hooks(mut self, hooks: HookExec) -> Self {
         self.hooks = hooks;
         self
+    }
+
+    /// Where the record of an apply under way is kept.
+    pub fn record_path(&self) -> &std::path::Path {
+        self.journal.path()
     }
 
     /// When the running trial is reverted unless confirmed, or `None` when none runs.
@@ -576,7 +595,7 @@ impl Engine {
 
     /// Applies the requested layout as a trial: nothing is saved until [`confirm`]; it is
     /// taken back by [`revert`] or, once the deadline passed, by [`poll`]. Only one trial
-    /// runs at a time.
+    /// runs at a time. The confirmation timeout is [`Settings::confirm_timeout`].
     ///
     /// [`confirm`]: Self::confirm
     /// [`revert`]: Self::revert
@@ -586,13 +605,25 @@ impl Engine {
         backend: &mut dyn DisplayBackend,
         request: &ApplyRequest,
     ) -> Result<TrialStarted, EngineError> {
+        let timeout = self.settings.confirm_timeout;
+        self.trial_apply_for(backend, request, timeout)
+    }
+
+    /// [`trial_apply`](Self::trial_apply) with the confirmation timeout given, such as by a
+    /// client of the daemon. Shorter values count as [`MIN_CONFIRM_TIMEOUT`].
+    pub fn trial_apply_for(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        request: &ApplyRequest,
+        timeout: Duration,
+    ) -> Result<TrialStarted, EngineError> {
         if self.trial.is_running() {
             return Err(EngineError::TrialInProgress);
         }
         let prepared = self.prepare_after_pre_hooks(backend, request)?;
         self.execute(backend, RecordKind::Trial, &prepared, request.lid)?;
         self.run_hooks(HookEvent::PostApply, &prepared);
-        let timeout = self.settings.confirm_timeout.max(MIN_CONFIRM_TIMEOUT);
+        let timeout = timeout.max(MIN_CONFIRM_TIMEOUT);
         let pending = PendingTrial {
             previous: prepared.previous,
             save: prepared.save,
@@ -647,7 +678,9 @@ impl Engine {
     /// The trial ends whatever happens. If the layout before cannot be applied (say its
     /// monitor was unplugged during the trial), the error says so and the trial layout is
     /// left unsaved; if that leaves no connected output lit, one is switched on as
-    /// [`recover`](Self::recover) does, given `lid`, what the lid source reports now.
+    /// [`recover`](Self::recover) does, given `lid`, what the lid source reports now. A
+    /// revert that succeeded but whose record could not be removed is still
+    /// [`TrialEnd::Reverted`], with the [`RecordProblem`] in it.
     pub fn revert(
         &mut self,
         backend: &mut dyn DisplayBackend,
@@ -732,7 +765,21 @@ impl Engine {
                 }
             }),
         };
-        let rescue = self.rescue(backend, lid)?;
+        let rescue = match self.rescue(backend, lid) {
+            Ok(rescue) => rescue,
+            Err(EngineError::Query(error)) => {
+                // What was done with the record is not lost with the rescue.
+                return Err(EngineError::RescueQuery {
+                    error,
+                    settled: Box::new(RecoveryReport {
+                        record,
+                        rescue: None,
+                        record_problem,
+                    }),
+                });
+            }
+            Err(error) => return Err(error),
+        };
         Ok(RecoveryReport {
             record,
             rescue,
@@ -842,8 +889,11 @@ impl Engine {
     ) -> Result<TrialEnd, EngineError> {
         let result = backend.apply(&pending.previous);
         self.settle(backend, result, lid, AfterFailure::Rescue)?;
-        self.forget()?;
-        Ok(TrialEnd::Reverted(reason))
+        // The layout before is back: a record that stays is a warning, not a failure.
+        Ok(TrialEnd::Reverted {
+            reason,
+            record_problem: self.try_forget(),
+        })
     }
 
     /// Handles a failed apply while its record is in place. When the screen is in a known

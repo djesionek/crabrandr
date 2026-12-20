@@ -179,7 +179,7 @@ fn unknown_params_are_refused_even_after_hello() {
 }
 
 #[test]
-fn methods_the_skeleton_lacks_answer_not_implemented() {
+fn a_daemon_without_a_display_refuses_to_apply() {
     let tmp = TempDir::new();
     let daemon = TestDaemon::start(&tmp.socket()).unwrap();
     let mut raw = Raw::connect(&tmp.socket());
@@ -193,7 +193,9 @@ fn methods_the_skeleton_lacks_answer_not_implemented() {
     ] {
         let answer = raw.ask(json!({"id": 9, "method": method, "params": params}));
         assert_eq!(answer["id"], 9, "{method}");
-        assert_eq!(error_code(&answer), "not_implemented", "{method}");
+        assert_eq!(error_code(&answer), "internal", "{method}");
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains("no display"), "{method}: {message}");
     }
     daemon.stop();
 }
@@ -834,6 +836,7 @@ fn detached_shared() -> Shared {
     Shared {
         pause: PauseState::in_memory(events.clone()),
         events,
+        applies: None,
     }
 }
 

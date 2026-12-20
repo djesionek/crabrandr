@@ -5,6 +5,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering},
         mpsc,
     },
@@ -12,7 +13,20 @@ use std::{
     time::Duration,
 };
 
-use crate::daemon::{Events, PauseState, Server, StartError};
+use crabrandr_core::{
+    backend::fake::FakeDisplay,
+    identity::identify,
+    model::{
+        Connection, ConnectorName, Edid, Layout, Mode, MonitorId, Output, OutputConfig,
+        OutputSettings, Position, RefreshRate, ResolvedLayout,
+    },
+};
+
+use crate::{
+    daemon::{DisplayConfig, Events, PauseState, Server, StartError},
+    engine::Settings,
+    hooks::{CommandSpec, Finish, ProcessResult, ProcessRunner},
+};
 
 /// Longest a test waits for the daemon thread. Only a hang guard: a healthy run takes
 /// milliseconds, a starved machine may take far longer.
@@ -60,6 +74,15 @@ pub struct TestDaemon {
 
 impl TestDaemon {
     pub fn start(socket: &Path) -> Result<Self, StartError> {
+        Self::start_with(socket, None)
+    }
+
+    /// A daemon that applies to the display `display` connects to.
+    pub fn start_with_display(socket: &Path, display: DisplayConfig) -> Result<Self, StartError> {
+        Self::start_with(socket, Some(display))
+    }
+
+    fn start_with(socket: &Path, display: Option<DisplayConfig>) -> Result<Self, StartError> {
         let socket = socket.to_owned();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
@@ -70,13 +93,16 @@ impl TestDaemon {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let server = match Server::bind(&socket) {
+                let mut server = match Server::bind(&socket) {
                     Ok(server) => server,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
                         return;
                     }
                 };
+                if let Some(display) = display {
+                    server.attach_display(display).await;
+                }
                 let _ = ready_tx.send(Ok((server.events(), server.pause_state())));
                 let result = server
                     .serve(async {
@@ -112,5 +138,146 @@ impl Drop for TestDaemon {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+    }
+}
+
+/// A valid EDID base block whose bytes differ per `seed`.
+pub fn edid(seed: u8) -> Edid {
+    let mut b = vec![0u8; 128];
+    b[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+    b[8] = 0x10;
+    b[9] = 0xac;
+    b[12] = seed;
+    Edid::new(b)
+}
+
+pub fn mode(width: u32, height: u32) -> Mode {
+    Mode {
+        width,
+        height,
+        refresh: RefreshRate::from_millihertz(60_000),
+        interlaced: false,
+    }
+}
+
+/// 1920x1080 at `x`, 0.
+pub fn enabled(x: i32, primary: bool) -> OutputConfig {
+    OutputConfig::Enabled(OutputSettings {
+        mode: mode(1920, 1080).into(),
+        position: Position { x, y: 0 },
+        rotation: Default::default(),
+        reflection: Default::default(),
+        scale: Default::default(),
+        primary,
+    })
+}
+
+fn output(name: &str, edid: Option<Edid>, current: OutputConfig) -> Output {
+    Output {
+        connector: ConnectorName::new(name),
+        connection: Connection::Connected,
+        modes: vec![mode(1280, 720), mode(1920, 1080)],
+        preferred_mode: Some(mode(1920, 1080)),
+        current,
+        edid,
+    }
+}
+
+/// Laptop panel `eDP-1` alone on, external monitor `DP-1` connected but off.
+pub fn laptop_only() -> FakeDisplay {
+    FakeDisplay::new([
+        output("eDP-1", None, enabled(0, true)),
+        output("DP-1", Some(edid(1)), OutputConfig::Disabled),
+    ])
+}
+
+/// The monitor on `DP-1` in [`laptop_only`].
+pub fn external_monitor() -> MonitorId {
+    identify(
+        &ConnectorName::new("DP-1"),
+        Some(&edid(1)),
+        Some(&mode(1920, 1080)),
+        false,
+    )
+    .id
+}
+
+/// Panel left, external monitor right and primary.
+pub fn extended() -> Layout {
+    Layout {
+        outputs: [
+            (MonitorId::Internal, enabled(0, false)),
+            (external_monitor(), enabled(1920, true)),
+        ]
+        .into(),
+    }
+}
+
+/// What [`laptop_only`] shows at first.
+pub fn laptop_resolved() -> ResolvedLayout {
+    ResolvedLayout {
+        outputs: [
+            (ConnectorName::new("eDP-1"), enabled(0, true)),
+            (ConnectorName::new("DP-1"), OutputConfig::Disabled),
+        ]
+        .into(),
+    }
+}
+
+/// [`extended`] on [`laptop_only`].
+pub fn extended_resolved() -> ResolvedLayout {
+    ResolvedLayout {
+        outputs: [
+            (ConnectorName::new("eDP-1"), enabled(0, false)),
+            (ConnectorName::new("DP-1"), enabled(1920, true)),
+        ]
+        .into(),
+    }
+}
+
+/// A [`ProcessRunner`] that starts nothing: it records the program and `CRABRANDR_HOOK` of
+/// every hook, and reports each as exited with 0.
+#[derive(Clone, Default)]
+pub struct HookRecorder(pub Arc<Mutex<Vec<(String, String)>>>);
+
+impl HookRecorder {
+    /// The hooks run so far, as (program, `CRABRANDR_HOOK`).
+    pub fn calls(&self) -> Vec<(String, String)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl ProcessRunner for HookRecorder {
+    fn run(&self, spec: &CommandSpec, _timeout: Duration) -> std::io::Result<ProcessResult> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((spec.program.clone(), spec.env["CRABRANDR_HOOK"].clone()));
+        Ok(ProcessResult {
+            finish: Finish::Exited(Some(0)),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            truncated: false,
+        })
+    }
+}
+
+/// A daemon display on `display`, with the store and state directories inside `dir`, the
+/// lid open, default settings and no hooks. Every connection is a new backend of the same
+/// display.
+pub fn display_config(dir: &Path, display: &FakeDisplay) -> DisplayConfig {
+    let display = display.clone();
+    DisplayConfig {
+        store_root: dir.join("config"),
+        state_dir: dir.join("state"),
+        settings: Settings::default(),
+        hooks: crabrandr_core::config::Config::default().hooks,
+        runner: Box::new(HookRecorder::default()),
+        connect: Box::new(move || Ok(Box::new(display.backend()))),
+        lid: Box::new(|| {
+            Some(crabrandr_core::lid::LidReading::Lid(
+                crabrandr_core::lid::LidState::Open,
+            ))
+        }),
     }
 }

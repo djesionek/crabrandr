@@ -238,11 +238,13 @@ fn ok_response_shapes() {
                     paused: false,
                     paused_since: None,
                     trial: true,
+                    revert_pending: true,
+                    revert_failed: None,
                 },
             ),
             json!({"id": 2, "result": {
                 "setup": {"fingerprint": "ab", "profile": null, "connectors": ["DP-1"]},
-                "paused": false, "trial": true}}),
+                "paused": false, "trial": true, "revert_pending": true}}),
         ),
         (
             Response::ok(
@@ -252,12 +254,35 @@ fn ok_response_shapes() {
                     paused: true,
                     paused_since: Some(1_700_000_000),
                     trial: false,
+                    revert_pending: false,
+                    revert_failed: None,
                 },
             ),
             json!({"id": 3, "result": {"setup": null, "paused": true, "paused_since": 1_700_000_000, "trial": false}}),
         ),
         (
-            Response::ok(4, &ApplyResult { saved: true }),
+            Response::ok(
+                5,
+                &StatusResult {
+                    setup: None,
+                    paused: false,
+                    paused_since: None,
+                    trial: false,
+                    revert_pending: false,
+                    revert_failed: Some("its record is gone".into()),
+                },
+            ),
+            json!({"id": 5, "result": {"setup": null, "paused": false, "trial": false,
+                "revert_failed": "its record is gone"}}),
+        ),
+        (
+            Response::ok(
+                4,
+                &ApplyResult {
+                    saved: true,
+                    ..ApplyResult::default()
+                },
+            ),
             json!({"id": 4, "result": {"saved": true}}),
         ),
         (
@@ -265,6 +290,33 @@ fn ok_response_shapes() {
             json!({"id": 5, "result": {"timeout_secs": 15}}),
         ),
         (Response::ok(6, &Empty {}), json!({"id": 6, "result": {}})),
+        (
+            Response::ok(
+                7,
+                &ApplyResult {
+                    saved: true,
+                    profile: Some("desk".into()),
+                    save: Some(SaveKind::Replaced),
+                    fingerprint: Some("ab".into()),
+                    warnings: vec!["record left".into()],
+                },
+            ),
+            json!({"id": 7, "result": {"saved": true, "profile": "desk", "save": "replaced",
+                "fingerprint": "ab", "warnings": ["record left"]}}),
+        ),
+        (
+            Response::ok(8, &RevertResult::default()),
+            json!({"id": 8, "result": {}}),
+        ),
+        (
+            Response::ok(
+                9,
+                &RevertResult {
+                    warnings: vec!["record left".into()],
+                },
+            ),
+            json!({"id": 9, "result": {"warnings": ["record left"]}}),
+        ),
     ];
     for (response, expected) in cases {
         assert_eq!(json_of(&response), expected);
@@ -379,22 +431,24 @@ fn event_shapes() {
             json!({"event": "trial_started", "timeout_secs": 15}),
         ),
         (
-            Event::TrialEnded {
-                outcome: TrialOutcome::TimedOut,
-            },
+            Event::trial_ended(TrialOutcome::TimedOut),
             json!({"event": "trial_ended", "outcome": "timed_out"}),
         ),
         (
-            Event::TrialEnded {
-                outcome: TrialOutcome::Confirmed,
-            },
+            Event::trial_ended(TrialOutcome::Confirmed),
             json!({"event": "trial_ended", "outcome": "confirmed"}),
         ),
         (
-            Event::TrialEnded {
-                outcome: TrialOutcome::Reverted,
-            },
+            Event::trial_ended(TrialOutcome::Reverted),
             json!({"event": "trial_ended", "outcome": "reverted"}),
+        ),
+        (
+            Event::TrialEnded {
+                outcome: TrialOutcome::RevertFailed,
+                message: Some("its record is gone".into()),
+            },
+            json!({"event": "trial_ended", "outcome": "revert_failed",
+                "message": "its record is gone"}),
         ),
         (Event::Paused, json!({"event": "paused"})),
         (Event::Resumed, json!({"event": "resumed"})),
@@ -491,6 +545,8 @@ fn results_ignore_fields_they_do_not_know() {
     )
     .unwrap();
     assert!(!result.paused);
+    // Absent unless true.
+    assert!(!result.revert_pending);
     let result: HelloResult =
         serde_json::from_value(json!({"version": 1, "daemon": "9", "features": []})).unwrap();
     assert_eq!(result.version, 1);
@@ -594,4 +650,51 @@ fn a_duplicate_key_is_refused_wherever_it_is() {
     // The same key in different objects is fine.
     let line = r#"{"id": 1, "method": "apply", "params": {"target": {"kind": "profile", "name": "a"}, "save": true}}"#;
     parse_request(line).unwrap();
+}
+
+#[test]
+fn an_outcome_this_build_does_not_know_is_read_as_unknown() {
+    let event: Event = serde_json::from_value(
+        json!({"event": "trial_ended", "outcome": "from_the_future", "message": "m"}),
+    )
+    .unwrap();
+    assert_eq!(
+        event,
+        Event::TrialEnded {
+            outcome: TrialOutcome::Unknown,
+            message: Some("m".into()),
+        }
+    );
+}
+
+#[test]
+fn a_client_survives_an_outcome_it_does_not_know() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = crate::testutil::TempDir::new();
+    let listener = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let unknown = r#"{"event":"trial_ended","outcome":"from_the_future"}"#;
+        for answer in [r#"{"id":1,"result":{}}"#, r#"{"id":2,"result":{}}"#] {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            // The event arrives while the client waits for its answer.
+            writeln!(writer, "{unknown}\n{answer}").unwrap();
+        }
+    });
+    let mut client = crate::client::Client::connect(&dir.socket())
+        .unwrap()
+        .unwrap();
+    client.subscribe().unwrap();
+    client.resume().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            client.next_event().unwrap(),
+            Event::trial_ended(TrialOutcome::Unknown)
+        );
+    }
+    server.join().unwrap();
 }

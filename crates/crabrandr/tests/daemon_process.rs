@@ -40,9 +40,25 @@ impl Drop for TempDir {
     }
 }
 
-fn daemon_command(runtime_dir: Option<&Path>) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_crabrandr"));
+/// Keeps a daemon under test away from the display and the user's files: it connects to
+/// the display at start and would take back an apply it finds recorded there. Its home and
+/// XDG directories are `home`, in the test's own directory.
+fn isolate<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
     command
+        .env_remove("DISPLAY")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("XDG_STATE_HOME", home)
+}
+
+/// The home of the daemons a test in `tmp` starts.
+fn home_in(tmp: &Path) -> PathBuf {
+    tmp.join("home")
+}
+
+fn daemon_command(home: &Path, runtime_dir: Option<&Path>) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crabrandr"));
+    isolate(&mut command, home)
         .arg("daemon")
         .env_remove("XDG_RUNTIME_DIR")
         .stdout(Stdio::null())
@@ -61,7 +77,9 @@ struct Process {
 
 impl Process {
     fn spawn(runtime_dir: &Path) -> Self {
-        let mut child = daemon_command(Some(runtime_dir)).spawn().unwrap();
+        let mut child = daemon_command(&home_in(runtime_dir), Some(runtime_dir))
+            .spawn()
+            .unwrap();
         let stderr = child.stderr.take().unwrap();
         let (tx, lines) = mpsc::channel();
         thread::spawn(move || {
@@ -74,12 +92,12 @@ impl Process {
         Self { child, lines }
     }
 
-    /// Blocks until a stderr line contains `needle`.
-    fn wait_for_log(&self, needle: &str) {
+    /// Blocks until a stderr line contains `needle`, and returns that line.
+    fn wait_for_log(&self, needle: &str) -> String {
         let mut seen = Vec::new();
         loop {
             match self.lines.recv_timeout(HANG_GUARD) {
-                Ok(line) if line.contains(needle) => return,
+                Ok(line) if line.contains(needle) => return line,
                 Ok(line) => seen.push(line),
                 Err(error) => panic!("no log line with `{needle}` ({error}); stderr: {seen:?}"),
             }
@@ -144,6 +162,22 @@ fn serves_until_sigterm_then_removes_its_socket() {
     assert!(!socket.exists(), "the socket outlived the daemon");
 }
 
+#[test]
+fn without_a_display_it_says_why_once() {
+    let tmp = TempDir::new();
+    let daemon = Process::spawn(&tmp.0);
+    let line = daemon.wait_for_log("no display");
+    // The reason comes after the last ": ", and only there.
+    let reason = line.rsplit(": ").next().unwrap();
+    assert!(
+        line.contains("cannot reach the display: cannot connect to the X server: ")
+            && line.matches(reason).count() == 1,
+        "{line}"
+    );
+    daemon.terminate();
+    assert!(daemon.wait().success());
+}
+
 trait ModeBits {
     fn mode_bits(&self) -> u32;
 }
@@ -161,7 +195,9 @@ fn a_second_daemon_exits_with_an_error_and_leaves_the_first_alone() {
     let first = Process::spawn(&tmp.0);
     first.wait_for_log("listening");
 
-    let mut second = daemon_command(Some(&tmp.0)).spawn().unwrap();
+    let mut second = daemon_command(&home_in(&tmp.0), Some(&tmp.0))
+        .spawn()
+        .unwrap();
     let mut stderr = String::new();
     second
         .stderr
@@ -196,7 +232,8 @@ fn a_stale_socket_is_taken_over() {
 
 #[test]
 fn without_a_runtime_directory_it_says_so() {
-    let mut daemon = daemon_command(None).spawn().unwrap();
+    let tmp = TempDir::new();
+    let mut daemon = daemon_command(&home_in(&tmp.0), None).spawn().unwrap();
     let mut stderr = String::new();
     daemon
         .stderr
@@ -209,6 +246,46 @@ fn without_a_runtime_directory_it_says_so() {
     assert!(stderr.contains("XDG_RUNTIME_DIR"), "{stderr}");
 }
 
+#[test]
+fn a_broken_config_file_stops_the_daemon_with_its_own_status() {
+    let tmp = TempDir::new();
+    let config_home = tmp.0.join("config");
+    std::fs::create_dir_all(config_home.join("crabrandr")).unwrap();
+    std::fs::write(
+        config_home.join("crabrandr").join("config.toml"),
+        "auto_save = \"maybe\"\n",
+    )
+    .unwrap();
+    let mut daemon = daemon_command(&home_in(&tmp.0), Some(&tmp.0))
+        .env("XDG_CONFIG_HOME", &config_home)
+        .spawn()
+        .unwrap();
+    let mut stderr = String::new();
+    daemon
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = daemon.wait().unwrap();
+    assert_eq!(
+        status.code(),
+        Some(crabrandr::daemon::EXIT_BAD_CONFIG.into()),
+        "{status}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.starts_with("crabrandr: cannot load ")
+            && stderr.contains("config.toml")
+            && stderr.contains("auto_save"),
+        "{stderr}"
+    );
+    assert!(
+        !tmp.0.join("crabrandr.sock").exists(),
+        "it took the socket first"
+    );
+}
+
 /// With very few file descriptors the daemon runs out of them while accepting. It must log
 /// that, keep running, and serve again once clients leave.
 #[test]
@@ -216,7 +293,7 @@ fn running_out_of_file_descriptors_does_not_stop_the_daemon() {
     use std::{io::Write, os::unix::net::UnixStream};
     let tmp = TempDir::new();
     let socket = tmp.0.join("crabrandr.sock");
-    let mut child = Command::new("sh")
+    let mut child = isolate(&mut Command::new("sh"), &home_in(&tmp.0))
         .arg("-c")
         .arg(format!(
             "ulimit -n 32 && exec {} daemon",

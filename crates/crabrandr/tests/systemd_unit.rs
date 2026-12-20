@@ -74,10 +74,20 @@ fn unit_restarts_after_a_crash_but_only_a_finite_number_of_times() {
 
 #[test]
 fn a_second_daemon_is_not_restarted_and_not_reported_as_failed() {
-    // Exit status 3 is EXIT_ALREADY_RUNNING in crates/crabrandr/src/daemon.rs.
     let settings = parse(UNIT);
-    assert_eq!(value(&settings, "Service", "RestartPreventExitStatus"), "3");
-    assert_eq!(value(&settings, "Service", "SuccessExitStatus"), "3");
+    let codes = format!(
+        "{} {}",
+        crabrandr::daemon::EXIT_ALREADY_RUNNING,
+        crabrandr::daemon::EXIT_BAD_CONFIG
+    );
+    assert_eq!(
+        value(&settings, "Service", "RestartPreventExitStatus"),
+        codes
+    );
+    assert_eq!(
+        value(&settings, "Service", "SuccessExitStatus"),
+        crabrandr::daemon::EXIT_ALREADY_RUNNING.to_string()
+    );
 }
 
 #[test]

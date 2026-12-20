@@ -175,9 +175,9 @@ pub fn run_daemon_control(
     pause::run(cli, socket, out)
 }
 
-impl Env<'_> {
+impl<'a> Env<'a> {
     /// The state directory, for the commands that need it.
-    fn state_dir(&self) -> anyhow::Result<&Path> {
+    fn state_dir(&self) -> anyhow::Result<&'a Path> {
         self.state_dir
             .ok_or_else(|| anyhow::anyhow!("cannot find the state directory: set HOME"))
     }

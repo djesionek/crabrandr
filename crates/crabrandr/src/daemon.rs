@@ -1,11 +1,11 @@
 //! The daemon: a Unix socket server for the protocol in [`crate::protocol`] (R-DMN-6).
 //!
-//! This is the skeleton. It owns the socket (mode 0600 in a private directory, one daemon at
-//! a time through a lock file, a stale socket is replaced, the file is removed on exit),
-//! reads request lines, answers `hello`, `status`, `subscribe`, `pause` and `resume`, and
-//! answers every other method of the protocol with `not_implemented`. The apply path comes
-//! with M2-04, the match-and-apply loop with M2-05; that loop takes
-//! its permits from [`PauseState`].
+//! It owns the socket (mode 0600 in a private directory, one daemon at a time through a lock
+//! file, a stale socket is replaced, the file is removed on exit), reads request lines and
+//! answers them. Applies requested by clients run through [`Applies`], which owns the
+//! engine and the connection to the display (R-DMN-7). The match-and-apply loop comes with
+//! M2-05; it applies through [`Applies::apply_automatic`], which takes its permits from
+//! [`PauseState`].
 //!
 //! No client can stall the loop: every connection has its own task and a bounded queue of
 //! outgoing lines, and a connection whose queue is full is disconnected.
@@ -35,8 +35,10 @@ use tokio::{
     task::JoinSet,
 };
 
+mod applies;
 mod pause;
 
+pub use applies::{Applies, AutoApplyError, Connect, DisplayConfig, REVERT_RETRY, ReadLid};
 pub use pause::{ApplyPermit, PauseError, PauseState};
 
 use crate::{
@@ -56,6 +58,10 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// managers must not treat it as a crash: the unit lists it in `RestartPreventExitStatus=`.
 pub const EXIT_ALREADY_RUNNING: u8 = 3;
 
+/// Exit status of `crabrandr daemon` when `config.toml` cannot be read or is invalid. A
+/// restart cannot fix that, so the unit lists it in `RestartPreventExitStatus=` too.
+pub const EXIT_BAD_CONFIG: u8 = 4;
+
 /// Why the daemon could not take its socket.
 #[derive(Debug)]
 pub enum StartError {
@@ -65,6 +71,11 @@ pub enum StartError {
     RuntimeDir(RuntimeDirError),
     /// The path exists and is not a socket; it is left alone.
     NotASocket(PathBuf),
+    /// The configuration file cannot be read or is invalid.
+    Config {
+        path: PathBuf,
+        source: crabrandr_core::config::ConfigError,
+    },
     Io {
         path: PathBuf,
         source: io::Error,
@@ -85,6 +96,7 @@ impl fmt::Display for StartError {
             ),
             // The cause is the error's source; `{:#}` appends it.
             Self::Io { path, .. } => write!(f, "cannot use {}", path.display()),
+            Self::Config { path, .. } => write!(f, "cannot load {}", path.display()),
         }
     }
 }
@@ -93,6 +105,7 @@ impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
+            Self::Config { source, .. } => Some(source),
             Self::RuntimeDir(error) => error.source(),
             _ => None,
         }
@@ -193,6 +206,8 @@ pub struct Server {
     listener: UnixListener,
     events: Events,
     pause: PauseState,
+    /// `None` until [`Server::attach_display`]; requests to apply fail until then.
+    applies: Option<Applies>,
     // Field order is drop order: the socket closes, its file goes, then the lock is let go.
     _file: SocketFile,
     _lock: File,
@@ -258,6 +273,7 @@ impl Server {
             listener,
             events,
             pause,
+            applies: None,
             _file: file,
             _lock: lock,
         })
@@ -271,6 +287,15 @@ impl Server {
     /// The pause state of this server; the match-and-apply loop takes its permits from it.
     pub fn pause_state(&self) -> PauseState {
         self.pause.clone()
+    }
+
+    /// Gives the server its engine and display: connects and runs the recovery (a trial or
+    /// an apply cut short by a crash is taken back, SPEC §7 case 11) before any client is
+    /// served. Taking the socket first makes sure only one daemon does this.
+    pub async fn attach_display(&mut self, config: DisplayConfig) -> Applies {
+        let applies = Applies::start(config, self.events.clone(), self.pause.clone()).await;
+        self.applies = Some(applies.clone());
+        applies
     }
 
     /// Serves clients until `shutdown` completes, then drops the connections and removes
@@ -292,6 +317,7 @@ impl Server {
                                 Shared {
                                     events: self.events.clone(),
                                     pause: self.pause.clone(),
+                                    applies: self.applies.clone(),
                                 },
                                 IDLE_TIMEOUT,
                                 permit,
@@ -339,6 +365,7 @@ fn refuse(stream: &UnixStream) {
 struct Shared {
     events: Events,
     pause: PauseState,
+    applies: Option<Applies>,
 }
 
 /// What one connection has done so far.
@@ -406,11 +433,26 @@ async fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
                 setup: None,
                 paused: shared.pause.is_paused(),
                 paused_since: shared.pause.since(),
-                trial: false,
+                trial: shared.applies.as_ref().is_some_and(Applies::trial_running),
+                revert_pending: shared.applies.as_ref().is_some_and(Applies::revert_pending),
+                revert_failed: shared.applies.as_ref().and_then(Applies::revert_failed),
             },
         ),
         Call::Pause(_) => pause_answer(id, shared.pause.pause(PAUSE_WAIT).await),
         Call::Resume(_) => pause_answer(id, shared.pause.resume()),
+        Call::Apply(_) | Call::TrialApply(_) | Call::Confirm(_) | Call::Revert(_)
+            if shared.applies.is_none() =>
+        {
+            Response::error(
+                Some(id),
+                ErrorCode::Internal,
+                "this daemon has no display to apply layouts to",
+            )
+        }
+        Call::Apply(params) => applies(shared).apply(id, params).await,
+        Call::TrialApply(params) => applies(shared).trial_apply(id, params).await,
+        Call::Confirm(_) => applies(shared).confirm(id).await,
+        Call::Revert(_) => applies(shared).revert(id).await,
         Call::Subscribe(_) => {
             let subscribe = !state.subscribed;
             state.subscribed = true;
@@ -419,12 +461,11 @@ async fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
                 subscribe,
             };
         }
-        other => Response::error(
-            Some(id),
-            ErrorCode::NotImplemented,
-            format!("`{}` is not implemented yet", method_name(&other)),
-        ),
     })
+}
+
+fn applies(shared: &Shared) -> &Applies {
+    shared.applies.as_ref().expect("checked by the caller")
 }
 
 fn pause_answer(id: u64, result: Result<(), PauseError>) -> Response {
@@ -450,22 +491,8 @@ fn pause_answer(id: u64, result: Result<(), PauseError>) -> Response {
         Err(PauseError::ApplyStillRunning) => Response::error(
             Some(id),
             ErrorCode::Internal,
-            "paused, but an apply is still running; nothing new will start",
+            "paused, but an apply the daemon started by itself is still running; it starts no new one",
         ),
-    }
-}
-
-fn method_name(call: &Call) -> &'static str {
-    match call {
-        Call::Hello(_) => "hello",
-        Call::Status(_) => "status",
-        Call::Apply(_) => "apply",
-        Call::TrialApply(_) => "trial_apply",
-        Call::Confirm(_) => "confirm",
-        Call::Revert(_) => "revert",
-        Call::Pause(_) => "pause",
-        Call::Resume(_) => "resume",
-        Call::Subscribe(_) => "subscribe",
     }
 }
 
@@ -627,14 +654,16 @@ fn termination() -> io::Result<impl Future<Output = ()>> {
     })
 }
 
-/// `crabrandr daemon`: serves on `socket` in the foreground until SIGINT or SIGTERM.
-pub fn run(socket: &Path) -> anyhow::Result<()> {
+/// `crabrandr daemon`: serves on `socket` in the foreground until SIGINT or SIGTERM, applying
+/// layouts to the display `display` connects to.
+pub fn run(socket: &Path, display: DisplayConfig) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
         let shutdown = termination()?;
-        let server = Server::bind(socket)?;
+        let mut server = Server::bind(socket)?;
+        server.attach_display(display).await;
         server.serve(shutdown).await?;
         Ok(())
     })

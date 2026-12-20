@@ -1,10 +1,18 @@
-//! The pause state (R-DMN-5) and the permit the match-and-apply loop takes from it.
+//! The pause state (R-DMN-5) and the permit the daemon's own applies take from it.
 //!
-//! # Contract for the match-and-apply loop (M2-05, issue #30)
+//! Pause stops only what the daemon applies **by itself** (the match-and-apply loop, M2-05,
+//! issue #30, through [`Applies::apply_automatic`](super::Applies::apply_automatic)). An
+//! apply a client asks for (`apply`, `trial_apply`, `confirm`, `revert`) is the user's own
+//! choice: it runs while paused and takes no permit, so `pause` never waits for it, nor for
+//! a running trial.
 //!
-//! - Immediately before each apply it calls [`PauseState::permit`]. `None` means paused:
-//!   it applies nothing. `Some(permit)` means it may apply, and it holds the permit until
-//!   the apply has finished (success, failure or rollback), then drops it.
+//! # Contract for the daemon's own applies
+//!
+//! - Immediately before each apply they call [`PauseState::permit`] (the gate of
+//!   [`Engine::apply_gated`](crate::engine::Engine::apply_gated), after the `pre_apply`
+//!   hooks). `None` means paused: nothing is applied. `Some(permit)` means it may apply, and
+//!   the permit is held until the layout is applied and saved (success, failure or
+//!   rollback), then dropped, before the `post_apply` hooks.
 //! - Pause takes effect for every apply that has not started: once [`PauseState::pause`]
 //!   has set the state, `permit` answers `None`. An apply that already holds a permit runs
 //!   to its end.

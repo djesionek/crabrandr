@@ -44,10 +44,16 @@ struct DaemonJson {
     paused_since: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trial: Option<bool>,
+    /// Only when true: the trial's time is up and its revert waits for the display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revert_pending: Option<bool>,
+    /// Only while the last trial could not be taken back and nothing was applied since: why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revert_failed: Option<String>,
 }
 
 /// What asking the daemon came to: its state, none running, or why it could not be asked.
-type DaemonReport = Result<Option<RunningDaemon>, String>;
+pub(super) type DaemonReport = Result<Option<RunningDaemon>, String>;
 
 impl From<&DaemonReport> for DaemonJson {
     fn from(report: &DaemonReport) -> Self {
@@ -59,6 +65,10 @@ impl From<&DaemonReport> for DaemonJson {
             paused: daemon.as_ref().map(|d| d.status.paused),
             paused_since: daemon.as_ref().and_then(|d| d.status.paused_since),
             trial: daemon.as_ref().map(|d| d.status.trial),
+            revert_pending: daemon
+                .as_ref()
+                .and_then(|d| d.status.revert_pending.then_some(true)),
+            revert_failed: daemon.as_ref().and_then(|d| d.status.revert_failed.clone()),
         }
     }
 }
@@ -185,11 +195,16 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
             m.monitor
         )?;
     }
-    match &daemon {
-        Err(error) => writeln!(out, "Daemon: unknown ({error})")?,
-        Ok(None) => writeln!(out, "Daemon: not running")?,
-        Ok(Some(d)) => writeln!(
-            out,
+    writeln!(out, "{}", daemon_line(&daemon))?;
+    Ok(())
+}
+
+/// The `Daemon:` line of the text output.
+pub(super) fn daemon_line(daemon: &DaemonReport) -> String {
+    match daemon {
+        Err(error) => format!("Daemon: unknown ({error})"),
+        Ok(None) => "Daemon: not running".to_owned(),
+        Ok(Some(d)) => format!(
             "Daemon: running (version {}), {}{}",
             d.version,
             match d.status.paused_since {
@@ -197,12 +212,14 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
                 None if d.status.paused => "paused".to_owned(),
                 None => "active".to_owned(),
             },
-            if d.status.trial {
-                ", trial apply pending"
-            } else {
-                ""
+            match &d.status.revert_failed {
+                _ if d.status.revert_pending => {
+                    ", trial apply timed out, revert pending".to_owned()
+                }
+                _ if d.status.trial => ", trial apply pending".to_owned(),
+                Some(why) => format!(", trial apply timed out, not taken back ({why})"),
+                None => String::new(),
             },
-        )?,
+        ),
     }
-    Ok(())
 }

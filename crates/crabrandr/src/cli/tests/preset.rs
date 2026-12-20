@@ -279,26 +279,117 @@ fn an_unknown_preset_name_is_a_usage_error_naming_the_presets() {
 }
 
 #[test]
-fn preset_goes_through_the_same_recovery_and_daemon_route_as_apply() {
+fn with_a_daemon_running_a_preset_goes_through_it_with_the_same_output() {
     let tmp = TempDir::new();
     let display = big_desk();
     let sockets = crate::testutil::TempDir::new();
-    let daemon = crate::testutil::TestDaemon::start(&sockets.socket()).unwrap();
-    let (result, out) = run_preset(
-        &["preset", "mirror"],
-        &display,
-        &tmp.0,
-        OPEN,
-        Some(&sockets.socket()),
+    let socket = sockets.socket();
+    let mut config = crate::testutil::display_config(&tmp.0, &display);
+    config.store_root = tmp.0.clone();
+    config.state_dir = tmp.0.join("state");
+    let daemon = crate::testutil::TestDaemon::start_with_display(&socket, config).unwrap();
+    // The CLI reads its own display to build the preset but applies nothing to it.
+    let unused = big_desk();
+    let commands: [&[&str]; 2] = [
+        &["preset", "mirror", "--no-save"],
+        &["preset", "extend-right", "--json", "--no-save"],
+    ];
+    let outputs = |display: &FakeDisplay| {
+        commands.map(|args| {
+            let (result, out) = run_preset(args, display, &tmp.0, OPEN, Some(&socket));
+            (result.map_err(|error| error_line(&error)), out)
+        })
+    };
+    let through_daemon = outputs(&unused);
+    assert!(unused.applied().is_empty());
+    assert_eq!(
+        display.applied().len(),
+        2,
+        "the daemon applied both presets"
     );
-    let line = error_line(&result.unwrap_err());
-    assert!(
-        line.contains("a daemon (version") && line.contains("not supported yet"),
-        "{line}"
-    );
-    assert!(out.is_empty());
-    assert!(display.applied().is_empty());
+    let on_screen_through_daemon = on_screen(&display);
     daemon.stop();
+
+    let direct_display = big_desk();
+    let direct = outputs(&direct_display);
+    assert_eq!(direct_display.applied().len(), 2, "applied in-process");
+    assert_eq!(through_daemon, direct);
+    assert_eq!(on_screen(&direct_display), on_screen_through_daemon);
+    assert_eq!(
+        direct[0],
+        (Ok(()), "Applied preset `mirror`.\nNot saved.\n".to_owned())
+    );
+    assert!(saved_profiles(&tmp.0).is_empty());
+}
+
+/// Every preset in turn, saved, with the lid `lid`: on one display through a daemon and on
+/// another in-process, each with a store of its own. Output, screen and saved profiles are
+/// the same after every step.
+fn presets_saved_on_both_routes_agree(lid: Option<LidReading>) {
+    let presets = [
+        "extend-right",
+        "extend-left",
+        "extend-above",
+        "mirror",
+        "external-only",
+        "internal-only",
+        "extend-right",
+    ];
+    // What each step leads to: the command's result and output, the screen, the profiles.
+    type Step = (Result<(), String>, String, ResolvedLayout, Vec<Profile>);
+    let run_all =
+        |display: &FakeDisplay, root: &std::path::Path, socket: Option<&std::path::Path>| {
+            presets
+                .iter()
+                .map(|name| {
+                    let (result, out) = run_preset(&["preset", name], display, root, lid, socket);
+                    (
+                        result.map_err(|error| error_line(&error)),
+                        out,
+                        on_screen(display),
+                        saved_profiles(root),
+                    )
+                })
+                .collect::<Vec<Step>>()
+        };
+
+    let tmp = TempDir::new();
+    let display = big_desk();
+    let sockets = crate::testutil::TempDir::new();
+    let socket = sockets.socket();
+    let mut config = crate::testutil::display_config(&tmp.0, &display);
+    config.store_root = tmp.0.clone();
+    config.state_dir = tmp.0.join("state");
+    config.lid = Box::new(move || lid);
+    let daemon = crate::testutil::TestDaemon::start_with_display(&socket, config).unwrap();
+    // The CLI reads the display the daemon applies to, as it would on one X server.
+    let through_daemon = run_all(&display, &tmp.0, Some(&socket));
+    daemon.stop();
+
+    let direct_tmp = TempDir::new();
+    let direct_display = big_desk();
+    let direct = run_all(&direct_display, &direct_tmp.0, None);
+
+    assert_eq!(through_daemon, direct);
+    assert_eq!(display.applied(), direct_display.applied());
+    assert!(
+        direct.iter().any(|(result, ..)| result.is_ok()),
+        "nothing was applied"
+    );
+    assert!(
+        direct.iter().any(|(.., profiles)| !profiles.is_empty()),
+        "nothing was saved"
+    );
+}
+
+#[test]
+fn presets_saved_through_a_daemon_match_the_direct_route() {
+    presets_saved_on_both_routes_agree(OPEN);
+}
+
+#[test]
+fn presets_saved_through_a_daemon_match_the_direct_route_with_the_lid_closed() {
+    presets_saved_on_both_routes_agree(CLOSED);
 }
 
 #[test]

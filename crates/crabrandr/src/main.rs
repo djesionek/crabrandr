@@ -68,7 +68,8 @@ fn finish(result: anyhow::Result<()>) -> ExitCode {
     }
 }
 
-/// Like `finish`, but a second daemon gets its own status (see `daemon::EXIT_ALREADY_RUNNING`).
+/// Like `finish`, but a second daemon and a broken configuration get their own status (see
+/// `daemon::EXIT_ALREADY_RUNNING` and `daemon::EXIT_BAD_CONFIG`).
 fn finish_daemon(result: anyhow::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -78,6 +79,7 @@ fn finish_daemon(result: anyhow::Result<()>) -> ExitCode {
                 Some(daemon::StartError::AlreadyRunning(_)) => {
                     ExitCode::from(daemon::EXIT_ALREADY_RUNNING)
                 }
+                Some(daemon::StartError::Config { .. }) => ExitCode::from(daemon::EXIT_BAD_CONFIG),
                 _ => ExitCode::FAILURE,
             }
         }
@@ -91,7 +93,36 @@ fn run_daemon(args: &DaemonArgs) -> anyhow::Result<()> {
         .init();
     let socket = paths::socket_path_from_env()
         .context("cannot place the daemon socket: set XDG_RUNTIME_DIR to an absolute path")?;
-    daemon::run(&socket)
+    daemon::run(&socket, display_config()?)
+}
+
+/// What the daemon applies with: the X display, logind's lid state, the user's directories,
+/// and the configuration. A configuration that cannot be loaded stops the daemon before it
+/// takes the socket; it never starts with the defaults instead.
+fn display_config() -> anyhow::Result<daemon::DisplayConfig> {
+    let store_root =
+        paths::config_dir_from_env().context("cannot find the config directory: set HOME")?;
+    let state_dir =
+        paths::state_dir_from_env().context("cannot find the state directory: set HOME")?;
+    let path = store_root.join("config.toml");
+    let config =
+        Config::load(&path).map_err(|source| daemon::StartError::Config { path, source })?;
+    // Without logind the lid state is unknown, which is not an error.
+    let lid = LogindLidSource::connect().ok();
+    Ok(daemon::DisplayConfig {
+        store_root,
+        state_dir,
+        settings: crabrandr::engine::Settings::from_config(&config),
+        hooks: config.hooks.clone(),
+        runner: Box::new(crabrandr::hooks::SystemRunner),
+        // The error says what failed ("cannot connect to the X server: …"); the daemon puts
+        // "cannot reach the display" before it.
+        connect: Box::new(|| {
+            let backend = X11Backend::connect(None)?;
+            Ok(Box::new(backend) as Box<dyn crabrandr_core::backend::DisplayBackend>)
+        }),
+        lid: Box::new(move || lid.as_ref().and_then(|source| source.current().ok())),
+    })
 }
 
 fn real_main(cli: &Cli) -> anyhow::Result<()> {
@@ -100,7 +131,9 @@ fn real_main(cli: &Cli) -> anyhow::Result<()> {
     let config = Config::load(&root.join("config.toml")).context("cannot load config.toml")?;
     // Only `apply` and `save` need it, and they say so when it is missing.
     let state_dir = paths::state_dir_from_env();
-    let mut backend = X11Backend::connect(None).context("cannot connect to the X server")?;
+    // The error's own line says what failed and why ("cannot connect to the X server: …");
+    // it also carries the reason as its source, which `{:#}` would print a second time.
+    let mut backend = X11Backend::connect(None).map_err(|error| anyhow::anyhow!("{error}"))?;
     // Without logind the lid state is unknown, which is not an error.
     let lid: Option<LidReading> = LogindLidSource::connect()
         .and_then(|source| source.current())
