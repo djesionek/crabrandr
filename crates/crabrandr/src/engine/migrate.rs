@@ -105,11 +105,14 @@ fn resolve_message(error: &ResolveError) -> String {
     let ResolveError::MonitorNotConnected(monitor) = error;
     if monitor.is_low_confidence() {
         // An imported script has no EDID: the monitor is known by its connector name alone,
-        // which the layout does not keep in a readable form.
+        // which the layout does not keep in a readable form. The full 64-digit id says
+        // nothing to the user, so only its start is shown.
+        let id = monitor.to_string();
+        let short: String = id.chars().take("fallback:".len() + 8).collect();
         format!(
-            "the layout is for a monitor known only by the connector it was imported with \
-             ({monitor}), and no connected monitor is on that connector; it cannot be written \
-             as a script"
+            "the layout is for a monitor known only by its fallback identity ({short}...), \
+             and no connected monitor has it; the layout has to be imported again on the \
+             machine it is exported on"
         )
     } else {
         format!("the layout is for the monitor {monitor}, which is not connected")

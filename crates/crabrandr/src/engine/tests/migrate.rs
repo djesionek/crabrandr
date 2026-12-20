@@ -522,9 +522,22 @@ fn export_of_an_imported_layout_for_an_absent_connector_says_why() {
     let error = export(&fixture, Some("travel")).unwrap_err();
     let message = error.to_string();
     assert!(
-        message.contains("known only by the connector it was imported with"),
+        message.contains("known only by its fallback identity (fallback:"),
         "{message}"
     );
+    assert!(
+        message.contains("imported again on the machine it is exported on"),
+        "{message}"
+    );
+    // Only the start of the 64-digit id is shown.
+    let shown = message
+        .split("(fallback:")
+        .nth(1)
+        .unwrap()
+        .split("...)")
+        .next()
+        .unwrap();
+    assert_eq!(shown.len(), 8, "{message}");
     assert!(!message.contains("MonitorNotConnected"), "{message}");
 }
 

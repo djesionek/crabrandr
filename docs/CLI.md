@@ -286,7 +286,10 @@ The script goes to standard output, or with `-o` to a new file, which is created
 0755 (before the umask), as ARandR does for its scripts. An existing file, also a symbolic
 link, is never overwritten: the command fails. When the layout is an unbound layout made by
 `import` for a connector that is not on this machine, the error says the monitor is known
-only by the connector it was imported with; the layout keeps no readable connector name.
+only by its fallback identity, shows the first eight digits of that id and says the layout
+has to be imported again on the machine it is exported on. If writing the file fails after
+it was created, the partial file is removed and the error names the path; a file that
+existed before is never removed.
 
 With `--json`, the output is one object, and the script is not printed raw:
 

@@ -361,3 +361,30 @@ fn export_of_an_unknown_name_fails_with_one_line() {
     );
     assert!(out.is_empty());
 }
+
+#[test]
+fn a_failed_write_removes_the_file_this_run_created() {
+    let tmp = TempDir::new();
+    let target = tmp.0.join("partial.sh");
+    let error = super::super::migrate::write_new_file(&target, |file| {
+        use std::io::Write;
+        file.write_all(b"#!/bin/sh\n")?;
+        Err(std::io::Error::other("disk full"))
+    })
+    .unwrap_err();
+    assert!(!target.exists());
+    assert!(error_line(&error).contains("partial.sh"), "{error:#}");
+}
+
+#[test]
+fn a_failed_write_never_removes_a_file_that_existed() {
+    let tmp = TempDir::new();
+    let target = tmp.0.join("mine.sh");
+    fs::write(&target, "keep").unwrap();
+    let error = super::super::migrate::write_new_file(&target, |_| {
+        Err(std::io::Error::other("must not be called"))
+    })
+    .unwrap_err();
+    assert!(error_line(&error).contains("exists already"), "{error:#}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+}
