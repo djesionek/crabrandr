@@ -1,10 +1,10 @@
 # Command line
 
 `crabrandr <command> [--json]`. Commands work without a daemon (R-CLI-1, R-CLI-2). `status`,
-`list`, `apply` and `save` need a reachable X display: they read the connected monitors to
+`list`, `apply`, `preset` and `save` need a reachable X display: they read the connected monitors to
 compute the current fingerprint.
 
-Only `apply` and `save` need the state directory (`$XDG_STATE_HOME/crabrandr` or
+Only `apply`, `preset` and `save` need the state directory (`$XDG_STATE_HOME/crabrandr` or
 `$HOME/.local/state/crabrandr`); without either variable they fail, and `status` and `list`
 still work.
 
@@ -122,7 +122,7 @@ Output is `Applied profile `<name>`.` (or `layout`), a line on what was saved, a
 
 | Field | Type | Meaning |
 |---|---|---|
-| `kind` | string | `profile` or `layout` (an unbound layout). |
+| `kind` | string | `profile`, `layout` (an unbound layout) or `preset` (for `preset`). |
 | `name` | string | The name given. |
 
 `saved`:
@@ -130,6 +130,61 @@ Output is `Applied profile `<name>`.` (or `layout`), a line on what was saved, a
 | Field | Type | Meaning |
 |---|---|---|
 | `result` | string | `off` (`--no-save`, `auto_save = false`, or a profile file that cannot be read), `unchanged` (the profile for this setup held this layout), `created` or `replaced`. |
+| `profile` | string or null | The profile for this setup after the apply; null when `result` is `off`. |
+
+## `preset`
+
+`crabrandr preset <name> [--no-save]` generates the built-in preset `<name>` for the connected
+monitors (R-CHO-1, R-CHO-5) and applies it. The names are `extend-right`, `extend-left`,
+`extend-above`, `mirror`, `external-only` and `internal-only`; anything else is a usage error
+(exit code 2) that lists them. Monitors are all unrotated, unreflected and unscaled and start
+at 0,0; a monitor runs its preferred mode, or the best mode it lists when it names none.
+
+- `extend-right`: left to right, the internal panel first, then the external monitors in
+  connector order.
+- `extend-left`: the same order from right to left, so the panel is rightmost.
+- `extend-above`: stacked, left-aligned, the panel at the bottom and the first external
+  monitor right above it.
+- `mirror`: every monitor at 0,0 in the highest resolution all of them offer (largest area,
+  then widest). Each monitor runs its preferred mode if that has the resolution, otherwise its
+  fastest non-interlaced mode of it. Monitors with no resolution in common fail the command.
+- `external-only`: the external monitors left to right, the panel off. Fails without an
+  external monitor.
+- `internal-only`: the panel alone. Fails without a panel, and while the lid is closed with an
+  external monitor connected.
+
+The primary output is the first external monitor the preset uses, else the panel. A closed lid
+(R-PROF-3) leaves the panel off in every preset while an external monitor can be used; with no
+external monitor the panel stays, so no screen goes dark (R-X11-5). A monitor that offers no
+mode at all is left off. A preset that cannot be made fails with `cannot apply the preset
+`<name>`: <reason>` and changes nothing.
+
+A preset is an ad-hoc layout and is applied like `apply`: through the same path (recovery of an
+earlier cut-short apply first, hooks, the daemon check), and, as R-PROF-7 says of a layout the
+user applies from the CLI, saved as the profile for the connected setup, replacing the layout of
+the profile that has this fingerprint, unless `--no-save` is given or `auto_save = false`. The
+saved profile holds the generated layout, not the preset's name. Output and `--json` are those
+of `apply`; the fields are:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `fingerprint` | string | Fingerprint of the setup the layout was applied to. |
+| `source` | object | What was applied, below. |
+| `saved` | object | Whether and where the layout was saved, below. |
+| `warnings` | array | Strings, as for `apply`. |
+
+`source`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string | Always `preset`. |
+| `name` | string | The preset's name. |
+
+`saved`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `result` | string | `off`, `unchanged`, `created` or `replaced`, as for `apply`. |
 | `profile` | string or null | The profile for this setup after the apply; null when `result` is `off`. |
 
 ## `save`
