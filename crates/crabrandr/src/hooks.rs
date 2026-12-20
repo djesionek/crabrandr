@@ -486,15 +486,20 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
 /// (no `unsafe` here); the handler stays installed after the listener and the throwaway
 /// runtime are dropped, and hooks start with the default disposition again.
 ///
-/// Call it once at startup of every process that runs hooks.
-pub fn reset_sigchld() -> io::Result<()> {
+/// [`SystemRunner::run`] calls it once, before the first hook is started, so no entry point
+/// has to remember it. It only enters the throwaway runtime (it does not block on it), so
+/// it is fine to call from inside another tokio runtime, as the daemon does.
+fn reset_sigchld() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()?;
-    let _guard = runtime.enter();
-    drop(tokio::signal::unix::signal(
-        tokio::signal::unix::SignalKind::child(),
-    )?);
+    let guard = runtime.enter();
+    let listener = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child());
+    drop(guard);
+    // Plain `drop` of a runtime panics inside another runtime's context (the daemon's);
+    // this one never blocks.
+    runtime.shutdown_background();
+    drop(listener?);
     Ok(())
 }
 
@@ -525,6 +530,17 @@ fn kill_group(group: Option<rustix::process::Pid>) {
 
 impl ProcessRunner for SystemRunner {
     fn run(&self, spec: &CommandSpec, timeout: Duration) -> io::Result<ProcessResult> {
+        static RESET: std::sync::OnceLock<Result<(), (io::ErrorKind, String)>> =
+            std::sync::OnceLock::new();
+        // Once per process, before any hook starts; a failure is reported for every hook.
+        if let Err((kind, message)) =
+            RESET.get_or_init(|| reset_sigchld().map_err(|error| (error.kind(), error.to_string())))
+        {
+            return Err(io::Error::new(
+                *kind,
+                format!("could not reset SIGCHLD: {message}"),
+            ));
+        }
         let mut child = Command::new(&spec.program)
             .args(&spec.args)
             .env_clear()
@@ -604,7 +620,7 @@ fn await_finish(
         if now >= deadline {
             // Killing by group id is safe only because nothing in this crate reaps children
             // elsewhere (no `wait(-1)`, no other `Child` waited for behind our back) and
-            // SIGCHLD is not ignored (`reset_sigchld` ran before any hook was started, even
+            // SIGCHLD is not ignored (`SystemRunner::run` resets it before the first hook is started, even
             // if we were started with it ignored): an unreaped or failed-to-wait child stays
             // a zombie that holds its pid (and so the group id), so the id cannot be reused
             // by an unrelated process before this kill. The same holds for the kill after

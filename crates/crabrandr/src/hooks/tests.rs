@@ -669,19 +669,25 @@ fn helper_runs_hooks_while_sigchld_was_inherited_as_ignored() {
         return;
     }
     assert!(sigchld_is_ignored(), "SIGCHLD is not ignored in the helper");
-    reset_sigchld().expect("the SIGCHLD reset failed");
-    assert!(!sigchld_is_ignored(), "the reset left SIGCHLD ignored");
 
-    // An exit code, with its output.
-    let result = SystemRunner
-        .run(
-            &real_spec("echo out; echo err >&2; exit 3", &[]),
-            HANG_GUARD,
-        )
+    // An exit code, with its output. The first hook of the process, run from inside a tokio
+    // runtime as the daemon does: the runner resets SIGCHLD itself, nothing else does.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = runtime
+        .block_on(async {
+            SystemRunner.run(
+                &real_spec("echo out; echo err >&2; exit 3", &[]),
+                HANG_GUARD,
+            )
+        })
         .expect("a hook that exits with a code is a result, not a spawn error");
     assert_eq!(result.finish, Finish::Exited(Some(3)));
     assert_eq!(String::from_utf8_lossy(&result.stdout), "out\n");
     assert_eq!(String::from_utf8_lossy(&result.stderr), "err\n");
+    assert!(!sigchld_is_ignored(), "the runner left SIGCHLD ignored");
 
     // Success leaves a background child of the hook alone.
     let dir = TempDir::new();
@@ -767,6 +773,11 @@ fn hooks_report_correctly_when_sigchld_is_inherited_as_ignored() {
         .unwrap()
         .read_to_string(&mut err)
         .unwrap();
+    assert!(
+        status.code() != Some(125),
+        "`env --ignore-signal` is missing (exit status 125): this test needs GNU coreutils \
+         8.31 or newer:\n{out}\n{err}"
+    );
     assert!(
         status.success(),
         "the helper failed ({status}):\n{out}\n{err}"

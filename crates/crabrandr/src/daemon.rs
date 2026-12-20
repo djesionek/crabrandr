@@ -629,7 +629,6 @@ fn termination() -> io::Result<impl Future<Output = ()>> {
 
 /// `crabrandr daemon`: serves on `socket` in the foreground until SIGINT or SIGTERM.
 pub fn run(socket: &Path) -> anyhow::Result<()> {
-    crate::hooks::reset_sigchld()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
