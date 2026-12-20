@@ -80,7 +80,7 @@ stays 0 unless the display part fails.
 | `paused_since` | number | Only while paused: Unix time in seconds when it was paused. The text output shows it in UTC. |
 | `trial` | bool | A trial apply waits for `confirm` or `revert`, or for its revert (`revert_pending`). |
 | `revert_pending` | bool | Only when true: the trial's time is up and it is not taken back yet, because the daemon cannot reach the display or taking it back failed; the daemon tries again every 2 seconds. |
-| `revert_failed` | string | Only after a trial whose time was up but which can never be taken back (its record is gone or unusable), until something is applied: why. Its layout is still shown, unsaved. |
+| `revert_failed` | string | Only after a trial that was to be taken back but could not be and never will be (taking it back failed, or its record is gone, unusable or unreadable for a minute), until something is applied: why. Its layout is still shown, unsaved. |
 
 ## `apply`
 

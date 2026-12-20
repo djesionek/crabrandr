@@ -662,6 +662,43 @@ fn the_daemon_line_says_how_the_last_trial_stands() {
     );
 }
 
+#[test]
+fn status_shows_a_trial_the_daemon_could_not_take_back() {
+    use crabrandr_core::backend::fake::FakeDisplay;
+    let sockets = crate::testutil::TempDir::new();
+    let dir = crate::testutil::TempDir::new();
+    let display: FakeDisplay = crate::testutil::laptop_only();
+    let config = crate::testutil::display_config(dir.path(), &display);
+    let daemon =
+        crate::testutil::TestDaemon::start_with_display(&sockets.socket(), config).unwrap();
+    let mut client = crate::client::Client::connect(&sockets.socket())
+        .unwrap()
+        .unwrap();
+    client.hello().unwrap();
+    let target = crate::protocol::Target::Layout {
+        layout: crate::testutil::extended(),
+    };
+    client.trial_apply(target, 600).unwrap();
+    // Taking the trial back fails at its first step and is rolled back.
+    let steps = display.steps(&crate::testutil::laptop_resolved());
+    display.fail_apply_at(steps[0].clone(), "the monitor says no");
+    client.revert().unwrap_err();
+
+    let why = client
+        .status()
+        .unwrap()
+        .revert_failed
+        .expect("revert_failed");
+    assert!(why.contains("the monitor says no"), "{why}");
+    let (result, out) = status_with_socket(&sockets.socket(), &["--json"]);
+    result.unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["daemon"]["revert_failed"], why.as_str(), "{v}");
+    assert_eq!(v["daemon"]["trial"], false, "{v}");
+    assert_documented_subset(&v["daemon"], "## `status`", 3);
+    daemon.stop();
+}
+
 /// Runs `status` against a daemon problem and checks that the display part is still there
 /// and the command still succeeds. Returns the text and the `daemon` JSON object.
 fn status_despite(socket: &std::path::Path) -> (String, Value) {

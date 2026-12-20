@@ -28,8 +28,8 @@ pub const FORMAT_VERSION: u32 = 1;
 pub enum JournalError {
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
-    /// The file is there but holds no record this program can use: not valid TOML, a
-    /// field missing or wrong, or another version.
+    /// The file is there but holds no record this program can use: not UTF-8 text, not
+    /// valid TOML, a field missing or wrong, or another version.
     #[error("the apply record is not valid: {0}")]
     Invalid(String),
 }
@@ -87,6 +87,10 @@ impl ApplyJournal {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            // Bytes that are not UTF-8 are no record, as unparsable text is none.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                return Err(JournalError::Invalid(format!("not UTF-8 text: {e}")));
+            }
             Err(e) => return Err(self.io_error(e)),
         };
         let invalid = |e: toml_edit::de::Error| JournalError::Invalid(e.to_string());

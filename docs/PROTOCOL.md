@@ -43,8 +43,10 @@ These hold for every version of the protocol:
    old daemon therefore never ignores a new safety flag.
 2. **Unknown methods** answer `unknown_method`.
 3. **Clients tolerate the unknown**: an error code they do not know is read as a generic
-   failure (`unknown` in the Rust type), an event type they do not know is skipped, and
-   fields they do not know in events and results are ignored.
+   failure (`unknown` in the Rust type), an event type they do not know is skipped, fields
+   they do not know in events and results are ignored, and a value they do not know of an
+   enumerated field (such as the `outcome` of `trial_ended`) is read as unknown, not as an
+   error. A daemon may therefore add such a value without a version bump.
 4. **Results may gain fields.** Existing fields keep name, type and meaning.
 5. **Anything else needs a version bump**, negotiated in `hello`: removing or changing a
    field, a new required param, a changed meaning.
@@ -112,19 +114,34 @@ daemon tries to reach the display every 2 seconds, and each time it can, takes t
 back with the recovery of SPEC §7 case 11. Only when that brings the layout before the trial
 back, with an output lit, is the trial over: the daemon sends `trial_ended` with `timed_out`.
 Otherwise (the record of the trial cannot be read because of an I/O error, the layout before
-cannot be applied, no output can be lit, a request fails) the revert stays pending and the
-daemon tries again 2 seconds later. A request that reaches the display first does the same
-before its own work; while the revert stays pending, the four methods answer `internal` with
-what is in the way.
+was applied again but the screen is left unknown, no output can be lit, a request fails) the
+revert stays pending and the daemon tries again 2 seconds later. A request that reaches the
+display first does the same before its own work; while the revert stays pending, the four
+methods answer `internal` with what is in the way. While the display cannot be reached the
+daemon keeps trying without a limit.
 
-A record that can never tell the layout before (it is gone, it is not a file, or it holds no
-record crabrandr can use) does not keep the revert pending, since no later try could take
-the trial back and every apply would be refused. The trial ends as one whose revert failed
-(SPEC R-DMN-7): unsaved, its layout still on screen, with the zero-outputs check of SPEC §7
-case 7 run. The daemon sends `trial_ended` with `revert_failed` and a `message` that says
-why (and what the check switched on), and accepts applies again. Until something is
-applied, `status` carries that message as `revert_failed`, and a `revert` answers `internal`
-with a message that says the trial layout is still shown and why.
+A try that shows no later try can take the trial back does not keep the revert pending,
+since every apply would be refused: the record is gone, it is not a file, its path runs
+through a file, it holds no record crabrandr can use, or the layout before was applied
+again, failed, and the record was dropped. Nor does a record that could not be read in 30
+tries (a minute) because of an I/O error; it is left where it is. The trial then ends as one
+whose revert failed (SPEC R-DMN-7): unsaved, its layout still on screen, with the
+zero-outputs check of SPEC §7 case 7 run. The daemon sends `trial_ended` with
+`revert_failed` and a `message` that says why (and what the check switched on), and accepts
+applies again.
+
+A revert that fails while the display can be reached (on `revert`, at the deadline, or on a
+`confirm` that came too late) ends the trial the same way: the request, if any, answers
+`apply_failed`, and the daemon sends `apply_failed`, then `trial_ended` with
+`revert_failed`. The exception is a revert whose rollback failed: the daemon then takes the
+trial back from its record at once, as after a lost connection, and sends `reverted` or
+`timed_out` if that brings the layout before back, or leaves the revert pending if a later
+try may.
+
+After a trial ended with `revert_failed`, until something is applied (an apply refused before
+anything changed does not count), `status` carries the message as `revert_failed`, and a
+`revert` or `confirm` answers `internal` with a message that says the trial layout is still
+shown and why.
 
 Pause (R-DMN-5) stops only what the daemon applies by itself. `apply`, `trial_apply`,
 `confirm` and `revert` are what a user asked for: they are carried out while the daemon is
@@ -160,7 +177,7 @@ Events, `{"event": "<name>", ...}`:
 | `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request) | A layout was applied (`daemon`: by the daemon itself, never while paused) |
 | `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed |
 | `trial_started` | `timeout_secs` | A trial began |
-| `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`, `revert_failed`), `message` (only with `revert_failed`: why the trial could not be taken back) | A trial ended (`revert_failed`: its time was up, but its layout is still shown, unsaved) |
+| `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`, `revert_failed`), `message` (only with `revert_failed`: why the trial could not be taken back) | A trial ended (`reverted`, `timed_out`: the layout before it is back; `revert_failed`: it was to be taken back, but its layout is still shown, unsaved) |
 | `paused`, `resumed` | none | The daemon state changed (not sent for a `pause` of a paused daemon, or a `resume` of an active one) |
 
 **Apply failures (R-X11-3).** The `data` of an `apply_failed` error and the fields of an

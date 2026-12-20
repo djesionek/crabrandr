@@ -189,15 +189,20 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   beside it. It is reverted when `confirm_timeout_s` passes without a confirmation; a
   confirmation that arrives at or after the deadline is too late and reverts too. A trial
   cut short by a crash is reverted at the next start (§7 case 11). If reverting fails (the
-  previous layout's monitor was unplugged during the trial, say), the trial ends unsaved,
-  the failure is reported, and the zero-outputs check of §7 case 7 runs. A trial whose time
-  is up while the display cannot be reached is reverted as soon as it can be reached again;
-  until the layout before it is back, `status` reports the revert as pending and the daemon
-  keeps trying, as long as a later try can succeed (the record of §7 case 11 could not be
-  read because of an I/O error, say). When the record can never tell the layout before (it
-  is gone, not a file, or not a record crabrandr can use), the trial ends as one whose
-  revert failed, as above, and the daemon accepts applies again; until something is applied,
-  `status` and a later revert say the trial layout is still shown and why. A revert asked
+  previous layout's monitor was unplugged during the trial, say), the trial ends unsaved
+  with its layout on screen, the failure is reported as a revert that failed (never as a
+  trial taken back), and the zero-outputs check of §7 case 7 runs; until something is
+  applied, `status` and a later revert or confirmation say the trial layout is still shown
+  and why. A trial whose time is up while the display cannot be reached is reverted as soon
+  as it can be reached again; until the layout before it is back, `status` reports the
+  revert as pending and the daemon keeps trying, without a limit while the display cannot
+  be reached. A try that shows no later try can succeed ends the trial as one whose revert
+  failed, as above, and the daemon accepts applies again: the record of §7 case 11 is gone,
+  not a file, behind a path that runs through a file, or not a record crabrandr can use, or
+  the layout before was applied again, failed, and the record was dropped. A record that
+  cannot be read for another reason (an I/O error, say no permission) may heal, so it is
+  tried again, but a minute of tries (30) at most, then the trial ends the same way and the
+  record is left where it is. A revert asked
   for after the trial was
   already taken back because its time was up succeeds and says so, as long as nothing was
   applied since; otherwise a revert without a trial is refused. Saving the layout on screen

@@ -651,3 +651,50 @@ fn a_duplicate_key_is_refused_wherever_it_is() {
     let line = r#"{"id": 1, "method": "apply", "params": {"target": {"kind": "profile", "name": "a"}, "save": true}}"#;
     parse_request(line).unwrap();
 }
+
+#[test]
+fn an_outcome_this_build_does_not_know_is_read_as_unknown() {
+    let event: Event = serde_json::from_value(
+        json!({"event": "trial_ended", "outcome": "from_the_future", "message": "m"}),
+    )
+    .unwrap();
+    assert_eq!(
+        event,
+        Event::TrialEnded {
+            outcome: TrialOutcome::Unknown,
+            message: Some("m".into()),
+        }
+    );
+}
+
+#[test]
+fn a_client_survives_an_outcome_it_does_not_know() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = crate::testutil::TempDir::new();
+    let listener = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let unknown = r#"{"event":"trial_ended","outcome":"from_the_future"}"#;
+        for answer in [r#"{"id":1,"result":{}}"#, r#"{"id":2,"result":{}}"#] {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            // The event arrives while the client waits for its answer.
+            writeln!(writer, "{unknown}\n{answer}").unwrap();
+        }
+    });
+    let mut client = crate::client::Client::connect(&dir.socket())
+        .unwrap()
+        .unwrap();
+    client.subscribe().unwrap();
+    client.resume().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            client.next_event().unwrap(),
+            Event::trial_ended(TrialOutcome::Unknown)
+        );
+    }
+    server.join().unwrap();
+}

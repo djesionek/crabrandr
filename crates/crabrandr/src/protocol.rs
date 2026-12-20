@@ -441,9 +441,13 @@ pub enum TrialOutcome {
     Confirmed,
     Reverted,
     TimedOut,
-    /// The trial's time was up, but it could not be taken back and never will be: its
-    /// layout is still shown, unsaved. The event's `message` says why.
+    /// The trial was to be taken back (its time was up, or a `revert` asked), but it could
+    /// not be and never will be: its layout is still shown, unsaved. The event's `message`
+    /// says why.
     RevertFailed,
+    /// An outcome this build does not know (compatibility rule 3); never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A message the daemon sends on a subscribed connection. It has no `id`. A client reads an

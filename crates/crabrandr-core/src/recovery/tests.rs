@@ -429,3 +429,14 @@ fn journal_reports_a_file_it_cannot_use() {
     fs::write(journal.path(), "version = 1\nkind = \"apply\"\n").unwrap();
     assert!(matches!(journal.read(), Err(JournalError::Invalid(_))));
 }
+
+#[test]
+fn journal_reads_bytes_that_are_not_utf8_as_no_record() {
+    let dir = TempDir::new();
+    let journal = ApplyJournal::new(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(journal.path(), [0xff, 0xfe, 0x00, 0xff]).unwrap();
+    let error = journal.read().unwrap_err();
+    assert!(matches!(error, JournalError::Invalid(_)), "{error}");
+    assert!(error.to_string().contains("not UTF-8"), "{error}");
+}
