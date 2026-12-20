@@ -477,6 +477,27 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
+/// Makes sure SIGCHLD is not ignored, before any hook is started.
+///
+/// A process started with SIGCHLD ignored (some supervisors and shells do that) passes it on
+/// across `exec`; the kernel then reaps every child at once, so waiting for a hook fails
+/// with ECHILD, its exit code and output are lost and the group kill can hit a reused id.
+/// Registering a tokio listener for SIGCHLD replaces the inherited `SIG_IGN` with a handler
+/// (no `unsafe` here); the handler stays installed after the listener and the throwaway
+/// runtime are dropped, and hooks start with the default disposition again.
+///
+/// Call it once at startup of every process that runs hooks.
+pub fn reset_sigchld() -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let _guard = runtime.enter();
+    drop(tokio::signal::unix::signal(
+        tokio::signal::unix::SignalKind::child(),
+    )?);
+    Ok(())
+}
+
 /// Runs processes for real: see the [module docs](self) for what each one gets.
 ///
 /// One thread does everything: the pipes are non-blocking and are read when `poll` says
@@ -583,17 +604,11 @@ fn await_finish(
         if now >= deadline {
             // Killing by group id is safe only because nothing in this crate reaps children
             // elsewhere (no `wait(-1)`, no other `Child` waited for behind our back) and
-            // SIGCHLD is not ignored by this crate's own code: an unreaped or failed-to-wait
-            // child stays a zombie that holds its pid (and so the group id), so the id
-            // cannot be reused by an unrelated process before this kill. The same holds
-            // for the kill after a failed wait above.
-            //
-            // That reasoning breaks if SIGCHLD is inherited as ignored (a parent started
-            // us that way): the kernel then reaps the child at once, `try_wait` fails with
-            // ECHILD and the group id is free for reuse. Resetting the disposition needs
-            // `sigaction` (or `pre_exec`), which is `unsafe`; no safe API for it is in the
-            // dependency tree (`rustix` has none), so it is not done. The exposure is the
-            // short window between the exit and the kill after a failed wait.
+            // SIGCHLD is not ignored (`reset_sigchld` ran before any hook was started, even
+            // if we were started with it ignored): an unreaped or failed-to-wait child stays
+            // a zombie that holds its pid (and so the group id), so the id cannot be reused
+            // by an unrelated process before this kill. The same holds for the kill after
+            // a failed wait above.
             kill_group(group);
             // Reaped once killed; bounded in case something unkillable holds it.
             let reap_by = Instant::now() + REAP_GRACE;

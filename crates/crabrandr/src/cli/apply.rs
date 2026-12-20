@@ -228,6 +228,8 @@ pub(super) fn apply_through_engine(
              is not supported yet; stop the daemon to apply from here"
         ),
     }
+    // Before any hook can start: an inherited-ignored SIGCHLD would lose their results.
+    crate::hooks::reset_sigchld()?;
     let runner = env
         .hook_runner
         .take()

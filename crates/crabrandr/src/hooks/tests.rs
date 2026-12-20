@@ -644,7 +644,8 @@ fn a_non_utf8_environment_value_does_not_panic_the_real_hook_path() {
 
 /// Set in the environment of the re-run test binary, see below.
 const SIGCHLD_MARKER: &str = "CRABRANDR_HOOKS_TEST_SIGCHLD_IGNORED";
-const SIGCHLD_HELPER_NAME: &str = "hooks::tests::helper_runs_a_hook_while_sigchld_is_ignored";
+const SIGCHLD_HELPER_NAME: &str =
+    "hooks::tests::helper_runs_hooks_while_sigchld_was_inherited_as_ignored";
 
 /// Whether SIGCHLD (signal 17) is ignored in this process, from `SigIgn` in `/proc`.
 fn sigchld_is_ignored() -> bool {
@@ -660,67 +661,79 @@ fn sigchld_is_ignored() -> bool {
 }
 
 /// Not a test of its own: the child half of
-/// `a_hook_ends_without_hanging_when_sigchld_is_inherited_as_ignored`. Run normally it
-/// does nothing; re-run with SIGCHLD ignored it runs real hooks.
+/// `hooks_report_correctly_when_sigchld_is_inherited_as_ignored`. Run normally it does
+/// nothing; re-run with SIGCHLD ignored it runs real hooks after the reset.
 #[test]
-fn helper_runs_a_hook_while_sigchld_is_ignored() {
+fn helper_runs_hooks_while_sigchld_was_inherited_as_ignored() {
     if std::env::var_os(SIGCHLD_MARKER).is_none() {
         return;
     }
     assert!(sigchld_is_ignored(), "SIGCHLD is not ignored in the helper");
+    reset_sigchld().expect("the SIGCHLD reset failed");
+    assert!(!sigchld_is_ignored(), "the reset left SIGCHLD ignored");
+
+    // An exit code, with its output.
+    let result = SystemRunner
+        .run(
+            &real_spec("echo out; echo err >&2; exit 3", &[]),
+            HANG_GUARD,
+        )
+        .expect("a hook that exits with a code is a result, not a spawn error");
+    assert_eq!(result.finish, Finish::Exited(Some(3)));
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "out\n");
+    assert_eq!(String::from_utf8_lossy(&result.stderr), "err\n");
+
+    // Success leaves a background child of the hook alone.
     let dir = TempDir::new();
     let pidfile = dir.path().join("bg.pid");
     let _cleanup = KillPidOnDrop(pidfile.clone());
-    // The shell exits at once and leaves a background child in the group.
-    let spec = real_spec(
-        &format!("sleep 600 & echo $! > '{}'", pidfile.display()),
-        &[],
-    );
-    let start = Instant::now();
-    // The kernel reaps the shell, so waiting for it fails with ECHILD: the run must end
-    // with that error, quickly, and not hang or report a made-up exit status.
-    let error = SystemRunner
-        .run(&spec, HANG_GUARD)
-        .expect_err("the exit status is lost when the kernel reaps the child");
-    assert_eq!(
-        error.raw_os_error(),
-        Some(rustix::io::Errno::CHILD.raw_os_error())
-    );
-    assert!(start.elapsed() < HANG_GUARD, "took {:?}", start.elapsed());
-
-    // The group was killed on the way out: no background child is left.
+    let result = SystemRunner
+        .run(
+            &real_spec(
+                &format!(
+                    "sleep 600 >/dev/null 2>&1 & echo $! > '{}'",
+                    pidfile.display()
+                ),
+                &[],
+            ),
+            HANG_GUARD,
+        )
+        .expect("a hook that exits 0 is a result, not a spawn error");
+    assert_eq!(result.finish, Finish::Exited(Some(0)));
     let pid: u32 = fs::read_to_string(&pidfile)
         .unwrap()
         .trim()
         .parse()
         .unwrap();
-    let wait_start = Instant::now();
-    while !is_gone(pid) {
-        assert!(
-            wait_start.elapsed() < HANG_GUARD,
-            "the background child {pid} is still running"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    assert!(!is_gone(pid), "the background child {pid} was killed");
+
+    // A hook that runs too long is reported as timed out, in time.
+    let start = Instant::now();
+    let result = SystemRunner
+        .run(&real_spec("sleep 600", &[]), Duration::from_millis(300))
+        .expect("a timed-out hook is a result, not a spawn error");
+    assert_eq!(result.finish, Finish::TimedOut);
+    assert!(start.elapsed() < HANG_GUARD, "took {:?}", start.elapsed());
 }
 
 #[test]
-fn a_hook_ends_without_hanging_when_sigchld_is_inherited_as_ignored() {
-    if !sh_available()
-        || !std::path::Path::new("/proc/self/stat").exists()
-        || !std::path::Path::new("/bin/bash").exists()
-    {
-        eprintln!("skipped: needs /bin/sh, /bin/bash and /proc");
-        return;
-    }
-    // Ignoring a signal is inherited across exec, so the test binary is re-run through a
-    // shell that ignores SIGCHLD: this process's own disposition stays untouched.
-    let mut child = Command::new("/bin/bash")
+fn hooks_report_correctly_when_sigchld_is_inherited_as_ignored() {
+    assert!(
+        sh_available()
+            && std::path::Path::new("/usr/bin/env").exists()
+            && std::path::Path::new("/proc/self/status").exists(),
+        "this test needs /bin/sh, /usr/bin/env and /proc"
+    );
+    // Ignoring a signal is inherited across exec, so the test binary is re-run through an
+    // `env` that ignores SIGCHLD: this process's own disposition stays untouched.
+    let mut child = Command::new("/usr/bin/env")
+        .args(["--ignore-signal=CHLD"])
+        .arg(std::env::current_exe().unwrap())
         .args([
-            "-c",
-            "trap '' CHLD; exec \"$0\" --exact \"$1\" --nocapture --test-threads=1",
-            std::env::current_exe().unwrap().to_str().unwrap(),
+            "--exact",
             SIGCHLD_HELPER_NAME,
+            "--nocapture",
+            "--test-threads=1",
         ])
         .env(SIGCHLD_MARKER, "1")
         .stdin(Stdio::null())
