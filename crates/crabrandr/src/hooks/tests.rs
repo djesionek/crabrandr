@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     fs,
     sync::{Arc, Mutex},
+    thread,
     time::Instant,
 };
 
@@ -453,4 +454,140 @@ fn a_timeout_kills_the_whole_process_tree() {
         );
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A process whose wait fails.
+struct FailingWait;
+
+impl TryWait for FailingWait {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Err(io::Error::other("the wait failed"))
+    }
+}
+
+#[test]
+fn if_waiting_for_the_process_fails_its_group_is_killed_before_the_error_is_returned() {
+    if !sh_available() || !std::path::Path::new("/proc/self/stat").exists() {
+        eprintln!("skipped: needs /bin/sh and /proc");
+        return;
+    }
+    let dir = TempDir::new();
+    let pidfile = dir.path().join("child.pid");
+    let _cleanup = KillPidOnDrop(pidfile.clone());
+    // A real process in its own group; the pid is the group id. `exec` keeps it the one pid.
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("echo $$ > '{}'; exec sleep 600", pidfile.display()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let group = rustix::process::Pid::from_raw(pid as i32);
+    let mut stdout = Capture::new(child.stdout.take());
+    let mut stderr = Capture::new(child.stderr.take());
+
+    let error = await_finish(
+        &mut FailingWait,
+        group,
+        None,
+        (&mut stdout, &mut stderr),
+        Instant::now() + HANG_GUARD,
+    )
+    .expect_err("the failed wait must be an error");
+    assert_eq!(error.to_string(), "the wait failed");
+
+    // The kill was sent before the error came back; allow the system a bounded moment.
+    let start = Instant::now();
+    while !is_gone(pid) {
+        assert!(
+            start.elapsed() < HANG_GUARD,
+            "the process {pid} is still running after the wait failed"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Reap our child so no zombie is left.
+    let _ = child.wait();
+}
+
+/// Set in the environment of the re-run test binary, see below.
+const HELPER_MARKER: &str = "CRABRANDR_HOOKS_TEST_HELPER";
+const HELPER_NAME: &str = "hooks::tests::helper_runs_a_real_hook_in_the_environment_it_is_given";
+
+/// Not a test of its own: the child half of
+/// `a_non_utf8_environment_value_does_not_panic_the_real_hook_path`. Run normally it does
+/// nothing; re-run with [`HELPER_MARKER`] set it runs a real hook through the real `run`,
+/// which reads the real process environment.
+#[test]
+fn helper_runs_a_real_hook_in_the_environment_it_is_given() {
+    if std::env::var_os(HELPER_MARKER).is_none() {
+        return;
+    }
+    let exec = HookExec::new(
+        hooks(&["/bin/sh -c 'exit 0'"], &[]),
+        HANG_GUARD,
+        Box::new(SystemRunner),
+    );
+    let fingerprint = Fingerprint::new("fp");
+    let outcomes = exec.run(HookEvent::PreApply, None, context(&fingerprint));
+    assert_eq!(statuses(&outcomes), [HookStatus::Succeeded]);
+}
+
+#[test]
+fn a_non_utf8_environment_value_does_not_panic_the_real_hook_path() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    if !sh_available() {
+        eprintln!("skipped: no /bin/sh");
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", HELPER_NAME, "--nocapture", "--test-threads=1"])
+        .env(HELPER_MARKER, "1")
+        // An allowed name with a value that is not UTF-8, and a name that is not UTF-8.
+        .env("HOME", OsString::from_vec(vec![b'/', 0xff, 0xfe]))
+        .env(std::ffi::OsStr::from_bytes(&[b'X', 0xfd]), "v")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > HANG_GUARD {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the re-run test binary did not finish within {HANG_GUARD:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(
+        status.success(),
+        "the helper failed ({status}):\n{out}\n{err}"
+    );
+    // The filter must have matched the helper, or this proves nothing.
+    assert!(
+        out.contains("1 passed"),
+        "the helper did not run:\n{out}\n{err}"
+    );
 }

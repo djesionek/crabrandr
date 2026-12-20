@@ -57,21 +57,29 @@
 //!
 //! # Time bounds
 //!
-//! A hook takes at most its timeout plus [`OUTPUT_GRACE`] (0.5 s) plus the poll step of
-//! [`POLL`] (5 ms). After the hook process ended, or was killed on the timeout, its output
-//! pipes are read for at most [`OUTPUT_GRACE`] more: a background child that keeps them
-//! open (`sh -c 'x &'`) does not hold the apply up beyond that. Then our ends are closed,
-//! no thread or file descriptor is left behind, and whatever was read so far is kept and
-//! logged. (Only if the kernel does not reap a killed process does the wait extend, by at
-//! most [`REAP_GRACE`] of 5 s.)
+//! A hook takes at most its timeout plus [`OUTPUT_GRACE`] (0.5 s). The calling thread
+//! sleeps in `poll(2)` on the output pipes and on the process itself and wakes when there is
+//! output to read, a pipe is closed, the process ended, or the deadline is reached. After
+//! the hook process ended, or was killed on the timeout, its output pipes are read for at
+//! most [`OUTPUT_GRACE`] more: a background child that keeps them open (`sh -c 'x &'`) does
+//! not hold the apply up beyond that. Then our ends are closed, no thread or file
+//! descriptor is left behind, and whatever was read so far is kept and logged. (Only if the
+//! kernel does not reap a killed process does the wait extend, by at most [`REAP_GRACE`] of
+//! 5 s.)
+//!
+//! Because our ends of the pipes are closed after the grace period, a background child that
+//! writes to its stdout or stderr after that gets `SIGPIPE` (and, by default, dies) or
+//! `EPIPE`; its later output is lost, never logged.
 
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::{self, Read},
-    os::{fd::AsFd, unix::process::CommandExt},
-    process::{Command, Stdio},
-    thread,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::process::CommandExt,
+    },
+    process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
@@ -109,8 +117,9 @@ pub const INHERITED_ENV: &[&str] = &[
 const REAP_GRACE: Duration = Duration::from_secs(5);
 /// See the module docs, "Time bounds".
 pub const OUTPUT_GRACE: Duration = Duration::from_millis(500);
-/// How often the real runner looks at the process and its pipes.
-pub const POLL: Duration = Duration::from_millis(5);
+/// The longest the real runner sleeps in one `poll` when it has no way to be woken by the
+/// process ending (no pidfd), so that an exit is noticed within this long.
+const POLL_FALLBACK: Duration = Duration::from_millis(5);
 
 /// Which hook list runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,10 +479,28 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
 
 /// Runs processes for real: see the [module docs](self) for what each one gets.
 ///
-/// One thread does everything: the pipes are non-blocking and are read between short sleeps
-/// ([`POLL`]) while the process is waited for, so nothing outlives the call.
+/// One thread does everything: the pipes are non-blocking and are read when `poll` says
+/// there is something, while the process is waited for, so nothing outlives the call.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemRunner;
+
+/// What the runner needs from the process it waits for; [`Child`] in production.
+trait TryWait {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+}
+
+impl TryWait for Child {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+}
+
+fn kill_group(group: Option<rustix::process::Pid>) {
+    if let Some(group) = group {
+        // The group may be gone already (it ended just now): nothing to kill.
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+}
 
 impl ProcessRunner for SystemRunner {
     fn run(&self, spec: &CommandSpec, timeout: Duration) -> io::Result<ProcessResult> {
@@ -490,41 +517,33 @@ impl ProcessRunner for SystemRunner {
         let group = rustix::process::Pid::from_raw(
             i32::try_from(child.id()).expect("a process id fits an i32"),
         );
+        // Wakes the poll when the process ends even though a background child keeps the
+        // pipes open. Without it (an old kernel, a sandbox) the poll is cut short instead.
+        let pidfd = group.and_then(|pid| {
+            rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
+        });
         let mut stdout = Capture::new(child.stdout.take());
         let mut stderr = Capture::new(child.stderr.take());
 
         let deadline = Instant::now() + timeout;
-        let finish = loop {
-            stdout.drain();
-            stderr.drain();
-            if let Some(status) = child.try_wait()? {
-                break Finish::Exited(status.code());
-            }
-            if Instant::now() >= deadline {
-                if let Some(group) = group {
-                    // The group may be gone already (it ended just now): nothing to kill.
-                    let _ =
-                        rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-                }
-                // Reaped once killed; bounded in case something unkillable holds it.
-                let reap_by = Instant::now() + REAP_GRACE;
-                while child.try_wait()?.is_none() && Instant::now() < reap_by {
-                    thread::sleep(POLL);
-                }
-                break Finish::TimedOut;
-            }
-            thread::sleep(POLL);
-        };
+        let finish = await_finish(
+            &mut child,
+            group,
+            pidfd.as_ref(),
+            (&mut stdout, &mut stderr),
+            deadline,
+        )?;
         // A process left running in the background may keep the pipes open: read what
         // comes for a grace period, then close our ends.
         let grace_end = Instant::now() + OUTPUT_GRACE;
         loop {
             stdout.drain();
             stderr.drain();
-            if (stdout.is_closed() && stderr.is_closed()) || Instant::now() >= grace_end {
+            let now = Instant::now();
+            if (stdout.is_closed() && stderr.is_closed()) || now >= grace_end {
                 break;
             }
-            thread::sleep(POLL);
+            wait_ready(&stdout, &stderr, None, grace_end - now);
         }
         Ok(ProcessResult {
             finish,
@@ -533,6 +552,79 @@ impl ProcessRunner for SystemRunner {
             stderr: stderr.kept,
         })
     }
+}
+
+/// Reads the pipes and waits for `child` to end, or kills its process group at `deadline`.
+/// If waiting for the process fails, the group is killed before the error is returned:
+/// nothing may be left running that nobody watches.
+fn await_finish(
+    child: &mut impl TryWait,
+    group: Option<rustix::process::Pid>,
+    pidfd: Option<&OwnedFd>,
+    (stdout, stderr): (
+        &mut Capture<std::process::ChildStdout>,
+        &mut Capture<std::process::ChildStderr>,
+    ),
+    deadline: Instant,
+) -> io::Result<Finish> {
+    loop {
+        stdout.drain();
+        stderr.drain();
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Finish::Exited(status.code())),
+            Ok(None) => {}
+            Err(error) => {
+                kill_group(group);
+                return Err(error);
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            kill_group(group);
+            // Reaped once killed; bounded in case something unkillable holds it.
+            let reap_by = Instant::now() + REAP_GRACE;
+            while child.try_wait()?.is_none() && Instant::now() < reap_by {
+                // Draining closes a hung-up pipe, which `poll` would report again at once.
+                stdout.drain();
+                stderr.drain();
+                wait_ready(stdout, stderr, pidfd, POLL_FALLBACK);
+            }
+            return Ok(Finish::TimedOut);
+        }
+        wait_ready(stdout, stderr, pidfd, deadline - now);
+    }
+}
+
+/// Sleeps until an open pipe is readable or closed, the process behind `pidfd` ended, or
+/// `timeout` passed (cut to [`POLL_FALLBACK`] without a `pidfd`). Does not report which:
+/// the caller looks. An interrupted or failed `poll` just returns early.
+fn wait_ready(
+    stdout: &Capture<std::process::ChildStdout>,
+    stderr: &Capture<std::process::ChildStderr>,
+    pidfd: Option<&OwnedFd>,
+    timeout: Duration,
+) {
+    use rustix::event::{PollFd, PollFlags};
+    let mut fds = Vec::with_capacity(3);
+    // Hangup is always reported, whatever is asked for.
+    if let Some(pipe) = &stdout.pipe {
+        fds.push(PollFd::new(pipe, PollFlags::IN));
+    }
+    if let Some(pipe) = &stderr.pipe {
+        fds.push(PollFd::new(pipe, PollFlags::IN));
+    }
+    let timeout = match pidfd {
+        Some(pidfd) => {
+            fds.push(PollFd::new(pidfd, PollFlags::IN));
+            timeout
+        }
+        None => timeout.min(POLL_FALLBACK),
+    };
+    let timeout = rustix::event::Timespec {
+        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: i64::from(timeout.subsec_nanos()),
+    };
+    let _ = rustix::event::poll(&mut fds, Some(&timeout));
 }
 
 /// One non-blocking output pipe and what was read from it. Dropping it closes the pipe.
