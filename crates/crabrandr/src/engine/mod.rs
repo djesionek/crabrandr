@@ -38,6 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::hooks::{HookContext, HookEvent, HookExec};
 use crabrandr_core::{
     backend::{ApplyError, BackendError, DisplayBackend},
     config::Config,
@@ -247,6 +248,9 @@ pub enum EngineError {
     /// The layout is not for this setup. Nothing changed.
     #[error(transparent)]
     Resolve(ResolveError),
+    /// A gate given to [`Engine::apply_gated`] refused: nothing was applied.
+    #[error("the apply was not allowed to start")]
+    NotStarted,
     /// The layout was not applied; [`ApplyError`] says what state the screen is in. After
     /// [`ApplyError::RollbackFailed`] the engine ran [`Engine::recover`], and after a
     /// revert that failed otherwise it ran the check for a dark screen (SPEC §7 case 7);
@@ -289,6 +293,7 @@ pub struct Engine {
     settings: Settings,
     clock: Box<dyn Clock>,
     trial: Trial<PendingTrial>,
+    hooks: HookExec,
 }
 
 /// What to save once the apply is done or the trial confirmed.
@@ -308,6 +313,8 @@ struct Prepared {
     previous: ResolvedLayout,
     target: ResolvedLayout,
     save: PendingSave,
+    /// The hooks of the profile applied, if the source was one.
+    profile_hooks: Option<Hooks>,
 }
 
 /// What to do after an apply failed and left the screen in a known state.
@@ -342,7 +349,16 @@ impl Engine {
             settings,
             clock,
             trial: Trial::new(),
+            hooks: HookExec::none(),
         }
+    }
+
+    /// Runs `hooks` around every apply and trial apply (R-DMN-4), besides the hooks of the
+    /// profile applied. An engine has no global hooks until this is called.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: HookExec) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     /// When the running trial is reverted unless confirmed, or `None` when none runs.
@@ -350,25 +366,100 @@ impl Engine {
         self.trial.deadline()
     }
 
-    /// Applies the requested layout and saves it per R-PROF-7. Refused while a trial runs.
+    /// Applies the requested layout and saves it per R-PROF-7, running the hooks around
+    /// it (R-DMN-4). Refused while a trial runs.
     pub fn apply(
         &mut self,
         backend: &mut dyn DisplayBackend,
         request: &ApplyRequest,
     ) -> Result<Applied, EngineError> {
+        self.apply_gated(backend, request, || Some(()))
+    }
+
+    /// [`apply`](Self::apply) with a gate the apply must pass: `gate` is called after the
+    /// `pre_apply` hooks and the checks, immediately before the layout is applied, and the
+    /// value it returns is held until the layout is applied and saved, then dropped
+    /// *before* the `post_apply` hooks run. If it returns `None` nothing is applied and
+    /// the result is [`EngineError::NotStarted`].
+    ///
+    /// This is how the daemon keeps hooks, which may run for the whole of their timeout,
+    /// away from the pause permit (R-DMN-5): `gate` takes the permit.
+    pub fn apply_gated<G>(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        request: &ApplyRequest,
+        gate: impl FnOnce() -> Option<G>,
+    ) -> Result<Applied, EngineError> {
         if self.trial.is_running() {
             return Err(EngineError::TrialInProgress);
         }
-        let prepared = self.prepare(&*backend, request)?;
-        self.execute(backend, RecordKind::Apply, &prepared, request.lid)?;
+        let prepared = self.prepare_after_pre_hooks(backend, request)?;
+        let Some(held) = gate() else {
+            return Err(EngineError::NotStarted);
+        };
+        let outcome = self.apply_prepared(backend, request, &prepared);
+        drop(held);
+        let applied = match outcome {
+            Err(error @ EngineError::Save(_)) => {
+                // The layout is on screen, so the hooks that follow an apply run.
+                self.run_hooks(HookEvent::PostApply, &prepared);
+                return Err(error);
+            }
+            other => other?,
+        };
+        self.run_hooks(HookEvent::PostApply, &prepared);
+        Ok(applied)
+    }
+
+    fn apply_prepared(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        request: &ApplyRequest,
+        prepared: &Prepared,
+    ) -> Result<Applied, EngineError> {
+        self.execute(backend, RecordKind::Apply, prepared, request.lid)?;
         let record_problem = self.try_forget();
         let saved = self.save(&prepared.save).map_err(EngineError::Save)?;
         Ok(Applied {
-            fingerprint: prepared.save.fingerprint,
-            layout: prepared.target,
+            fingerprint: prepared.save.fingerprint.clone(),
+            layout: prepared.target.clone(),
             saved,
             record_problem,
         })
+    }
+
+    /// Checks the request, runs the `pre_apply` hooks, and, if any ran, checks again: a
+    /// hook may have changed the screen, and the layout before the apply (what a rollback
+    /// returns to) must be the one that is there when the apply starts.
+    fn prepare_after_pre_hooks(
+        &self,
+        backend: &mut dyn DisplayBackend,
+        request: &ApplyRequest,
+    ) -> Result<Prepared, EngineError> {
+        let prepared = self.prepare(&*backend, request)?;
+        if !self
+            .hooks
+            .has_any(HookEvent::PreApply, prepared.profile_hooks.as_ref())
+        {
+            return Ok(prepared);
+        }
+        self.run_hooks(HookEvent::PreApply, &prepared);
+        self.prepare(&*backend, request)
+    }
+
+    fn run_hooks(&self, event: HookEvent, prepared: &Prepared) {
+        let context = HookContext {
+            profile: prepared
+                .save
+                .source_profile
+                .as_ref()
+                .map(|(name, _)| name.as_str()),
+            fingerprint: &prepared.save.fingerprint,
+        };
+        // Outcomes are logged by the runner; a hook never changes what the apply does.
+        let _ = self
+            .hooks
+            .run(event, prepared.profile_hooks.as_ref(), context);
     }
 
     /// Applies the requested layout as a trial: nothing is saved until [`confirm`]; it is
@@ -386,8 +477,9 @@ impl Engine {
         if self.trial.is_running() {
             return Err(EngineError::TrialInProgress);
         }
-        let prepared = self.prepare(&*backend, request)?;
+        let prepared = self.prepare_after_pre_hooks(backend, request)?;
         self.execute(backend, RecordKind::Trial, &prepared, request.lid)?;
+        self.run_hooks(HookEvent::PostApply, &prepared);
         let timeout = self.settings.confirm_timeout.max(MIN_CONFIRM_TIMEOUT);
         let pending = PendingTrial {
             previous: prepared.previous,
@@ -563,7 +655,7 @@ impl Engine {
         backend: &dyn DisplayBackend,
         request: &ApplyRequest,
     ) -> Result<Prepared, EngineError> {
-        let (layout, source_profile) = match &request.source {
+        let (layout, source_profile, profile_hooks) = match &request.source {
             LayoutSource::Profile(name) => {
                 let profile = self
                     .store
@@ -571,7 +663,11 @@ impl Engine {
                     .load(name)
                     .map_err(EngineError::Source)?
                     .value;
-                (profile.layout, Some((profile.name, profile.fingerprint)))
+                (
+                    profile.layout,
+                    Some((profile.name, profile.fingerprint)),
+                    Some(profile.hooks),
+                )
             }
             LayoutSource::Unbound(name) => {
                 let unbound = self
@@ -580,9 +676,9 @@ impl Engine {
                     .load(name)
                     .map_err(EngineError::Source)?
                     .value;
-                (unbound.layout, None)
+                (unbound.layout, None, None)
             }
-            LayoutSource::Layout(layout) => (layout.clone(), None),
+            LayoutSource::Layout(layout) => (layout.clone(), None, None),
         };
         let outputs = backend.query().map_err(EngineError::Query)?;
         let (setup, identities) = fingerprint(&outputs, request.lid, self.settings.lid_aware)?;
@@ -601,6 +697,7 @@ impl Engine {
                 fingerprint: setup.fingerprint,
                 identities,
             },
+            profile_hooks,
         })
     }
 

@@ -1370,3 +1370,331 @@ fn a_crash_at_every_step_ends_with_a_lit_output() {
         }
     }
 }
+
+// --- Hooks (R-DMN-4) ---------------------------------------------------------------------
+
+mod hooks {
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+    use crate::hooks::{CommandSpec, Finish, HookExec, ProcessResult, ProcessRunner};
+
+    /// What the world looked like when a hook ran.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Call {
+        program: String,
+        event: String,
+        profile: String,
+        fingerprint: String,
+        /// How many layouts had been applied by then.
+        applied: usize,
+        /// Whether the gate's guard had been dropped.
+        gate_released: bool,
+    }
+
+    #[derive(Clone)]
+    struct Recorder {
+        display: FakeDisplay,
+        released: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<Call>>>,
+        finish: Arc<Mutex<Finish>>,
+    }
+
+    impl Recorder {
+        fn new(display: &FakeDisplay) -> Self {
+            Self {
+                display: display.clone(),
+                released: Arc::new(AtomicBool::new(false)),
+                calls: Arc::default(),
+                finish: Arc::new(Mutex::new(Finish::Exited(Some(0)))),
+            }
+        }
+
+        fn always(&self, finish: Finish) {
+            *self.finish.lock().unwrap() = finish;
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ProcessRunner for Recorder {
+        fn run(&self, spec: &CommandSpec, _timeout: Duration) -> io::Result<ProcessResult> {
+            self.calls.lock().unwrap().push(Call {
+                program: spec.program.clone(),
+                event: spec.env["CRABRANDR_HOOK"].clone(),
+                profile: spec.env["CRABRANDR_PROFILE"].clone(),
+                fingerprint: spec.env["CRABRANDR_FINGERPRINT"].clone(),
+                applied: self.display.applied().len(),
+                gate_released: self.released.load(Ordering::SeqCst),
+            });
+            Ok(ProcessResult {
+                finish: *self.finish.lock().unwrap(),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                truncated: false,
+            })
+        }
+    }
+
+    fn hooks(pre: &[&str], post: &[&str]) -> Hooks {
+        Hooks {
+            pre_apply: pre.iter().map(|s| s.to_string()).collect(),
+            post_apply: post.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn fixture(global: Hooks) -> (Fixture, Recorder) {
+        let mut f = Fixture::new(laptop_only());
+        let recorder = Recorder::new(&f.display);
+        let exec = HookExec::new(global, Duration::from_secs(10), Box::new(recorder.clone()));
+        f.engine = Engine::new(
+            f.dir.path().join("config"),
+            f.dir.path().join("state"),
+            Settings::default(),
+            Box::new(f.clock.clone()),
+        )
+        .with_hooks(exec);
+        (f, recorder)
+    }
+
+    fn save_desk(f: &Fixture, hooks: Hooks) {
+        f.store()
+            .profiles()
+            .create(Profile {
+                name: "desk".into(),
+                fingerprint: f.fingerprint(),
+                layout: extended(),
+                hooks,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn global_and_profile_hooks_run_around_the_apply_with_the_profile_in_the_environment() {
+        let (mut f, recorder) = fixture(hooks(&["g-pre"], &["g-post"]));
+        save_desk(&f, hooks(&["p-pre"], &["p-post"]));
+        let fingerprint = f.fingerprint().to_string();
+
+        f.apply(LayoutSource::Profile("desk".into())).unwrap();
+
+        let calls = recorder.calls();
+        let seen: Vec<_> = calls
+            .iter()
+            .map(|c| (c.program.as_str(), c.event.as_str(), c.applied))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("g-pre", "pre_apply", 0),
+                ("p-pre", "pre_apply", 0),
+                ("g-post", "post_apply", 1),
+                ("p-post", "post_apply", 1),
+            ]
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.profile == "desk" && c.fingerprint == fingerprint)
+        );
+    }
+
+    #[test]
+    fn a_layout_that_is_no_profile_runs_only_the_global_hooks_with_an_empty_name() {
+        let (mut f, recorder) = fixture(hooks(&["g-pre"], &[]));
+        f.apply(LayoutSource::Layout(extended())).unwrap();
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].profile, "");
+    }
+
+    #[test]
+    fn failing_and_hanging_hooks_never_block_or_undo_the_apply() {
+        for finish in [
+            Finish::Exited(Some(1)),
+            Finish::Exited(None),
+            Finish::TimedOut,
+        ] {
+            let (mut f, recorder) = fixture(hooks(&["pre"], &["post"]));
+            recorder.always(finish);
+
+            let applied = f.apply(LayoutSource::Layout(extended())).unwrap();
+
+            assert_eq!(applied.saved, SaveResult::Created("laptop+del-0000".into()));
+            assert!(f.shows(&extended_resolved()), "{finish:?}");
+            assert_eq!(recorder.calls().len(), 2, "{finish:?}");
+        }
+    }
+
+    #[test]
+    fn a_hook_that_cannot_start_does_not_block_the_apply() {
+        struct Missing;
+        impl ProcessRunner for Missing {
+            fn run(&self, _: &CommandSpec, _: Duration) -> io::Result<ProcessResult> {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        }
+        let mut f = Fixture::new(laptop_only());
+        f.engine = Engine::new(
+            f.dir.path().join("config"),
+            f.dir.path().join("state"),
+            Settings::default(),
+            Box::new(f.clock.clone()),
+        )
+        .with_hooks(HookExec::new(
+            hooks(&["a"], &["b"]),
+            Duration::from_secs(1),
+            Box::new(Missing),
+        ));
+        f.apply(LayoutSource::Layout(extended())).unwrap();
+        assert!(f.shows(&extended_resolved()));
+    }
+
+    #[test]
+    fn no_post_hook_runs_when_the_apply_fails() {
+        let (mut f, recorder) = fixture(hooks(&["pre"], &["post"]));
+        f.display.fail_apply_at(
+            Step::on(connector("DP-1"), ApplyStep::Configure),
+            "no signal",
+        );
+        assert!(f.apply(LayoutSource::Layout(extended())).is_err());
+        let events: Vec<_> = recorder.calls().into_iter().map(|c| c.event).collect();
+        assert_eq!(events, ["pre_apply"]);
+        assert!(f.shows(&laptop_resolved()));
+    }
+
+    #[test]
+    fn post_hooks_run_when_the_layout_is_on_screen_but_not_saved() {
+        let (mut f, recorder) = fixture(hooks(&[], &["post"]));
+        // A file where the profile directory should be makes the save fail.
+        fs::create_dir_all(f.dir.path().join("config")).unwrap();
+        fs::write(f.dir.path().join("config/profiles"), "not a directory").unwrap();
+
+        let result = f.apply(LayoutSource::Layout(extended()));
+
+        assert!(matches!(result, Err(EngineError::Save(_))), "{result:?}");
+        assert!(f.shows(&extended_resolved()));
+        assert_eq!(recorder.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_trial_runs_pre_hooks_before_and_post_hooks_after_it_starts_and_none_at_the_end() {
+        let (mut f, recorder) = fixture(hooks(&["pre"], &["post"]));
+        f.trial(LayoutSource::Layout(extended())).unwrap();
+        let seen: Vec<_> = recorder
+            .calls()
+            .iter()
+            .map(|c| (c.event.clone(), c.applied))
+            .collect();
+        assert_eq!(
+            seen,
+            [("pre_apply".to_string(), 0), ("post_apply".to_string(), 1)]
+        );
+
+        f.engine.revert(&mut f.backend, OPEN).unwrap();
+        assert_eq!(recorder.calls().len(), 2);
+    }
+
+    #[test]
+    fn a_pre_hook_that_changes_the_screen_is_taken_into_account() {
+        // The hook switches the external monitor on; the layout before the apply, which a
+        // rollback returns to, must include that.
+        #[derive(Clone)]
+        struct Changes(FakeDisplay);
+        impl ProcessRunner for Changes {
+            fn run(&self, _: &CommandSpec, _: Duration) -> io::Result<ProcessResult> {
+                self.0
+                    .connect(output("DP-1", Some(edid(1)), settings(1920, false)));
+                Ok(ProcessResult {
+                    finish: Finish::Exited(Some(0)),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    truncated: false,
+                })
+            }
+        }
+        let mut f = Fixture::new(laptop_only());
+        f.engine = Engine::new(
+            f.dir.path().join("config"),
+            f.dir.path().join("state"),
+            Settings::default(),
+            Box::new(f.clock.clone()),
+        )
+        .with_hooks(HookExec::new(
+            hooks(&["switch-on"], &[]),
+            Duration::from_secs(1),
+            Box::new(Changes(f.display.clone())),
+        ));
+        f.display
+            .fail_apply_at(Step::on(connector("DP-1"), ApplyStep::Primary), "refused");
+
+        assert!(f.apply(LayoutSource::Layout(extended())).is_err());
+
+        let before_apply = ResolvedLayout {
+            outputs: [
+                (connector("eDP-1"), settings(0, true)),
+                (connector("DP-1"), settings(1920, false)),
+            ]
+            .into(),
+        };
+        assert!(
+            f.shows(&before_apply),
+            "rolled back to the layout the hook made"
+        );
+    }
+
+    /// Drops with a flag the recorder can read, as the pause permit does.
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_gate_is_held_over_the_apply_and_released_before_the_post_hooks() {
+        let (mut f, recorder) = fixture(hooks(&["pre"], &["post"]));
+        let released = recorder.released.clone();
+        let gate_called_at = Arc::new(Mutex::new(None));
+        let probe = (recorder.clone(), gate_called_at.clone());
+
+        f.engine
+            .apply_gated(
+                &mut f.backend,
+                &request(LayoutSource::Layout(extended())),
+                || {
+                    // Called after the pre hook and before the layout.
+                    *probe.1.lock().unwrap() =
+                        Some((probe.0.calls().len(), probe.0.display.applied().len()));
+                    Some(Guard(released))
+                },
+            )
+            .unwrap();
+
+        assert_eq!(*gate_called_at.lock().unwrap(), Some((1, 0)));
+        let calls = recorder.calls();
+        assert!(!calls[0].gate_released, "pre hook ran before the gate");
+        assert!(
+            calls[1].gate_released,
+            "post hook ran with the gate still held"
+        );
+    }
+
+    #[test]
+    fn a_closed_gate_applies_nothing_and_runs_no_post_hook() {
+        let (mut f, recorder) = fixture(hooks(&[], &["post"]));
+        let result = f.engine.apply_gated(
+            &mut f.backend,
+            &request(LayoutSource::Layout(extended())),
+            || None::<()>,
+        );
+        assert!(matches!(result, Err(EngineError::NotStarted)), "{result:?}");
+        assert!(f.display.applied().is_empty());
+        assert!(recorder.calls().is_empty());
+        assert!(!f.journal_exists());
+    }
+}

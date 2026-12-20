@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.54.2", features = ["rt", "net", "io-util", "signal", "sync", "macros", "time"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
-rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }
 thiserror = "2"
 
