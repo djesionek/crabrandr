@@ -543,7 +543,7 @@ impl ProcessRunner for SystemRunner {
             if (stdout.is_closed() && stderr.is_closed()) || now >= grace_end {
                 break;
             }
-            wait_ready(&stdout, &stderr, None, grace_end - now);
+            wait_ready(&stdout, &stderr, Wake::Pipes, grace_end - now);
         }
         Ok(ProcessResult {
             finish,
@@ -574,12 +574,19 @@ fn await_finish(
             Ok(Some(status)) => return Ok(Finish::Exited(status.code())),
             Ok(None) => {}
             Err(error) => {
+                // Safe for the reason given at the deadline kill below.
                 kill_group(group);
                 return Err(error);
             }
         }
         let now = Instant::now();
         if now >= deadline {
+            // Killing by group id is safe only because nothing in this crate reaps children
+            // elsewhere (no `wait(-1)`, no other `Child` waited for behind our back) and
+            // SIGCHLD is never ignored: an unreaped or failed-to-wait child stays a zombie
+            // that holds its pid (and so the group id), so the id cannot be reused by an
+            // unrelated process before this kill. The same holds for the kill after a
+            // failed wait above.
             kill_group(group);
             // Reaped once killed; bounded in case something unkillable holds it.
             let reap_by = Instant::now() + REAP_GRACE;
@@ -587,21 +594,32 @@ fn await_finish(
                 // Draining closes a hung-up pipe, which `poll` would report again at once.
                 stdout.drain();
                 stderr.drain();
-                wait_ready(stdout, stderr, pidfd, POLL_FALLBACK);
+                wait_ready(stdout, stderr, Wake::Process(pidfd), POLL_FALLBACK);
             }
             return Ok(Finish::TimedOut);
         }
-        wait_ready(stdout, stderr, pidfd, deadline - now);
+        wait_ready(stdout, stderr, Wake::Process(pidfd), deadline - now);
     }
 }
 
-/// Sleeps until an open pipe is readable or closed, the process behind `pidfd` ended, or
-/// `timeout` passed (cut to [`POLL_FALLBACK`] without a `pidfd`). Does not report which:
-/// the caller looks. An interrupted or failed `poll` just returns early.
+/// What besides the pipes `wait_ready` is to wake for.
+#[derive(Clone, Copy)]
+enum Wake<'a> {
+    /// The process is still being waited for. With a pidfd its end wakes the poll; without
+    /// one the poll is cut to [`POLL_FALLBACK`] so that an exit is noticed.
+    Process(Option<&'a OwnedFd>),
+    /// Only the pipes matter (the process is reaped): no short wake-ups.
+    Pipes,
+}
+
+/// Sleeps until an open pipe is readable or closed, the process behind the pidfd ended, or
+/// `timeout` passed (cut to [`POLL_FALLBACK`] for `Wake::Process(None)`). Does not report
+/// which: the caller looks. An interrupted `poll` returns early; any other failure sleeps
+/// for [`POLL_FALLBACK`] (at most `timeout`) so the caller's loop does not spin.
 fn wait_ready(
     stdout: &Capture<std::process::ChildStdout>,
     stderr: &Capture<std::process::ChildStderr>,
-    pidfd: Option<&OwnedFd>,
+    wake: Wake<'_>,
     timeout: Duration,
 ) {
     use rustix::event::{PollFd, PollFlags};
@@ -613,18 +631,24 @@ fn wait_ready(
     if let Some(pipe) = &stderr.pipe {
         fds.push(PollFd::new(pipe, PollFlags::IN));
     }
-    let timeout = match pidfd {
-        Some(pidfd) => {
+    let timeout = match wake {
+        Wake::Process(Some(pidfd)) => {
             fds.push(PollFd::new(pidfd, PollFlags::IN));
             timeout
         }
-        None => timeout.min(POLL_FALLBACK),
+        Wake::Process(None) => timeout.min(POLL_FALLBACK),
+        Wake::Pipes => timeout,
     };
+    let timeout_for_sleep = timeout;
     let timeout = rustix::event::Timespec {
         tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
         tv_nsec: i64::from(timeout.subsec_nanos()),
     };
-    let _ = rustix::event::poll(&mut fds, Some(&timeout));
+    match rustix::event::poll(&mut fds, Some(&timeout)) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+        // Failing at once, again and again, would make the callers spin until their deadline.
+        Err(_) => std::thread::sleep(timeout_for_sleep.min(POLL_FALLBACK)),
+    }
 }
 
 /// One non-blocking output pipe and what was read from it. Dropping it closes the pipe.

@@ -456,6 +456,50 @@ fn a_timeout_kills_the_whole_process_tree() {
     }
 }
 
+#[test]
+fn without_a_process_descriptor_the_exit_is_noticed_while_a_background_child_holds_the_pipes() {
+    if !sh_available() || !std::path::Path::new("/proc/self/stat").exists() {
+        eprintln!("skipped: needs /bin/sh and /proc");
+        return;
+    }
+    let dir = TempDir::new();
+    let pidfile = dir.path().join("bg.pid");
+    let _cleanup = KillPidOnDrop(pidfile.clone());
+    // The shell exits at once; its `sleep` inherits both pipes and keeps them open.
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("sleep 600 & echo $! > '{}'", pidfile.display()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = rustix::process::Pid::from_raw(child.id() as i32);
+    let mut stdout = Capture::new(child.stdout.take());
+    let mut stderr = Capture::new(child.stderr.take());
+
+    let start = Instant::now();
+    // No pidfd: only the short wake-up can notice the exit. A far deadline shows that the
+    // exit, not the timeout, ends the wait.
+    let finish = await_finish(
+        &mut child,
+        group,
+        None,
+        (&mut stdout, &mut stderr),
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(finish, Finish::Exited(Some(0)));
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "took {:?}",
+        start.elapsed()
+    );
+}
+
 /// A process whose wait fails.
 struct FailingWait;
 
