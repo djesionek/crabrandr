@@ -598,3 +598,36 @@ fn generated_layouts_survive_a_toml_round_trip() {
     let text = toml::to_string(&layout).unwrap();
     assert_eq!(toml::from_str::<Layout>(&text).unwrap(), layout);
 }
+
+#[test]
+fn the_primary_is_the_first_external_in_every_extend_preset() {
+    let with_panel = [
+        panel(),
+        external('a', 2560, 1440),
+        external('b', 1920, 1080),
+    ];
+    let externals_only = [external('a', 2560, 1440), external('b', 1920, 1080)];
+    let three = [
+        external('a', 2560, 1440),
+        external('b', 1920, 1080),
+        external('c', 1920, 1200),
+    ];
+    for monitors in [&with_panel[..], &externals_only[..], &three[..]] {
+        let first = monitors
+            .iter()
+            .find(|m| !m.internal)
+            .unwrap()
+            .monitor
+            .clone();
+        for preset in [
+            Preset::ExtendRight,
+            Preset::ExtendLeft,
+            Preset::ExtendAbove,
+            Preset::Mirror,
+            Preset::ExternalOnly,
+        ] {
+            let layout = generate(preset, monitors, OPEN).unwrap();
+            assert_eq!(primaries(&layout), vec![first.clone()], "{preset}");
+        }
+    }
+}

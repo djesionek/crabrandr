@@ -263,10 +263,7 @@ pub fn generate(
         used.iter().map(|m| default_mode(m)).collect()
     };
 
-    let primary = used
-        .iter()
-        .position(|monitor| !monitor.internal)
-        .unwrap_or(0);
+    let primary = primary_monitor(&used, &usable_monitors);
     // `used` is in screen order: left to right, or top to bottom.
     let mut offsets = vec![Position::default(); used.len()];
     let (mut x, mut y) = (0, 0);
@@ -285,7 +282,7 @@ pub fn generate(
             .outputs
             .insert(monitor.monitor.clone(), OutputConfig::Disabled);
     }
-    for (index, ((monitor, mode), position)) in used.iter().zip(modes).zip(offsets).enumerate() {
+    for ((monitor, mode), position) in used.iter().zip(modes).zip(offsets) {
         layout.outputs.insert(
             monitor.monitor.clone(),
             OutputConfig::Enabled(OutputSettings {
@@ -294,11 +291,28 @@ pub fn generate(
                 rotation: Default::default(),
                 reflection: Default::default(),
                 scale: Default::default(),
-                primary: index == primary,
+                primary: monitor.monitor == *primary,
             }),
         );
     }
     Ok(layout)
+}
+
+/// The primary: the first external monitor in connection order among those `used`, else the
+/// first used monitor. It does not depend on the screen order, so it stays put across presets.
+fn primary_monitor<'a>(
+    used: &[&'a PresetMonitor],
+    connection_order: &[&'a PresetMonitor],
+) -> &'a MonitorId {
+    let in_use = |monitor: &&&PresetMonitor| used.iter().any(|u| u.monitor == monitor.monitor);
+    let mut candidates = connection_order.iter().filter(in_use);
+    let first = candidates
+        .clone()
+        .next()
+        .map_or(&used[0].monitor, |m| &m.monitor);
+    candidates
+        .find(|monitor| !monitor.internal)
+        .map_or(first, |monitor| &monitor.monitor)
 }
 
 fn to_i32(pixels: u32) -> i32 {
