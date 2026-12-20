@@ -33,6 +33,10 @@
 //! check for a dark screen runs after a revert that fails: the layout before the trial may
 //! be gone, such as when its monitor was unplugged during the trial.
 
+mod migrate;
+
+pub use migrate::{ExportError, ImportError, Imported, ImportedAs, UnmatchedReason};
+
 use std::{
     path::Path,
     time::{Duration, Instant},

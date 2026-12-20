@@ -13,6 +13,7 @@ mod apply;
 mod current;
 mod json;
 mod list;
+mod migrate;
 mod pause;
 mod preset;
 mod save;
@@ -71,6 +72,10 @@ pub enum Command {
     Preset(PresetArgs),
     /// Save the layout on screen as the profile for the connected setup.
     Save(SaveArgs),
+    /// Import an ARandR script as a profile for the connected setup, or as an unbound layout.
+    Import(ImportArgs),
+    /// Write the layout on screen, or a saved profile or layout, as an ARandR script.
+    Export(ExportArgs),
     /// Run the daemon in the foreground until interrupted.
     Daemon(DaemonArgs),
     /// Stop the daemon applying layouts by itself, until `resume`.
@@ -105,6 +110,32 @@ pub struct SaveArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub struct ImportArgs {
+    /// The script to read; `-` reads standard input. The script is parsed, never run.
+    pub script: String,
+    /// Name for the new profile or, if the script is stored as an unbound layout, for that
+    /// (default for the layout: the script's file name without extension). Cannot be
+    /// combined with `--replace`.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// If the setup has a profile already, replace its layout instead of storing the script
+    /// as an unbound layout.
+    #[arg(long)]
+    pub replace: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ExportArgs {
+    /// A saved profile or, when there is none of that name, an unbound layout; by default
+    /// the layout on screen.
+    pub profile: Option<String>,
+    /// Write the script to this new file instead of standard output; an existing file is
+    /// never overwritten.
+    #[arg(short, long)]
+    pub output: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct DaemonArgs {
     /// Most detailed log level to print on stderr: error, warn, info, debug or trace.
     #[arg(long, default_value = "info")]
@@ -119,6 +150,8 @@ pub fn run(cli: &Cli, env: &mut Env, out: &mut dyn Write) -> anyhow::Result<()> 
         Command::Apply(args) => apply::run(args, cli.json, env, out),
         Command::Preset(args) => preset::run(args, cli.json, env, out),
         Command::Save(args) => save::run(args, cli.json, &*env, out),
+        Command::Import(args) => migrate::run_import(args, cli.json, &*env, out),
+        Command::Export(args) => migrate::run_export(args, cli.json, &*env, out),
         Command::Pause | Command::Resume => pause::run(cli, env.socket, out),
         // Long-running, so `main` starts it before any display connection.
         Command::Daemon(_) => anyhow::bail!("`daemon` is not run through the command runner"),
