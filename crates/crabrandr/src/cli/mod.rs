@@ -20,7 +20,9 @@ mod status;
 use std::{io::Write, path::Path};
 
 use clap::{Parser, Subcommand};
-use crabrandr_core::{backend::DisplayBackend, lid::LidReading};
+use crabrandr_core::{backend::DisplayBackend, config::HooksConfig, lid::LidReading};
+
+use crate::hooks::ProcessRunner;
 
 pub use current::{Connected, Current};
 
@@ -40,6 +42,10 @@ pub struct Env<'a> {
     pub lid_aware: bool,
     /// The daemon's socket; `None` when `XDG_RUNTIME_DIR` gives no place for it.
     pub socket: Option<&'a Path>,
+    /// The `[hooks]` table of the configuration: the global hooks `apply` runs (R-DMN-4).
+    pub hooks: HooksConfig,
+    /// What runs the hooks; `None` runs real processes. Taken by the first `apply`.
+    pub hook_runner: Option<Box<dyn ProcessRunner>>,
 }
 
 #[derive(Debug, Parser)]

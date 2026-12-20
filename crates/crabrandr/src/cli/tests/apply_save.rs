@@ -7,6 +7,7 @@ use crabrandr_core::{
 };
 
 use super::*;
+use crabrandr_core::config::Config;
 
 /// Runs a command with the given `auto_save` and socket; the state directory is in `root`.
 fn run_with(
@@ -28,6 +29,8 @@ fn run_with(
         lid: OPEN,
         lid_aware: true,
         socket,
+        hooks: Config::default().hooks,
+        hook_runner: None,
     };
     let mut out = Vec::new();
     let result = run(&cli, &mut env, &mut out);
@@ -112,6 +115,153 @@ fn profiles(root: &std::path::Path) -> Vec<Profile> {
 
 fn journal_path(root: &std::path::Path) -> PathBuf {
     ApplyJournal::new(root.join("state")).path().to_owned()
+}
+
+/// Program, `CRABRANDR_HOOK`, `CRABRANDR_PROFILE` and `CRABRANDR_FINGERPRINT` of one hook.
+type HookCall = (String, String, String, String);
+
+/// Records every hook command the CLI runs, in order, with the environment it got.
+#[derive(Clone, Default)]
+struct HookLog {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<HookCall>>>,
+    exit_code: i32,
+}
+
+impl crate::hooks::ProcessRunner for HookLog {
+    fn run(
+        &self,
+        spec: &crate::hooks::CommandSpec,
+        _timeout: std::time::Duration,
+    ) -> std::io::Result<crate::hooks::ProcessResult> {
+        self.calls.lock().unwrap().push((
+            spec.program.clone(),
+            spec.env["CRABRANDR_HOOK"].clone(),
+            spec.env["CRABRANDR_PROFILE"].clone(),
+            spec.env["CRABRANDR_FINGERPRINT"].clone(),
+        ));
+        Ok(crate::hooks::ProcessResult {
+            finish: crate::hooks::Finish::Exited(Some(self.exit_code)),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            truncated: false,
+        })
+    }
+}
+
+/// Runs a command with global hooks `pre-global` and `post-global` run by `log`.
+fn run_with_hooks(
+    args: &[&str],
+    display: &FakeDisplay,
+    root: &std::path::Path,
+    log: &HookLog,
+) -> (anyhow::Result<()>, String) {
+    let cli =
+        Cli::try_parse_from(std::iter::once("crabrandr").chain(args.iter().copied())).unwrap();
+    let mut backend = display.backend();
+    let state = root.join("state");
+    let mut hooks = Config::default().hooks;
+    hooks.pre_apply = vec!["pre-global".to_owned()];
+    hooks.post_apply = vec!["post-global".to_owned()];
+    let mut env = Env {
+        backend: &mut backend,
+        store_root: root,
+        state_dir: Some(&state),
+        auto_save: true,
+        lid: OPEN,
+        lid_aware: true,
+        socket: None,
+        hooks,
+        hook_runner: Some(Box::new(log.clone())),
+    };
+    let mut out = Vec::new();
+    let result = run(&cli, &mut env, &mut out);
+    (result, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn apply_runs_the_global_and_the_profile_hooks_around_the_layout() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let fp = current_fingerprint(&display, &tmp.0);
+    ProfileStore::new(&tmp.0)
+        .profiles()
+        .create(Profile {
+            name: "solo".to_owned(),
+            fingerprint: Fingerprint::new(&fp),
+            layout: panel_only(&display, &tmp.0),
+            hooks: Hooks {
+                pre_apply: vec!["pre-own".to_owned()],
+                post_apply: vec!["post-own".to_owned()],
+            },
+        })
+        .unwrap();
+    let log = HookLog::default();
+    let (result, _) = run_with_hooks(&["apply", "solo"], &display, &tmp.0, &log);
+    result.unwrap();
+    let expected = |program: &str, event: &str| {
+        (
+            program.to_owned(),
+            event.to_owned(),
+            "solo".to_owned(),
+            fp.clone(),
+        )
+    };
+    assert_eq!(
+        *log.calls.lock().unwrap(),
+        [
+            expected("pre-global", "pre_apply"),
+            expected("pre-own", "pre_apply"),
+            expected("post-global", "post_apply"),
+            expected("post-own", "post_apply"),
+        ]
+    );
+    assert_eq!(on_screen(&display), panel_only_on_screen());
+}
+
+#[test]
+fn a_skipped_save_is_a_warning_in_text_and_in_json() {
+    let tmp = TempDir::new();
+    let display = desk();
+    create_layout(&tmp.0, "wide", panel_only(&display, &tmp.0));
+    let dir = tmp.0.join("profiles");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("broken.toml"), "this is not a profile").unwrap();
+    let (result, text) = run_with(&["apply", "wide"], &display, &tmp.0, true, None);
+    result.unwrap();
+    assert!(
+        text.contains("Warning: the layout was applied but not saved: cannot read broken.toml"),
+        "{text}"
+    );
+    let v = ok_json(&["apply", "wide", "--json"], &display, &tmp.0);
+    let warnings = v["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().contains("broken.toml"));
+}
+
+#[test]
+fn a_failing_hook_does_not_fail_the_apply() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let fp = current_fingerprint(&display, &tmp.0);
+    create_profile(&tmp.0, "solo", &fp, panel_only(&display, &tmp.0));
+    let log = HookLog {
+        exit_code: 3,
+        ..HookLog::default()
+    };
+    let (result, _) = run_with_hooks(&["apply", "solo"], &display, &tmp.0, &log);
+    result.unwrap();
+    assert_eq!(log.calls.lock().unwrap().len(), 2, "both global hooks ran");
+    assert_eq!(on_screen(&display), panel_only_on_screen());
+}
+
+#[test]
+fn save_runs_no_hooks() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let log = HookLog::default();
+    let (result, _) = run_with_hooks(&["save"], &display, &tmp.0, &log);
+    result.unwrap();
+    assert!(log.calls.lock().unwrap().is_empty());
 }
 
 // ---- save ----
@@ -234,6 +384,8 @@ fn commands_that_need_the_state_directory_say_so_and_the_others_do_not() {
             lid: OPEN,
             lid_aware: true,
             socket: None,
+            hooks: Config::default().hooks,
+            hook_runner: None,
         };
         let mut out = Vec::new();
         run(&cli, &mut env, &mut out)
@@ -280,6 +432,8 @@ fn a_daemon_that_never_answers_fails_the_apply_within_the_timeout() {
         lid: OPEN,
         lid_aware: true,
         socket: Some(&socket),
+        hooks: Config::default().hooks,
+        hook_runner: None,
     };
     let mut out = Vec::new();
     let result = super::super::apply::run_within(

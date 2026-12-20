@@ -246,7 +246,7 @@ fn an_ad_hoc_layout_is_resolved_applied_and_saved_as_a_new_profile() {
     assert_eq!(profiles[0].fingerprint, f.fingerprint());
     assert_eq!(profiles[0].layout, extended());
     assert!(!f.journal_exists());
-    assert_eq!(applied.record_problem, None);
+    assert_eq!(applied.problems, []);
 }
 
 #[test]
@@ -570,7 +570,7 @@ fn a_trial_is_saved_only_once_confirmed() {
     let end = f.engine.confirm(&mut f.backend, OPEN).unwrap();
     assert_eq!(
         end,
-        TrialEnd::Confirmed(SaveResult::Created("laptop+del-0000".into()))
+        TrialEnd::Confirmed(SaveResult::Created("laptop+del-0000".into()), vec![])
     );
     assert!(f.shows(&extended_resolved()));
     assert_eq!(f.profiles()[0].layout, extended());
@@ -1043,7 +1043,7 @@ fn a_record_that_cannot_be_removed_after_an_apply_is_a_warning_and_the_layout_is
         .apply(&mut blocker, &request(LayoutSource::Layout(extended())))
         .unwrap();
     assert!(
-        matches!(applied.record_problem, Some(RecordProblem::NotRemoved(_))),
+        matches!(applied.problems.as_slice(), [RecordProblem::NotRemoved(_)]),
         "{applied:?}"
     );
     assert_eq!(applied.saved, SaveResult::Created("laptop+del-0000".into()));
@@ -1064,10 +1064,57 @@ fn an_unreadable_profile_file_lets_the_apply_through_but_stops_the_save() {
         .unwrap();
     assert!(f.shows(&extended_resolved()), "the layout was applied");
     assert_eq!(applied.saved, SaveResult::Off);
-    let Some(RecordProblem::NotSaved(files)) = &applied.record_problem else {
+    let [RecordProblem::NotSaved(files)] = applied.problems.as_slice() else {
         panic!("{applied:?}");
     };
     assert!(files.contains("broken.toml"), "{files}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing was saved");
+}
+
+#[test]
+fn a_skipped_save_and_a_record_problem_are_both_reported() {
+    let f = Fixture::new(laptop_only());
+    let dir = f.dir.path().join("config").join("profiles");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("broken.toml"), "this is not a profile").unwrap();
+    let mut blocker = RecordBlocker {
+        inner: f.display.backend(),
+        record: f.dir.path().join("state").join(JOURNAL_FILE),
+    };
+    let mut engine = Engine::new(
+        f.dir.path().join("config"),
+        f.dir.path().join("state"),
+        Settings::default(),
+        Box::new(f.clock.clone()),
+    );
+    let applied = engine
+        .apply(&mut blocker, &request(LayoutSource::Layout(extended())))
+        .unwrap();
+    assert!(
+        matches!(
+            applied.problems.as_slice(),
+            [RecordProblem::NotRemoved(_), RecordProblem::NotSaved(_)]
+        ),
+        "{applied:?}"
+    );
+}
+
+#[test]
+fn confirming_a_trial_reports_a_skipped_save() {
+    let mut f = Fixture::new(laptop_only());
+    let dir = f.dir.path().join("config").join("profiles");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("broken.toml"), "this is not a profile").unwrap();
+    f.trial(LayoutSource::Layout(extended())).unwrap();
+    let end = f.engine.confirm(&mut f.backend, OPEN).unwrap();
+    let TrialEnd::Confirmed(saved, problems) = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(saved, SaveResult::Off);
+    assert!(
+        matches!(problems.as_slice(), [RecordProblem::NotSaved(files)] if files.contains("broken.toml")),
+        "{problems:?}"
+    );
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing was saved");
 }
 

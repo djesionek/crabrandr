@@ -114,6 +114,8 @@ fn real_main(cli: &Cli) -> anyhow::Result<()> {
         lid,
         lid_aware: config.lid_aware,
         socket: socket.as_deref(),
+        hooks: config.hooks.clone(),
+        hook_runner: None,
     };
     let mut stdout = std::io::stdout().lock();
     cli::run(cli, &mut env, &mut stdout)?;

@@ -106,6 +106,8 @@ check is a snapshot: a daemon that starts just after it is not seen by that appl
 apply (confirm or revert) on the command line: R-DMN-7 gives that to the daemon, because
 only a process that keeps running can hold the timer.
 
+`apply` runs the hooks (R-DMN-4): the global ones from `[hooks]` in `config.toml`, then the profile's own, before and after the layout, as the daemon does. A failing or hanging hook never fails the apply. `save` runs none.
+
 Output is `Applied profile `<name>`.` (or `layout`), a line on what was saved, and one
 `Warning:` line per warning; with `--json`:
 
@@ -114,7 +116,7 @@ Output is `Applied profile `<name>`.` (or `layout`), a line on what was saved, a
 | `fingerprint` | string | Fingerprint of the setup the layout was applied to. |
 | `source` | object | What was applied, below. |
 | `saved` | object | Whether and where the layout was saved, below. |
-| `warnings` | array | Strings: what recovery did before the apply, and problems with the apply record that did not fail the apply. |
+| `warnings` | array | Strings: what recovery did before the apply, and problems that did not fail the apply: with the apply record, or a save skipped because a profile file cannot be read (all of them are listed). |
 
 `source`:
 

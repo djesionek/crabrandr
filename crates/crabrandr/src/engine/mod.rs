@@ -38,10 +38,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::hooks::{HookContext, HookEvent, HookExec};
+use crate::hooks::{HookContext, HookEvent, HookExec, ProcessRunner};
 use crabrandr_core::{
     backend::{ApplyError, BackendError, DisplayBackend},
-    config::Config,
+    config::{Config, HooksConfig},
     fingerprint::SetupFingerprint,
     identity::{MonitorIdentity, identify},
     lid::LidReading,
@@ -226,9 +226,9 @@ pub struct Applied {
     /// The layout as applied, by connector.
     pub layout: ResolvedLayout,
     pub saved: SaveResult,
-    /// A problem with the record of the apply that did not make it fail, for the caller
-    /// to report as a warning.
-    pub record_problem: Option<RecordProblem>,
+    /// Problems that did not make the apply fail (the record of the apply, a skipped
+    /// save), for the caller to report as warnings. Empty when there were none.
+    pub problems: Vec<RecordProblem>,
 }
 
 /// A problem with the record of an apply under way (the [`ApplyJournal`]) that the engine
@@ -273,9 +273,10 @@ pub enum RevertReason {
 /// How a trial ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrialEnd {
-    /// Confirmed: the layout stays and was saved as an apply's would be; a save skipped
-    /// because a profile file cannot be read shows as [`SaveResult::Off`].
-    Confirmed(SaveResult),
+    /// Confirmed: the layout stays and was saved as an apply's would be. A save skipped
+    /// because a profile file cannot be read shows as [`SaveResult::Off`], with
+    /// [`RecordProblem::NotSaved`] among the problems, as for an apply.
+    Confirmed(SaveResult, Vec<RecordProblem>),
     /// The layout before the trial is back.
     Reverted(RevertReason),
 }
@@ -440,6 +441,26 @@ impl Engine {
         }
     }
 
+    /// An engine as the CLI and the daemon build it: the global hooks and their timeout
+    /// from the configuration (`hooks`), run by `runner`. Both use this one function so
+    /// that a hook runs on every apply however it was started (R-DMN-4).
+    pub fn configured(
+        store_root: impl AsRef<Path>,
+        state_dir: impl AsRef<Path>,
+        settings: Settings,
+        clock: Box<dyn Clock>,
+        hooks: &HooksConfig,
+        runner: Box<dyn ProcessRunner>,
+    ) -> Self {
+        let global = Hooks {
+            pre_apply: hooks.pre_apply.clone(),
+            post_apply: hooks.post_apply.clone(),
+        };
+        let timeout = Duration::from_secs(hooks.hook_timeout_s);
+        Self::new(store_root, state_dir, settings, clock)
+            .with_hooks(HookExec::new(global, timeout, runner))
+    }
+
     /// Runs `hooks` around every apply and trial apply (R-DMN-4), besides the hooks of the
     /// profile applied. An engine has no global hooks until this is called.
     #[must_use]
@@ -511,7 +532,7 @@ impl Engine {
             fingerprint: prepared.save.fingerprint.clone(),
             layout: prepared.target.clone(),
             saved,
-            record_problem: record_problem.or(not_saved),
+            problems: record_problem.into_iter().chain(not_saved).collect(),
         })
     }
 
@@ -606,8 +627,8 @@ impl Engine {
         }
         match self.trial.confirm(now) {
             Ok(pending) => {
-                let (saved, _) = self.save(&pending.save).map_err(EngineError::Save)?;
-                Ok(TrialEnd::Confirmed(saved))
+                let (saved, not_saved) = self.save(&pending.save).map_err(EngineError::Save)?;
+                Ok(TrialEnd::Confirmed(saved, not_saved.into_iter().collect()))
             }
             Err(TrialError::Expired) => {
                 let pending = self.trial.poll(now).expect("an expired trial is due");

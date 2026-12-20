@@ -16,6 +16,7 @@ use crabrandr_core::{
 use serde_json::Value;
 
 use super::*;
+use crabrandr_core::config::Config;
 
 struct TempDir(PathBuf);
 
@@ -119,6 +120,8 @@ fn run_cli_with_socket(
         lid,
         lid_aware: true,
         socket,
+        hooks: Config::default().hooks,
+        hook_runner: None,
     };
     let mut out = Vec::new();
     let result = run(&cli, &mut env, &mut out);
@@ -296,6 +299,8 @@ fn a_backend_failure_is_a_one_line_error() {
         lid: None,
         lid_aware: true,
         socket: None,
+        hooks: Config::default().hooks,
+        hook_runner: None,
     };
     let mut out = Vec::new();
     let error = run(&cli, &mut env, &mut out).unwrap_err();

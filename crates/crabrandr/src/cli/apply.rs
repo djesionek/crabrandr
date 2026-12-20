@@ -13,6 +13,7 @@ use crate::{
         Applied, ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport,
         SaveResult, Settings, SystemClock,
     },
+    hooks::SystemRunner,
 };
 
 use super::{ApplyArgs, Env};
@@ -199,7 +200,11 @@ pub(super) fn run_within(
              is not supported yet; stop the daemon to apply from here"
         ),
     }
-    let mut engine = Engine::new(
+    let runner = env
+        .hook_runner
+        .take()
+        .unwrap_or_else(|| Box::new(SystemRunner));
+    let mut engine = Engine::configured(
         env.store_root,
         env.state_dir()?,
         Settings {
@@ -208,6 +213,8 @@ pub(super) fn run_within(
             ..Settings::default()
         },
         Box::new(SystemClock),
+        &env.hooks,
+        runner,
     );
     // An apply cut short earlier is settled before a new one starts (SPEC §7 case 11).
     let report = engine
@@ -226,7 +233,7 @@ pub(super) fn run_within(
     let applied = engine
         .apply(&mut *env.backend, &request)
         .map_err(|error| engine_error(&error))?;
-    warnings.extend(applied.record_problem.iter().map(ToString::to_string));
+    warnings.extend(applied.problems.iter().map(ToString::to_string));
     report_applied(&source, &applied, warnings, json, out)
 }
 
