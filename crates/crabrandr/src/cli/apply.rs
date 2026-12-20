@@ -61,7 +61,7 @@ struct ApplyJson {
 
 #[derive(Serialize)]
 struct SourceJson {
-    /// `profile` or `layout` (an unbound layout).
+    /// `profile`, `layout` (an unbound layout) or `preset`.
     kind: &'static str,
     name: String,
 }
@@ -165,11 +165,11 @@ fn engine_error(error: &EngineError) -> anyhow::Error {
 
 /// The profile or unbound layout called `name`. A profile wins over an unbound layout of
 /// the same name.
-fn find_source(store: &ProfileStore, name: &str) -> anyhow::Result<LayoutSource> {
+fn find_source(store: &ProfileStore, name: &str) -> anyhow::Result<(LayoutSource, &'static str)> {
     if store.profiles().contains(name)? {
-        Ok(LayoutSource::Profile(name.to_owned()))
+        Ok((LayoutSource::Profile(name.to_owned()), "profile"))
     } else if store.layouts().contains(name)? {
-        Ok(LayoutSource::Unbound(name.to_owned()))
+        Ok((LayoutSource::Unbound(name.to_owned()), "layout"))
     } else {
         bail!("no profile or layout named `{name}`; see `crabrandr list`")
     }
@@ -192,7 +192,35 @@ pub(super) fn run_within(
     out: &mut dyn Write,
     timeout: Duration,
 ) -> anyhow::Result<()> {
-    let source = find_source(&ProfileStore::new(env.store_root), &args.name)?;
+    let (source, kind) = find_source(&ProfileStore::new(env.store_root), &args.name)?;
+    let what = Applying {
+        source,
+        kind,
+        name: &args.name,
+        save: !args.no_save,
+    };
+    apply_through_engine(what, json, env, out, timeout)
+}
+
+/// What one apply of the CLI applies, and how it is called in the output.
+pub(super) struct Applying<'a> {
+    pub source: LayoutSource,
+    /// `profile`, `layout` or `preset`.
+    pub kind: &'static str,
+    pub name: &'a str,
+    /// Save the layout as the profile for the setup (R-PROF-7).
+    pub save: bool,
+}
+
+/// The one apply path of the CLI: route (R-DMN-7), engine with hooks, recovery first, apply,
+/// report. `apply` and `preset` both end here.
+pub(super) fn apply_through_engine(
+    what: Applying,
+    json: bool,
+    env: &mut Env,
+    out: &mut dyn Write,
+    timeout: Duration,
+) -> anyhow::Result<()> {
     match apply_route(env.socket, timeout)? {
         ApplyRoute::Direct => {}
         ApplyRoute::Daemon { version } => bail!(
@@ -226,35 +254,31 @@ pub(super) fn run_within(
     }
     let mut warnings = notes.lines;
     let request = ApplyRequest {
-        source: source.clone(),
-        save: !args.no_save,
+        source: what.source,
+        save: what.save,
         lid: env.lid,
     };
     let applied = engine
         .apply(&mut *env.backend, &request)
         .map_err(|error| engine_error(&error))?;
     warnings.extend(applied.problems.iter().map(ToString::to_string));
-    report_applied(&source, &applied, warnings, json, out)
+    report_applied(what.kind, what.name, &applied, warnings, json, out)
 }
 
 fn report_applied(
-    source: &LayoutSource,
+    kind: &'static str,
+    name: &str,
     applied: &Applied,
     warnings: Vec<String>,
     json: bool,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let (kind, name) = match source {
-        LayoutSource::Profile(name) => ("profile", name),
-        LayoutSource::Unbound(name) => ("layout", name),
-        LayoutSource::Layout(_) => bail!("not a named layout"),
-    };
     if json {
         let result = ApplyJson {
             fingerprint: applied.fingerprint.to_string(),
             source: SourceJson {
                 kind,
-                name: name.clone(),
+                name: name.to_owned(),
             },
             saved: (&applied.saved).into(),
             warnings,

@@ -240,6 +240,14 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
 - **R-CHO-1** Built-in presets, generated for the current setup: extend right, extend left,
   extend above, mirror (highest common resolution), external only, internal only.
+  Precisely: "highest" is the largest area, then the widest; each monitor runs its preferred
+  mode if that has the resolution, else its fastest non-interlaced mode of it. Monitors with no
+  resolution in common cannot be mirrored: the preset is refused, nothing changes. Presets use
+  no rotation, reflection or scaling and keep every position non-negative; the primary output
+  is the first external monitor used, else the panel. A closed lid leaves the panel off while
+  an external monitor can be used (R-X11-5 keeps it when none can). A preset that does not
+  apply to the setup (external only without an external monitor, internal only without a panel
+  or behind a closed lid) is refused. `docs/CLI.md` has the details.
 - **R-CHO-2** The chooser is a small, keyboard-driven popup listing: matching saved
   profiles for this setup, the presets, and "open editor". Arrow keys/number keys select,
   Enter applies, Escape closes without changes.
@@ -247,7 +255,9 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   the tray icon, and automatically per R-DMN-2.
 - **R-CHO-4** A layout chosen in the chooser is saved as the profile for the setup
   (R-PROF-7), so the chooser appears once per new setup.
-- **R-CHO-5** Presets are also available without GUI: `crabrandr preset <name>`.
+- **R-CHO-5** Presets are also available without GUI: `crabrandr preset <name>`. Like any
+  layout the user applies, the result is saved as the profile for the setup (R-PROF-7) unless
+  `--no-save` is given or `auto_save = false`.
 
 ### 4.6 Editor (GUI)
 

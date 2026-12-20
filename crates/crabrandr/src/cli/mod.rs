@@ -14,6 +14,7 @@ mod current;
 mod json;
 mod list;
 mod pause;
+mod preset;
 mod save;
 mod status;
 
@@ -66,6 +67,8 @@ pub enum Command {
     List,
     /// Apply a saved profile or an unbound layout.
     Apply(ApplyArgs),
+    /// Apply a built-in preset generated for the connected monitors.
+    Preset(PresetArgs),
     /// Save the layout on screen as the profile for the connected setup.
     Save(SaveArgs),
     /// Run the daemon in the foreground until interrupted.
@@ -80,6 +83,15 @@ pub enum Command {
 pub struct ApplyArgs {
     /// Name of a profile or, when there is none of that name, of an unbound layout.
     pub name: String,
+    /// Do not save the layout as the profile for the connected setup (R-PROF-7).
+    #[arg(long)]
+    pub no_save: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct PresetArgs {
+    /// extend-right, extend-left, extend-above, mirror, external-only or internal-only.
+    pub name: crabrandr_core::preset::Preset,
     /// Do not save the layout as the profile for the connected setup (R-PROF-7).
     #[arg(long)]
     pub no_save: bool,
@@ -105,6 +117,7 @@ pub fn run(cli: &Cli, env: &mut Env, out: &mut dyn Write) -> anyhow::Result<()> 
         Command::Status => status::run(&*env, cli.json, out),
         Command::List => list::run(&*env, cli.json, out),
         Command::Apply(args) => apply::run(args, cli.json, env, out),
+        Command::Preset(args) => preset::run(args, cli.json, env, out),
         Command::Save(args) => save::run(args, cli.json, &*env, out),
         Command::Pause | Command::Resume => pause::run(cli, env.socket, out),
         // Long-running, so `main` starts it before any display connection.

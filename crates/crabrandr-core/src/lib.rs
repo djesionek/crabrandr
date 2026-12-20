@@ -13,6 +13,7 @@ pub mod identity;
 pub mod internal;
 pub mod lid;
 pub mod model;
+pub mod preset;
 pub mod recovery;
 pub mod store;
 pub mod trial;

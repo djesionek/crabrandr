@@ -5,7 +5,7 @@ use crabrandr_core::{
     fingerprint::SetupFingerprint,
     identity::{MonitorIdentity, identify},
     lid::LidReading,
-    model::{Connection, ConnectorName, Fingerprint, MonitorId, OutputConfig, Profile},
+    model::{Connection, ConnectorName, Fingerprint, Mode, MonitorId, OutputConfig, Profile},
     store::{Stored, match_profile},
 };
 
@@ -27,6 +27,9 @@ pub struct Connected {
     pub monitor: MonitorId,
     pub model: Option<String>,
     pub current: OutputConfig,
+    /// Every mode the output offers.
+    pub modes: Vec<Mode>,
+    pub preferred_mode: Option<Mode>,
 }
 
 /// The connected monitors and the fingerprint of the setup they make.
@@ -86,6 +89,8 @@ impl Current {
                 connector: output.connector.clone(),
                 model,
                 current: output.current,
+                modes: output.modes.clone(),
+                preferred_mode: output.preferred_mode,
             })
             .collect();
         monitors.sort_by(|a, b| a.connector.cmp(&b.connector));
