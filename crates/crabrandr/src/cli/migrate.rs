@@ -4,7 +4,7 @@
 //! A script is only ever parsed: it is never run, and no path in it is opened.
 
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
@@ -231,22 +231,7 @@ pub(super) fn run_export(
     let outputs = env.backend.query()?;
     let script = engine(env).export_script(&outputs, env.lid, args.profile.as_deref())?;
     if let Some(path) = &args.output {
-        // `create_new` refuses an existing file, also a symbolic link.
-        // Mode 0755, like the scripts ARandR writes (still subject to the umask).
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(path)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::AlreadyExists => anyhow::anyhow!(
-                    "{} exists already; choose another file or remove it first",
-                    path.display()
-                ),
-                _ => anyhow::Error::new(error).context(format!("cannot create {}", path.display())),
-            })?;
-        file.write_all(script.as_bytes())
-            .with_context(|| format!("cannot write {}", path.display()))?;
+        write_new_file(path, |file| file.write_all(script.as_bytes()))?;
     }
     let file = args.output.as_ref().map(|p| p.display().to_string());
     if json {
@@ -256,6 +241,36 @@ pub(super) fn run_export(
         writeln!(out, "Wrote the script to {file}.")?;
     } else {
         out.write_all(script.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Creates `path`, which must not exist, and fills it with `write`.
+///
+/// If `write` fails, the partial file is removed: it is ours, as `create_new` succeeded. A
+/// file that existed before is refused and never removed.
+pub(super) fn write_new_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> anyhow::Result<()> {
+    // `create_new` refuses an existing file, also a symbolic link.
+    // Mode 0755, like the scripts ARandR writes (still subject to the umask).
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(path)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => anyhow::anyhow!(
+                "{} exists already; choose another file or remove it first",
+                path.display()
+            ),
+            _ => anyhow::Error::new(error).context(format!("cannot create {}", path.display())),
+        })?;
+    if let Err(error) = write(&mut file) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(anyhow::Error::new(error).context(format!("cannot write {}", path.display())));
     }
     Ok(())
 }
