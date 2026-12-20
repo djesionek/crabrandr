@@ -1,8 +1,12 @@
 # Command line
 
-`crabrandr <command> [--json]`. Commands work without a daemon (R-CLI-1, R-CLI-2). Both
-`status` and `list` need a reachable X display: they read the connected monitors to compute
-the current fingerprint.
+`crabrandr <command> [--json]`. Commands work without a daemon (R-CLI-1, R-CLI-2). `status`,
+`list`, `apply` and `save` need a reachable X display: they read the connected monitors to
+compute the current fingerprint.
+
+Only `apply` and `save` need the state directory (`$XDG_STATE_HOME/crabrandr` or
+`$HOME/.local/state/crabrandr`); without either variable they fail, and `status` and `list`
+still work.
 
 **Exit codes.** 0 on success. 1 on failure, with one line on stderr, `crabrandr: <message>`;
 stdout stays empty. 2 for a usage error (clap's own message). 3 only from `crabrandr daemon`,
@@ -70,6 +74,86 @@ stays 0 unless the display part fails.
 | `paused` | bool | The daemon is paused (R-DMN-5). |
 | `paused_since` | number | Only while paused: Unix time in seconds when it was paused. The text output shows it in UTC. |
 | `trial` | bool | A trial apply waits for `confirm` or `revert`. |
+
+## `apply`
+
+`crabrandr apply <name> [--no-save]` applies the saved profile called `<name>`, or, when there
+is no such profile, the unbound layout (R-MIG-3) of that name; a profile wins over a layout
+of the same name. The layout is matched to the connected monitors by identity (R-PROF-4). If
+a monitor it names is not connected, nothing changes and the command fails.
+
+Unless `--no-save` is given or `auto_save = false` in `config.toml`, the layout is then saved
+as the profile for the connected setup, replacing the layout of the profile that has this
+fingerprint (R-PROF-7). Applying an unbound layout therefore binds it to the current setup:
+the profile is created, named after the monitors' models, if the setup has none. Applying
+the profile that already is the one for this setup writes nothing. If a profile file cannot
+be read, the layout is still applied but not saved, as that file might be the profile for
+this setup; the command says so in a warning that names the file. `save` refuses likewise.
+
+Before it applies, the command settles an apply that an earlier process did not finish
+(SPEC §7 case 11): it puts the previous layout back, and lights an output if none is lit. A
+failure there stops the command before anything is applied. What it did is reported as a
+warning. A failed apply leaves the screen as it was or restores it (R-X11-3); the error line
+says what state it is in. Failing to remove the record of the apply only produces a warning.
+
+With no daemon running, `apply` applies through the engine in the CLI process. While a daemon
+answers on its socket, applies are meant to go through it (R-DMN-7), which is not supported
+yet: the command then fails with `crabrandr: a daemon (version …) is running, and applying
+through a running daemon is not supported yet; …` and changes nothing. A daemon that accepts
+the connection but does not answer within 5 seconds fails the command the same way, with
+`cannot tell whether a daemon is running: …`; it never falls back to a direct apply. The
+check is a snapshot: a daemon that starts just after it is not seen by that apply. There is no trial
+apply (confirm or revert) on the command line: R-DMN-7 gives that to the daemon, because
+only a process that keeps running can hold the timer.
+
+`apply` runs the hooks (R-DMN-4): the global ones from `[hooks]` in `config.toml`, then the profile's own, before and after the layout, as the daemon does. A failing or hanging hook never fails the apply. `save` runs none.
+
+Output is `Applied profile `<name>`.` (or `layout`), a line on what was saved, and one
+`Warning:` line per warning; with `--json`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `fingerprint` | string | Fingerprint of the setup the layout was applied to. |
+| `source` | object | What was applied, below. |
+| `saved` | object | Whether and where the layout was saved, below. |
+| `warnings` | array | Strings: what recovery did before the apply, and problems that did not fail the apply: with the apply record, or a save skipped because a profile file cannot be read (all of them are listed). |
+
+`source`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string | `profile` or `layout` (an unbound layout). |
+| `name` | string | The name given. |
+
+`saved`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `result` | string | `off` (`--no-save`, `auto_save = false`, or a profile file that cannot be read), `unchanged` (the profile for this setup held this layout), `created` or `replaced`. |
+| `profile` | string or null | The profile for this setup after the apply; null when `result` is `off`. |
+
+## `save`
+
+`crabrandr save [name]` saves the layout the connected monitors show now as the profile for
+the current fingerprint (R-PROF-7), whatever `auto_save` says. It only reads the display.
+If the setup has a profile already, its layout is replaced and its hooks stay. Without
+`name`, a profile of this setup keeps its name and a new one is named after the monitors'
+models (R-PROF-6). With `name`, a profile of this setup is renamed to it; if another profile
+has that name already, the command fails and changes nothing. It also fails, changing
+nothing, when no connected output is enabled, when a record of an apply is in place (an
+apply under way or cut short, or a trial: run `apply` to settle it or wait, then save again),
+and when a profile file cannot be read (the error names it; it might be the profile for this
+setup). The change is all or nothing: the layout is written first and the rename last; if the
+rename fails the old layout is written back, and the error says if even that failed.
+
+Output is one line; with `--json`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `fingerprint` | string | Fingerprint of the setup the profile is bound to. |
+| `profile` | string | Name of the profile holding the layout. |
+| `result` | string | `created`, `replaced`, or `unchanged` (it held this layout already). |
+| `renamed_from` | string | Only when `name` renamed the profile of this setup: its old name. |
 
 ## `daemon`
 

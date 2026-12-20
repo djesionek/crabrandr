@@ -16,6 +16,7 @@ use crabrandr_core::{
 use serde_json::Value;
 
 use super::*;
+use crabrandr_core::config::Config;
 
 struct TempDir(PathBuf);
 
@@ -109,16 +110,21 @@ fn run_cli_with_socket(
 ) -> (anyhow::Result<()>, String) {
     let cli =
         Cli::try_parse_from(std::iter::once("crabrandr").chain(args.iter().copied())).unwrap();
-    let backend = display.backend();
-    let env = Env {
-        backend: &backend,
+    let mut backend = display.backend();
+    let state = root.join("state");
+    let mut env = Env {
+        backend: &mut backend,
         store_root: root,
+        state_dir: Some(&state),
+        auto_save: true,
         lid,
         lid_aware: true,
         socket,
+        hooks: Config::default().hooks,
+        hook_runner: None,
     };
     let mut out = Vec::new();
-    let result = run(&cli, &env, &mut out);
+    let result = run(&cli, &mut env, &mut out);
     (result, String::from_utf8(out).unwrap())
 }
 
@@ -281,18 +287,23 @@ fn a_broken_profile_is_reported_and_hides_nothing() {
 fn a_backend_failure_is_a_one_line_error() {
     let tmp = TempDir::new();
     let display = desk();
-    let backend = display.backend();
+    let mut backend = display.backend();
     display.drop_connection();
     let cli = Cli::try_parse_from(["crabrandr", "status", "--json"]).unwrap();
-    let env = Env {
-        backend: &backend,
+    let state = tmp.0.join("state");
+    let mut env = Env {
+        backend: &mut backend,
         store_root: &tmp.0,
+        state_dir: Some(&state),
+        auto_save: true,
         lid: None,
         lid_aware: true,
         socket: None,
+        hooks: Config::default().hooks,
+        hook_runner: None,
     };
     let mut out = Vec::new();
-    let error = run(&cli, &env, &mut out).unwrap_err();
+    let error = run(&cli, &mut env, &mut out).unwrap_err();
     assert!(out.is_empty());
     let line = error_line(&error);
     assert!(line.starts_with("crabrandr: "), "{line}");
@@ -760,3 +771,5 @@ fn unix_seconds_read_as_utc() {
     // A leap day.
     assert_eq!(super::status::utc(1_709_164_800), "2024-02-29 00:00:00 UTC");
 }
+
+mod apply_save;

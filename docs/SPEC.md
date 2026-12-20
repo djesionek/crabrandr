@@ -135,7 +135,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   from the monitor models (e.g. `laptop+dell-u2720q`), which the user can change.
 - **R-PROF-7** When a layout is applied by the user (editor, chooser or CLI) it is saved as
   the profile for the current fingerprint, replacing the previous one. This can be turned off
-  globally (`auto_save = false`) and per apply (`--no-save`).
+  globally (`auto_save = false`) and per apply (`--no-save`). While a profile file cannot be
+  read nothing is saved, as that file might be the profile for this setup; an apply still
+  goes through and warns.
 - **R-PROF-8** The internal panel of a laptop is recognised by its connector type (eDP,
   LVDS, DSI). Presets and the zero-outputs rule (R-X11-5) rely on this.
 

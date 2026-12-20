@@ -27,6 +27,20 @@ pub fn config_dir_from_env() -> Option<PathBuf> {
     )
 }
 
+/// `$XDG_STATE_HOME/crabrandr`, or `$HOME/.local/state/crabrandr`: where the apply record
+/// (SPEC §7 case 11) and the window state live. Relative or empty values are ignored, as
+/// for [`config_dir`].
+pub fn state_dir(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let base =
+        absolute(xdg_state_home).or_else(|| absolute(home).map(|h| h.join(".local/state")))?;
+    Some(base.join("crabrandr"))
+}
+
+/// [`state_dir`] for the process environment.
+pub fn state_dir_from_env() -> Option<PathBuf> {
+    state_dir(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
+}
+
 /// `$XDG_RUNTIME_DIR/crabrandr.sock`, the daemon's socket. A relative or empty value is
 /// ignored; `None` then, because there is no safe place for the socket.
 pub fn socket_path(xdg_runtime_dir: Option<OsString>) -> Option<PathBuf> {
@@ -156,6 +170,33 @@ mod tests {
     fn missing_or_relative_home_without_xdg_gives_none() {
         assert_eq!(dir(None, None), None);
         assert_eq!(dir(Some("cfg"), None), None);
+        assert_eq!(dir(None, Some("relative")), None);
+    }
+
+    #[test]
+    fn a_missing_home_leaves_the_config_dir_when_xdg_config_home_is_set() {
+        assert_eq!(
+            config_dir(Some("/xdg".into()), None),
+            Some(PathBuf::from("/xdg/crabrandr"))
+        );
+        // The state directory is looked up apart, and is the one that is missing.
+        assert_eq!(state_dir(None, None), None);
+    }
+
+    #[test]
+    fn state_dir_follows_xdg_state_home_then_home() {
+        let dir = |xdg: Option<&str>, home: Option<&str>| {
+            state_dir(xdg.map(Into::into), home.map(Into::into))
+        };
+        assert_eq!(
+            dir(Some("/st"), Some("/users/u")),
+            Some(Path::new("/st/crabrandr").to_owned())
+        );
+        let fallback = Some(Path::new("/users/u/.local/state/crabrandr").to_owned());
+        assert_eq!(dir(Some("st"), Some("/users/u")), fallback);
+        assert_eq!(dir(Some(""), Some("/users/u")), fallback);
+        assert_eq!(dir(None, Some("/users/u")), fallback);
+        assert_eq!(dir(None, None), None);
         assert_eq!(dir(None, Some("relative")), None);
     }
 

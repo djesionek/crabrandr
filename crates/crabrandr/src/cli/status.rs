@@ -121,7 +121,7 @@ pub(super) fn describe(config: &OutputConfig) -> String {
 }
 
 pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<()> {
-    let current = Current::read(env.backend, env.lid, env.lid_aware)?;
+    let current = Current::read(&*env.backend, env.lid, env.lid_aware)?;
     let store = ProfileStore::new(env.store_root);
     let listing = store.profiles().list().context("cannot read profiles")?;
     let profile =

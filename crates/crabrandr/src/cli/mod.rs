@@ -1,7 +1,7 @@
 //! The command-line interface (R-CLI-1, R-CLI-2).
 //!
-//! Every command is a function over a [`Env`] (a display backend, the store directory and
-//! the lid reading) and a writer, so tests run it against the fake backend and a temporary
+//! Every command is a function over a [`Env`] (a display backend, the store and state
+//! directories and the lid reading) and a writer, so tests run it against the fake backend and a temporary
 //! directory. Only `main` wires the real backend, the lid source and the XDG directories.
 //!
 //! To add a command: write a module with `pub fn run(env: &Env, ..., out: &mut dyn Write)`,
@@ -9,30 +9,43 @@
 //!
 //! The JSON output of each command is documented in `docs/CLI.md`.
 
+mod apply;
 mod current;
 mod json;
 mod list;
 mod pause;
+mod save;
 mod status;
 
 use std::{io::Write, path::Path};
 
 use clap::{Parser, Subcommand};
-use crabrandr_core::{backend::DisplayBackend, lid::LidReading};
+use crabrandr_core::{backend::DisplayBackend, config::HooksConfig, lid::LidReading};
+
+use crate::hooks::ProcessRunner;
 
 pub use current::{Connected, Current};
 
 /// Everything a command may touch.
 pub struct Env<'a> {
-    pub backend: &'a dyn DisplayBackend,
+    pub backend: &'a mut dyn DisplayBackend,
     /// The directory holding `profiles/` and `layouts/`.
     pub store_root: &'a Path,
+    /// The directory of the engine's record of applies under way (SPEC §7 case 11); `None`
+    /// when `HOME` and `XDG_STATE_HOME` give none. Only `apply` and `save` need it.
+    pub state_dir: Option<&'a Path>,
+    /// `auto_save` from the configuration (R-PROF-7).
+    pub auto_save: bool,
     /// What the lid source reported; `None` when it could not be read (no logind). An
     /// unknown lid counts as no lid for the fingerprint.
     pub lid: Option<LidReading>,
     pub lid_aware: bool,
     /// The daemon's socket; `None` when `XDG_RUNTIME_DIR` gives no place for it.
     pub socket: Option<&'a Path>,
+    /// The `[hooks]` table of the configuration: the global hooks `apply` runs (R-DMN-4).
+    pub hooks: HooksConfig,
+    /// What runs the hooks; `None` runs real processes. Taken by the first `apply`.
+    pub hook_runner: Option<Box<dyn ProcessRunner>>,
 }
 
 #[derive(Debug, Parser)]
@@ -51,12 +64,32 @@ pub enum Command {
     Status,
     /// List saved profiles and unbound layouts.
     List,
+    /// Apply a saved profile or an unbound layout.
+    Apply(ApplyArgs),
+    /// Save the layout on screen as the profile for the connected setup.
+    Save(SaveArgs),
     /// Run the daemon in the foreground until interrupted.
     Daemon(DaemonArgs),
     /// Stop the daemon applying layouts by itself, until `resume`.
     Pause,
     /// Let the daemon apply layouts by itself again.
     Resume,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ApplyArgs {
+    /// Name of a profile or, when there is none of that name, of an unbound layout.
+    pub name: String,
+    /// Do not save the layout as the profile for the connected setup (R-PROF-7).
+    #[arg(long)]
+    pub no_save: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SaveArgs {
+    /// Name for the profile; by default the name of the profile this setup already has, or
+    /// one made from the monitors' models.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -67,10 +100,12 @@ pub struct DaemonArgs {
 }
 
 /// Runs the command, writing its result to `out`. An error is for stderr, one line.
-pub fn run(cli: &Cli, env: &Env, out: &mut dyn Write) -> anyhow::Result<()> {
+pub fn run(cli: &Cli, env: &mut Env, out: &mut dyn Write) -> anyhow::Result<()> {
     match &cli.command {
-        Command::Status => status::run(env, cli.json, out),
-        Command::List => list::run(env, cli.json, out),
+        Command::Status => status::run(&*env, cli.json, out),
+        Command::List => list::run(&*env, cli.json, out),
+        Command::Apply(args) => apply::run(args, cli.json, env, out),
+        Command::Save(args) => save::run(args, cli.json, &*env, out),
         Command::Pause | Command::Resume => pause::run(cli, env.socket, out),
         // Long-running, so `main` starts it before any display connection.
         Command::Daemon(_) => anyhow::bail!("`daemon` is not run through the command runner"),
@@ -92,6 +127,14 @@ pub fn run_daemon_control(
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     pause::run(cli, socket, out)
+}
+
+impl Env<'_> {
+    /// The state directory, for the commands that need it.
+    fn state_dir(&self) -> anyhow::Result<&Path> {
+        self.state_dir
+            .ok_or_else(|| anyhow::anyhow!("cannot find the state directory: set HOME"))
+    }
 }
 
 /// The error as the single line printed to stderr.
