@@ -290,7 +290,7 @@ Subcommands of `crabrandr`:
 | `preset <name>` | Apply a preset |
 | `save [name]` | Save the current layout as profile for the current setup |
 | `chooser` | Open the chooser popup |
-| `import <script.sh>` / `export [profile]` | ARandR script conversion |
+| `import <script.sh\|-> [--name <n>] [--replace]` / `export [profile] [-o <file>]` | ARandR script conversion; `-` reads standard input |
 | `daemon` | Run the daemon in the foreground |
 | `pause` / `resume` | Control automatic applying |
 | `debug dump` | Write the complete RandR state to a file, for bug reports and test fixtures. Also records the screen size in pixels and millimetres and its allowed range. Contains no hostname, user name or paths. Monitor serial numbers are removed from the EDIDs unless `--no-redact` is given, and extension blocks are dropped. |
@@ -303,10 +303,21 @@ Subcommands of `crabrandr`:
 - **R-MIG-1** Import parses the `xrandr` invocation in an ARandR script (`--output`,
   `--mode`, `--pos`, `--rotate`, `--primary`, `--off`, `--rate`, `--scale`, `--reflect`).
   Lines it cannot interpret are reported, not silently dropped.
-- **R-MIG-2** Export writes a script ARandR itself can open again.
+- **R-MIG-2** Export writes a script ARandR itself can open again. Without a name it is the
+  layout on screen; with one, the saved profile of that name or, when there is none, the
+  unbound layout (the profile wins over the layout). `-o <file>` writes a new file with mode
+  0755 like ARandR's own scripts; an existing file or symbolic link is never overwritten.
 - **R-MIG-3** An imported script is bound to the fingerprint of the current setup if its
   outputs match the connected ones; otherwise it is stored as an unbound layout the user can
-  assign later.
+  assign later (named by `--name`, default the script's file name). It matches if every
+  output it enables is connected and every connected output appears in it, on or off; entries
+  that are off and not connected are dropped; a connected output without a monitor identity
+  is no match. The output says which outputs did not match. Matching is by connector name,
+  mapped to the monitors currently on those connectors: a script carries no EDID, so a
+  script from another machine with the same connector names binds to whatever monitors sit
+  there. If the setup has a profile already it is not overwritten: the script is stored
+  unbound and the output says how to replace it; `--replace` replaces the profile's layout
+  instead (and cannot be combined with `--name`).
 
 ## 5. Configuration
 

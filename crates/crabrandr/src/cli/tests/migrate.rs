@@ -49,7 +49,10 @@ fn import_stores_an_unbound_layout_and_says_so() {
     let (result, out) = run_cli(&["import", &file], &display, &tmp.0, OPEN);
     result.unwrap();
     assert!(
-        out.contains("does not match the connected monitors") && out.contains("`travel`"),
+        out.contains("does not match the connected monitors")
+            && out.contains("DP-9 (enabled in the script but not connected)")
+            && out.contains("DP-2 (connected but not in the script)")
+            && out.contains("`travel`"),
         "{out}"
     );
     let store = ProfileStore::new(&tmp.0);
@@ -104,7 +107,11 @@ fn import_json_has_exactly_the_documented_keys() {
         v["fingerprint"].as_str().unwrap(),
         current_fingerprint(&display, &tmp.0)
     );
-    assert_documented(&v, "## `import`", 0);
+    assert_documented_subset(&v, "## `import`", 0);
+    assert_eq!(
+        keys(&v),
+        ["fingerprint", "kind", "name", "result", "warnings"]
+    );
     assert_documented(&v["warnings"][0], "## `import`", 1);
 
     let foreign = script_file(&tmp.0, "b.sh", FOREIGN_SCRIPT);
@@ -112,7 +119,87 @@ fn import_json_has_exactly_the_documented_keys() {
     assert_eq!(v["kind"], "layout");
     assert_eq!(v["name"], "b");
     assert_documented_subset(&v, "## `import`", 0);
-    assert_eq!(keys(&v), ["kind", "name", "warnings"]);
+    assert_eq!(keys(&v), ["kind", "name", "unmatched", "warnings"]);
+    assert_documented(&v["unmatched"][0], "## `import`", 2);
+    assert_eq!(v["unmatched"][0]["connector"], "DP-9");
+    assert_eq!(v["unmatched"][0]["reason"], "not_connected");
+    assert_eq!(v["unmatched"][1]["reason"], "not_in_script");
+
+    // The setup has a profile now (`a.sh`), so a changed script is stored unbound.
+    let changed = script_file(&tmp.0, "c.sh", &DESK_SCRIPT.replace("--primary ", ""));
+    let v = json(&["import", &changed, "--json"], &display, &tmp.0);
+    assert_eq!(v["kind"], "layout");
+    assert_eq!(v["name"], "c");
+    assert_eq!(v["existing_profile"], bound_name(&tmp.0));
+    assert_documented_subset(&v, "## `import`", 0);
+    assert_eq!(keys(&v), ["existing_profile", "kind", "name", "warnings"]);
+    // `--replace` replaces it.
+    let v = json(
+        &["import", &changed, "--replace", "--json"],
+        &display,
+        &tmp.0,
+    );
+    assert_eq!(v["kind"], "profile");
+    assert_eq!(v["result"], "replaced");
+}
+
+#[test]
+fn import_without_replace_keeps_the_profile_and_says_how_to_replace_it() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let first = script_file(&tmp.0, "a.sh", DESK_SCRIPT);
+    run_cli(
+        &["import", &first, "--name", "desk"],
+        &display,
+        &tmp.0,
+        OPEN,
+    )
+    .0
+    .unwrap();
+    let changed = script_file(&tmp.0, "b.sh", &DESK_SCRIPT.replace("--primary ", ""));
+    let (result, out) = run_cli(&["import", &changed], &display, &tmp.0, OPEN);
+    result.unwrap();
+    assert!(
+        out.contains("has the profile `desk` already")
+            && out.contains("unbound layout `b`")
+            && out.contains("--replace"),
+        "{out}"
+    );
+    let store = ProfileStore::new(&tmp.0);
+    assert!(store.layouts().contains("b").unwrap());
+    let (result, out) = run_cli(
+        &["import", &changed, "--name", "other"],
+        &display,
+        &tmp.0,
+        OPEN,
+    );
+    result.unwrap();
+    assert!(out.contains("unbound layout `other`"), "{out}");
+
+    let (result, out) = run_cli(&["import", &changed, "--replace"], &display, &tmp.0, OPEN);
+    result.unwrap();
+    assert_eq!(
+        out,
+        "Replaced the layout of profile `desk` with the script's.\n"
+    );
+    let (result, _) = run_cli(
+        &["import", &changed, "--replace", "--name", "x"],
+        &display,
+        &tmp.0,
+        OPEN,
+    );
+    assert_eq!(
+        error_line(&result.unwrap_err()),
+        "crabrandr: --replace changes the profile of this setup and cannot be combined with --name"
+    );
+    assert_eq!(store.profiles().list().unwrap().items.len(), 1);
+}
+
+fn bound_name(root: &std::path::Path) -> String {
+    ProfileStore::new(root).profiles().list().unwrap().items[0]
+        .value
+        .name
+        .clone()
 }
 
 #[test]
@@ -215,10 +302,9 @@ fn export_writes_a_named_profile_to_a_new_file_and_never_overwrites() {
     let mut expected = parse_script(DESK_SCRIPT).layout;
     expected.outputs.remove(&ConnectorName::new("HDMI-1"));
     assert_eq!(parse_script(&written).layout, expected);
-    assert_ne!(
-        fs::metadata(&target).unwrap().permissions().mode() & 0o111,
-        0o111,
-        "not executable"
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755
     );
 
     let error = run_cli(

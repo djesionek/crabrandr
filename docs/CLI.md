@@ -212,25 +212,34 @@ Output is one line; with `--json`:
 
 ## `import`
 
-`crabrandr import <script> [--name <name>]` reads an ARandR script (R-MIG-1) and stores it.
-`<script>` is a file, or `-` for standard input; at most 1 MiB of UTF-8 text. The script is
-only parsed: it is never run, and no path or command in it is used. The command changes no
-display.
+`crabrandr import <script> [--name <name>] [--replace]` reads an ARandR script (R-MIG-1) and
+stores it. `<script>` is a file, or `-` for standard input; at most 1 MiB of UTF-8 text. The
+script is only parsed: it is never run, and no path or command in it is used. The command
+changes no display.
 
-If every output the script enables is connected, the layout is bound to the connected
-monitors and saved as the profile for the current setup (R-MIG-3), as `save` does: a new
-profile, named `--name` or after the monitors' models, or, when the setup has a profile
-already, that profile with its layout replaced and its hooks kept (`result` says which).
-`--name` then fails, because it cannot say which of the two is meant. Outputs of the script
-that are off and not connected are left out. A profile file that cannot be read stops the
-command, as with `save`.
+The script matches the connected monitors (R-MIG-3) if every output it enables is connected
+and every connected output appears in it, on or off. Outputs of the script that are off and
+not connected are left out. A script is matched by connector name, mapped to the monitors
+currently on those connectors: it carries no EDID, so a script from another machine with the
+same connector names binds to whatever monitors sit there. A connected output that cannot be
+mapped to a monitor identity counts as not matching.
 
-Otherwise, when the script enables an output that is not connected, the layout is stored as
-an unbound layout (R-MIG-3), and the output says so. It is called `--name`, or the file's
-name without its extension; reading standard input needs `--name`. Connected outputs keep
-the identity of their monitor, the others get one made from the connector alone, so applying
-the layout fails with a message naming the monitor until it is assigned to monitors. An
-existing profile or layout is never overwritten: the command fails if the name is taken.
+A script that matches is bound to the connected monitors and saved as the profile for the
+current setup, as `save` does: a new profile, named `--name` or after the monitors' models.
+If the setup has a profile already, it is never overwritten silently: without `--replace`
+the layout is stored as an unbound layout (below) and the output says which profile the setup
+has and how to replace it; with `--replace` the profile's layout is replaced and its hooks
+are kept (`result` is `replaced`, or `unchanged` when it held this layout already). A script
+that gives the profile's layout again is `unchanged` in either case. `--replace` together
+with `--name` fails, changing nothing: it does not rename the profile (use `save` for that).
+A profile file that cannot be read stops the command, as with `save`.
+
+A script that does not match is stored as an unbound layout (R-MIG-3), and the output names
+the outputs that did not match and why. It is called `--name`, or the file's name without
+its extension; reading standard input needs `--name`. Connected outputs keep the identity of
+their monitor, the others get one made from the connector alone, so applying the layout
+fails with a message naming the monitor until it is assigned to monitors. An existing
+profile or layout is never overwritten: the command fails if the name is taken.
 
 Anything in the script that is not understood is reported as a warning with its line
 (R-MIG-1) and the rest is imported. The command fails, changing nothing, when the script
@@ -246,6 +255,8 @@ with `--json`:
 | `name` | string | Name of the profile or layout. |
 | `result` | string | Only for `profile`: `created`, `replaced`, or `unchanged` (it held this layout already). |
 | `fingerprint` | string | Only for `profile`: fingerprint of the setup it is bound to. |
+| `existing_profile` | string | Only for `layout`, when the script matched but the setup has this profile and `--replace` was not given. |
+| `unmatched` | array | Only for `layout`, when the script did not match: the outputs that did not, below. |
 | `warnings` | array | Parts of the script that were not understood, below. |
 
 Each warning:
@@ -254,6 +265,13 @@ Each warning:
 |---|---|---|
 | `line` | number | 1-based line of the script. |
 | `message` | string | What was not understood. |
+
+Each unmatched output:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `connector` | string | The connector. |
+| `reason` | string | `not_connected` (enabled in the script), `not_in_script` (connected), or `no_monitor` (connected, no monitor identity). |
 
 ## `export`
 
@@ -264,9 +282,11 @@ written for the connectors its monitors are on now. It fails, writing nothing, w
 of that layout is not connected, or when it has more than one primary output, which a script
 cannot say. It only reads the display and the store.
 
-The script goes to standard output, or with `-o` to a new file, which is created with the
-default permissions, not executable (SPEC does not ask for it). An existing file, also a
-symbolic link, is never overwritten: the command fails.
+The script goes to standard output, or with `-o` to a new file, which is created with mode
+0755 (before the umask), as ARandR does for its scripts. An existing file, also a symbolic
+link, is never overwritten: the command fails. When the layout is an unbound layout made by
+`import` for a connector that is not on this machine, the error says the monitor is known
+only by the connector it was imported with; the layout keeps no readable connector name.
 
 With `--json`, the output is one object, and the script is not printed raw:
 

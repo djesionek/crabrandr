@@ -113,10 +113,15 @@ pub struct SaveArgs {
 pub struct ImportArgs {
     /// The script to read; `-` reads standard input. The script is parsed, never run.
     pub script: String,
-    /// Name for the new profile or, if the script does not fit the connected monitors, for
-    /// the unbound layout (default for the layout: the script's file name without extension).
+    /// Name for the new profile or, if the script is stored as an unbound layout, for that
+    /// (default for the layout: the script's file name without extension). Cannot be
+    /// combined with `--replace`.
     #[arg(long)]
     pub name: Option<String>,
+    /// If the setup has a profile already, replace its layout instead of storing the script
+    /// as an unbound layout.
+    #[arg(long)]
+    pub replace: bool,
 }
 
 #[derive(Debug, clap::Args)]

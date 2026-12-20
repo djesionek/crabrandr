@@ -14,11 +14,25 @@ const FITTING: &str = "#!/bin/sh\nxrandr --output eDP-1 --primary --mode 1920x10
 const FOREIGN: &str = "#!/bin/sh\nxrandr --output eDP-1 --mode 1920x1080 --rate 60 --pos 0x0 \
                        --rotate normal --output DP-9 --primary --mode 1280x720 --pos 1920x0 --rotate normal\n";
 
+/// A script written when only the laptop panel existed.
+const LAPTOP_ONLY_SCRIPT: &str = "#!/bin/sh\nxrandr --output eDP-1 --primary --mode 1920x1080 \
+                       --rate 60 --pos 0x0 --rotate normal\n";
+
 fn import(
     fixture: &Fixture,
     text: &str,
     name: Option<&str>,
     fallback: Option<&str>,
+) -> Result<Imported, ImportError> {
+    import_with(fixture, text, name, fallback, false)
+}
+
+fn import_with(
+    fixture: &Fixture,
+    text: &str,
+    name: Option<&str>,
+    fallback: Option<&str>,
+    replace: bool,
 ) -> Result<Imported, ImportError> {
     fixture.engine.import_script(
         &fixture.backend.query().unwrap(),
@@ -26,7 +40,18 @@ fn import(
         text,
         name,
         fallback,
+        replace,
     )
+}
+
+fn unmatched_of(imported: &Imported) -> Vec<(String, UnmatchedReason)> {
+    match &imported.stored {
+        ImportedAs::Layout { unmatched, .. } => unmatched
+            .iter()
+            .map(|(connector, reason)| (connector.to_string(), *reason))
+            .collect(),
+        other => panic!("an unbound layout expected, got {other:?}"),
+    }
 }
 
 fn export(fixture: &Fixture, name: Option<&str>) -> Result<String, ExportError> {
@@ -96,12 +121,10 @@ fn an_output_that_is_off_and_not_connected_still_fits() {
 fn a_script_with_an_output_that_is_not_connected_is_stored_unbound() {
     let fixture = Fixture::new(laptop_only());
     let imported = import(&fixture, FOREIGN, None, Some("travel")).unwrap();
-    assert_eq!(
-        imported.stored,
-        ImportedAs::Layout {
-            name: "travel".to_owned()
-        }
-    );
+    assert!(matches!(
+        &imported.stored,
+        ImportedAs::Layout { name, existing_profile: None, .. } if name == "travel"
+    ));
     assert!(fixture.profiles().is_empty());
     let layout = fixture
         .store()
@@ -161,11 +184,9 @@ fn an_existing_layout_is_never_overwritten() {
 }
 
 #[test]
-fn importing_again_for_a_setup_with_a_profile_replaces_its_layout() {
+fn importing_the_same_layout_again_changes_nothing() {
     let fixture = Fixture::new(laptop_only());
     import(&fixture, FITTING, None, None).unwrap();
-    let name = fixture.profiles()[0].name.clone();
-
     let imported = import(&fixture, FITTING, None, None).unwrap();
     assert!(matches!(
         imported.stored,
@@ -174,9 +195,48 @@ fn importing_again_for_a_setup_with_a_profile_replaces_its_layout() {
             ..
         }
     ));
+    assert_eq!(fixture.profiles().len(), 1);
+}
 
+#[test]
+fn a_setup_with_a_profile_keeps_it_and_the_import_is_stored_unbound() {
+    let fixture = Fixture::new(laptop_only());
+    import(&fixture, FITTING, Some("first"), None).unwrap();
+    let before = fixture.profiles();
     let changed = FITTING.replace("--primary ", "");
-    let imported = import(&fixture, &changed, None, None).unwrap();
+
+    let error = import(&fixture, &changed, None, None).unwrap_err();
+    assert!(matches!(error, ImportError::NameRequired), "{error}");
+
+    let imported = import(&fixture, &changed, None, Some("file")).unwrap();
+    assert_eq!(
+        imported.stored,
+        ImportedAs::Layout {
+            name: "file".to_owned(),
+            unmatched: Vec::new(),
+            existing_profile: Some("first".to_owned()),
+        }
+    );
+    // `--name` names the unbound layout.
+    let imported = import(&fixture, &changed, Some("mine"), Some("file")).unwrap();
+    assert!(matches!(
+        &imported.stored,
+        ImportedAs::Layout { name, .. } if name == "mine"
+    ));
+    assert_eq!(fixture.profiles(), before);
+    // The unbound layout is bound to the connected monitors, so it can be applied.
+    let layout = fixture.store().layouts().load("mine").unwrap().value.layout;
+    assert_eq!(layout.outputs[&MonitorId::Internal], settings(0, false));
+    assert!(layout.outputs.contains_key(&monitor(1)));
+}
+
+#[test]
+fn replace_changes_the_layout_of_the_profile_of_the_setup() {
+    let fixture = Fixture::new(laptop_only());
+    import(&fixture, FITTING, None, None).unwrap();
+    let name = fixture.profiles()[0].name.clone();
+    let changed = FITTING.replace("--primary ", "");
+    let imported = import_with(&fixture, &changed, None, None, true).unwrap();
     assert!(matches!(
         imported.stored,
         ImportedAs::Profile {
@@ -191,18 +251,82 @@ fn importing_again_for_a_setup_with_a_profile_replaces_its_layout() {
         profiles[0].layout.outputs[&MonitorId::Internal],
         settings(0, false)
     );
+    // Without a profile it is just a new one.
+    let empty = Fixture::new(laptop_only());
+    let imported = import_with(&empty, FITTING, None, None, true).unwrap();
+    assert!(matches!(
+        imported.stored,
+        ImportedAs::Profile {
+            result: SaveKind::Created,
+            ..
+        }
+    ));
 }
 
 #[test]
-fn a_name_is_refused_when_the_setup_has_a_profile_already() {
+fn replace_with_a_name_is_refused_and_changes_nothing() {
     let fixture = Fixture::new(laptop_only());
     import(&fixture, FITTING, Some("first"), None).unwrap();
-    let error = import(&fixture, FITTING, Some("second"), None).unwrap_err();
-    assert!(
-        matches!(&error, ImportError::SetupHasProfile(n) if n == "first"),
-        "{error}"
+    let before = fixture.profiles();
+    let changed = FITTING.replace("--primary ", "");
+    let error = import_with(&fixture, &changed, Some("second"), None, true).unwrap_err();
+    assert!(matches!(error, ImportError::ReplaceWithName), "{error}");
+    assert_eq!(fixture.profiles(), before);
+    assert!(fixture.store().layouts().list().unwrap().items.is_empty());
+}
+
+#[test]
+fn a_laptop_only_script_does_not_bind_to_the_docked_setup() {
+    let fixture = Fixture::new(laptop_only());
+    let imported = import(&fixture, LAPTOP_ONLY_SCRIPT, None, Some("laptop")).unwrap();
+    // The connected monitor the script does not mention would be switched off on apply.
+    assert_eq!(
+        unmatched_of(&imported),
+        [("DP-1".to_owned(), UnmatchedReason::NotInScript)]
     );
-    assert_eq!(fixture.profiles().len(), 1);
+    assert!(fixture.profiles().is_empty());
+    let layout = fixture
+        .store()
+        .layouts()
+        .load("laptop")
+        .unwrap()
+        .value
+        .layout;
+    assert_eq!(layout.outputs.len(), 1);
+    // The same script matches when the laptop is alone.
+    let alone = Fixture::new(FakeDisplay::new([output("eDP-1", None, settings(0, true))]));
+    let imported = import(&alone, LAPTOP_ONLY_SCRIPT, None, None).unwrap();
+    assert!(matches!(imported.stored, ImportedAs::Profile { .. }));
+}
+
+#[test]
+fn an_unmatched_import_names_every_output_that_did_not_match() {
+    let fixture = Fixture::new(laptop_only());
+    // DP-9 is enabled but absent, DP-1 is connected but unmentioned.
+    let imported = import(&fixture, FOREIGN, None, Some("travel")).unwrap();
+    assert_eq!(
+        unmatched_of(&imported),
+        [
+            ("DP-9".to_owned(), UnmatchedReason::NotConnected),
+            ("DP-1".to_owned(), UnmatchedReason::NotInScript),
+        ]
+    );
+}
+
+#[test]
+fn a_script_for_other_machines_connector_names_binds_to_what_sits_there() {
+    // No EDID in a script: the same connector names bind to whatever monitor is on them.
+    let fixture = Fixture::new(FakeDisplay::new([
+        output("eDP-1", None, settings(0, true)),
+        output("DP-1", Some(edid(9)), OutputConfig::Disabled),
+    ]));
+    import(&fixture, FITTING, None, None).unwrap();
+    assert!(
+        fixture.profiles()[0]
+            .layout
+            .outputs
+            .contains_key(&monitor(9))
+    );
 }
 
 #[test]
@@ -384,10 +508,24 @@ fn export_fails_for_an_unknown_name_and_for_monitors_that_are_not_connected() {
             },
         })
         .unwrap();
-    assert!(matches!(
-        export(&fixture, Some("far")).unwrap_err(),
-        ExportError::Resolve(_)
-    ));
+    let error = export(&fixture, Some("far")).unwrap_err();
+    assert!(matches!(error, ExportError::Resolve(_)), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("not connected"), "{message}");
+    assert!(!message.contains("MonitorNotConnected"), "{message}");
+}
+
+#[test]
+fn export_of_an_imported_layout_for_an_absent_connector_says_why() {
+    let fixture = Fixture::new(laptop_only());
+    import(&fixture, FOREIGN, None, Some("travel")).unwrap();
+    let error = export(&fixture, Some("travel")).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("known only by the connector it was imported with"),
+        "{message}"
+    );
+    assert!(!message.contains("MonitorNotConnected"), "{message}");
 }
 
 #[test]

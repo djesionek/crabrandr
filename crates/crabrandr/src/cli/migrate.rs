@@ -6,13 +6,14 @@
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
 use anyhow::{Context, bail};
 use serde::Serialize;
 
-use crate::engine::{Engine, ImportedAs, SaveKind, Settings, SystemClock};
+use crate::engine::{Engine, ImportedAs, SaveKind, Settings, SystemClock, UnmatchedReason};
 
 use super::{Env, ExportArgs, ImportArgs};
 
@@ -31,7 +32,20 @@ struct ImportJson {
     /// Only for `profile`: fingerprint of the setup it is bound to.
     #[serde(skip_serializing_if = "Option::is_none")]
     fingerprint: Option<String>,
+    /// Only for `layout`, when the script did not match the connected outputs: which did not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unmatched: Vec<UnmatchedJson>,
+    /// Only for `layout`, when the setup has a profile and `--replace` was not given: its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    existing_profile: Option<String>,
     warnings: Vec<WarningJson>,
+}
+
+#[derive(Serialize)]
+struct UnmatchedJson {
+    connector: String,
+    /// `not_connected`, `not_in_script` or `no_monitor`.
+    reason: &'static str,
 }
 
 #[derive(Serialize)]
@@ -88,10 +102,17 @@ pub(super) fn run_import(
         (text, path.file_stem().and_then(|s| s.to_str()))
     };
     let outputs = env.backend.query()?;
-    let imported =
-        engine(env).import_script(&outputs, env.lid, &text, args.name.as_deref(), stem)?;
+    let imported = engine(env).import_script(
+        &outputs,
+        env.lid,
+        &text,
+        args.name.as_deref(),
+        stem,
+        args.replace,
+    )?;
     if json {
-        let (kind, name, result, fingerprint) = match &imported.stored {
+        let (kind, name, result, fingerprint, unmatched, existing_profile) = match &imported.stored
+        {
             ImportedAs::Profile {
                 fingerprint,
                 result,
@@ -101,14 +122,39 @@ pub(super) fn run_import(
                 name,
                 Some(save_result(*result)),
                 Some(fingerprint.to_string()),
+                Vec::new(),
+                None,
             ),
-            ImportedAs::Layout { name } => ("layout", name, None, None),
+            ImportedAs::Layout {
+                name,
+                unmatched,
+                existing_profile,
+            } => (
+                "layout",
+                name,
+                None,
+                None,
+                unmatched
+                    .iter()
+                    .map(|(connector, reason)| UnmatchedJson {
+                        connector: connector.to_string(),
+                        reason: match reason {
+                            UnmatchedReason::NotConnected => "not_connected",
+                            UnmatchedReason::NotInScript => "not_in_script",
+                            UnmatchedReason::NoMonitor => "no_monitor",
+                        },
+                    })
+                    .collect(),
+                existing_profile.clone(),
+            ),
         };
         let shown = ImportJson {
             kind,
             name: name.clone(),
             result,
             fingerprint,
+            unmatched,
+            existing_profile,
             warnings: imported
                 .warnings
                 .iter()
@@ -136,11 +182,31 @@ pub(super) fn run_import(
                 writeln!(out, "Profile `{name}` holds the script's layout already.")?
             }
         },
-        ImportedAs::Layout { name } => writeln!(
-            out,
-            "The script does not match the connected monitors, so it is stored as the unbound \
-             layout `{name}`."
-        )?,
+        ImportedAs::Layout {
+            name,
+            unmatched,
+            existing_profile,
+        } => {
+            if let Some(profile) = existing_profile {
+                writeln!(
+                    out,
+                    "This setup has the profile `{profile}` already, so the script is stored as \
+                     the unbound layout `{name}`. To replace the profile's layout, import again \
+                     with --replace."
+                )?;
+            } else {
+                let which: Vec<String> = unmatched
+                    .iter()
+                    .map(|(connector, reason)| format!("{connector} ({})", reason.text()))
+                    .collect();
+                writeln!(
+                    out,
+                    "The script does not match the connected monitors: {}. It is stored as the \
+                     unbound layout `{name}`.",
+                    which.join(", ")
+                )?;
+            }
+        }
     }
     for w in &imported.warnings {
         writeln!(out, "Warning: line {}: {}", w.line, w.message)?;
@@ -166,9 +232,11 @@ pub(super) fn run_export(
     let script = engine(env).export_script(&outputs, env.lid, args.profile.as_deref())?;
     if let Some(path) = &args.output {
         // `create_new` refuses an existing file, also a symbolic link.
+        // Mode 0755, like the scripts ARandR writes (still subject to the umask).
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o755)
             .open(path)
             .map_err(|error| match error.kind() {
                 io::ErrorKind::AlreadyExists => anyhow::anyhow!(

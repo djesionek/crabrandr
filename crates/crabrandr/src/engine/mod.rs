@@ -35,7 +35,7 @@
 
 mod migrate;
 
-pub use migrate::{ExportError, ImportError, Imported, ImportedAs};
+pub use migrate::{ExportError, ImportError, Imported, ImportedAs, UnmatchedReason};
 
 use std::{
     path::Path,

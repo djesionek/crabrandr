@@ -16,10 +16,31 @@ use crabrandr_core::{
 
 use super::{Engine, EngineError, SaveKind, fingerprint};
 
+/// Why one connector kept a script from matching the connected monitors (R-MIG-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmatchedReason {
+    /// The script enables it, but nothing is connected to it.
+    NotConnected,
+    /// A monitor is connected to it, but the script does not mention it.
+    NotInScript,
+    /// A monitor is connected to it, but no monitor identity could be made for it.
+    NoMonitor,
+}
+
+impl UnmatchedReason {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NotConnected => "enabled in the script but not connected",
+            Self::NotInScript => "connected but not in the script",
+            Self::NoMonitor => "connected but its monitor cannot be identified",
+        }
+    }
+}
+
 /// Where an imported script ended up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportedAs {
-    /// Its enabled outputs are all connected: the layout was saved as the profile for the
+    /// The script matches the connected outputs: the layout was saved as the profile for the
     /// current setup.
     Profile {
         fingerprint: Fingerprint,
@@ -28,8 +49,14 @@ pub enum ImportedAs {
         result: SaveKind,
         name: String,
     },
-    /// Some enabled output is not connected: the layout was stored unbound, by name.
-    Layout { name: String },
+    /// The layout was stored unbound, by name: the script does not match the connected
+    /// outputs (`unmatched` says which do not), or it does but the setup has the profile
+    /// `existing_profile` already and `replace` was not asked for.
+    Layout {
+        name: String,
+        unmatched: Vec<(ConnectorName, UnmatchedReason)>,
+        existing_profile: Option<String>,
+    },
 }
 
 /// What [`Engine::import_script`] did.
@@ -49,10 +76,7 @@ pub enum ImportError {
     Invalid(LayoutError),
     #[error(transparent)]
     Setup(EngineError),
-    #[error(
-        "the script does not fit the connected monitors, so it is stored as a layout, which \
-         needs a name: give one with --name"
-    )]
+    #[error("the script is stored as a layout, which needs a name: give one with --name")]
     NameRequired,
     /// Profile files that cannot be read; one might be the profile for this setup.
     #[error(
@@ -62,10 +86,8 @@ pub enum ImportError {
         if .0.len() == 1 { "it" } else { "them" }
     )]
     Unreadable(Vec<String>),
-    #[error(
-        "this setup has the profile `{0}` already; import without a name to replace its layout"
-    )]
-    SetupHasProfile(String),
+    #[error("--replace changes the profile of this setup and cannot be combined with --name")]
+    ReplaceWithName,
     #[error("a {kind} called `{name}` exists already; choose another name")]
     NameTaken { kind: &'static str, name: String },
     #[error(transparent)]
@@ -79,6 +101,21 @@ fn first_warning(warnings: &[ImportWarning]) -> String {
     }
 }
 
+fn resolve_message(error: &ResolveError) -> String {
+    let ResolveError::MonitorNotConnected(monitor) = error;
+    if monitor.is_low_confidence() {
+        // An imported script has no EDID: the monitor is known by its connector name alone,
+        // which the layout does not keep in a readable form.
+        format!(
+            "the layout is for a monitor known only by the connector it was imported with \
+             ({monitor}), and no connected monitor is on that connector; it cannot be written \
+             as a script"
+        )
+    } else {
+        format!("the layout is for the monitor {monitor}, which is not connected")
+    }
+}
+
 /// Why [`Engine::export_script`] wrote nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
@@ -89,7 +126,7 @@ pub enum ExportError {
     #[error(transparent)]
     Setup(EngineError),
     /// The layout names a monitor that is not connected, so connectors cannot be named.
-    #[error("cannot name the outputs for the connected monitors: {0}")]
+    #[error("{}", resolve_message(.0))]
     Resolve(ResolveError),
     /// More than one primary output: a script cannot say that.
     #[error("the layout cannot be written as a script: {0}")]
@@ -99,19 +136,23 @@ pub enum ExportError {
 impl Engine {
     /// Imports the text of an ARandR script (R-MIG-1, R-MIG-3).
     ///
-    /// If every enabled output of the script is connected, the layout is bound to the
-    /// connected monitors and saved as the profile for the current setup: a new profile
-    /// (called `name`, or named after the monitors, R-PROF-6), or, when the setup has one,
-    /// that profile with its layout replaced. Giving a `name` then is refused, as it cannot
-    /// say which of the two is meant. Otherwise the layout is stored unbound under `name`,
-    /// or `fallback_name` (the script's file name) without one; connected outputs keep their
-    /// monitor identity, the others get the identity of their connector alone, so applying
-    /// it fails until the layout is assigned to monitors. A layout or profile of that
-    /// name is never overwritten.
+    /// The script matches the connected outputs if every output it enables is connected and
+    /// every connected output appears in it, on or off; entries that are off and not
+    /// connected are left out. A connected output that has no monitor identity counts as not
+    /// matching. A match is bound to the connected monitors and saved as the profile for the
+    /// current setup: a new profile (called `name`, or named after the monitors, R-PROF-6).
+    /// If the setup has one already, it is left alone and the layout is stored unbound
+    /// (`existing_profile` is set), unless `replace` is set: then that profile's layout is
+    /// replaced. `replace` with a `name` is refused, as a profile is not renamed here.
     ///
-    /// A script with an output that is disabled and not connected still matches: such an
-    /// entry is left out. A script that enables no output, or cannot be applied
-    /// (negative position), is refused.
+    /// Otherwise the layout is stored unbound under `name`, or `fallback_name` (the
+    /// script's file name) without one; connected outputs keep their monitor identity, the
+    /// others get the identity of their connector alone, so applying it fails until the
+    /// layout is assigned to monitors. A layout or profile of that name is never
+    /// overwritten.
+    ///
+    /// A script that enables no output, or cannot be applied (negative position), is
+    /// refused.
     pub fn import_script(
         &self,
         outputs: &[Output],
@@ -119,7 +160,11 @@ impl Engine {
         text: &str,
         name: Option<&str>,
         fallback_name: Option<&str>,
+        replace: bool,
     ) -> Result<Imported, ImportError> {
+        if replace && name.is_some() {
+            return Err(ImportError::ReplaceWithName);
+        }
         let parsed = parse_script(text);
         let script = parsed.layout;
         if !script.outputs.values().any(OutputConfig::is_enabled) {
@@ -128,37 +173,74 @@ impl Engine {
         script.validate().map_err(ImportError::Invalid)?;
         let (setup, identities) =
             fingerprint(outputs, lid, self.settings.lid_aware).map_err(ImportError::Setup)?;
-        let connected = |connector: &ConnectorName| {
-            outputs
-                .iter()
-                .any(|o| &o.connector == connector && o.connection == Connection::Connected)
-        };
-        let fits = script
-            .outputs
-            .iter()
-            .all(|(connector, config)| !config.is_enabled() || connected(connector));
+        let is_connected = |output: &&Output| output.connection == Connection::Connected;
+        let mut unmatched = Vec::new();
+        for (connector, config) in &script.outputs {
+            if config.is_enabled()
+                && !outputs
+                    .iter()
+                    .filter(is_connected)
+                    .any(|o| &o.connector == connector)
+            {
+                unmatched.push((connector.clone(), UnmatchedReason::NotConnected));
+            }
+        }
+        for output in outputs.iter().filter(is_connected) {
+            if !script.outputs.contains_key(&output.connector) {
+                unmatched.push((output.connector.clone(), UnmatchedReason::NotInScript));
+            } else if setup.setup.monitor_of(&output.connector).is_none() {
+                unmatched.push((output.connector.clone(), UnmatchedReason::NoMonitor));
+            }
+        }
         let warnings = parsed.warnings;
-        if !fits {
+        // Connected outputs keep their monitor, the others are known by connector alone.
+        let layout = Layout {
+            outputs: script
+                .outputs
+                .iter()
+                .filter_map(|(connector, config)| {
+                    let id = match setup.setup.monitor_of(connector) {
+                        Some(id) => id.clone(),
+                        None if !unmatched.is_empty() => {
+                            identify(connector, None, None, connector.is_internal()).id
+                        }
+                        // Off and not connected: no monitor to bind it to.
+                        None => return None,
+                    };
+                    Some((id, *config))
+                })
+                .collect(),
+        };
+        let mut existing_profile = None;
+        let mut listing = None;
+        if unmatched.is_empty() {
+            let profiles = self.store.profiles();
+            let found = profiles.list().map_err(ImportError::Store)?;
+            if !found.problems.is_empty() {
+                return Err(ImportError::Unreadable(
+                    found
+                        .problems
+                        .iter()
+                        .map(|(name, _)| format!("{name}.toml"))
+                        .collect(),
+                ));
+            }
+            let matched = match_profile(
+                found.items.iter().map(|stored| &stored.value),
+                &setup.fingerprint,
+            );
+            let same_layout = matched.is_some_and(|profile| profile.layout == layout);
+            if let (Some(profile), false, false) = (matched, replace, same_layout) {
+                existing_profile = Some(profile.name.clone());
+            } else {
+                listing = Some(found);
+            }
+        }
+        let Some(mut listing) = listing else {
             let name = name
                 .or(fallback_name)
                 .ok_or(ImportError::NameRequired)?
                 .to_owned();
-            let layout = Layout {
-                outputs: script
-                    .outputs
-                    .iter()
-                    .map(|(connector, config)| {
-                        let id = setup
-                            .setup
-                            .monitor_of(connector)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                identify(connector, None, None, connector.is_internal()).id
-                            });
-                        (id, *config)
-                    })
-                    .collect(),
-            };
             let layouts = self.store.layouts();
             if layouts.contains(&name).map_err(ImportError::Store)? {
                 return Err(ImportError::NameTaken {
@@ -173,39 +255,21 @@ impl Engine {
                 })
                 .map_err(ImportError::Store)?;
             return Ok(Imported {
-                stored: ImportedAs::Layout { name },
+                stored: ImportedAs::Layout {
+                    name,
+                    unmatched,
+                    existing_profile,
+                },
                 warnings,
             });
-        }
-        let layout = Layout {
-            outputs: script
-                .outputs
-                .iter()
-                .filter_map(|(connector, config)| {
-                    Some((setup.setup.monitor_of(connector)?.clone(), *config))
-                })
-                .collect(),
         };
         let profiles = self.store.profiles();
-        let mut listing = profiles.list().map_err(ImportError::Store)?;
-        if !listing.problems.is_empty() {
-            return Err(ImportError::Unreadable(
-                listing
-                    .problems
-                    .iter()
-                    .map(|(name, _)| format!("{name}.toml"))
-                    .collect(),
-            ));
-        }
-        let matched = match_profile(
-            listing.items.iter().map(|stored| &stored.value),
-            &setup.fingerprint,
-        )
-        .map(|profile| profile.name.clone());
-        if let (Some(existing), Some(_)) = (matched, name) {
-            return Err(ImportError::SetupHasProfile(existing));
-        }
         if let Some(name) = name
+            && match_profile(
+                listing.items.iter().map(|stored| &stored.value),
+                &setup.fingerprint,
+            )
+            .is_none()
             && profiles.contains(name).map_err(ImportError::Store)?
         {
             return Err(ImportError::NameTaken {
