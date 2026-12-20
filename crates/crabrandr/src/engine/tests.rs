@@ -1051,6 +1051,26 @@ fn a_record_that_cannot_be_removed_after_an_apply_is_a_warning_and_the_layout_is
     assert!(f.shows(&extended_resolved()));
 }
 
+#[test]
+fn an_unreadable_profile_file_lets_the_apply_through_but_stops_the_save() {
+    let mut f = Fixture::new(laptop_only());
+    let dir = f.dir.path().join("config").join("profiles");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("broken.toml"), "this is not a profile").unwrap();
+    let mut backend = f.display.backend();
+    let applied = f
+        .engine
+        .apply(&mut backend, &request(LayoutSource::Layout(extended())))
+        .unwrap();
+    assert!(f.shows(&extended_resolved()), "the layout was applied");
+    assert_eq!(applied.saved, SaveResult::Off);
+    let Some(RecordProblem::NotSaved(files)) = &applied.record_problem else {
+        panic!("{applied:?}");
+    };
+    assert!(files.contains("broken.toml"), "{files}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing was saved");
+}
+
 // --- Second review: record problems never skip the rescue; a panel behind a closed lid --
 
 /// Puts a directory where the record file is, so it can be neither read nor removed.
@@ -1875,9 +1895,13 @@ fn a_failed_rename_puts_the_old_layout_back() {
     let outputs = f.backend.query().unwrap();
     let error = f
         .engine
-        .save_current_with(&outputs, OPEN, Some("work"), |_, _, _| {
-            Err(StoreError::Changed("mine".into()))
-        })
+        .save_current_with(
+            &outputs,
+            OPEN,
+            Some("work"),
+            |profiles, stored| profiles.save(stored),
+            |_, _, _| Err(StoreError::Changed("mine".into())),
+        )
         .unwrap_err();
     assert!(
         matches!(
@@ -1902,10 +1926,16 @@ fn a_failed_rename_that_cannot_be_undone_says_what_state_it_left() {
     let outputs = f.backend.query().unwrap();
     let error = f
         .engine
-        .save_current_with(&outputs, OPEN, Some("work"), |profiles, from, _| {
-            profiles.delete(from).unwrap();
-            Err(StoreError::Changed(from.to_owned()))
-        })
+        .save_current_with(
+            &outputs,
+            OPEN,
+            Some("work"),
+            |profiles, stored| profiles.save(stored),
+            |profiles, from, _| {
+                profiles.delete(from).unwrap();
+                Err(StoreError::Changed(from.to_owned()))
+            },
+        )
         .unwrap_err();
     assert!(
         matches!(
@@ -1922,18 +1952,16 @@ fn a_failed_rename_that_cannot_be_undone_says_what_state_it_left() {
 
 #[test]
 fn a_layout_write_that_fails_renames_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new(laptop_only());
     f.create_profile("mine", f.fingerprint(), panel_only());
-    let dir = f.dir.path().join("config/profiles");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
     let outputs = f.backend.query().unwrap();
-    let result = f
-        .engine
-        .save_current_with(&outputs, OPEN, Some("work"), |_, _, _| {
-            panic!("the rename must not run when the layout could not be written")
-        });
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = f.engine.save_current_with(
+        &outputs,
+        OPEN,
+        Some("work"),
+        |_, _| Err(StoreError::Changed("mine".into())),
+        |_, _, _| panic!("the rename must not run when the layout could not be written"),
+    );
     assert!(
         matches!(result, Err(SaveCurrentError::Store(_))),
         "{result:?}"

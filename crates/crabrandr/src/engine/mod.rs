@@ -50,7 +50,7 @@ use crabrandr_core::{
         ResolveError, ResolvedLayout, SetupError,
     },
     recovery::{self, ApplyJournal, ApplyRecord, Decision, JournalError, RecordKind},
-    store::{Collection, Listing, ProfileStore, StoreError, generated_name, match_profile},
+    store::{Collection, Listing, ProfileStore, StoreError, Stored, generated_name, match_profile},
     trial::{Trial, TrialError},
 };
 
@@ -245,6 +245,11 @@ pub enum RecordProblem {
     /// it would take the screen back to the layout the record names as the one before.
     #[error("the apply record could not be removed: {0}")]
     NotRemoved(String),
+    /// The layout was applied but not saved, as profile files could not be read and one
+    /// of them might be the profile for this setup; saving could duplicate it. The
+    /// message names the files.
+    #[error("the layout was applied but not saved: cannot read {0}")]
+    NotSaved(String),
 }
 
 /// A trial that is running: applied, not saved.
@@ -268,7 +273,8 @@ pub enum RevertReason {
 /// How a trial ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrialEnd {
-    /// Confirmed: the layout stays and was saved as an apply's would be.
+    /// Confirmed: the layout stays and was saved as an apply's would be; a save skipped
+    /// because a profile file cannot be read shows as [`SaveResult::Off`].
     Confirmed(SaveResult),
     /// The layout before the trial is back.
     Reverted(RevertReason),
@@ -500,12 +506,12 @@ impl Engine {
     ) -> Result<Applied, EngineError> {
         self.execute(backend, RecordKind::Apply, prepared, request.lid)?;
         let record_problem = self.try_forget();
-        let saved = self.save(&prepared.save).map_err(EngineError::Save)?;
+        let (saved, not_saved) = self.save(&prepared.save).map_err(EngineError::Save)?;
         Ok(Applied {
             fingerprint: prepared.save.fingerprint.clone(),
             layout: prepared.target.clone(),
             saved,
-            record_problem,
+            record_problem: record_problem.or(not_saved),
         })
     }
 
@@ -600,7 +606,7 @@ impl Engine {
         }
         match self.trial.confirm(now) {
             Ok(pending) => {
-                let saved = self.save(&pending.save).map_err(EngineError::Save)?;
+                let (saved, _) = self.save(&pending.save).map_err(EngineError::Save)?;
                 Ok(TrialEnd::Confirmed(saved))
             }
             Err(TrialError::Expired) => {
@@ -871,33 +877,55 @@ impl Engine {
 
     /// Saves `pending.layout` as the profile for its fingerprint (R-PROF-7): into the
     /// profile [`match_profile`] picks, or a new one named after the monitors (R-PROF-6).
-    fn save(&self, pending: &PendingSave) -> Result<SaveResult, StoreError> {
+    ///
+    /// Like [`Engine::save_current`] it saves nothing while a profile file cannot be read;
+    /// that is no failure, so the second value says it, for the caller to report.
+    fn save(
+        &self,
+        pending: &PendingSave,
+    ) -> Result<(SaveResult, Option<RecordProblem>), StoreError> {
         if !(self.settings.auto_save && pending.wanted) {
-            return Ok(SaveResult::Off);
+            return Ok((SaveResult::Off, None));
         }
         if let Some((name, fingerprint)) = &pending.source_profile
             && *fingerprint == pending.fingerprint
         {
-            return Ok(SaveResult::Unchanged(name.clone()));
+            return Ok((SaveResult::Unchanged(name.clone()), None));
         }
         let mut listing = self.store.profiles().list()?;
+        if !listing.problems.is_empty() {
+            let files: Vec<String> = listing
+                .problems
+                .iter()
+                .map(|(name, _)| format!("{name}.toml"))
+                .collect();
+            return Ok((
+                SaveResult::Off,
+                Some(RecordProblem::NotSaved(files.join(", "))),
+            ));
+        }
         let (kind, name) = self.bind_layout(
             &mut listing,
             &pending.fingerprint,
             &pending.layout,
             &pending.identities,
             None,
+            |profiles, stored| profiles.save(stored),
         )?;
-        Ok(match kind {
-            SaveKind::Created => SaveResult::Created(name),
-            SaveKind::Replaced => SaveResult::Replaced(name),
-            SaveKind::Unchanged => SaveResult::Unchanged(name),
-        })
+        Ok((
+            match kind {
+                SaveKind::Created => SaveResult::Created(name),
+                SaveKind::Replaced => SaveResult::Replaced(name),
+                SaveKind::Unchanged => SaveResult::Unchanged(name),
+            },
+            None,
+        ))
     }
 
     /// The step `apply`'s save and [`Engine::save_current`] share: puts `layout` into the
     /// profile of `listing` that [`match_profile`] picks for `fingerprint`, or, when there
     /// is none, into a new one called `new_name` or, without one, named after `identities`.
+    /// `write` writes a replaced profile, so a test can make that fail.
     fn bind_layout(
         &self,
         listing: &mut Listing<Profile>,
@@ -905,6 +933,7 @@ impl Engine {
         layout: &Layout,
         identities: &[MonitorIdentity],
         new_name: Option<&str>,
+        write: impl FnOnce(&Collection<Profile>, &mut Stored<Profile>) -> Result<(), StoreError>,
     ) -> Result<(SaveKind, String), StoreError> {
         let profiles = self.store.profiles();
         let matched = match_profile(
@@ -924,7 +953,7 @@ impl Engine {
             }
             Some(stored) => {
                 stored.value.layout = layout.clone();
-                profiles.save(stored)?;
+                write(profiles, stored)?;
                 Ok((SaveKind::Replaced, stored.value.name.clone()))
             }
             None => {
@@ -964,17 +993,23 @@ impl Engine {
         lid: Option<LidReading>,
         name: Option<&str>,
     ) -> Result<SavedCurrent, SaveCurrentError> {
-        self.save_current_with(outputs, lid, name, |profiles, from, to| {
-            profiles.rename(from, to)
-        })
+        self.save_current_with(
+            outputs,
+            lid,
+            name,
+            |profiles, stored| profiles.save(stored),
+            |profiles, from, to| profiles.rename(from, to),
+        )
     }
 
-    /// [`Engine::save_current`] with the rename given, so a test can make it fail.
+    /// [`Engine::save_current`] with the layout write and the rename given, so a test can
+    /// make them fail.
     fn save_current_with(
         &self,
         outputs: &[Output],
         lid: Option<LidReading>,
         name: Option<&str>,
+        write: impl FnOnce(&Collection<Profile>, &mut Stored<Profile>) -> Result<(), StoreError>,
         rename: impl FnOnce(&Collection<Profile>, &str, &str) -> Result<(), StoreError>,
     ) -> Result<SavedCurrent, SaveCurrentError> {
         match self.journal.path().try_exists() {
@@ -1027,7 +1062,14 @@ impl Engine {
             return Err(SaveCurrentError::NameTaken(name.to_owned()));
         }
         let (kind, bound) = self
-            .bind_layout(&mut listing, &setup.fingerprint, &layout, &identities, name)
+            .bind_layout(
+                &mut listing,
+                &setup.fingerprint,
+                &layout,
+                &identities,
+                name,
+                write,
+            )
             .map_err(SaveCurrentError::Store)?;
         let (Some(to), Some((from, previous))) = (rename_to, matched) else {
             return Ok(SavedCurrent {

@@ -86,7 +86,9 @@ Unless `--no-save` is given or `auto_save = false` in `config.toml`, the layout 
 as the profile for the connected setup, replacing the layout of the profile that has this
 fingerprint (R-PROF-7). Applying an unbound layout therefore binds it to the current setup:
 the profile is created, named after the monitors' models, if the setup has none. Applying
-the profile that already is the one for this setup writes nothing.
+the profile that already is the one for this setup writes nothing. If a profile file cannot
+be read, the layout is still applied but not saved, as that file might be the profile for
+this setup; the command says so in a warning that names the file. `save` refuses likewise.
 
 Before it applies, the command settles an apply that an earlier process did not finish
 (SPEC §7 case 11): it puts the previous layout back, and lights an output if none is lit. A
@@ -125,7 +127,7 @@ Output is `Applied profile `<name>`.` (or `layout`), a line on what was saved, a
 
 | Field | Type | Meaning |
 |---|---|---|
-| `result` | string | `off` (`--no-save` or `auto_save = false`), `unchanged` (the profile for this setup held this layout), `created` or `replaced`. |
+| `result` | string | `off` (`--no-save`, `auto_save = false`, or a profile file that cannot be read), `unchanged` (the profile for this setup held this layout), `created` or `replaced`. |
 | `profile` | string or null | The profile for this setup after the apply; null when `result` is `off`. |
 
 ## `save`

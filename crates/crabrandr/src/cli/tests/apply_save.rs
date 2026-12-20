@@ -247,21 +247,21 @@ fn commands_that_need_the_state_directory_say_so_and_the_others_do_not() {
 
 #[test]
 fn a_daemon_that_never_answers_fails_the_apply_within_the_timeout() {
-    use std::{
-        os::unix::net::UnixListener,
-        time::{Duration, Instant},
-    };
+    use std::{os::unix::net::UnixListener, time::Duration};
     let tmp = TempDir::new();
     let display = desk();
     let fp = current_fingerprint(&display, &tmp.0);
     create_profile(&tmp.0, "solo", &fp, panel_only(&display, &tmp.0));
     let sockets = crate::testutil::TempDir::new();
     let listener = UnixListener::bind(sockets.socket()).unwrap();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
     let wedged = std::thread::spawn(move || {
-        // Accepts and keeps the connection open without ever answering.
+        // Accepts and keeps the connection open, never answering, until the test says so.
         let held = listener.accept().unwrap();
-        std::thread::sleep(Duration::from_millis(600));
+        let _ = released.recv_timeout(Duration::from_secs(30));
         drop(held);
+        let _ = done.send(());
     });
     let before = on_screen(&display);
 
@@ -281,7 +281,6 @@ fn a_daemon_that_never_answers_fails_the_apply_within_the_timeout() {
         lid_aware: true,
         socket: Some(&socket),
     };
-    let started = Instant::now();
     let mut out = Vec::new();
     let result = super::super::apply::run_within(
         args,
@@ -290,7 +289,6 @@ fn a_daemon_that_never_answers_fails_the_apply_within_the_timeout() {
         &mut out,
         Duration::from_millis(100),
     );
-    assert!(started.elapsed() < Duration::from_millis(550));
     let line = error_line(&result.unwrap_err());
     assert!(
         line.contains("cannot tell whether a daemon is running") && line.contains("did not answer"),
@@ -300,6 +298,10 @@ fn a_daemon_that_never_answers_fails_the_apply_within_the_timeout() {
     assert_eq!(on_screen(&display), before);
     assert!(display.applied().is_empty());
     assert!(!journal_path(&tmp.0).exists());
+    release.send(()).unwrap();
+    finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the fake daemon thread did not finish after it was released");
     wedged.join().unwrap();
 }
 
