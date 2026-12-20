@@ -489,12 +489,18 @@ fn without_a_process_descriptor_the_exit_is_noticed_while_a_background_child_hol
         group,
         None,
         (&mut stdout, &mut stderr),
-        Instant::now() + Duration::from_secs(60),
+        Instant::now() + Duration::from_secs(10),
     )
     .unwrap();
     assert_eq!(finish, Finish::Exited(Some(0)));
+    // The background `sleep` still holds both pipes: the exit was noticed without them
+    // closing, which is what the short wake-up is for.
     assert!(
-        start.elapsed() < Duration::from_secs(20),
+        !stdout.is_closed() && !stderr.is_closed(),
+        "the pipes were closed when the exit was noticed"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
         "took {:?}",
         start.elapsed()
     );
@@ -630,6 +636,152 @@ fn a_non_utf8_environment_value_does_not_panic_the_real_hook_path() {
         "the helper failed ({status}):\n{out}\n{err}"
     );
     // The filter must have matched the helper, or this proves nothing.
+    assert!(
+        out.contains("1 passed"),
+        "the helper did not run:\n{out}\n{err}"
+    );
+}
+
+/// Set in the environment of the re-run test binary, see below.
+const SIGCHLD_MARKER: &str = "CRABRANDR_HOOKS_TEST_SIGCHLD_IGNORED";
+const SIGCHLD_HELPER_NAME: &str =
+    "hooks::tests::helper_runs_hooks_while_sigchld_was_inherited_as_ignored";
+
+/// Whether SIGCHLD (signal 17) is ignored in this process, from `SigIgn` in `/proc`.
+fn sigchld_is_ignored() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigIgn:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        })
+        .is_some_and(|mask| mask & (1 << (17 - 1)) != 0)
+}
+
+/// Not a test of its own: the child half of
+/// `hooks_report_correctly_when_sigchld_is_inherited_as_ignored`. Run normally it does
+/// nothing; re-run with SIGCHLD ignored it runs real hooks after the reset.
+#[test]
+fn helper_runs_hooks_while_sigchld_was_inherited_as_ignored() {
+    if std::env::var_os(SIGCHLD_MARKER).is_none() {
+        return;
+    }
+    assert!(sigchld_is_ignored(), "SIGCHLD is not ignored in the helper");
+
+    // An exit code, with its output. The first hook of the process, run from inside a tokio
+    // runtime as the daemon does: the runner resets SIGCHLD itself, nothing else does.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = runtime
+        .block_on(async {
+            SystemRunner.run(
+                &real_spec("echo out; echo err >&2; exit 3", &[]),
+                HANG_GUARD,
+            )
+        })
+        .expect("a hook that exits with a code is a result, not a spawn error");
+    assert_eq!(result.finish, Finish::Exited(Some(3)));
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "out\n");
+    assert_eq!(String::from_utf8_lossy(&result.stderr), "err\n");
+    assert!(!sigchld_is_ignored(), "the runner left SIGCHLD ignored");
+
+    // Success leaves a background child of the hook alone.
+    let dir = TempDir::new();
+    let pidfile = dir.path().join("bg.pid");
+    let _cleanup = KillPidOnDrop(pidfile.clone());
+    let result = SystemRunner
+        .run(
+            &real_spec(
+                &format!(
+                    "sleep 600 >/dev/null 2>&1 & echo $! > '{}'",
+                    pidfile.display()
+                ),
+                &[],
+            ),
+            HANG_GUARD,
+        )
+        .expect("a hook that exits 0 is a result, not a spawn error");
+    assert_eq!(result.finish, Finish::Exited(Some(0)));
+    let pid: u32 = fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!is_gone(pid), "the background child {pid} was killed");
+
+    // A hook that runs too long is reported as timed out, in time.
+    let start = Instant::now();
+    let result = SystemRunner
+        .run(&real_spec("sleep 600", &[]), Duration::from_millis(300))
+        .expect("a timed-out hook is a result, not a spawn error");
+    assert_eq!(result.finish, Finish::TimedOut);
+    assert!(start.elapsed() < HANG_GUARD, "took {:?}", start.elapsed());
+}
+
+#[test]
+fn hooks_report_correctly_when_sigchld_is_inherited_as_ignored() {
+    assert!(
+        sh_available()
+            && std::path::Path::new("/usr/bin/env").exists()
+            && std::path::Path::new("/proc/self/status").exists(),
+        "this test needs /bin/sh, /usr/bin/env and /proc"
+    );
+    // Ignoring a signal is inherited across exec, so the test binary is re-run through an
+    // `env` that ignores SIGCHLD: this process's own disposition stays untouched.
+    let mut child = Command::new("/usr/bin/env")
+        .args(["--ignore-signal=CHLD"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            SIGCHLD_HELPER_NAME,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(SIGCHLD_MARKER, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > HANG_GUARD * 2 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the re-run test binary did not finish");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(
+        status.code() != Some(125),
+        "`env --ignore-signal` is missing (exit status 125): this test needs GNU coreutils \
+         8.31 or newer:\n{out}\n{err}"
+    );
+    assert!(
+        status.success(),
+        "the helper failed ({status}):\n{out}\n{err}"
+    );
     assert!(
         out.contains("1 passed"),
         "the helper did not run:\n{out}\n{err}"

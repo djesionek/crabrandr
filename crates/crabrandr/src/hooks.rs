@@ -477,6 +477,32 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
+/// Makes sure SIGCHLD is not ignored, before any hook is started.
+///
+/// A process started with SIGCHLD ignored (some supervisors and shells do that) passes it on
+/// across `exec`; the kernel then reaps every child at once, so waiting for a hook fails
+/// with ECHILD, its exit code and output are lost and the group kill can hit a reused id.
+/// Registering a tokio listener for SIGCHLD replaces the inherited `SIG_IGN` with a handler
+/// (no `unsafe` here); the handler stays installed after the listener and the throwaway
+/// runtime are dropped, and hooks start with the default disposition again.
+///
+/// [`SystemRunner::run`] calls it once, before the first hook is started, so no entry point
+/// has to remember it. It only enters the throwaway runtime (it does not block on it), so
+/// it is fine to call from inside another tokio runtime, as the daemon does.
+fn reset_sigchld() -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let guard = runtime.enter();
+    let listener = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child());
+    drop(guard);
+    // Plain `drop` of a runtime panics inside another runtime's context (the daemon's);
+    // this one never blocks.
+    runtime.shutdown_background();
+    drop(listener?);
+    Ok(())
+}
+
 /// Runs processes for real: see the [module docs](self) for what each one gets.
 ///
 /// One thread does everything: the pipes are non-blocking and are read when `poll` says
@@ -504,6 +530,17 @@ fn kill_group(group: Option<rustix::process::Pid>) {
 
 impl ProcessRunner for SystemRunner {
     fn run(&self, spec: &CommandSpec, timeout: Duration) -> io::Result<ProcessResult> {
+        static RESET: std::sync::OnceLock<Result<(), (io::ErrorKind, String)>> =
+            std::sync::OnceLock::new();
+        // Once per process, before any hook starts; a failure is reported for every hook.
+        if let Err((kind, message)) =
+            RESET.get_or_init(|| reset_sigchld().map_err(|error| (error.kind(), error.to_string())))
+        {
+            return Err(io::Error::new(
+                *kind,
+                format!("could not reset SIGCHLD: {message}"),
+            ));
+        }
         let mut child = Command::new(&spec.program)
             .args(&spec.args)
             .env_clear()
@@ -583,10 +620,11 @@ fn await_finish(
         if now >= deadline {
             // Killing by group id is safe only because nothing in this crate reaps children
             // elsewhere (no `wait(-1)`, no other `Child` waited for behind our back) and
-            // SIGCHLD is never ignored: an unreaped or failed-to-wait child stays a zombie
-            // that holds its pid (and so the group id), so the id cannot be reused by an
-            // unrelated process before this kill. The same holds for the kill after a
-            // failed wait above.
+            // SIGCHLD is not ignored (`SystemRunner::run` resets it before the first hook is started, even
+            // if we were started with it ignored): an unreaped or failed-to-wait child stays
+            // a zombie that holds its pid (and so the group id), so the id cannot be reused
+            // by an unrelated process before this kill. The same holds for the kill after
+            // a failed wait above.
             kill_group(group);
             // Reaped once killed; bounded in case something unkillable holds it.
             let reap_by = Instant::now() + REAP_GRACE;
@@ -639,7 +677,7 @@ fn wait_ready(
         Wake::Process(None) => timeout.min(POLL_FALLBACK),
         Wake::Pipes => timeout,
     };
-    let timeout_for_sleep = timeout;
+    let sleep_if_poll_fails = timeout;
     let timeout = rustix::event::Timespec {
         tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
         tv_nsec: i64::from(timeout.subsec_nanos()),
@@ -647,7 +685,7 @@ fn wait_ready(
     match rustix::event::poll(&mut fds, Some(&timeout)) {
         Ok(_) | Err(rustix::io::Errno::INTR) => {}
         // Failing at once, again and again, would make the callers spin until their deadline.
-        Err(_) => std::thread::sleep(timeout_for_sleep.min(POLL_FALLBACK)),
+        Err(_) => std::thread::sleep(sleep_if_poll_fails.min(POLL_FALLBACK)),
     }
 }
 
