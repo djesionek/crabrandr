@@ -115,8 +115,10 @@ fn display_config() -> anyhow::Result<daemon::DisplayConfig> {
         settings: crabrandr::engine::Settings::from_config(&config),
         hooks: config.hooks.clone(),
         runner: Box::new(crabrandr::hooks::SystemRunner),
+        // The error says what failed ("cannot connect to the X server: …"); the daemon puts
+        // "cannot reach the display" before it.
         connect: Box::new(|| {
-            let backend = X11Backend::connect(None).context("cannot connect to the X server")?;
+            let backend = X11Backend::connect(None)?;
             Ok(Box::new(backend) as Box<dyn crabrandr_core::backend::DisplayBackend>)
         }),
         lid: Box::new(move || lid.as_ref().and_then(|source| source.current().ok())),

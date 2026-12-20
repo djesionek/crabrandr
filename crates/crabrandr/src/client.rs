@@ -28,7 +28,7 @@ use crate::{
         ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport, SaveResult,
         Settings, SystemClock,
     },
-    hooks::ProcessRunner,
+    hooks::{MIN_HOOK_TIMEOUT, OUTPUT_GRACE, ProcessRunner},
     paths::{self, RuntimeDirError},
     protocol::{
         ApplyParams, ApplyResult, Call, ErrorBody, Event, HelloParams, HelloResult, MAX_LINE_BYTES,
@@ -51,6 +51,11 @@ pub struct Client {
     writer: UnixStream,
     next_id: u64,
     timeout: Duration,
+    /// The longest the hooks of one apply may take ([`hook_wait`]); part of
+    /// [`apply_timeout`]. Zero until [`Client::set_hook_wait`].
+    hook_wait: Duration,
+    /// The longest an apply may take without its hooks; part of [`apply_timeout`].
+    apply_bound: Duration,
     /// Events that arrived while waiting for an answer.
     events: VecDeque<Event>,
 }
@@ -93,6 +98,8 @@ impl Client {
             writer: stream,
             next_id: 1,
             timeout,
+            hook_wait: Duration::ZERO,
+            apply_bound: PAUSE_WAIT,
             events: VecDeque::new(),
         }))
     }
@@ -179,6 +186,19 @@ impl Client {
         Ok(())
     }
 
+    /// Sets how long the hooks of one apply may take, as [`hook_wait`] gives it. The daemon
+    /// runs the hooks of every apply (R-DMN-4), so a request that may apply waits that much
+    /// longer for its answer.
+    pub fn set_hook_wait(&mut self, hook_wait: Duration) {
+        self.hook_wait = hook_wait;
+    }
+
+    /// Tests stand in a short apply bound for [`PAUSE_WAIT`], to see the wait run out.
+    #[cfg(test)]
+    pub(crate) fn set_apply_bound(&mut self, apply_bound: Duration) {
+        self.apply_bound = apply_bound;
+    }
+
     /// `apply`: applies `target` and, with `save`, saves it for the setup (R-PROF-7). Waits
     /// [`apply_timeout`] for the answer.
     pub fn apply(&mut self, target: Target, save: bool) -> anyhow::Result<ApplyResult> {
@@ -205,14 +225,16 @@ impl Client {
         self.apply_call(Call::Confirm(NoParams {}))
     }
 
-    /// `revert`: takes the trial back now.
+    /// `revert`: takes the trial back now. After the daemon took it back at its deadline,
+    /// with nothing applied since, this succeeds with a warning that says so.
     pub fn revert(&mut self) -> anyhow::Result<RevertResult> {
         self.apply_call(Call::Revert(NoParams {}))
     }
 
     /// A call that may apply a layout, so may wait for an apply to finish.
     fn apply_call<T: DeserializeOwned>(&mut self, call: Call) -> anyhow::Result<T> {
-        let result = self.call_within(call, apply_timeout(self.timeout))?;
+        let wait = apply_timeout(self.timeout, self.hook_wait, self.apply_bound);
+        let result = self.call_within(call, wait)?;
         serde_json::from_value(result).context("unreadable daemon answer")
     }
 
@@ -244,10 +266,35 @@ pub fn pause_timeout(timeout: Duration) -> Duration {
 }
 
 /// How long a client with the usual `timeout` waits for the answer to a request that may
-/// apply: the apply itself, and one queued before it, each bounded by [`PAUSE_WAIT`] as
-/// `pause` assumes.
-pub fn apply_timeout(timeout: Duration) -> Duration {
-    timeout + PAUSE_WAIT * 2
+/// apply: the apply itself and one queued before it, each its hooks (`hook_wait`, see
+/// [`hook_wait`]) plus `apply_bound` for the rest ([`PAUSE_WAIT`], as `pause` assumes).
+pub fn apply_timeout(timeout: Duration, hook_wait: Duration, apply_bound: Duration) -> Duration {
+    timeout + (hook_wait + apply_bound) * 2
+}
+
+/// The longest the hooks of one apply may take (R-DMN-4): every global hook (`hooks`) and
+/// the hooks of the saved profile that has the most, before and after the layout, each for
+/// its timeout (at least [`MIN_HOOK_TIMEOUT`]) plus [`OUTPUT_GRACE`]. The profile with the
+/// most hooks stands for both the apply asked for and one queued before it, whichever
+/// profiles they are. A profile that cannot be read cannot be applied and counts as none.
+pub fn hook_wait(hooks: &HooksConfig, store_root: &Path) -> Duration {
+    let profile_hooks = ProfileStore::new(store_root)
+        .profiles()
+        .list()
+        .map(|listed| {
+            listed
+                .items
+                .iter()
+                .map(|stored| {
+                    stored.value.hooks.pre_apply.len() + stored.value.hooks.post_apply.len()
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let count = hooks.pre_apply.len() + hooks.post_apply.len() + profile_hooks;
+    let each = Duration::from_secs(hooks.hook_timeout_s).max(MIN_HOOK_TIMEOUT) + OUTPUT_GRACE;
+    each.saturating_mul(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
 /// What `status` shows about the daemon.
@@ -351,6 +398,7 @@ impl Route {
         match self {
             Self::Daemon(client) => {
                 let target = target_for(direct.store_root, &request.source)?;
+                client.set_hook_wait(hook_wait(direct.hooks, direct.store_root));
                 let result = client.apply(target, request.save)?;
                 Ok(outcome_of(result))
             }

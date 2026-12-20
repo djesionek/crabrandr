@@ -42,6 +42,11 @@
 //! connect every [`REVERT_RETRY`] until it can, and the recovery then takes the trial back
 //! (`trial_ended` with `timed_out`). Meanwhile `status` reports the trial as running and
 //! `revert_pending`.
+//!
+//! A `revert` that arrives after the daemon took a trial back at its deadline (pending or
+//! not), with nothing applied since, is answered with success and a warning that says the
+//! trial was already taken back: the user gets what they asked for. A `revert` with no
+//! trial behind it otherwise is `invalid_state`.
 
 use std::{
     path::PathBuf,
@@ -131,6 +136,9 @@ struct Worker {
     /// A trial's time is up (or its revert lost the connection) and taking it back waits
     /// for the display; see the module docs.
     revert_pending: bool,
+    /// The last trial was taken back because its time was up, and nothing was applied
+    /// since: a `revert` that comes late succeeds and says so.
+    timed_out: bool,
     /// Events from reconnecting (a trial taken back by the recovery), for the call that
     /// reconnected to publish.
     events: Vec<Event>,
@@ -157,6 +165,10 @@ impl Worker {
         // The recovery took back the trial, whether it ran in this daemon or was pending.
         if trial.is_some() || self.revert_pending {
             let expired = trial.is_none_or(|deadline| self.clock.now() >= deadline);
+            self.timed_out = (self.revert_pending || expired)
+                && recovered
+                    .as_ref()
+                    .is_ok_and(|report| !crate::client::recovery_notes(report).1);
             self.events.push(Event::TrialEnded {
                 outcome: if self.revert_pending || expired {
                     TrialOutcome::TimedOut
@@ -295,6 +307,7 @@ impl Applies {
             clock,
             trial_fingerprint: None,
             revert_pending: false,
+            timed_out: false,
             events: Vec::new(),
         };
         let applies = Self {
@@ -346,6 +359,7 @@ impl Applies {
             if let Err(error) = worker.ensure_backend() {
                 return Outcome::answer(no_display(id, error));
             }
+            worker.timed_out = false;
             let lid = (worker.lid)();
             let (engine, backend) = worker.parts();
             let request = ApplyRequest {
@@ -404,6 +418,12 @@ impl Applies {
                 let request = ApplyRequest { source, save, lid };
                 let result = engine.apply_gated(backend, &request, || pause.permit());
                 worker.check_connection(&result);
+                if !matches!(
+                    result,
+                    Err(EngineError::NotStarted | EngineError::TrialInProgress)
+                ) {
+                    worker.timed_out = false;
+                }
                 let applied = Event::Applied {
                     by: Actor::Daemon,
                     profile,
@@ -451,6 +471,9 @@ impl Applies {
                 lid,
             };
             let result = engine.trial_apply_for(backend, &request, timeout);
+            if !matches!(result, Err(EngineError::TrialInProgress)) {
+                worker.timed_out = false;
+            }
             worker.check_connection(&result);
             match result {
                 Ok(started) => {
@@ -489,6 +512,7 @@ impl Applies {
                     })
                 }
                 Ok(TrialEnd::Reverted { record_problem, .. }) => {
+                    worker.timed_out = true;
                     let mut message = "the confirmation came at or after the deadline; \
                                        the trial was reverted"
                         .to_owned();
@@ -540,6 +564,11 @@ impl Applies {
                     };
                     Outcome::answer(Response::ok(id, &RevertResult { warnings })).with(reverted)
                 }
+                // Late: the trial is back already. What the client asked for holds.
+                Err(EngineError::NoTrial) if worker.timed_out => {
+                    let warnings = vec![LATE_REVERT.to_owned()];
+                    Outcome::answer(Response::ok(id, &RevertResult { warnings }))
+                }
                 Err(error @ EngineError::Apply { .. }) if !connection_lost(&error) => {
                     failed(id, &error).with(reverted)
                 }
@@ -574,6 +603,7 @@ impl Applies {
                 Ok(None) => Outcome::answer_none(),
                 Ok(Some(end)) => {
                     tracing::info!("the trial timed out and was taken back");
+                    worker.timed_out = true;
                     if let TrialEnd::Reverted {
                         record_problem: Some(problem),
                         ..
@@ -724,6 +754,9 @@ impl Applies {
         }
     }
 }
+
+/// The warning of a `revert` that comes after the trial was taken back at its deadline.
+const LATE_REVERT: &str = "the trial was already taken back: its time was up";
 
 /// The profile a source names, for the `applied` event.
 fn profile_of(source: &LayoutSource) -> Option<String> {

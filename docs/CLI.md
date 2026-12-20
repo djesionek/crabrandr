@@ -113,7 +113,12 @@ progress; confirm or revert it first`. A daemon that accepts the connection but 
 answer within 5 seconds, or cannot be used (its runtime directory is open to others, it
 speaks another protocol version), fails the command with `cannot tell whether a daemon is
 running: …`; it never falls back to a direct apply. Once the daemon took the request, the
-CLI waits for its answer for 65 seconds (5, plus twice the 30 seconds an apply may take).
+CLI waits for its answer for 5 seconds plus twice what one apply may take, to cover an apply
+the daemon runs ahead of it: 30 seconds for the apply, plus, for each hook, `hook_timeout_s`
+(at least 1) and 0.5 seconds. The hooks counted are the global ones before and after the
+layout, from `config.toml` as the CLI reads it, and those of the saved profile that has the
+most. Without hooks that is 65 seconds; with two global hooks and the default timeout of 10
+seconds, 107.
 The check for a daemon is a snapshot: a daemon that starts just after it is not seen by that
 apply. There is no trial apply (confirm or revert) on the command line: R-DMN-7 gives that
 to the daemon, because only a process that keeps running can hold the timer.

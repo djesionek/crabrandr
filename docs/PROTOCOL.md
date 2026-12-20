@@ -86,10 +86,16 @@ there are none.
 `confirm` that arrives at or after that deadline is too late: the trial is taken back and the
 answer is `invalid_state`. One trial runs at a time, and no other apply runs beside it:
 `apply` and `trial_apply` during a trial, and `confirm` or `revert` without one, fail with
-`invalid_state`. The trial is kept in the apply record (SPEC §7 case 11), so a daemon that
+`invalid_state`. One exception: a `revert` after the trial was taken back because its time was
+up (also once a pending revert went through), with nothing applied since, succeeds, with the
+warning `the trial was already taken back: its time was up`; it applies nothing and sends no
+event. The trial is kept in the apply record (SPEC §7 case 11), so a daemon that
 goes down during a trial takes it back at its next start, before it serves anyone. Applies
 run one at a time in the order they arrive. A client waits for the answer to a request that
-may apply for its usual timeout plus twice the 30 seconds of `pause` below.
+may apply for its usual timeout plus twice what one apply may take: the 30 seconds of `pause`
+below, plus every hook the apply may run, each for `hook_timeout_s` (at least 1) and 0.5
+seconds. The daemon runs the hooks of every apply (R-DMN-4), and twice covers an apply queued
+ahead.
 
 A target of kind `preset` answers `not_implemented`: the daemon does not make presets by name
 yet. `crabrandr preset` makes the layout itself and sends it as a `layout` target. A request that

@@ -271,6 +271,13 @@ fn a_confirmation_at_the_deadline_is_too_late() {
             daemon.next_event().await,
             json!({"event": "trial_ended", "outcome": "timed_out"})
         );
+        // A revert after it is late too, but what it asks for holds.
+        let answer = json_of(daemon.applies.revert(5).await);
+        assert_eq!(
+            answer["result"]["warnings"],
+            json!(["the trial was already taken back: its time was up"]),
+            "{answer}"
+        );
         assert!(shows(&display, &laptop_resolved()));
         assert!(profile_names(&dir).is_empty());
         assert!(!daemon.applies.trial_running());
@@ -643,6 +650,73 @@ fn a_trial_whose_time_is_up_while_the_display_is_away_is_reverted_once_it_is_bac
     });
 }
 
+#[test]
+fn a_revert_after_the_pending_revert_went_through_succeeds_and_says_so() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let config = flaky_config(&dir, &display, reachable.clone(), attempts.clone());
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(10).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        reachable.store(false, SeqCst);
+        display.drop_connection();
+        assert_eq!(daemon.next_event().await["event"], "apply_failed");
+        assert!(daemon.applies.revert_pending());
+        reachable.store(true, SeqCst);
+        assert_eq!(
+            daemon.next_event().await,
+            json!({"event": "trial_ended", "outcome": "timed_out"})
+        );
+        let applied = display.applied().len();
+
+        // The user's revert comes after the daemon's went through: the trial is back.
+        let answer = json_of(daemon.applies.revert(7).await);
+        assert_eq!(
+            answer["result"],
+            json!({"warnings": ["the trial was already taken back: its time was up"]}),
+            "{answer}"
+        );
+        assert_eq!(display.applied().len(), applied, "nothing applied again");
+        assert_eq!(daemon.events(), Vec::<Value>::new());
+        assert!(shows(&display, &laptop_resolved()));
+    });
+}
+
+#[test]
+fn a_revert_after_the_time_was_up_succeeds_until_something_else_is_applied() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(5).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        assert_eq!(
+            daemon.next_event().await,
+            json!({"event": "trial_ended", "outcome": "timed_out"})
+        );
+        for id in [5, 6] {
+            let answer = json_of(daemon.applies.revert(id).await);
+            assert_eq!(
+                answer["result"]["warnings"],
+                json!(["the trial was already taken back: its time was up"]),
+                "{answer}"
+            );
+        }
+        // A confirmation is too late all the same.
+        let answer = json_of(daemon.applies.confirm(7).await);
+        assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+
+        // Once something else is applied there is no trial to speak of.
+        assert_eq!(daemon.apply(extended()).await["result"]["saved"], true);
+        let answer = json_of(daemon.applies.revert(8).await);
+        assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+        assert!(shows(&display, &extended_resolved()));
+    });
+}
+
 // --- The client side ---------------------------------------------------------------------
 
 /// The store and state directories in `dir`, as [`display_config`] places them.
@@ -803,4 +877,129 @@ fn a_socket_directory_open_to_others_is_no_reason_to_apply_in_process() {
     let runtime = TempDir::new();
     std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(client::route(Some(&runtime.socket())).is_err());
+}
+
+/// Records every hook after `0` of real time: hooks that take their time but stay within
+/// their timeout.
+#[derive(Clone)]
+struct SlowHooks(Duration, HookRecorder);
+
+impl crate::hooks::ProcessRunner for SlowHooks {
+    fn run(
+        &self,
+        spec: &crate::hooks::CommandSpec,
+        timeout: Duration,
+    ) -> std::io::Result<crate::hooks::ProcessResult> {
+        std::thread::sleep(self.0);
+        self.1.run(spec, timeout)
+    }
+}
+
+#[test]
+fn the_client_waits_for_the_hooks_the_daemon_runs() {
+    let runtime = TempDir::new();
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let hooks = HooksConfig {
+        pre_apply: vec!["slow-pre".into()],
+        post_apply: vec!["slow-post".into()],
+        hook_timeout_s: 1,
+    };
+    let recorder = HookRecorder::default();
+    let mut config = display_config(dir.path(), &display);
+    config.hooks = hooks.clone();
+    config.runner = Box::new(SlowHooks(Duration::from_millis(600), recorder.clone()));
+    let daemon = TestDaemon::start_with_display(&runtime.socket(), config).unwrap();
+    let mut route =
+        client::route_with_timeout(Some(&runtime.socket()), Duration::from_millis(200)).unwrap();
+    let Route::Daemon(client) = &mut route else {
+        panic!("the daemon should take the apply");
+    };
+    // Without the hooks the client would wait 0.2 s + 2 x 0.1 s; the hooks take 1.2 s.
+    client.set_apply_bound(Duration::from_millis(100));
+    let other = laptop_only();
+    let mut unused = other.backend();
+    let dirs = dirs(&dir);
+    let mut direct = direct(&dirs, &mut unused);
+    direct.hooks = &hooks;
+    let outcome = route.apply(&request(extended()), direct).unwrap();
+    assert!(
+        matches!(outcome.saved, SaveResult::Created(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        recorder.calls(),
+        [
+            ("slow-pre".to_owned(), "pre_apply".to_owned()),
+            ("slow-post".to_owned(), "post_apply".to_owned()),
+        ]
+    );
+    assert!(shows(&display, &extended_resolved()));
+    daemon.stop();
+}
+
+#[test]
+fn the_hook_wait_counts_the_global_hooks_and_the_profile_with_the_most() {
+    use crabrandr_core::model::{Fingerprint, Hooks, Profile};
+    let dir = TempDir::new();
+    let store = ProfileStore::new(dir.path());
+    let profile = |name: &str, hooks: Hooks| Profile {
+        name: name.to_owned(),
+        fingerprint: Fingerprint::new(format!("fp-{name}")),
+        layout: extended(),
+        hooks,
+    };
+    let global = HooksConfig {
+        pre_apply: vec!["a".into()],
+        post_apply: Vec::new(),
+        hook_timeout_s: 3,
+    };
+    assert_eq!(
+        client::hook_wait(&global, dir.path()),
+        Duration::from_millis(3500)
+    );
+    store
+        .profiles()
+        .create(profile(
+            "two",
+            Hooks {
+                pre_apply: vec!["b".into()],
+                post_apply: vec!["c".into()],
+            },
+        ))
+        .unwrap();
+    store
+        .profiles()
+        .create(profile(
+            "one",
+            Hooks {
+                pre_apply: Vec::new(),
+                post_apply: vec!["d".into()],
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        client::hook_wait(&global, dir.path()),
+        Duration::from_millis(3 * 3500)
+    );
+    // A timeout of 0 runs as the shortest one, 1 s.
+    let zero = HooksConfig {
+        hook_timeout_s: 0,
+        ..global
+    };
+    assert_eq!(
+        client::hook_wait(&zero, dir.path()),
+        Duration::from_millis(3 * 1500)
+    );
+    let none = crabrandr_core::config::Config::default().hooks;
+    let empty = TempDir::new();
+    assert_eq!(
+        client::apply_timeout(
+            Duration::from_secs(5),
+            client::hook_wait(&none, empty.path()),
+            PAUSE_WAIT
+        ),
+        Duration::from_secs(65),
+        "without any hook the wait is the one before hooks counted"
+    );
 }
