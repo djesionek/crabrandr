@@ -4,6 +4,10 @@
 `list`, `apply` and `save` need a reachable X display: they read the connected monitors to
 compute the current fingerprint.
 
+Only `apply` and `save` need the state directory (`$XDG_STATE_HOME/crabrandr` or
+`$HOME/.local/state/crabrandr`); without either variable they fail, and `status` and `list`
+still work.
+
 **Exit codes.** 0 on success. 1 on failure, with one line on stderr, `crabrandr: <message>`;
 stdout stays empty. 2 for a usage error (clap's own message). 3 only from `crabrandr daemon`,
 when another daemon is already running (see `daemon`).
@@ -93,7 +97,10 @@ says what state it is in. Failing to remove the record of the apply only produce
 With no daemon running, `apply` applies through the engine in the CLI process. While a daemon
 answers on its socket, applies are meant to go through it (R-DMN-7), which is not supported
 yet: the command then fails with `crabrandr: a daemon (version …) is running, and applying
-through a running daemon is not supported yet; …` and changes nothing. There is no trial
+through a running daemon is not supported yet; …` and changes nothing. A daemon that accepts
+the connection but does not answer within 5 seconds fails the command the same way, with
+`cannot tell whether a daemon is running: …`; it never falls back to a direct apply. The
+check is a snapshot: a daemon that starts just after it is not seen by that apply. There is no trial
 apply (confirm or revert) on the command line: R-DMN-7 gives that to the daemon, because
 only a process that keeps running can hold the timer.
 
@@ -128,8 +135,12 @@ the current fingerprint (R-PROF-7), whatever `auto_save` says. It only reads the
 If the setup has a profile already, its layout is replaced and its hooks stay. Without
 `name`, a profile of this setup keeps its name and a new one is named after the monitors'
 models (R-PROF-6). With `name`, a profile of this setup is renamed to it; if another profile
-has that name already, the command fails and changes nothing. It also fails when no connected
-output is enabled.
+has that name already, the command fails and changes nothing. It also fails, changing
+nothing, when no connected output is enabled, when a record of an apply is in place (an
+apply under way or cut short, or a trial: run `apply` to settle it or wait, then save again),
+and when a profile file cannot be read (the error names it; it might be the profile for this
+setup). The change is all or nothing: the layout is written first and the rename last; if the
+rename fails the old layout is written back, and the error says if even that failed.
 
 Output is one line; with `--json`:
 

@@ -1,16 +1,14 @@
 //! `crabrandr save [name]`: save the layout on screen as the profile for the connected
-//! setup (SPEC §4.8, R-PROF-7).
+//! setup (SPEC §4.8, R-PROF-7). The decisions are the engine's ([`Engine::save_current`]);
+//! this reads the display, calls it and prints the result.
 
 use std::io::Write;
 
-use anyhow::{Context, bail};
-use crabrandr_core::{
-    model::{Hooks, Layout, Profile},
-    store::{ProfileStore, generated_name, match_profile},
-};
 use serde::Serialize;
 
-use super::{Current, Env, SaveArgs};
+use crate::engine::{Engine, SaveKind, SavedCurrent, Settings, SystemClock};
+
+use super::{Env, SaveArgs};
 
 #[derive(Serialize)]
 struct SaveJson {
@@ -32,77 +30,31 @@ pub(super) fn run(
     env: &Env,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let current = Current::read(&*env.backend, env.lid, env.lid_aware)?;
-    let fingerprint = current.fingerprint.fingerprint.clone();
-    let layout = Layout {
-        outputs: current
-            .monitors
-            .iter()
-            .map(|m| (m.monitor.clone(), m.current))
-            .collect(),
-    };
-    if !layout.outputs.values().any(|config| config.is_enabled()) {
-        bail!("no connected output is enabled, so there is no layout worth saving");
-    }
-    let store = ProfileStore::new(env.store_root);
-    let profiles = store.profiles();
-    let listing = profiles.list().context("cannot read profiles")?;
-    let matched = match_profile(
-        listing.items.iter().map(|stored| &stored.value),
-        &fingerprint,
-    )
-    .map(|profile| profile.name.clone());
-
-    let mut renamed_from = None;
-    let name = match (&matched, &args.name) {
-        (Some(matched), Some(name)) if matched != name => {
-            if profiles.contains(name)? {
-                bail!(
-                    "a profile called `{name}` exists already, for another setup; \
-                     choose another name"
-                );
-            }
-            profiles.rename(matched, name)?;
-            renamed_from = Some(matched.clone());
-            name.clone()
-        }
-        (Some(matched), _) => matched.clone(),
-        (None, Some(name)) => {
-            if profiles.contains(name)? {
-                bail!(
-                    "a profile called `{name}` exists already, for another setup; \
-                     choose another name"
-                );
-            }
-            name.clone()
-        }
-        (None, None) => profiles.unique_name(&generated_name(&current.identities))?,
-    };
-
-    let result = if matched.is_some() {
-        let mut stored = profiles.load(&name)?;
-        if stored.value.layout == layout {
-            "unchanged"
-        } else {
-            stored.value.layout = layout;
-            profiles.save(&mut stored)?;
-            "replaced"
-        }
-    } else {
-        profiles.create(Profile {
-            name: name.clone(),
-            fingerprint: fingerprint.clone(),
-            layout,
-            hooks: Hooks::default(),
-        })?;
-        "created"
-    };
-
+    let engine = Engine::new(
+        env.store_root,
+        env.state_dir()?,
+        Settings {
+            lid_aware: env.lid_aware,
+            ..Settings::default()
+        },
+        Box::new(SystemClock),
+    );
+    let outputs = env.backend.query()?;
+    let SavedCurrent {
+        fingerprint,
+        result,
+        profile: name,
+        renamed_from,
+    } = engine.save_current(&outputs, env.lid, args.name.as_deref())?;
     if json {
         let saved = SaveJson {
             fingerprint: fingerprint.to_string(),
             profile: name,
-            result,
+            result: match result {
+                SaveKind::Created => "created",
+                SaveKind::Replaced => "replaced",
+                SaveKind::Unchanged => "unchanged",
+            },
             renamed_from,
         };
         serde_json::to_writer_pretty(&mut *out, &saved)?;
@@ -113,12 +65,14 @@ pub(super) fn run(
         writeln!(out, "Renamed profile `{old}` to `{name}`.")?;
     }
     match result {
-        "created" => writeln!(out, "Saved the current layout as the new profile `{name}`.")?,
-        "replaced" => writeln!(
+        SaveKind::Created => {
+            writeln!(out, "Saved the current layout as the new profile `{name}`.")?
+        }
+        SaveKind::Replaced => writeln!(
             out,
             "Replaced the layout of profile `{name}` with the current one."
         )?,
-        _ => writeln!(out, "Profile `{name}` holds the current layout already.")?,
+        SaveKind::Unchanged => writeln!(out, "Profile `{name}` holds the current layout already.")?,
     }
     Ok(())
 }

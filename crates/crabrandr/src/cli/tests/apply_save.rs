@@ -23,7 +23,7 @@ fn run_with(
     let mut env = Env {
         backend: &mut backend,
         store_root: root,
-        state_dir: &state,
+        state_dir: Some(&state),
         auto_save,
         lid: OPEN,
         lid_aware: true,
@@ -147,31 +147,6 @@ fn save_binds_the_screen_to_the_current_fingerprint_under_a_generated_name() {
 }
 
 #[test]
-fn save_replaces_the_profile_of_the_setup_and_keeps_its_name() {
-    let tmp = TempDir::new();
-    let display = desk();
-    let fp = current_fingerprint(&display, &tmp.0);
-    create_profile(&tmp.0, "mine", &fp, panel_only(&display, &tmp.0));
-
-    let v = ok_json(&["save", "--json"], &display, &tmp.0);
-    assert_eq!(
-        (&v["result"], &v["profile"]),
-        (&"replaced".into(), &"mine".into())
-    );
-    let saved = profiles(&tmp.0);
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].layout.outputs.len(), 2);
-    assert_eq!(
-        saved[0].layout.outputs[&dp2(&display, &tmp.0)],
-        enabled(1920, false)
-    );
-
-    let again = ok_json(&["save", "--json"], &display, &tmp.0);
-    assert_eq!(again["result"], "unchanged");
-    assert_eq!(profiles(&tmp.0).len(), 1);
-}
-
-#[test]
 fn save_with_a_name_names_the_profile_of_the_setup() {
     let tmp = TempDir::new();
     let display = desk();
@@ -189,47 +164,6 @@ fn save_with_a_name_names_the_profile_of_the_setup() {
     assert_eq!(v["result"], "unchanged");
     let names: Vec<_> = profiles(&tmp.0).into_iter().map(|p| p.name).collect();
     assert_eq!(names, ["work"]);
-}
-
-#[test]
-fn save_does_not_take_over_a_profile_of_another_setup() {
-    let tmp = TempDir::new();
-    let display = desk();
-    create_profile(
-        &tmp.0,
-        "other",
-        &"7".repeat(64),
-        layout_of(&[MonitorId::Internal]),
-    );
-    for existing in [false, true] {
-        if existing {
-            ok_json(&["save", "office", "--json"], &display, &tmp.0);
-        }
-        let (result, out) = run_with(&["save", "other"], &display, &tmp.0, true, None);
-        let error = error_line(&result.unwrap_err());
-        assert!(error.contains("`other` exists already"), "{error}");
-        assert!(out.is_empty());
-    }
-    let other = ProfileStore::new(&tmp.0)
-        .profiles()
-        .load("other")
-        .unwrap()
-        .value;
-    assert_eq!(other.fingerprint.as_str(), "7".repeat(64));
-    assert_eq!(other.layout, layout_of(&[MonitorId::Internal]));
-    assert!(profiles(&tmp.0).iter().any(|p| p.name == "office"));
-}
-
-#[test]
-fn save_refuses_a_screen_with_nothing_on() {
-    let tmp = TempDir::new();
-    let dark = FakeDisplay::new([Output {
-        current: OutputConfig::Disabled,
-        ..output("DP-1", Some(edid(1)), 0, false)
-    }]);
-    let (result, _) = run_with(&["save"], &dark, &tmp.0, true, None);
-    assert!(error_line(&result.unwrap_err()).contains("no connected output is enabled"));
-    assert!(profiles(&tmp.0).is_empty());
 }
 
 #[test]
@@ -252,6 +186,121 @@ fn save_says_in_words_what_it_did() {
         text.contains("Renamed profile `office` to `work`"),
         "{text}"
     );
+}
+
+#[test]
+fn save_refuses_while_an_apply_record_exists() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let record = ApplyRecord {
+        kind: RecordKind::Apply,
+        previous: on_screen(&display),
+        target: panel_only_on_screen(),
+    };
+    ApplyJournal::new(tmp.0.join("state"))
+        .write(&record)
+        .unwrap();
+    let (result, out) = run_with(&["save"], &display, &tmp.0, true, None);
+    let line = error_line(&result.unwrap_err());
+    assert!(line.contains("crabrandr apply"), "{line}");
+    assert!(out.is_empty() && profiles(&tmp.0).is_empty());
+}
+
+#[test]
+fn save_names_the_profile_file_it_cannot_read() {
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("broken.toml"), "nonsense").unwrap();
+    let (result, _) = run_with(&["save"], &desk(), &tmp.0, true, None);
+    let line = error_line(&result.unwrap_err());
+    assert!(line.contains("broken.toml"), "{line}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
+fn commands_that_need_the_state_directory_say_so_and_the_others_do_not() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let run_without_state = |args: &[&str]| {
+        let cli =
+            Cli::try_parse_from(std::iter::once("crabrandr").chain(args.iter().copied())).unwrap();
+        let mut backend = display.backend();
+        let mut env = Env {
+            backend: &mut backend,
+            store_root: &tmp.0,
+            state_dir: None,
+            auto_save: true,
+            lid: OPEN,
+            lid_aware: true,
+            socket: None,
+        };
+        let mut out = Vec::new();
+        run(&cli, &mut env, &mut out)
+    };
+    run_without_state(&["status"]).unwrap();
+    run_without_state(&["list"]).unwrap();
+    let line = error_line(&run_without_state(&["save"]).unwrap_err());
+    assert!(line.contains("state directory"), "{line}");
+    assert!(profiles(&tmp.0).is_empty());
+}
+
+#[test]
+fn a_daemon_that_never_answers_fails_the_apply_within_the_timeout() {
+    use std::{
+        os::unix::net::UnixListener,
+        time::{Duration, Instant},
+    };
+    let tmp = TempDir::new();
+    let display = desk();
+    let fp = current_fingerprint(&display, &tmp.0);
+    create_profile(&tmp.0, "solo", &fp, panel_only(&display, &tmp.0));
+    let sockets = crate::testutil::TempDir::new();
+    let listener = UnixListener::bind(sockets.socket()).unwrap();
+    let wedged = std::thread::spawn(move || {
+        // Accepts and keeps the connection open without ever answering.
+        let held = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        drop(held);
+    });
+    let before = on_screen(&display);
+
+    let cli = Cli::try_parse_from(["crabrandr", "apply", "solo"]).unwrap();
+    let Command::Apply(args) = &cli.command else {
+        panic!("not an apply")
+    };
+    let mut backend = display.backend();
+    let state = tmp.0.join("state");
+    let socket = sockets.socket();
+    let mut env = Env {
+        backend: &mut backend,
+        store_root: &tmp.0,
+        state_dir: Some(&state),
+        auto_save: true,
+        lid: OPEN,
+        lid_aware: true,
+        socket: Some(&socket),
+    };
+    let started = Instant::now();
+    let mut out = Vec::new();
+    let result = super::super::apply::run_within(
+        args,
+        false,
+        &mut env,
+        &mut out,
+        Duration::from_millis(100),
+    );
+    assert!(started.elapsed() < Duration::from_millis(550));
+    let line = error_line(&result.unwrap_err());
+    assert!(
+        line.contains("cannot tell whether a daemon is running") && line.contains("did not answer"),
+        "{line}"
+    );
+    assert!(out.is_empty());
+    assert_eq!(on_screen(&display), before);
+    assert!(display.applied().is_empty());
+    assert!(!journal_path(&tmp.0).exists());
+    wedged.join().unwrap();
 }
 
 // ---- apply ----

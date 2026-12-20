@@ -98,8 +98,8 @@ fn real_main(cli: &Cli) -> anyhow::Result<()> {
     let root =
         paths::config_dir_from_env().context("cannot find the config directory: set HOME")?;
     let config = Config::load(&root.join("config.toml")).context("cannot load config.toml")?;
-    let state_dir =
-        paths::state_dir_from_env().context("cannot find the state directory: set HOME")?;
+    // Only `apply` and `save` need it, and they say so when it is missing.
+    let state_dir = paths::state_dir_from_env();
     let mut backend = X11Backend::connect(None).context("cannot connect to the X server")?;
     // Without logind the lid state is unknown, which is not an error.
     let lid: Option<LidReading> = LogindLidSource::connect()
@@ -109,7 +109,7 @@ fn real_main(cli: &Cli) -> anyhow::Result<()> {
     let mut env = Env {
         backend: &mut backend,
         store_root: &root,
-        state_dir: &state_dir,
+        state_dir: state_dir.as_deref(),
         auto_save: config.auto_save,
         lid,
         lid_aware: config.lid_aware,

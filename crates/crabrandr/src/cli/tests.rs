@@ -114,7 +114,7 @@ fn run_cli_with_socket(
     let mut env = Env {
         backend: &mut backend,
         store_root: root,
-        state_dir: &state,
+        state_dir: Some(&state),
         auto_save: true,
         lid,
         lid_aware: true,
@@ -291,7 +291,7 @@ fn a_backend_failure_is_a_one_line_error() {
     let mut env = Env {
         backend: &mut backend,
         store_root: &tmp.0,
-        state_dir: &state,
+        state_dir: Some(&state),
         auto_save: true,
         lid: None,
         lid_aware: true,

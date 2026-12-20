@@ -1,14 +1,14 @@
 //! `crabrandr apply <name>`: apply a saved profile or an unbound layout (SPEC §4.8,
 //! R-PROF-7).
 
-use std::{io::Write, path::Path};
+use std::{io::Write, path::Path, time::Duration};
 
 use anyhow::{Context, bail};
 use crabrandr_core::store::ProfileStore;
 use serde::Serialize;
 
 use crate::{
-    client::Client,
+    client::{Client, IO_TIMEOUT},
     engine::{
         Applied, ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport,
         SaveResult, Settings, SystemClock,
@@ -28,12 +28,19 @@ enum ApplyRoute {
 /// Decides between applying directly and through a running daemon (R-DMN-7). This is the
 /// one place the CLI makes that choice; sending the apply to the daemon is issue #29's
 /// work and goes where [`run`] matches on [`ApplyRoute::Daemon`].
-fn apply_route(socket: Option<&Path>) -> anyhow::Result<ApplyRoute> {
+///
+/// The answer is a snapshot. A daemon can start between this check and the direct apply:
+/// then two processes apply at once, and the later one wins. A daemon can also stop between
+/// the check and the send: the send then fails and changes nothing. Issue #29 must make
+/// the route and the send one step, using the connection opened here, and report a failed
+/// send instead of falling back to a direct apply. A daemon that accepts but does not answer
+/// within `timeout` is an error, never a reason to apply directly.
+fn apply_route(socket: Option<&Path>, timeout: Duration) -> anyhow::Result<ApplyRoute> {
     let Some(socket) = socket else {
         return Ok(ApplyRoute::Direct);
     };
     let context = "cannot tell whether a daemon is running";
-    let Some(mut client) = Client::connect(socket).context(context)? else {
+    let Some(mut client) = Client::connect_with_timeout(socket, timeout).context(context)? else {
         return Ok(ApplyRoute::Direct);
     };
     let hello = client.hello().context(context)?;
@@ -173,8 +180,19 @@ pub(super) fn run(
     env: &mut Env,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
+    run_within(args, json, env, out, IO_TIMEOUT)
+}
+
+/// [`run`] with `timeout` as the wait for the daemon's answer.
+pub(super) fn run_within(
+    args: &ApplyArgs,
+    json: bool,
+    env: &mut Env,
+    out: &mut dyn Write,
+    timeout: Duration,
+) -> anyhow::Result<()> {
     let source = find_source(&ProfileStore::new(env.store_root), &args.name)?;
-    match apply_route(env.socket)? {
+    match apply_route(env.socket, timeout)? {
         ApplyRoute::Direct => {}
         ApplyRoute::Daemon { version } => bail!(
             "a daemon (version {version}) is running, and applying through a running daemon \
@@ -183,7 +201,7 @@ pub(super) fn run(
     }
     let mut engine = Engine::new(
         env.store_root,
-        env.state_dir,
+        env.state_dir()?,
         Settings {
             auto_save: env.auto_save,
             lid_aware: env.lid_aware,

@@ -29,8 +29,9 @@ pub struct Env<'a> {
     pub backend: &'a mut dyn DisplayBackend,
     /// The directory holding `profiles/` and `layouts/`.
     pub store_root: &'a Path,
-    /// The directory of the engine's record of applies under way (SPEC §7 case 11).
-    pub state_dir: &'a Path,
+    /// The directory of the engine's record of applies under way (SPEC §7 case 11); `None`
+    /// when `HOME` and `XDG_STATE_HOME` give none. Only `apply` and `save` need it.
+    pub state_dir: Option<&'a Path>,
     /// `auto_save` from the configuration (R-PROF-7).
     pub auto_save: bool,
     /// What the lid source reported; `None` when it could not be read (no logind). An
@@ -98,7 +99,7 @@ pub fn run(cli: &Cli, env: &mut Env, out: &mut dyn Write) -> anyhow::Result<()> 
         Command::Status => status::run(&*env, cli.json, out),
         Command::List => list::run(&*env, cli.json, out),
         Command::Apply(args) => apply::run(args, cli.json, env, out),
-        Command::Save(args) => save::run(args, cli.json, env, out),
+        Command::Save(args) => save::run(args, cli.json, &*env, out),
         Command::Pause | Command::Resume => pause::run(cli, env.socket, out),
         // Long-running, so `main` starts it before any display connection.
         Command::Daemon(_) => anyhow::bail!("`daemon` is not run through the command runner"),
@@ -120,6 +121,14 @@ pub fn run_daemon_control(
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     pause::run(cli, socket, out)
+}
+
+impl Env<'_> {
+    /// The state directory, for the commands that need it.
+    fn state_dir(&self) -> anyhow::Result<&Path> {
+        self.state_dir
+            .ok_or_else(|| anyhow::anyhow!("cannot find the state directory: set HOME"))
+    }
 }
 
 /// The error as the single line printed to stderr.

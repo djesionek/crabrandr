@@ -1698,3 +1698,249 @@ mod hooks {
         assert!(!f.journal_exists());
     }
 }
+
+// --- save_current ------------------------------------------------------------------------
+
+impl Fixture {
+    fn save_current(&self, name: Option<&str>) -> Result<SavedCurrent, SaveCurrentError> {
+        self.engine
+            .save_current(&self.backend.query().unwrap(), OPEN, name)
+    }
+
+    fn create_profile(&self, name: &str, fingerprint: Fingerprint, layout: Layout) {
+        self.store()
+            .profiles()
+            .create(Profile {
+                name: name.to_owned(),
+                fingerprint,
+                layout,
+                hooks: Hooks::default(),
+            })
+            .unwrap();
+    }
+}
+
+fn on_screen_layout() -> Layout {
+    Layout {
+        outputs: [
+            (MonitorId::Internal, settings(0, true)),
+            (monitor(1), OutputConfig::Disabled),
+        ]
+        .into(),
+    }
+}
+
+#[test]
+fn save_current_creates_a_profile_named_after_the_monitors() {
+    let f = Fixture::new(laptop_only());
+    let saved = f.save_current(None).unwrap();
+    assert_eq!(saved.result, SaveKind::Created);
+    assert_eq!(saved.profile, "laptop+del-0000");
+    assert_eq!(saved.renamed_from, None);
+    assert_eq!(saved.fingerprint, f.fingerprint());
+    let profiles = f.profiles();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].layout, on_screen_layout());
+    assert!(f.display.applied().is_empty(), "nothing is applied");
+    // A second profile for another setup never takes the generated name.
+    let again = f.save_current(None).unwrap();
+    assert_eq!(
+        (again.result, again.profile.as_str()),
+        (SaveKind::Unchanged, "laptop+del-0000")
+    );
+}
+
+#[test]
+fn save_current_with_a_name_creates_that_profile() {
+    let f = Fixture::new(laptop_only());
+    let saved = f.save_current(Some("office")).unwrap();
+    assert_eq!(
+        (saved.result, saved.profile.as_str()),
+        (SaveKind::Created, "office")
+    );
+    assert_eq!(f.profiles()[0].name, "office");
+}
+
+#[test]
+fn save_current_replaces_the_layout_of_the_profile_for_the_setup_and_keeps_its_name() {
+    let f = Fixture::new(laptop_only());
+    f.create_profile("mine", f.fingerprint(), panel_only());
+    let saved = f.save_current(None).unwrap();
+    assert_eq!(
+        (saved.result, saved.profile.as_str()),
+        (SaveKind::Replaced, "mine")
+    );
+    let profiles = f.profiles();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].layout, on_screen_layout());
+    assert_eq!(f.save_current(None).unwrap().result, SaveKind::Unchanged);
+}
+
+#[test]
+fn save_current_with_a_name_renames_the_profile_of_the_setup() {
+    let f = Fixture::new(laptop_only());
+    f.create_profile("mine", f.fingerprint(), panel_only());
+    let saved = f.save_current(Some("work")).unwrap();
+    assert_eq!(
+        (
+            saved.result,
+            saved.profile.as_str(),
+            saved.renamed_from.as_deref()
+        ),
+        (SaveKind::Replaced, "work", Some("mine"))
+    );
+    let profiles = f.profiles();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(
+        (profiles[0].name.as_str(), &profiles[0].layout),
+        ("work", &on_screen_layout())
+    );
+    // The same layout again, under yet another name: only the rename.
+    let saved = f.save_current(Some("home")).unwrap();
+    assert_eq!(
+        (saved.result, saved.renamed_from.as_deref()),
+        (SaveKind::Unchanged, Some("work"))
+    );
+    assert_eq!(f.profiles()[0].name, "home");
+}
+
+#[test]
+fn save_current_does_not_take_over_a_profile_of_another_setup() {
+    let f = Fixture::new(laptop_only());
+    let other = Fingerprint::new("7".repeat(64));
+    f.create_profile("other", other.clone(), panel_only());
+    for existing in [false, true] {
+        if existing {
+            f.save_current(Some("office")).unwrap();
+        }
+        let error = f.save_current(Some("other")).unwrap_err();
+        assert!(matches!(error, SaveCurrentError::NameTaken(_)), "{error}");
+    }
+    let stored = f.store().profiles().load("other").unwrap().value;
+    assert_eq!((stored.fingerprint, stored.layout), (other, panel_only()));
+    assert!(f.profiles().iter().any(|p| p.name == "office"));
+}
+
+#[test]
+fn save_current_refuses_a_screen_with_nothing_on() {
+    let f = Fixture::new(FakeDisplay::new([output(
+        "DP-1",
+        Some(edid(1)),
+        OutputConfig::Disabled,
+    )]));
+    let error = f.save_current(None).unwrap_err();
+    assert!(matches!(error, SaveCurrentError::NothingOn), "{error}");
+    assert!(f.profiles().is_empty());
+}
+
+#[test]
+fn save_current_refuses_while_a_record_of_an_apply_is_in_place() {
+    let f = Fixture::new(laptop_only());
+    leave_record(&f, RecordKind::Apply);
+    let error = f.save_current(None).unwrap_err();
+    assert!(matches!(error, SaveCurrentError::ApplyRecord), "{error}");
+    assert!(error.to_string().contains("crabrandr apply"), "{error}");
+    assert!(f.profiles().is_empty());
+    // A record that cannot be read counts: something was under way.
+    fs::write(f.dir.path().join("state").join(JOURNAL_FILE), "garbage").unwrap();
+    assert!(matches!(
+        f.save_current(None).unwrap_err(),
+        SaveCurrentError::ApplyRecord
+    ));
+    f.engine.journal.remove().unwrap();
+    f.save_current(None).unwrap();
+}
+
+#[test]
+fn save_current_refuses_while_a_profile_file_cannot_be_read() {
+    let f = Fixture::new(laptop_only());
+    let dir = f.dir.path().join("config").join("profiles");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("broken.toml"), "this is not a profile").unwrap();
+    let error = f.save_current(None).unwrap_err();
+    assert!(matches!(error, SaveCurrentError::Unreadable(_)), "{error}");
+    assert!(error.to_string().contains("broken.toml"), "{error}");
+    assert_eq!(
+        fs::read_dir(&dir).unwrap().count(),
+        1,
+        "no duplicate was made"
+    );
+}
+
+#[test]
+fn a_failed_rename_puts_the_old_layout_back() {
+    let f = Fixture::new(laptop_only());
+    f.create_profile("mine", f.fingerprint(), panel_only());
+    let before = fs::read_to_string(f.dir.path().join("config/profiles/mine.toml")).unwrap();
+    let outputs = f.backend.query().unwrap();
+    let error = f
+        .engine
+        .save_current_with(&outputs, OPEN, Some("work"), |_, _, _| {
+            Err(StoreError::Changed("mine".into()))
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            SaveCurrentError::RenameFailed {
+                restore_failed: None,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("nothing was changed"), "{error}");
+    let after = fs::read_to_string(f.dir.path().join("config/profiles/mine.toml")).unwrap();
+    assert_eq!(after, before, "the profile is as it was");
+    assert_eq!(f.profiles().len(), 1);
+}
+
+#[test]
+fn a_failed_rename_that_cannot_be_undone_says_what_state_it_left() {
+    let f = Fixture::new(laptop_only());
+    f.create_profile("mine", f.fingerprint(), panel_only());
+    let outputs = f.backend.query().unwrap();
+    let error = f
+        .engine
+        .save_current_with(&outputs, OPEN, Some("work"), |profiles, from, _| {
+            profiles.delete(from).unwrap();
+            Err(StoreError::Changed(from.to_owned()))
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            SaveCurrentError::RenameFailed {
+                restore_failed: Some(_),
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("already written"), "{error}");
+}
+
+#[test]
+fn a_layout_write_that_fails_renames_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(laptop_only());
+    f.create_profile("mine", f.fingerprint(), panel_only());
+    let dir = f.dir.path().join("config/profiles");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let outputs = f.backend.query().unwrap();
+    let result = f
+        .engine
+        .save_current_with(&outputs, OPEN, Some("work"), |_, _, _| {
+            panic!("the rename must not run when the layout could not be written")
+        });
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(result, Err(SaveCurrentError::Store(_))),
+        "{result:?}"
+    );
+    let profiles = f.profiles();
+    assert_eq!(
+        (profiles[0].name.as_str(), &profiles[0].layout),
+        ("mine", &panel_only())
+    );
+}

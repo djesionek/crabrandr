@@ -174,6 +174,16 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_home_leaves_the_config_dir_when_xdg_config_home_is_set() {
+        assert_eq!(
+            config_dir(Some("/xdg".into()), None),
+            Some(PathBuf::from("/xdg/crabrandr"))
+        );
+        // The state directory is looked up apart, and is the one that is missing.
+        assert_eq!(state_dir(None, None), None);
+    }
+
+    #[test]
     fn state_dir_follows_xdg_state_home_then_home() {
         let dir = |xdg: Option<&str>, home: Option<&str>| {
             state_dir(xdg.map(Into::into), home.map(Into::into))
