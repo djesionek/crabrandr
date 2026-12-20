@@ -623,7 +623,7 @@ fn a_trial_whose_time_is_up_while_the_display_is_away_is_reverted_once_it_is_bac
         // Longer than the bound for a record that cannot be read, the display is still
         // away: the revert is pending, and a client asking to apply hears why nothing
         // happens. A display can come back, so there is no bound.
-        tokio::time::sleep(REVERT_RETRY * UNREAD_TRIES * 2).await;
+        tokio::time::sleep(UNREAD_LIMIT * 2).await;
         assert!(attempts.load(SeqCst) > 2, "no retries");
         assert!(daemon.applies.trial_running());
         assert!(daemon.applies.revert_pending());
@@ -1158,7 +1158,7 @@ fn a_pending_revert_whose_state_directory_is_a_file_ends_the_trial() {
 
 /// A pending revert whose record `spoil` keeps from being read (an I/O error, not a
 /// verdict on the record): the revert stays pending and applies are refused, until
-/// [`UNREAD_TRIES`] tries found it unread; then the trial ends unreverted, the file left
+/// it stayed unread for [`UNREAD_LIMIT`]; then the trial ends unreverted, the file left
 /// where it is. `restore` undoes `spoil`.
 ///
 /// Root reads a file whatever its mode. Where `spoil` leaves the record readable, the
@@ -1202,13 +1202,15 @@ fn a_pending_revert_whose_record_stays_unread_ends_after_the_bound(
             &mut daemon,
             &dir,
             &format!(
-                "the layout before it is unknown: its record could not be read in \
-                 {UNREAD_TRIES} tries: "
+                "the layout before it is unknown: its record could not be read for {} s: ",
+                UNREAD_LIMIT.as_secs()
             ),
         )
         .await;
         assert!(
-            start.elapsed() <= REVERT_RETRY * (UNREAD_TRIES + 3),
+            // The first try comes one retry after the display is back; the checks above
+            // wait three more.
+            start.elapsed() <= UNREAD_LIMIT + REVERT_RETRY * 4,
             "{:?}",
             start.elapsed()
         );
@@ -1532,6 +1534,238 @@ fn a_revert_whose_rollback_failed_is_over_once_the_recovery_brought_the_layout_b
         assert!(!daemon.applies.trial_running());
         assert_eq!(daemon.applies.revert_failed(), None);
         assert!(!journal_exists(&dir));
+    });
+}
+
+// --- Review round 4 ------------------------------------------------------------------------
+
+/// A backend that loses its connection at the first query after the layout before (the
+/// panel alone) was applied successfully, while `armed`: the query of the check for a dark
+/// screen, right after a recovery brought the layout before back. Fires once.
+struct LoseAfterReapply {
+    inner: Box<dyn DisplayBackend>,
+    armed: Arc<AtomicBool>,
+    reapplied: AtomicBool,
+}
+
+impl DisplayBackend for LoseAfterReapply {
+    fn query(&self) -> Result<Vec<crabrandr_core::model::Output>, BackendError> {
+        if self.reapplied.swap(false, SeqCst) && self.armed.swap(false, SeqCst) {
+            return Err(BackendError::ConnectionLost(
+                "the test loses the connection".to_owned(),
+            ));
+        }
+        self.inner.query()
+    }
+
+    fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        self.inner.apply(layout)?;
+        if self.armed.load(SeqCst) && recovery::shows(&self.inner.query()?, &laptop_resolved()) {
+            self.reapplied.store(true, SeqCst);
+        }
+        Ok(())
+    }
+
+    fn subscribe(&self) -> Result<crabrandr_core::backend::EventReceiver, BackendError> {
+        self.inner.subscribe()
+    }
+}
+
+/// [`flaky_config`] whose connections are [`LoseAfterReapply`].
+fn lose_after_reapply_config(
+    dir: &TempDir,
+    display: &FakeDisplay,
+    reachable: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+) -> DisplayConfig {
+    let mut config = flaky_config(dir, display, reachable, Arc::default());
+    let mut connect = config.connect;
+    config.connect = Box::new(move || {
+        let inner = connect()?;
+        Ok(Box::new(LoseAfterReapply {
+            inner,
+            armed: armed.clone(),
+            reapplied: AtomicBool::new(false),
+        }) as Box<dyn DisplayBackend>)
+    });
+    config
+}
+
+#[test]
+fn a_pending_revert_that_loses_the_connection_after_the_layout_before_is_back_ends_timed_out() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let armed = Arc::new(AtomicBool::new(false));
+    let config = lose_after_reapply_config(&dir, &display, reachable.clone(), armed.clone());
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        armed.store(true, SeqCst);
+        reachable.store(true, SeqCst);
+
+        // The recovery brings the layout before back and removes the record; the check for
+        // a dark screen loses the connection. The next try finds no record, but knows.
+        assert_taken_back(&mut daemon, &display).await;
+        assert!(!armed.load(SeqCst), "the connection was not lost");
+        assert!(!journal_exists(&dir));
+        assert_eq!(daemon.applies.revert_failed(), None);
+        let events = daemon.events();
+        assert!(events.is_empty(), "{events:?}");
+    });
+}
+
+#[test]
+fn a_revert_whose_rollback_failed_and_that_loses_the_connection_after_the_layout_before_is_back_ends_timed_out()
+ {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let armed = Arc::new(AtomicBool::new(false));
+    let config = lose_after_reapply_config(
+        &dir,
+        &display,
+        Arc::new(AtomicBool::new(true)),
+        armed.clone(),
+    );
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(600).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        fail_the_layout_before(&display);
+        display.fail_rollback("the rollback says no");
+        armed.store(true, SeqCst);
+        let answer = json_of(daemon.applies.revert(5).await);
+        assert_eq!(error_code(&answer), "apply_failed", "{answer}");
+        assert_eq!(answer["error"]["data"]["rollback"], "failed");
+        assert!(!armed.load(SeqCst), "the connection was not lost");
+        assert_eq!(daemon.next_event().await["event"], "apply_failed");
+        assert!(daemon.applies.revert_pending());
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(!journal_exists(&dir));
+
+        // The next try finds no record, but knows the layout before is back.
+        assert_taken_back(&mut daemon, &display).await;
+        assert_eq!(daemon.applies.revert_failed(), None);
+        let events = daemon.events();
+        assert!(events.is_empty(), "{events:?}");
+    });
+}
+
+/// Makes the record a link to itself, which no one can read, and returns what it held.
+fn make_record_unreadable(journal: &std::path::Path) -> Vec<u8> {
+    let record = std::fs::read(journal).unwrap();
+    std::fs::remove_file(journal).unwrap();
+    std::os::unix::fs::symlink(journal, journal).unwrap();
+    record
+}
+
+/// Puts back the record [`make_record_unreadable`] took.
+fn restore_record(journal: &std::path::Path, record: Vec<u8>) {
+    std::fs::remove_file(journal).unwrap();
+    std::fs::write(journal, record).unwrap();
+}
+
+#[test]
+fn a_burst_of_requests_does_not_reach_the_bound_for_an_unread_record() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    let journal = dir.path().join("state").join(JOURNAL_FILE);
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        let record = make_record_unreadable(&journal);
+        reachable.store(true, SeqCst);
+
+        // A hundred requests in no time: each tries, and each finds the record unread.
+        for id in 0..100 {
+            let answer = json_of(daemon.applies.revert(id).await);
+            let message = answer["error"]["message"].as_str().unwrap();
+            assert!(
+                message.starts_with("the trial could not be taken back: "),
+                "{message}"
+            );
+        }
+        assert!(daemon.applies.revert_pending());
+        assert_eq!(daemon.applies.revert_failed(), None);
+        let events = daemon.events();
+        assert!(
+            !events.iter().any(|event| event["event"] == "trial_ended"),
+            "{events:?}"
+        );
+
+        restore_record(&journal, record);
+        assert_taken_back(&mut daemon, &display).await;
+    });
+}
+
+#[test]
+fn the_bound_for_an_unread_record_starts_again_with_each_trial() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    let journal = dir.path().join("state").join(JOURNAL_FILE);
+    in_virtual_time(async {
+        // The first trial's record is unread for a while, then gone: the trial ends.
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        make_record_unreadable(&journal);
+        reachable.store(true, SeqCst);
+        assert_still_pending(&mut daemon, "the apply record could not be read").await;
+        std::fs::remove_file(&journal).unwrap();
+        assert_revert_failed(&mut daemon, &dir, "its record is gone").await;
+        assert_applies_again(&daemon, &display).await;
+        tokio::time::sleep(UNREAD_LIMIT * 2).await;
+        daemon.events();
+
+        // The second trial's first unread try is not its last.
+        daemon.trial(10).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        reachable.store(false, SeqCst);
+        display.drop_connection();
+        assert_eq!(daemon.next_event().await["event"], "apply_failed");
+        let record = make_record_unreadable(&journal);
+        reachable.store(true, SeqCst);
+        assert_still_pending(&mut daemon, "the apply record could not be read").await;
+        assert_eq!(daemon.applies.revert_failed(), None);
+
+        restore_record(&journal, record);
+        assert_taken_back(&mut daemon, &display).await;
+    });
+}
+
+#[test]
+fn a_record_left_after_a_failed_revert_and_used_on_reconnecting_ends_what_status_says() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    let journal = dir.path().join("state").join(JOURNAL_FILE);
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        let record = make_record_unreadable(&journal);
+        reachable.store(true, SeqCst);
+        tokio::time::sleep(UNREAD_LIMIT).await;
+        assert_revert_failed(&mut daemon, &dir, "could not be read for").await;
+        assert!(shows(&display, &extended_resolved()));
+
+        // The record is readable again, and the next connection's recovery uses it: the
+        // trial is taken back, and nothing says its layout is still shown.
+        restore_record(&journal, record);
+        display.drop_connection();
+        let answer = daemon.apply(laptop()).await;
+        assert_eq!(error_code(&answer), "apply_failed", "{answer}");
+        assert!(
+            daemon.applies.revert_failed().is_some(),
+            "nothing applied yet"
+        );
+        assert!(daemon.applies.reconnect().await);
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(!journal_exists(&dir));
+        assert_eq!(daemon.applies.revert_failed(), None);
+        let answer = json_of(daemon.applies.revert(11).await);
+        assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+        let answer = json_of(daemon.applies.confirm(12).await);
+        assert_eq!(error_code(&answer), "invalid_state", "{answer}");
     });
 }
 

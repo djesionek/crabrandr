@@ -123,9 +123,10 @@ daemon keeps trying without a limit.
 A try that shows no later try can take the trial back does not keep the revert pending,
 since every apply would be refused: the record is gone, it is not a file, its path runs
 through a file, it holds no record crabrandr can use, or the layout before was applied
-again, failed, and the record was dropped. Nor does a record that could not be read in 30
-tries (a minute) because of an I/O error; it is left where it is. The trial then ends as one
-whose revert failed (SPEC R-DMN-7): unsaved, its layout still on screen, with the
+again, failed, and the record was dropped. Nor does a record that stayed unreadable
+because of an I/O error for a minute from the first try that could not read it (time, not
+tries: a burst of requests does not shorten it); it is left where it is. The trial then
+ends as one whose revert failed (SPEC R-DMN-7): unsaved, its layout still on screen, with the
 zero-outputs check of SPEC §7 case 7 run. The daemon sends `trial_ended` with
 `revert_failed` and a `message` that says why (and what the check switched on), and accepts
 applies again.
@@ -135,13 +136,14 @@ A revert that fails while the display can be reached (on `revert`, at the deadli
 `apply_failed`, and the daemon sends `apply_failed`, then `trial_ended` with
 `revert_failed`. The exception is a revert whose rollback failed: the daemon then takes the
 trial back from its record at once, as after a lost connection, and sends `reverted` or
-`timed_out` if that brings the layout before back, or leaves the revert pending if a later
-try may.
+`timed_out` if that brings the layout before back, leaves the revert pending if a later try
+may, or sends `revert_failed` with why if no later try can.
 
 After a trial ended with `revert_failed`, until something is applied (an apply refused before
 anything changed does not count), `status` carries the message as `revert_failed`, and a
 `revert` or `confirm` answers `internal` with a message that says the trial layout is still
-shown and why.
+shown and why. A record left in place (one that could not be read) that a later connection's
+recovery uses ends this state too: the screen no longer shows the trial.
 
 Pause (R-DMN-5) stops only what the daemon applies by itself. `apply`, `trial_apply`,
 `confirm` and `revert` are what a user asked for: they are carried out while the daemon is

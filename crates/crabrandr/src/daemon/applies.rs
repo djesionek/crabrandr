@@ -51,7 +51,8 @@
 //! back and the user could apply nothing: a record that can never tell the layout before
 //! (gone, not a file, its path running through a file, or not a record this program can
 //! use), a layout before that was applied again and failed with the record then removed, or
-//! a record still unreadable after [`UNREAD_TRIES`] tries. The trial ends as one whose
+//! a record still unreadable [`UNREAD_LIMIT`] after a try first found it so (a try that
+//! reads it starts that again). The trial ends as one whose
 //! revert failed (R-DMN-7): unsaved, its layout still shown, `trial_ended` with
 //! `revert_failed` and why, after the recovery ran the check for a dark screen. Applies are
 //! accepted again. A revert that fails with the display reachable (on `revert`, at the
@@ -63,7 +64,8 @@
 //! trial was already taken back: the user gets what they asked for. A `revert` or `confirm`
 //! that arrives after a trial ended without its revert answers `internal`: the trial's
 //! layout is still shown, and why; `status` says so too (`revert_failed`). An apply refused
-//! before anything changed (or rolled back) does not end either state. A `revert` with no
+//! before anything changed (or rolled back) does not end either state; a recovery on
+//! reconnecting that settles a record (one left in place, say) ends both. A `revert` with no
 //! trial behind it otherwise is `invalid_state`.
 
 use std::{
@@ -99,10 +101,11 @@ use crate::{
 /// How often the daemon tries to reach the display again while a trial's revert is pending.
 pub const REVERT_RETRY: Duration = Duration::from_secs(2);
 
-/// How many tries of a pending revert may find the record of the trial unreadable (an I/O
-/// error, say no permission) before the trial ends as one whose revert failed: a minute at
-/// [`REVERT_RETRY`]. A display that cannot be reached has no such bound: it can come back.
-pub const UNREAD_TRIES: u32 = 30;
+/// How long the record of a trial whose revert is pending may stay unreadable (an I/O
+/// error, say no permission), from the first try that found it so, before the trial ends as
+/// one whose revert failed. It counts time, not tries, so a burst of requests cannot reach
+/// it early. A display that cannot be reached has no such bound: it can come back.
+pub const UNREAD_LIMIT: Duration = Duration::from_secs(60);
 
 /// Opens a connection to the display system: at start, and when a request finds the last
 /// one lost.
@@ -168,8 +171,9 @@ struct Worker {
     /// The last trial could not be taken back and never will be, and nothing was applied
     /// since: why. A `revert` or `confirm` answers it as an error; `status` shows it.
     revert_failed: Option<String>,
-    /// While a revert is pending: how many tries found the record of the trial unreadable.
-    unread_tries: u32,
+    /// While a revert is pending: when a try first found the record of the trial
+    /// unreadable, since the last try that read it.
+    unread_since: Option<Instant>,
     /// Events from reconnecting (a trial taken back by the recovery), for the call that
     /// reconnected to publish.
     events: Vec<Event>,
@@ -188,12 +192,24 @@ impl Worker {
         let trial = self.engine.trial_deadline();
         let recovered = self.engine.recover(&mut *backend, lid);
         log_recovery(&recovered);
+        let taking_back = trial.is_some() || self.revert_pending;
+        if !taking_back && settled_record(&recovered) {
+            // A record left after a trial ended unreverted was used: the screen no longer
+            // follows from that trial, so nothing more is said about it.
+            self.revert_failed = None;
+            self.timed_out = false;
+        }
         if let Err(error) = &recovered
             && connection_lost(error)
         {
+            if taking_back {
+                // What the recovery did before the connection went still counts: a layout
+                // before brought back is remembered for the next try.
+                let _ = self.trial_back(&recovered);
+            }
             return Err(format!("cannot reach the display: {error}"));
         }
-        if trial.is_none() && !self.revert_pending {
+        if !taking_back {
             self.backend = Some(backend);
             return Ok(());
         }
@@ -237,7 +253,7 @@ impl Worker {
         self.revert_failed = None;
         self.revert_pending = false;
         self.previous_back = false;
-        self.unread_tries = 0;
+        self.unread_since = None;
         Event::trial_ended(outcome)
     }
 
@@ -250,7 +266,7 @@ impl Worker {
         self.timed_out = false;
         self.revert_pending = false;
         self.previous_back = false;
-        self.unread_tries = 0;
+        self.unread_since = None;
         Event::TrialEnded {
             outcome: TrialOutcome::RevertFailed,
             message: Some(why),
@@ -265,16 +281,21 @@ impl Worker {
     /// leave the revert pending as a recovery on reconnecting would. Any other failure left
     /// the trial's layout on screen (the record is gone): the trial ends unreverted.
     fn take_back_failed(&mut self, error: &EngineError, back: TrialOutcome) -> Option<Event> {
+        let recovered = match error {
+            EngineError::Apply {
+                error: ApplyError::RollbackFailed { .. },
+                recovery: Some(recovered),
+                ..
+            } => Some(self.trial_back(recovered)),
+            _ => None,
+        };
+        // Judged first, so a layout before that came back before the connection went is
+        // remembered for the try that follows.
         if connection_lost(error) {
             return None;
         }
-        if let EngineError::Apply {
-            error: ApplyError::RollbackFailed { .. },
-            recovery: Some(recovered),
-            ..
-        } = error
-        {
-            return match self.trial_back(recovered) {
+        if let Some(recovered) = recovered {
+            return match recovered {
                 Ok(()) => Some(self.end_reverted(back)),
                 Err(NotBack::Transient(why)) => {
                     tracing::error!(%why, "the trial could not be taken back; trying again");
@@ -304,6 +325,10 @@ impl Worker {
             Err(EngineError::RescueQuery { error, settled }) => (&**settled, Some(error)),
             Err(error) => return Err(NotBack::Transient(error.to_string())),
         };
+        if report.record.is_some() {
+            // This try read the record: the time it may stay unread starts again.
+            self.unread_since = None;
+        }
         if matches!(
             report.record,
             Some(RecordOutcome::PreviousShown | RecordOutcome::Reapplied(Ok(())))
@@ -355,11 +380,13 @@ impl Worker {
                 ));
             }
             (None, Some(RecordProblem::NotRead(why))) => {
-                self.unread_tries += 1;
-                if self.unread_tries >= UNREAD_TRIES {
+                let now = self.clock.now();
+                let since = *self.unread_since.get_or_insert(now);
+                if now.duration_since(since) >= UNREAD_LIMIT {
                     return permanent(format!(
-                        "the layout before it is unknown: its record could not be read in \
-                         {UNREAD_TRIES} tries: {why}"
+                        "the layout before it is unknown: its record could not be read for \
+                         {} s: {why}",
+                        UNREAD_LIMIT.as_secs()
                     ));
                 }
             }
@@ -375,7 +402,7 @@ impl Worker {
     /// Why the record of the trial can never tell the layout before it, when it cannot: it
     /// is gone, not a file, its path runs through a file, or it holds no record this
     /// program can use. A record that could not be read for another reason (an I/O error,
-    /// such as no permission) may be read at a later try: `None`; [`UNREAD_TRIES`] bounds
+    /// such as no permission) may be read at a later try: `None`; [`UNREAD_LIMIT`] bounds
     /// those.
     fn record_lost(&self, report: &RecoveryReport) -> Option<String> {
         match (&report.record, &report.record_problem) {
@@ -446,6 +473,22 @@ enum NotBack {
     Transient(String),
     /// No later try can: nothing tells the layout before any more.
     Permanent(String),
+}
+
+/// Whether a recovery settled a record: read it and acted on what it said (the screen may
+/// have changed), whether or not the check for a dark screen could run after.
+fn settled_record(recovered: &Result<RecoveryReport, EngineError>) -> bool {
+    let report = match recovered {
+        Ok(report) => report,
+        Err(EngineError::RescueQuery { settled, .. }) => settled,
+        Err(_) => return false,
+    };
+    matches!(
+        report.record,
+        Some(
+            RecordOutcome::TargetShown | RecordOutcome::PreviousShown | RecordOutcome::Reapplied(_)
+        )
+    )
 }
 
 /// Whether the error says the backend is finished.
@@ -558,7 +601,7 @@ impl Applies {
             timed_out: false,
             previous_back: false,
             revert_failed: None,
-            unread_tries: 0,
+            unread_since: None,
             events: Vec::new(),
         };
         let applies = Self {
