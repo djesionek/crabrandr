@@ -1,0 +1,810 @@
+//! The daemon's apply path (R-DMN-7, R-GUI-3): `apply`, `trial_apply`, `confirm` and
+//! `revert` run the [engine](crate::engine) here, so the daemon knows every layout a client
+//! asked for.
+//!
+//! [`Applies`] owns the engine and the connection to the display. The engine is built by
+//! [`Engine::configured`] from the configuration's hooks, as the CLI builds its own, so the
+//! hooks run on every apply whoever asked for it (R-DMN-4). Engine calls are blocking, so
+//! every one runs on tokio's blocking pool, one at a time: a mutex around the engine puts all
+//! applies, requested or automatic, in one queue. Each request runs in a task of its own, so
+//! a client that disconnects in the middle cannot cut short what follows the apply (its
+//! events, the timer of a trial).
+//!
+//! # Time
+//!
+//! The engine reads the time from a clock the daemon sets from the runtime's clock right
+//! before each engine call; the trial's deadline is that time plus the timeout, and a tokio
+//! timer fires at it. On a runtime with a paused clock (the tests) the whole trial runs in
+//! virtual time.
+//!
+//! # Pause (R-DMN-5)
+//!
+//! Pause stops only the applies the daemon starts by itself ([`Applies::apply_automatic`],
+//! for the match-and-apply loop): they take a permit from the [`PauseState`] through
+//! [`Engine::apply_gated`], after the `pre_apply` hooks and right before the layout is
+//! applied, and drop it before the `post_apply` hooks, so a hook never holds it. An apply a
+//! client asks for (`apply`, `trial_apply`, `confirm`, `revert`) is the user's own choice and
+//! runs while paused; it takes no permit, so `pause` never waits for it, a running trial
+//! included. Recovery takes none either: it finishes what was cut short.
+//!
+//! # The connection to the display
+//!
+//! The daemon connects at start and runs [`Engine::recover`], which takes back a trial or
+//! an apply cut short by a crash (SPEC §7 case 11) before any request is served. A display
+//! that cannot be reached does not stop the daemon: requests then answer an `internal`
+//! error that says so. When an engine call reports the connection lost, the backend is
+//! dropped; the next request connects again, and runs the recovery first. Reconnecting with
+//! a backoff and without waiting for a request is the match-and-apply loop's job (M2-05);
+//! [`Applies::reconnect`] is its entry point.
+//!
+//! One case does not wait for that loop: a trial whose time is up while the display cannot
+//! be reached (or whose revert lost the connection) is *revert pending*. The daemon tries to
+//! connect every [`REVERT_RETRY`] until it can, and the recovery then takes the trial back
+//! (`trial_ended` with `timed_out`). Meanwhile `status` reports the trial as running and
+//! `revert_pending`.
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use crabrandr_core::{
+    backend::{ApplyError, BackendError, DisplayBackend},
+    config::HooksConfig,
+    lid::LidReading,
+};
+use tokio::{
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard},
+    task::AbortHandle,
+};
+
+use super::{Events, PauseState};
+use crate::{
+    client::error_message,
+    engine::{
+        Applied, ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT,
+        RecordProblem, RecoveryReport, SaveResult, Settings, TrialEnd,
+    },
+    hooks::ProcessRunner,
+    protocol::{
+        Actor, ApplyFailure, ApplyParams, ApplyResult, ErrorCode, Event, Response, RevertResult,
+        SaveKind, Target, TrialApplyParams, TrialApplyResult, TrialOutcome,
+    },
+};
+
+/// How often the daemon tries to reach the display again while a trial's revert is pending.
+pub const REVERT_RETRY: Duration = Duration::from_secs(2);
+
+/// Opens a connection to the display system: at start, and when a request finds the last
+/// one lost.
+pub type Connect = Box<dyn FnMut() -> anyhow::Result<Box<dyn DisplayBackend>> + Send>;
+
+/// Reads the lid state now; `None` when it cannot be read.
+pub type ReadLid = Box<dyn FnMut() -> Option<LidReading> + Send>;
+
+/// What the daemon needs to apply layouts.
+pub struct DisplayConfig {
+    /// The directory holding `profiles/` and `layouts/`.
+    pub store_root: PathBuf,
+    /// Where the engine keeps its record of an apply under way.
+    pub state_dir: PathBuf,
+    pub settings: Settings,
+    /// The `[hooks]` table of the configuration (R-DMN-4).
+    pub hooks: HooksConfig,
+    /// What runs the hooks: real processes in the daemon, a fake in tests.
+    pub runner: Box<dyn ProcessRunner>,
+    pub connect: Connect,
+    pub lid: ReadLid,
+}
+
+/// The engine's clock: the runtime's time, as read right before the engine call.
+#[derive(Clone)]
+struct RuntimeClock(Arc<Mutex<Instant>>);
+
+impl RuntimeClock {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(tokio::time::Instant::now().into_std())))
+    }
+
+    /// Sets the time the engine sees to now. Runs on the runtime, so a paused clock is read.
+    fn stamp(&self) {
+        *self.0.lock().unwrap() = tokio::time::Instant::now().into_std();
+    }
+}
+
+impl Clock for RuntimeClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// The engine and what it works on. Only ever used on the blocking pool, under the mutex.
+struct Worker {
+    engine: Engine,
+    backend: Option<Box<dyn DisplayBackend>>,
+    connect: Connect,
+    lid: ReadLid,
+    clock: RuntimeClock,
+    /// The fingerprint of the setup the running trial was applied to, for `confirm`.
+    trial_fingerprint: Option<String>,
+    /// A trial's time is up (or its revert lost the connection) and taking it back waits
+    /// for the display; see the module docs.
+    revert_pending: bool,
+    /// Events from reconnecting (a trial taken back by the recovery), for the call that
+    /// reconnected to publish.
+    events: Vec<Event>,
+}
+
+impl Worker {
+    /// Makes sure there is a connection: when there is none, connects and runs the
+    /// recovery before anything else. The error is for the client.
+    fn ensure_backend(&mut self) -> Result<(), String> {
+        if self.backend.is_some() {
+            return Ok(());
+        }
+        let mut backend =
+            (self.connect)().map_err(|error| format!("cannot reach the display: {error:#}"))?;
+        let lid = (self.lid)();
+        let trial = self.engine.trial_deadline();
+        let recovered = self.engine.recover(&mut *backend, lid);
+        log_recovery(&recovered);
+        if let Err(error) = &recovered
+            && connection_lost(error)
+        {
+            return Err(format!("cannot reach the display: {error}"));
+        }
+        // The recovery took back the trial, whether it ran in this daemon or was pending.
+        if trial.is_some() || self.revert_pending {
+            let expired = trial.is_none_or(|deadline| self.clock.now() >= deadline);
+            self.events.push(Event::TrialEnded {
+                outcome: if self.revert_pending || expired {
+                    TrialOutcome::TimedOut
+                } else {
+                    TrialOutcome::Reverted
+                },
+            });
+            self.revert_pending = false;
+        }
+        self.backend = Some(backend);
+        Ok(())
+    }
+
+    /// The engine and the connection, after [`ensure_backend`](Self::ensure_backend).
+    fn parts(&mut self) -> (&mut Engine, &mut dyn DisplayBackend) {
+        let backend = self
+            .backend
+            .as_deref_mut()
+            .expect("ensure_backend connected");
+        (&mut self.engine, backend)
+    }
+
+    /// Drops a backend whose connection an engine call reported lost.
+    fn check_connection<T>(&mut self, result: &Result<T, EngineError>) {
+        if let Err(error) = result
+            && connection_lost(error)
+        {
+            tracing::warn!(%error, "the connection to the display is lost");
+            self.backend = None;
+        }
+    }
+}
+
+/// Whether the error says the backend is finished.
+fn connection_lost(error: &EngineError) -> bool {
+    let lost = |error: &BackendError| matches!(error, BackendError::ConnectionLost(_));
+    match error {
+        EngineError::Query(error) | EngineError::RescueQuery { error, .. } => lost(error),
+        EngineError::Apply {
+            error, recovery, ..
+        } => {
+            matches!(error, ApplyError::Backend(error) if lost(error))
+                || recovery
+                    .as_deref()
+                    .is_some_and(|recovery| recovery.as_ref().is_err_and(connection_lost))
+        }
+        _ => false,
+    }
+}
+
+fn log_recovery(result: &Result<RecoveryReport, EngineError>) {
+    match result {
+        Ok(report) if *report == RecoveryReport::default() => {}
+        Ok(report) => tracing::warn!(?report, "recovered the screen"),
+        Err(error) => tracing::error!(%error, "recovery failed"),
+    }
+}
+
+/// Why an apply the daemon started by itself ([`Applies::apply_automatic`]) did not happen
+/// or failed.
+#[derive(Debug, thiserror::Error)]
+pub enum AutoApplyError {
+    /// The display cannot be reached; the message says why.
+    #[error("{0}")]
+    NoDisplay(String),
+    /// [`EngineError::NotStarted`] while paused, [`EngineError::TrialInProgress`] during a
+    /// trial, or what made the apply fail.
+    #[error(transparent)]
+    Engine(EngineError),
+}
+
+/// The running trial as the daemon tracks it beside the engine.
+#[derive(Default)]
+struct TrialSlot {
+    /// The deadline of the trial the slot follows; `None` when none runs.
+    deadline: Option<Instant>,
+    /// The worker's `revert_pending`, readable without waiting for the engine.
+    revert_pending: bool,
+    timer: Option<AbortHandle>,
+}
+
+/// What an engine call led to: the answer, if a client waits for one, and the events.
+struct Outcome {
+    response: Option<Response>,
+    events: Vec<Event>,
+}
+
+impl Outcome {
+    fn answer(response: Response) -> Self {
+        Self {
+            response: Some(response),
+            events: Vec::new(),
+        }
+    }
+
+    fn answer_none() -> Self {
+        Self {
+            response: None,
+            events: Vec::new(),
+        }
+    }
+
+    fn with(mut self, event: Event) -> Self {
+        self.events.push(event);
+        self
+    }
+}
+
+/// The daemon's apply path. Cloning gives another handle to the same engine.
+#[derive(Clone)]
+pub struct Applies {
+    worker: Arc<AsyncMutex<Worker>>,
+    trial: Arc<Mutex<TrialSlot>>,
+    events: Events,
+    pause: PauseState,
+}
+
+impl Applies {
+    /// Builds the engine, connects to the display and runs the recovery (SPEC §7 case 11),
+    /// whether the daemon is paused or not. A display that cannot be reached is logged; the
+    /// daemon serves all the same. Must run inside the tokio runtime.
+    pub async fn start(config: DisplayConfig, events: Events, pause: PauseState) -> Self {
+        let clock = RuntimeClock::new();
+        let worker = Worker {
+            engine: Engine::configured(
+                config.store_root,
+                config.state_dir,
+                config.settings,
+                Box::new(clock.clone()),
+                &config.hooks,
+                config.runner,
+            ),
+            backend: None,
+            connect: config.connect,
+            lid: config.lid,
+            clock,
+            trial_fingerprint: None,
+            revert_pending: false,
+            events: Vec::new(),
+        };
+        let applies = Self {
+            worker: Arc::new(AsyncMutex::new(worker)),
+            trial: Arc::default(),
+            events,
+            pause,
+        };
+        applies.reconnect().await;
+        applies
+    }
+
+    /// Connects to the display if there is no connection, running the recovery first.
+    /// Returns whether there is a connection now.
+    pub async fn reconnect(&self) -> bool {
+        let (connected, _) = self
+            .run(|worker| match worker.ensure_backend() {
+                Ok(()) => (true, Outcome::answer_none()),
+                Err(error) => {
+                    tracing::error!(%error, "no display; requests to apply fail until it is back");
+                    (false, Outcome::answer_none())
+                }
+            })
+            .await;
+        connected
+    }
+
+    /// Whether a trial is waiting for `confirm` or `revert`, or for the display to be
+    /// taken back ([`revert_pending`](Self::revert_pending)).
+    pub fn trial_running(&self) -> bool {
+        let slot = self.trial.lock().unwrap();
+        slot.deadline.is_some() || slot.revert_pending
+    }
+
+    /// Whether a trial's time is up and its revert waits for the display.
+    pub fn revert_pending(&self) -> bool {
+        self.trial.lock().unwrap().revert_pending
+    }
+
+    /// `apply`. Carried out while the daemon is paused: pause stops only what the daemon
+    /// does by itself.
+    pub async fn apply(&self, id: u64, params: ApplyParams) -> Response {
+        let source = match layout_source(id, params.target) {
+            Ok(source) => source,
+            Err(response) => return response,
+        };
+        let profile = profile_of(&source);
+        self.request(id, move |worker| {
+            if let Err(error) = worker.ensure_backend() {
+                return Outcome::answer(no_display(id, error));
+            }
+            let lid = (worker.lid)();
+            let (engine, backend) = worker.parts();
+            let request = ApplyRequest {
+                source,
+                save: params.save,
+                lid,
+            };
+            let result = engine.apply(backend, &request);
+            worker.check_connection(&result);
+            let applied = Event::Applied {
+                by: Actor::Client,
+                profile,
+            };
+            match result {
+                Ok(done) => Outcome::answer(Response::ok(
+                    id,
+                    &apply_result(&done.saved, done.fingerprint.to_string(), &done.problems),
+                ))
+                .with(applied),
+                Err(EngineError::Save(error)) => Outcome::answer(Response::error(
+                    Some(id),
+                    ErrorCode::Internal,
+                    format!("the layout was applied but not saved: {error}"),
+                ))
+                .with(applied),
+                Err(error) => failed(id, &error),
+            }
+        })
+        .await
+    }
+
+    /// An apply the daemon starts by itself: the seam for the match-and-apply loop (M2-05).
+    /// It takes a permit from the pause state through [`Engine::apply_gated`], so while
+    /// paused it applies nothing and returns [`EngineError::NotStarted`]; the permit is held
+    /// from right before the layout is applied until it is applied and saved, never during
+    /// a hook. During a trial it is refused with [`EngineError::TrialInProgress`]. Publishes
+    /// `applied` (by `daemon`) or `apply_failed`; a refusal publishes nothing.
+    pub async fn apply_automatic(
+        &self,
+        source: LayoutSource,
+        save: bool,
+    ) -> Result<Applied, AutoApplyError> {
+        let pause = self.pause.clone();
+        let profile = profile_of(&source);
+        let (result, _) = self
+            .run(move |worker| {
+                if let Err(error) = worker.ensure_backend() {
+                    tracing::warn!(%error, "not applying");
+                    return (
+                        Err(AutoApplyError::NoDisplay(error)),
+                        Outcome::answer_none(),
+                    );
+                }
+                let lid = (worker.lid)();
+                let (engine, backend) = worker.parts();
+                let request = ApplyRequest { source, save, lid };
+                let result = engine.apply_gated(backend, &request, || pause.permit());
+                worker.check_connection(&result);
+                let applied = Event::Applied {
+                    by: Actor::Daemon,
+                    profile,
+                };
+                let outcome = match &result {
+                    Ok(_) => Outcome::answer_none().with(applied),
+                    Err(EngineError::Save(error)) => {
+                        tracing::error!(%error, "the layout was applied but not saved");
+                        Outcome::answer_none().with(applied)
+                    }
+                    Err(EngineError::NotStarted) => {
+                        tracing::info!("paused: not applying");
+                        Outcome::answer_none()
+                    }
+                    Err(EngineError::TrialInProgress) => Outcome::answer_none(),
+                    Err(error) => {
+                        let mut outcome = failed(0, error);
+                        outcome.response = None;
+                        outcome
+                    }
+                };
+                (result.map_err(AutoApplyError::Engine), outcome)
+            })
+            .await;
+        result
+    }
+
+    /// `trial_apply`. Carried out while the daemon is paused, like `apply`.
+    pub async fn trial_apply(&self, id: u64, params: TrialApplyParams) -> Response {
+        let source = match layout_source(id, params.target) {
+            Ok(source) => source,
+            Err(response) => return response,
+        };
+        let timeout = Duration::from_secs(params.timeout_secs.into()).max(MIN_CONFIRM_TIMEOUT);
+        let timeout_secs = u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX);
+        self.request(id, move |worker| {
+            if let Err(error) = worker.ensure_backend() {
+                return Outcome::answer(no_display(id, error));
+            }
+            let lid = (worker.lid)();
+            let (engine, backend) = worker.parts();
+            let request = ApplyRequest {
+                source,
+                save: true,
+                lid,
+            };
+            let result = engine.trial_apply_for(backend, &request, timeout);
+            worker.check_connection(&result);
+            match result {
+                Ok(started) => {
+                    worker.trial_fingerprint = Some(started.fingerprint.to_string());
+                    Outcome::answer(Response::ok(id, &TrialApplyResult { timeout_secs }))
+                        .with(Event::TrialStarted { timeout_secs })
+                }
+                Err(error) => failed(id, &error),
+            }
+        })
+        .await
+    }
+
+    /// `confirm`.
+    pub async fn confirm(&self, id: u64) -> Response {
+        self.request(id, move |worker| {
+            if let Err(error) = worker.ensure_backend() {
+                return Outcome::answer(no_display(id, error));
+            }
+            let lid = (worker.lid)();
+            let (engine, backend) = worker.parts();
+            let result = engine.confirm(backend, lid);
+            worker.check_connection(&result);
+            let timed_out = Event::TrialEnded {
+                outcome: TrialOutcome::TimedOut,
+            };
+            match result {
+                Ok(TrialEnd::Confirmed(saved, problems)) => {
+                    let fingerprint = worker.trial_fingerprint.take().unwrap_or_default();
+                    Outcome::answer(Response::ok(
+                        id,
+                        &apply_result(&saved, fingerprint, &problems),
+                    ))
+                    .with(Event::TrialEnded {
+                        outcome: TrialOutcome::Confirmed,
+                    })
+                }
+                Ok(TrialEnd::Reverted { record_problem, .. }) => {
+                    let mut message = "the confirmation came at or after the deadline; \
+                                       the trial was reverted"
+                        .to_owned();
+                    if let Some(problem) = record_problem {
+                        message.push_str(&format!(" ({problem})"));
+                    }
+                    Outcome::answer(Response::error(Some(id), ErrorCode::InvalidState, message))
+                        .with(timed_out)
+                }
+                Err(EngineError::Save(error)) => Outcome::answer(Response::error(
+                    Some(id),
+                    ErrorCode::Internal,
+                    format!("the trial was confirmed but its layout not saved: {error}"),
+                ))
+                .with(Event::TrialEnded {
+                    outcome: TrialOutcome::Confirmed,
+                }),
+                // Only taking back a late trial applies anything here.
+                Err(error @ EngineError::Apply { .. }) if !connection_lost(&error) => {
+                    failed(id, &error).with(timed_out)
+                }
+                Err(error) => failed(id, &error),
+            }
+        })
+        .await
+    }
+
+    /// `revert`.
+    pub async fn revert(&self, id: u64) -> Response {
+        self.request(id, move |worker| {
+            if let Err(error) = worker.ensure_backend() {
+                return Outcome::answer(no_display(id, error));
+            }
+            let lid = (worker.lid)();
+            let (engine, backend) = worker.parts();
+            let result = engine.revert(backend, lid);
+            worker.check_connection(&result);
+            let reverted = Event::TrialEnded {
+                outcome: TrialOutcome::Reverted,
+            };
+            match result {
+                Ok(end) => {
+                    let warnings = match end {
+                        TrialEnd::Reverted {
+                            record_problem: Some(problem),
+                            ..
+                        } => vec![problem.to_string()],
+                        _ => Vec::new(),
+                    };
+                    Outcome::answer(Response::ok(id, &RevertResult { warnings })).with(reverted)
+                }
+                Err(error @ EngineError::Apply { .. }) if !connection_lost(&error) => {
+                    failed(id, &error).with(reverted)
+                }
+                Err(error) => failed(id, &error),
+            }
+        })
+        .await
+    }
+
+    /// Takes back the trial whose deadline passed: what the trial's timer runs. When the
+    /// display cannot be reached, the revert is pending and retried (see the module docs).
+    async fn expire(&self) {
+        self.run(|worker| {
+            if let Err(error) = worker.ensure_backend() {
+                if worker.engine.trial_deadline().is_some() {
+                    tracing::error!(
+                        %error,
+                        "the trial's time is up; it is taken back once the display is reachable"
+                    );
+                    worker.revert_pending = true;
+                }
+                return ((), Outcome::answer_none());
+            }
+            let lid = (worker.lid)();
+            let (engine, backend) = worker.parts();
+            let result = engine.poll(backend, lid);
+            worker.check_connection(&result);
+            let timed_out = Event::TrialEnded {
+                outcome: TrialOutcome::TimedOut,
+            };
+            let outcome = match result {
+                Ok(None) => Outcome::answer_none(),
+                Ok(Some(end)) => {
+                    tracing::info!("the trial timed out and was taken back");
+                    if let TrialEnd::Reverted {
+                        record_problem: Some(problem),
+                        ..
+                    } = end
+                    {
+                        tracing::warn!(%problem, "after taking back the trial");
+                    }
+                    Outcome::answer_none().with(timed_out)
+                }
+                Err(error) => {
+                    tracing::error!(%error, "taking back the trial that timed out failed");
+                    let mut outcome = failed(0, &error);
+                    outcome.response = None;
+                    // A lost connection leaves the revert pending: `trial_ended` comes
+                    // once the trial is taken back.
+                    if connection_lost(&error) {
+                        outcome
+                    } else {
+                        outcome.with(timed_out)
+                    }
+                }
+            };
+            ((), outcome)
+        })
+        .await;
+    }
+
+    /// Tries every [`REVERT_RETRY`] to reach the display while a revert is pending; the
+    /// recovery that runs on connecting takes the trial back.
+    async fn retry_revert(&self) {
+        loop {
+            tokio::time::sleep(REVERT_RETRY).await;
+            let (done, _) = self
+                .run(|worker| {
+                    if !worker.revert_pending {
+                        return (true, Outcome::answer_none());
+                    }
+                    match worker.ensure_backend() {
+                        Ok(()) => (true, Outcome::answer_none()),
+                        Err(error) => {
+                            tracing::debug!(%error, "the trial's revert still waits");
+                            (false, Outcome::answer_none())
+                        }
+                    }
+                })
+                .await;
+            if done {
+                return;
+            }
+        }
+    }
+
+    /// Runs a request in a task of its own, so it completes even when the client goes.
+    async fn request(
+        &self,
+        id: u64,
+        op: impl FnOnce(&mut Worker) -> Outcome + Send + 'static,
+    ) -> Response {
+        let this = self.clone();
+        let task = tokio::spawn(async move { this.run(move |worker| ((), op(worker))).await });
+        match task.await {
+            Ok((_, Some(response))) => response,
+            Ok((_, None)) | Err(_) => {
+                tracing::error!("a request to apply failed unexpectedly");
+                Response::error(
+                    Some(id),
+                    ErrorCode::Internal,
+                    "the request failed unexpectedly; see the daemon's log",
+                )
+            }
+        }
+    }
+
+    /// Runs `op` on the blocking pool with the engine, once the engine is free, then, still
+    /// holding the engine, brings the trial's slot up to date and publishes the events.
+    async fn run<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Worker) -> (T, Outcome) + Send + 'static,
+    ) -> (T, Option<Response>) {
+        let mut worker: OwnedMutexGuard<Worker> = self.worker.clone().lock_owned().await;
+        worker.clock.stamp();
+        let had_trial = worker.engine.trial_deadline().is_some();
+        let was_pending = worker.revert_pending;
+        let (mut worker, (value, outcome)) = tokio::task::spawn_blocking(move || {
+            let result = op(&mut worker);
+            (worker, result)
+        })
+        .await
+        .expect("the engine panicked");
+        // A trial that ended with the connection lost was not taken back: its record waits.
+        if had_trial && worker.engine.trial_deadline().is_none() && worker.backend.is_none() {
+            worker.revert_pending = true;
+        }
+        let mut events = std::mem::take(&mut worker.events);
+        events.extend(outcome.events);
+        self.sync_trial(&worker, &mut events, !was_pending);
+        for event in &events {
+            self.events.publish(event);
+        }
+        drop(worker);
+        (value, outcome.response)
+    }
+
+    /// Follows the engine's trial. When its deadline changed, the trial the slot followed
+    /// is over: its timer goes, and a `trial_ended` event goes out if the engine call did
+    /// not say how it ended and no revert is pending (a recovery after a reconnect says
+    /// nothing itself). A new trial arms its timer. A revert that became pending starts the
+    /// retries, unless they run already (`!newly`).
+    fn sync_trial(&self, worker: &Worker, events: &mut Vec<Event>, newly: bool) {
+        let deadline = worker.engine.trial_deadline();
+        let mut slot = self.trial.lock().unwrap();
+        slot.revert_pending = worker.revert_pending;
+        if worker.revert_pending && newly {
+            let this = self.clone();
+            tokio::spawn(async move { this.retry_revert().await });
+        }
+        if slot.deadline == deadline {
+            return;
+        }
+        if slot.deadline.is_some() {
+            if let Some(timer) = slot.timer.take() {
+                timer.abort();
+            }
+            if !worker.revert_pending
+                && !events
+                    .iter()
+                    .any(|event| matches!(event, Event::TrialEnded { .. }))
+            {
+                // Before the start of a trial that may follow in the same call.
+                events.insert(
+                    0,
+                    Event::TrialEnded {
+                        outcome: TrialOutcome::Reverted,
+                    },
+                );
+            }
+        }
+        slot.deadline = deadline;
+        if let Some(deadline) = deadline {
+            let this = self.clone();
+            let deadline = tokio::time::Instant::from_std(deadline);
+            let timer = tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                // A task of its own, so stopping the timer cannot cut the revert short.
+                tokio::spawn(async move { this.expire().await });
+            });
+            slot.timer = Some(timer.abort_handle());
+        }
+    }
+}
+
+/// The profile a source names, for the `applied` event.
+fn profile_of(source: &LayoutSource) -> Option<String> {
+    match source {
+        LayoutSource::Profile(name) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// The engine's source for a target, or the answer refusing it.
+fn layout_source(id: u64, target: Target) -> Result<LayoutSource, Response> {
+    match target {
+        Target::Profile { name } => Ok(LayoutSource::Profile(name)),
+        Target::Layout { layout } => Ok(LayoutSource::Layout(layout)),
+        Target::Preset { .. } => Err(Response::error(
+            Some(id),
+            ErrorCode::NotImplemented,
+            "the daemon does not make presets by name yet; send the preset's layout",
+        )),
+    }
+}
+
+fn no_display(id: u64, error: String) -> Response {
+    Response::error(Some(id), ErrorCode::Internal, error)
+}
+
+/// The result of an apply or a confirmed trial.
+fn apply_result(
+    saved: &SaveResult,
+    fingerprint: String,
+    problems: &[RecordProblem],
+) -> ApplyResult {
+    let (profile, save) = match saved {
+        SaveResult::Off => (None, None),
+        SaveResult::Unchanged(name) => (Some(name.clone()), Some(SaveKind::Unchanged)),
+        SaveResult::Created(name) => (Some(name.clone()), Some(SaveKind::Created)),
+        SaveResult::Replaced(name) => (Some(name.clone()), Some(SaveKind::Replaced)),
+    };
+    ApplyResult {
+        saved: profile.is_some(),
+        profile,
+        save,
+        fingerprint: Some(fingerprint),
+        warnings: problems.iter().map(ToString::to_string).collect(),
+    }
+}
+
+/// The answer to an engine error, and the `apply_failed` event when the answer is one. The
+/// message is the one the in-process apply gives ([`error_message`]).
+fn failed(id: u64, error: &EngineError) -> Outcome {
+    let failure = match error {
+        EngineError::TrialInProgress | EngineError::NoTrial | EngineError::NotStarted => {
+            return Outcome::answer(Response::error(
+                Some(id),
+                ErrorCode::InvalidState,
+                error.to_string(),
+            ));
+        }
+        EngineError::Journal(_) | EngineError::Save(_) | EngineError::RescueQuery { .. } => {
+            return Outcome::answer(Response::error(
+                Some(id),
+                ErrorCode::Internal,
+                error.to_string(),
+            ));
+        }
+        EngineError::Source(_)
+        | EngineError::Query(_)
+        | EngineError::Setup(_)
+        | EngineError::Resolve(_) => ApplyFailure::REFUSED,
+        EngineError::Apply { error, .. } => ApplyFailure::from(error),
+    };
+    let message = error_message(error);
+    tracing::warn!(%message, ?failure, "an apply failed");
+    Outcome::answer(Response::error_with(
+        Some(id),
+        ErrorCode::ApplyFailed,
+        message.clone(),
+        &failure,
+    ))
+    .with(Event::ApplyFailed { message, failure })
+}
+
+#[cfg(test)]
+mod tests;

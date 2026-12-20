@@ -40,9 +40,20 @@ impl Drop for TempDir {
     }
 }
 
+/// Keeps a daemon under test away from the display and the user's files: it connects to
+/// the display at start and would take back an apply it finds recorded there.
+fn isolate(command: &mut Command) -> &mut Command {
+    let nowhere = std::env::temp_dir().join("crabrandr-process-test-no-home");
+    command
+        .env_remove("DISPLAY")
+        .env("HOME", &nowhere)
+        .env("XDG_CONFIG_HOME", &nowhere)
+        .env("XDG_STATE_HOME", &nowhere)
+}
+
 fn daemon_command(runtime_dir: Option<&Path>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_crabrandr"));
-    command
+    isolate(&mut command)
         .arg("daemon")
         .env_remove("XDG_RUNTIME_DIR")
         .stdout(Stdio::null())
@@ -209,6 +220,46 @@ fn without_a_runtime_directory_it_says_so() {
     assert!(stderr.contains("XDG_RUNTIME_DIR"), "{stderr}");
 }
 
+#[test]
+fn a_broken_config_file_stops_the_daemon_with_its_own_status() {
+    let tmp = TempDir::new();
+    let config_home = tmp.0.join("config");
+    std::fs::create_dir_all(config_home.join("crabrandr")).unwrap();
+    std::fs::write(
+        config_home.join("crabrandr").join("config.toml"),
+        "auto_save = \"maybe\"\n",
+    )
+    .unwrap();
+    let mut daemon = daemon_command(Some(&tmp.0))
+        .env("XDG_CONFIG_HOME", &config_home)
+        .spawn()
+        .unwrap();
+    let mut stderr = String::new();
+    daemon
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = daemon.wait().unwrap();
+    assert_eq!(
+        status.code(),
+        Some(crabrandr::daemon::EXIT_BAD_CONFIG.into()),
+        "{status}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.starts_with("crabrandr: cannot load ")
+            && stderr.contains("config.toml")
+            && stderr.contains("auto_save"),
+        "{stderr}"
+    );
+    assert!(
+        !tmp.0.join("crabrandr.sock").exists(),
+        "it took the socket first"
+    );
+}
+
 /// With very few file descriptors the daemon runs out of them while accepting. It must log
 /// that, keep running, and serve again once clients leave.
 #[test]
@@ -216,7 +267,7 @@ fn running_out_of_file_descriptors_does_not_stop_the_daemon() {
     use std::{io::Write, os::unix::net::UnixStream};
     let tmp = TempDir::new();
     let socket = tmp.0.join("crabrandr.sock");
-    let mut child = Command::new("sh")
+    let mut child = isolate(&mut Command::new("sh"))
         .arg("-c")
         .arg(format!(
             "ulimit -n 32 && exec {} daemon",

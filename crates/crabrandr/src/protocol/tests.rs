@@ -238,11 +238,12 @@ fn ok_response_shapes() {
                     paused: false,
                     paused_since: None,
                     trial: true,
+                    revert_pending: true,
                 },
             ),
             json!({"id": 2, "result": {
                 "setup": {"fingerprint": "ab", "profile": null, "connectors": ["DP-1"]},
-                "paused": false, "trial": true}}),
+                "paused": false, "trial": true, "revert_pending": true}}),
         ),
         (
             Response::ok(
@@ -252,12 +253,19 @@ fn ok_response_shapes() {
                     paused: true,
                     paused_since: Some(1_700_000_000),
                     trial: false,
+                    revert_pending: false,
                 },
             ),
             json!({"id": 3, "result": {"setup": null, "paused": true, "paused_since": 1_700_000_000, "trial": false}}),
         ),
         (
-            Response::ok(4, &ApplyResult { saved: true }),
+            Response::ok(
+                4,
+                &ApplyResult {
+                    saved: true,
+                    ..ApplyResult::default()
+                },
+            ),
             json!({"id": 4, "result": {"saved": true}}),
         ),
         (
@@ -265,6 +273,33 @@ fn ok_response_shapes() {
             json!({"id": 5, "result": {"timeout_secs": 15}}),
         ),
         (Response::ok(6, &Empty {}), json!({"id": 6, "result": {}})),
+        (
+            Response::ok(
+                7,
+                &ApplyResult {
+                    saved: true,
+                    profile: Some("desk".into()),
+                    save: Some(SaveKind::Replaced),
+                    fingerprint: Some("ab".into()),
+                    warnings: vec!["record left".into()],
+                },
+            ),
+            json!({"id": 7, "result": {"saved": true, "profile": "desk", "save": "replaced",
+                "fingerprint": "ab", "warnings": ["record left"]}}),
+        ),
+        (
+            Response::ok(8, &RevertResult::default()),
+            json!({"id": 8, "result": {}}),
+        ),
+        (
+            Response::ok(
+                9,
+                &RevertResult {
+                    warnings: vec!["record left".into()],
+                },
+            ),
+            json!({"id": 9, "result": {"warnings": ["record left"]}}),
+        ),
     ];
     for (response, expected) in cases {
         assert_eq!(json_of(&response), expected);
@@ -491,6 +526,8 @@ fn results_ignore_fields_they_do_not_know() {
     )
     .unwrap();
     assert!(!result.paused);
+    // Absent unless true.
+    assert!(!result.revert_pending);
     let result: HelloResult =
         serde_json::from_value(json!({"version": 1, "daemon": "9", "features": []})).unwrap();
     assert_eq!(result.version, 1);

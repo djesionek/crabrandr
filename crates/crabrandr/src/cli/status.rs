@@ -44,6 +44,9 @@ struct DaemonJson {
     paused_since: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trial: Option<bool>,
+    /// Only when true: the trial's time is up and its revert waits for the display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revert_pending: Option<bool>,
 }
 
 /// What asking the daemon came to: its state, none running, or why it could not be asked.
@@ -59,6 +62,9 @@ impl From<&DaemonReport> for DaemonJson {
             paused: daemon.as_ref().map(|d| d.status.paused),
             paused_since: daemon.as_ref().and_then(|d| d.status.paused_since),
             trial: daemon.as_ref().map(|d| d.status.trial),
+            revert_pending: daemon
+                .as_ref()
+                .and_then(|d| d.status.revert_pending.then_some(true)),
         }
     }
 }
@@ -197,7 +203,9 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
                 None if d.status.paused => "paused".to_owned(),
                 None => "active".to_owned(),
             },
-            if d.status.trial {
+            if d.status.revert_pending {
+                ", trial apply timed out, revert pending until the display is reachable"
+            } else if d.status.trial {
                 ", trial apply pending"
             } else {
                 ""

@@ -10,7 +10,8 @@ still work.
 
 **Exit codes.** 0 on success. 1 on failure, with one line on stderr, `crabrandr: <message>`;
 stdout stays empty. 2 for a usage error (clap's own message). 3 only from `crabrandr daemon`,
-when another daemon is already running (see `daemon`).
+when another daemon is already running, and 4 only from `crabrandr daemon`, when
+`config.toml` cannot be loaded (see `daemon`).
 
 **`--json`.** Valid before or after the command. Output is one pretty-printed JSON object on
 stdout. The shapes below are owned by the CLI and do not follow the profile file format.
@@ -63,7 +64,10 @@ fails `status` and never hides the rest of the output: when the daemon cannot be
 example because it does not answer within 5 seconds, it speaks another protocol version, or
 the runtime directory is owned by someone else or open to others (it must be mode 700),
 `running` is false and `error` says why. The text output ends with a `Daemon:` line:
-`not running`, `running (version …), active|paused since <time>`, or `unknown (<reason>)`. The exit code
+`not running`, `running (version …), active|paused since <time>`, or `unknown (<reason>)`;
+`, trial apply pending` follows while a trial waits for `confirm` or `revert`, and
+`, trial apply timed out, revert pending until the display is reachable` while a revert is
+pending. The exit code
 stays 0 unless the display part fails.
 
 | Field | Type | Meaning |
@@ -73,7 +77,8 @@ stays 0 unless the display part fails.
 | `version` | string | The crabrandr version of the daemon. |
 | `paused` | bool | The daemon is paused (R-DMN-5). |
 | `paused_since` | number | Only while paused: Unix time in seconds when it was paused. The text output shows it in UTC. |
-| `trial` | bool | A trial apply waits for `confirm` or `revert`. |
+| `trial` | bool | A trial apply waits for `confirm` or `revert`, or for its revert (`revert_pending`). |
+| `revert_pending` | bool | Only when true: the trial's time is up, and the daemon takes it back as soon as it can reach the display again. |
 
 ## `apply`
 
@@ -97,16 +102,23 @@ warning. A failed apply leaves the screen as it was or restores it (R-X11-3); th
 says what state it is in. Failing to remove the record of the apply only produces a warning.
 
 With no daemon running, `apply` applies through the engine in the CLI process. While a daemon
-answers on its socket, applies are meant to go through it (R-DMN-7), which is not supported
-yet: the command then fails with `crabrandr: a daemon (version …) is running, and applying
-through a running daemon is not supported yet; …` and changes nothing. A daemon that accepts
-the connection but does not answer within 5 seconds fails the command the same way, with
-`cannot tell whether a daemon is running: …`; it never falls back to a direct apply. The
-check is a snapshot: a daemon that starts just after it is not seen by that apply. There is no trial
-apply (confirm or revert) on the command line: R-DMN-7 gives that to the daemon, because
-only a process that keeps running can hold the timer.
+answers on its socket, the apply goes through the daemon (R-DMN-7), which applies with its
+own display connection, lid reading and `config.toml` as read at its start (`auto_save`,
+hooks); the CLI sends only what to apply and whether to save. This works while the daemon is
+paused: pause stops only what the daemon applies by itself. The output, the warnings, the
+error line and the exit code are the same on both routes. Through the daemon the settling of
+an earlier apply happens when the daemon starts or reconnects to the display, so it is not
+among the warnings; a trial the daemon runs makes `apply` fail with `a trial apply is in
+progress; confirm or revert it first`. A daemon that accepts the connection but does not
+answer within 5 seconds, or cannot be used (its runtime directory is open to others, it
+speaks another protocol version), fails the command with `cannot tell whether a daemon is
+running: …`; it never falls back to a direct apply. Once the daemon took the request, the
+CLI waits for its answer for 65 seconds (5, plus twice the 30 seconds an apply may take).
+The check for a daemon is a snapshot: a daemon that starts just after it is not seen by that
+apply. There is no trial apply (confirm or revert) on the command line: R-DMN-7 gives that
+to the daemon, because only a process that keeps running can hold the timer.
 
-`apply` runs the hooks (R-DMN-4): the global ones from `[hooks]` in `config.toml`, then the profile's own, before and after the layout, as the daemon does. A failing or hanging hook never fails the apply. `save` runs none.
+`apply` runs the hooks (R-DMN-4): the global ones from `[hooks]` in `config.toml`, then the profile's own, before and after the layout, on either route (through the daemon, the daemon runs them). A failing or hanging hook never fails the apply. `save` runs none.
 
 Output is `Applied profile `<name>`.` (or `layout`), a line on what was saved, and one
 `Warning:` line per warning; with `--json`:
@@ -160,8 +172,9 @@ mode at all is left off. A preset that cannot be made fails with `cannot apply t
 `<name>`: <reason>` and changes nothing.
 
 A preset is an ad-hoc layout and is applied like `apply`: through the same path (recovery of an
-earlier cut-short apply first, hooks, the daemon check), and, as R-PROF-7 says of a layout the
-user applies from the CLI, saved as the profile for the connected setup, replacing the layout of
+earlier cut-short apply first, hooks, and through the daemon while one runs, which gets the
+layout the CLI made from the monitors it reads), and, as R-PROF-7 says of a layout the user
+applies from the CLI, saved as the profile for the connected setup, replacing the layout of
 the profile that has this fingerprint, unless `--no-save` is given or `auto_save = false`. The
 saved profile holds the generated layout, not the preset's name. Output and `--json` are those
 of `apply`; the fields are:
@@ -200,6 +213,12 @@ apply under way or cut short, or a trial: run `apply` to settle it or wait, then
 and when a profile file cannot be read (the error names it; it might be the profile for this
 setup). The change is all or nothing: the layout is written first and the rename last; if the
 rename fails the old layout is written back, and the error says if even that failed.
+
+`save` works the same whether a daemon runs or not, and never talks to it: it changes no
+display, so it cannot look like an external change (R-DMN-7), and the daemon reads the
+profile store anew for every apply, so it sees the saved profile from its next apply on. A
+trial the daemon runs keeps a record of an apply in place, so `save` fails until the trial is
+confirmed, reverted or timed out.
 
 Output is one line; with `--json`:
 
@@ -307,7 +326,10 @@ and one line on stderr when `XDG_RUNTIME_DIR` is not an absolute path, when that
 not owned by you or is accessible to group or others (it must be mode 700), or when the socket
 path holds something that is not a socket. When another daemon is already running it exits
 with 3 and one line on stderr, `another daemon is already running`; the first daemon is not
-affected. The systemd unit does not restart on status 3. Only one
+affected. When `config.toml` cannot be read or holds an invalid value it exits with 4 and one
+line on stderr, `crabrandr: cannot load <path>: <what is wrong>`, before it takes the socket;
+it never runs with the defaults instead. A missing file is not an error (the defaults
+apply). The systemd unit does not restart on status 3 or 4. Only one
 daemon runs at a time: it holds an exclusive lock on `crabrandr.lock` next to the socket for
 its whole life. A stale socket is replaced; the socket is removed on exit, and only if it is
 still the one this daemon created. The daemon serves at most 64 clients at once.
@@ -316,14 +338,17 @@ still the one this daemon created. The daemon serves at most 64 clients at once.
 
 `crabrandr pause` stops the daemon applying layouts by itself, so manual experiments are not
 overridden (R-DMN-5); `crabrandr resume` lets it go on. The daemon still notices display
-changes while paused, it just does not act on them. Both talk to the daemon only, so they
+changes while paused, it just does not act on them. What you ask for yourself still works
+while paused: `crabrandr apply` (through the daemon) and the GUI's trial apply, confirm and
+revert. Both talk to the daemon only, so they
 need no X display. Pausing a paused daemon (or resuming an active one) is not an error. The
 state is kept in a small file, `crabrandr.paused`, next to the daemon's socket in the
 runtime directory, so it survives a daemon restart or crash within the login session (a restart never silently resumes
 applying) and ends with the session, when the system clears that directory. `status` shows it
 (`daemon.paused`, and since when in `daemon.paused_since`). `pause` returns once the paused
-state is in force: an apply that is already running finishes first. If it does not finish
-within 30 seconds, `pause` fails with an error, but the daemon starts no new apply (the CLI
+state is in force: an apply the daemon started by itself that is already running finishes
+first (applies you asked for, a running trial included, are not waited for). If it does not
+finish within 30 seconds, `pause` fails with an error, but the daemon starts no new apply of its own (the CLI
 waits that long for the answer). If a `resume` arrives while `pause` waits, `pause` fails: the
 daemon is active. `resume` removes the file, or an empty directory in its place; if the path
 holds something else, the error names the path to remove by hand.

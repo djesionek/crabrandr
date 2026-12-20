@@ -279,26 +279,47 @@ fn an_unknown_preset_name_is_a_usage_error_naming_the_presets() {
 }
 
 #[test]
-fn preset_goes_through_the_same_recovery_and_daemon_route_as_apply() {
+fn with_a_daemon_running_a_preset_goes_through_it_with_the_same_output() {
     let tmp = TempDir::new();
     let display = big_desk();
     let sockets = crate::testutil::TempDir::new();
-    let daemon = crate::testutil::TestDaemon::start(&sockets.socket()).unwrap();
-    let (result, out) = run_preset(
-        &["preset", "mirror"],
-        &display,
-        &tmp.0,
-        OPEN,
-        Some(&sockets.socket()),
+    let socket = sockets.socket();
+    let mut config = crate::testutil::display_config(&tmp.0, &display);
+    config.store_root = tmp.0.clone();
+    config.state_dir = tmp.0.join("state");
+    let daemon = crate::testutil::TestDaemon::start_with_display(&socket, config).unwrap();
+    // The CLI reads its own display to build the preset but applies nothing to it.
+    let unused = big_desk();
+    let commands: [&[&str]; 2] = [
+        &["preset", "mirror", "--no-save"],
+        &["preset", "extend-right", "--json", "--no-save"],
+    ];
+    let outputs = |display: &FakeDisplay| {
+        commands.map(|args| {
+            let (result, out) = run_preset(args, display, &tmp.0, OPEN, Some(&socket));
+            (result.map_err(|error| error_line(&error)), out)
+        })
+    };
+    let through_daemon = outputs(&unused);
+    assert!(unused.applied().is_empty());
+    assert_eq!(
+        display.applied().len(),
+        2,
+        "the daemon applied both presets"
     );
-    let line = error_line(&result.unwrap_err());
-    assert!(
-        line.contains("a daemon (version") && line.contains("not supported yet"),
-        "{line}"
-    );
-    assert!(out.is_empty());
-    assert!(display.applied().is_empty());
+    let on_screen_through_daemon = on_screen(&display);
     daemon.stop();
+
+    let direct_display = big_desk();
+    let direct = outputs(&direct_display);
+    assert_eq!(direct_display.applied().len(), 2, "applied in-process");
+    assert_eq!(through_daemon, direct);
+    assert_eq!(on_screen(&direct_display), on_screen_through_daemon);
+    assert_eq!(
+        direct[0],
+        (Ok(()), "Applied preset `mirror`.\nNot saved.\n".to_owned())
+    );
+    assert!(saved_profiles(&tmp.0).is_empty());
 }
 
 #[test]

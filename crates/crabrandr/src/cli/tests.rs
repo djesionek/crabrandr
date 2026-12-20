@@ -467,7 +467,7 @@ fn documented_keys(heading: &str, table: usize) -> Vec<String> {
     keys
 }
 
-/// The exit codes CLI.md promises must match the code: 0, 1, 2, and the daemon's 3.
+/// The exit codes CLI.md promises must match the code: 0, 1, 2, and the daemon's 3 and 4.
 #[test]
 fn cli_doc_states_the_exit_codes_the_code_uses() {
     // Line wrapping does not matter: compare the text with single spaces.
@@ -496,6 +496,18 @@ fn cli_doc_states_the_exit_codes_the_code_uses() {
             "with {daemon_code} and one line on stderr, `another daemon is already running`"
         )),
         "CLI.md daemon section does not state exit status {daemon_code}"
+    );
+    let config_code = crate::daemon::EXIT_BAD_CONFIG;
+    assert_eq!(config_code, 4);
+    assert!(
+        codes.contains(&format!("{config_code} only from `crabrandr daemon`")),
+        "CLI.md exit codes do not list {config_code} for the daemon"
+    );
+    assert!(
+        doc.contains(&format!(
+            "it exits with {config_code} and one line on stderr, `crabrandr: cannot load"
+        )),
+        "CLI.md daemon section does not state exit status {config_code}"
     );
 }
 

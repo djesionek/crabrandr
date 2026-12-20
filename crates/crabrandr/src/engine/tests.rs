@@ -221,6 +221,14 @@ fn request(source: LayoutSource) -> ApplyRequest {
     }
 }
 
+/// A revert whose record was removed.
+fn reverted(reason: RevertReason) -> TrialEnd {
+    TrialEnd::Reverted {
+        reason,
+        record_problem: None,
+    }
+}
+
 fn apply_error(result: Result<impl std::fmt::Debug, EngineError>) -> ApplyError {
     match result {
         Err(EngineError::Apply { error, .. }) => error,
@@ -583,7 +591,7 @@ fn a_trial_can_be_reverted() {
     let mut f = Fixture::new(laptop_only());
     f.trial(LayoutSource::Layout(extended())).unwrap();
     let end = f.engine.revert(&mut f.backend, OPEN).unwrap();
-    assert_eq!(end, TrialEnd::Reverted(RevertReason::Requested));
+    assert_eq!(end, reverted(RevertReason::Requested));
     assert!(f.shows(&laptop_resolved()));
     assert!(f.profiles().is_empty());
     assert!(!f.journal_exists());
@@ -600,7 +608,7 @@ fn a_trial_is_reverted_when_the_timeout_passes() {
 
     f.clock.advance(1);
     let end = f.engine.poll(&mut f.backend, OPEN).unwrap();
-    assert_eq!(end, Some(TrialEnd::Reverted(RevertReason::Expired)));
+    assert_eq!(end, Some(reverted(RevertReason::Expired)));
     assert!(f.shows(&laptop_resolved()));
     assert!(f.profiles().is_empty());
     assert!(!f.journal_exists());
@@ -613,7 +621,7 @@ fn a_late_confirmation_reverts() {
     f.trial(LayoutSource::Layout(extended())).unwrap();
     f.clock.advance(15);
     let end = f.engine.confirm(&mut f.backend, OPEN).unwrap();
-    assert_eq!(end, TrialEnd::Reverted(RevertReason::Expired));
+    assert_eq!(end, reverted(RevertReason::Expired));
     assert!(f.shows(&laptop_resolved()));
     assert!(f.profiles().is_empty());
 }
@@ -2047,6 +2055,179 @@ fn a_layout_write_that_fails_renames_nothing() {
         (profiles[0].name.as_str(), &profiles[0].layout),
         ("mine", &panel_only())
     );
+}
+
+// --- Leftovers from the engine review, fixed with M2-04 ---------------------------------
+
+#[test]
+fn a_revert_whose_record_cannot_be_removed_is_still_a_revert_with_a_warning() {
+    let mut f = Fixture::new(laptop_only());
+    f.trial(LayoutSource::Layout(extended())).unwrap();
+    block_record(&f);
+    let end = f.engine.revert(&mut f.backend, OPEN).unwrap();
+    assert!(
+        matches!(
+            end,
+            TrialEnd::Reverted {
+                reason: RevertReason::Requested,
+                record_problem: Some(RecordProblem::NotRemoved(_)),
+            }
+        ),
+        "{end:?}"
+    );
+    assert!(f.shows(&laptop_resolved()));
+    assert_eq!(f.engine.trial_deadline(), None);
+    assert!(f.profiles().is_empty());
+}
+
+#[test]
+fn an_expired_trial_whose_record_cannot_be_removed_is_reverted_with_a_warning() {
+    let mut f = Fixture::new(laptop_only());
+    f.trial(LayoutSource::Layout(extended())).unwrap();
+    block_record(&f);
+    f.clock.advance(15);
+    let end = f.engine.poll(&mut f.backend, OPEN).unwrap();
+    assert!(
+        matches!(
+            end,
+            Some(TrialEnd::Reverted {
+                reason: RevertReason::Expired,
+                record_problem: Some(RecordProblem::NotRemoved(_)),
+            })
+        ),
+        "{end:?}"
+    );
+    assert!(f.shows(&laptop_resolved()));
+}
+
+/// A backend whose queries start failing once a given number more have succeeded.
+struct FlakyQueries {
+    inner: FakeBackend,
+    left: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FlakyQueries {
+    fn new(inner: FakeBackend) -> Self {
+        Self {
+            inner,
+            left: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+        }
+    }
+
+    /// From now on, `n` more queries succeed; the ones after fail.
+    fn fail_after(&self, n: usize) {
+        self.left.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl DisplayBackend for FlakyQueries {
+    fn query(&self) -> Result<Vec<Output>, BackendError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self
+            .left
+            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_err()
+        {
+            return Err(BackendError::Request("query refused by the test".into()));
+        }
+        self.inner.query()
+    }
+
+    fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        self.inner.apply(layout)
+    }
+
+    fn subscribe(&self) -> Result<crabrandr_core::backend::EventReceiver, BackendError> {
+        self.inner.subscribe()
+    }
+}
+
+#[test]
+fn a_failing_query_for_the_rescue_keeps_the_record_problem() {
+    let mut f = Fixture::new(laptop_only());
+    let mut backend = FlakyQueries::new(f.display.backend());
+    leave_record(&f, RecordKind::Apply);
+    block_record(&f);
+    // The first query of the recovery succeeds, the one of the rescue fails.
+    backend.fail_after(1);
+    let error = f.engine.recover(&mut backend, OPEN).unwrap_err();
+    let EngineError::RescueQuery {
+        error: BackendError::Request(_),
+        settled,
+    } = error
+    else {
+        panic!("expected a failed query for the rescue, got {error:?}");
+    };
+    assert!(
+        matches!(
+            *settled,
+            RecoveryReport {
+                record: None,
+                rescue: None,
+                record_problem: Some(RecordProblem::NotRead(_)),
+            }
+        ),
+        "{settled:?}"
+    );
+}
+
+#[test]
+fn a_failed_rollback_in_a_revert_keeps_the_record_problem_when_the_rescue_cannot_query() {
+    let mut f = Fixture::new(laptop_only());
+    let mut backend = FlakyQueries::new(f.display.backend());
+    f.engine
+        .trial_apply(&mut backend, &request(LayoutSource::Layout(extended())))
+        .unwrap();
+    f.display.fail_apply_at(
+        Step::on(connector("eDP-1"), ApplyStep::Primary),
+        "bad match",
+    );
+    f.display.fail_rollback("gone wrong");
+    block_record(&f);
+    // The failed rollback starts a recovery: its first query succeeds, the rescue's fails.
+    backend.fail_after(1);
+    let error = f.engine.revert(&mut backend, OPEN).unwrap_err();
+    let EngineError::Apply {
+        error: ApplyError::RollbackFailed { .. },
+        recovery: Some(recovery),
+        ..
+    } = error
+    else {
+        panic!("expected a failed rollback with recovery, got {error:?}");
+    };
+    assert!(
+        matches!(
+            *recovery,
+            Err(EngineError::RescueQuery { ref settled, .. })
+                if matches!(settled.record_problem, Some(RecordProblem::NotRead(_)))
+        ),
+        "{recovery:?}"
+    );
+    assert_eq!(f.engine.trial_deadline(), None);
+}
+
+#[test]
+fn a_trial_can_have_its_own_timeout() {
+    let mut f = Fixture::new(laptop_only());
+    let started = f
+        .engine
+        .trial_apply_for(
+            &mut f.backend,
+            &request(LayoutSource::Layout(extended())),
+            Duration::from_secs(40),
+        )
+        .unwrap();
+    assert_eq!(started.deadline, f.clock.now() + Duration::from_secs(40));
+    f.engine.revert(&mut f.backend, OPEN).unwrap();
+    let started = f
+        .engine
+        .trial_apply_for(
+            &mut f.backend,
+            &request(LayoutSource::Layout(extended())),
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(started.deadline, f.clock.now() + MIN_CONFIRM_TIMEOUT);
 }
 
 mod migrate;

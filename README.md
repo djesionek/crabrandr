@@ -23,7 +23,8 @@ graphical session, not from a plain login shell.
 
 The daemon runs one instance at a time. A second `crabrandr daemon` on the same socket
 refuses to start, prints `another daemon is already running`, and exits with status 3. The
-first daemon is not affected.
+first daemon is not affected. A `config.toml` that cannot be loaded stops the daemon at
+start with one line naming the file and the problem, and status 4.
 
 There are two ways to start it with i3. Use one of them. Using both is harmless, because
 the second start is refused, but pointless.
@@ -54,7 +55,8 @@ any time.
 
 The unit restarts the daemon after a crash, but at most 5 times within 60 seconds. After
 that systemd stops trying, and `systemctl --user status crabrandr` shows the unit as failed.
-A second instance, refused with status 3, is not restarted. Logs go to the journal:
+A second instance, refused with status 3, is not restarted, nor is a daemon stopped by a
+broken `config.toml` (status 4): fix the file, then `systemctl --user restart crabrandr`. Logs go to the journal:
 `journalctl --user -u crabrandr`.
 
 **Why this is the recommended route:** the daemon is supervised, its logs are kept, and

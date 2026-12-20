@@ -7,7 +7,10 @@
 //! version is agreed. The compatibility rules and the full description are in
 //! `docs/PROTOCOL.md`.
 
-use crabrandr_core::model::Layout;
+use crabrandr_core::{
+    backend::{ApplyError, ApplyStep, BackendError},
+    model::Layout,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -161,14 +164,53 @@ pub struct StatusResult {
     /// Unix seconds since when the daemon is paused; absent while it is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_since: Option<u64>,
-    /// A trial apply is waiting for `confirm` or `revert`.
+    /// A trial apply is waiting for `confirm` or `revert`, or, with `revert_pending`, for
+    /// the display to be taken back.
     pub trial: bool,
+    /// The trial's time is up, but the display cannot be reached to take it back; that
+    /// happens as soon as it can. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revert_pending: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The result of `apply`, and of a `confirm` that kept the trial's layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyResult {
-    /// The layout was also saved for the setup.
+    /// The layout is saved as the profile for the setup (R-PROF-7): written now, or that
+    /// profile held it already.
     pub saved: bool,
+    /// That profile, when `saved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// How it was saved, when `saved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<SaveKind>,
+    /// The fingerprint of the setup the layout was applied to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// Problems that did not make the request fail, for the client to show as warnings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// How an applied layout was saved (R-PROF-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveKind {
+    /// The profile for the setup held this layout already; nothing was written.
+    Unchanged,
+    /// No profile matched the setup; one was created.
+    Created,
+    /// The layout replaced that of the profile matching the setup.
+    Replaced,
+}
+
+/// The result of `revert`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertResult {
+    /// Problems that did not make the revert fail, for the client to show as warnings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,9 +314,66 @@ pub enum Rollback {
 pub struct ApplyFailure {
     /// The output the failure belongs to; null when it belongs to none.
     pub output: Option<String>,
-    /// The step that failed; null for a layout refused before any step.
+    /// The step that failed ([`step_name`]); null for a layout refused before any step.
     pub step: Option<String>,
     pub rollback: Rollback,
+}
+
+impl ApplyFailure {
+    /// A request refused before anything changed and before any step: no such profile, a
+    /// layout for other monitors, the display unreadable.
+    pub const REFUSED: Self = Self {
+        output: None,
+        step: None,
+        rollback: Rollback::NotNeeded,
+    };
+}
+
+impl From<&ApplyError> for ApplyFailure {
+    fn from(error: &ApplyError) -> Self {
+        let output = |output: &Option<crabrandr_core::model::ConnectorName>| {
+            output.as_ref().map(ToString::to_string)
+        };
+        match error {
+            ApplyError::NoEnabledOutput | ApplyError::Backend(BackendError::Request(_)) => {
+                Self::REFUSED
+            }
+            ApplyError::Rejected { output: on, .. } => Self {
+                output: output(on),
+                ..Self::REFUSED
+            },
+            ApplyError::StepFailed {
+                output: on, step, ..
+            } => Self {
+                output: output(on),
+                step: Some(step_name(*step).to_owned()),
+                rollback: Rollback::Succeeded,
+            },
+            ApplyError::RollbackFailed {
+                output: on, step, ..
+            } => Self {
+                output: output(on),
+                step: Some(step_name(*step).to_owned()),
+                rollback: Rollback::Failed,
+            },
+            ApplyError::Backend(BackendError::ConnectionLost(_)) => Self {
+                rollback: Rollback::Unknown,
+                ..Self::REFUSED
+            },
+        }
+    }
+}
+
+/// The name of a step in [`ApplyFailure::step`]: `disable`, `screen_size`, `scale`,
+/// `configure` or `primary`.
+pub fn step_name(step: ApplyStep) -> &'static str {
+    match step {
+        ApplyStep::Disable => "disable",
+        ApplyStep::ScreenSize => "screen_size",
+        ApplyStep::Scale => "scale",
+        ApplyStep::Configure => "configure",
+        ApplyStep::Primary => "primary",
+    }
 }
 
 /// A response. The id is `None` only when the request had none that could be read.

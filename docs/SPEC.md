@@ -166,12 +166,17 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   child keeps the pipes open; the output read so far is kept.
   Details: the `hooks` module docs.
 - **R-DMN-5** The daemon can be paused and resumed (`crabrandr pause|resume`), so manual
-  experiments are not overridden. While paused the daemon still detects
-  changes but applies nothing. Pause takes effect for every apply that has not started; an
-  apply already running finishes; the answer to `pause` is sent only after the paused state
-  is in force (no apply running). The loop asks for a permit immediately before each apply
-  and holds it until the apply ends, so no apply can slip in between the check and the
-  pause. The paused state is kept in a small file in the runtime directory next to the
+  experiments are not overridden. Pause stops only what the daemon applies by itself (on a
+  setup change, lid or plug event): while paused it still detects changes but applies
+  nothing of its own. An apply the user asks for through the daemon (apply, trial apply,
+  confirm, revert from the CLI or GUI) is carried out while paused, and a running trial is
+  still reverted when its time is up. Pause takes effect for every automatic apply that has
+  not started; one already running finishes; the answer to `pause` is sent only after the
+  paused state is in force (no automatic apply running; applies the user asked for are not
+  waited for). The loop asks for a permit immediately before each automatic apply (after
+  the `pre_apply` hooks) and holds it until the layout is applied, so no apply can slip in
+  between the check and the pause. All applies, automatic or asked for, run one at a time.
+  The paused state is kept in a small file in the runtime directory next to the
   socket: it survives a daemon restart or crash within the login session (a restart must not
   silently resume applying) and ends with the session, because the runtime directory is
   cleared at logout. `status` shows since when the daemon is paused.
@@ -185,7 +190,12 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   confirmation that arrives at or after the deadline is too late and reverts too. A trial
   cut short by a crash is reverted at the next start (§7 case 11). If reverting fails (the
   previous layout's monitor was unplugged during the trial, say), the trial ends unsaved,
-  the failure is reported, and the zero-outputs check of §7 case 7 runs.
+  the failure is reported, and the zero-outputs check of §7 case 7 runs. A trial whose time
+  is up while the display cannot be reached is reverted as soon as it can be reached again;
+  until then `status` reports the revert as pending. Saving the layout on screen
+  (`crabrandr save`) changes no display, so it does not go through the daemon: it writes the
+  profile store, which the daemon reads anew for every apply (it keeps no copy of the
+  profiles), so the next apply or match sees the saved profile.
 
 ### 4.4 Window manager integration (i3)
 

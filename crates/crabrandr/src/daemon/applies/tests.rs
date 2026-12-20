@@ -1,0 +1,806 @@
+//! The daemon's apply path against the fake display, in virtual time: no test sleeps in
+//! real time, and every wait is bounded by [`VIRTUAL_LIMIT`] with a message.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+};
+
+use crabrandr_core::{
+    backend::{
+        ApplyStep,
+        fake::{FakeDisplay, Step},
+    },
+    model::{ConnectorName, Layout, ResolvedLayout},
+    recovery::{self, JOURNAL_FILE},
+    store::ProfileStore,
+};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+
+use super::*;
+use crate::{
+    client::{self, ApplyOutcome, Client, Direct, Refused, Route},
+    protocol::{ErrorCode, PAUSE_WAIT},
+    testutil::{
+        HookRecorder, TempDir, TestDaemon, display_config, extended, extended_resolved,
+        laptop_only, laptop_resolved,
+    },
+};
+
+/// How much virtual time a scenario may take before it counts as hung.
+const VIRTUAL_LIMIT: Duration = Duration::from_secs(3600);
+
+/// Runs `scenario` on a fresh runtime whose clock is paused: time moves only when every
+/// task waits, straight to the next timer. Dropping the runtime at the end stops every task
+/// it ran, as a crash of the daemon would.
+fn in_virtual_time<F: Future>(scenario: F) -> F::Output {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(VIRTUAL_LIMIT, scenario)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("the scenario did not finish within {VIRTUAL_LIMIT:?} of virtual time")
+            })
+    })
+}
+
+/// A daemon's apply path on a fake display, with a subscriber listening to its events.
+struct Daemon {
+    applies: Applies,
+    pause: PauseState,
+    heard: mpsc::Receiver<Arc<[u8]>>,
+}
+
+impl Daemon {
+    /// Starts the apply path on `display` with its directories in `dir`.
+    async fn start(dir: &TempDir, display: &FakeDisplay) -> Self {
+        Self::start_with(display_config(dir.path(), display)).await
+    }
+
+    async fn start_with(config: DisplayConfig) -> Self {
+        let events = Events::default();
+        let (queue, heard) = mpsc::channel(64);
+        events.subscribe(queue, Arc::new(Notify::new()));
+        let pause = PauseState::in_memory(events.clone());
+        let applies = Applies::start(config, events, pause.clone()).await;
+        Self {
+            applies,
+            pause,
+            heard,
+        }
+    }
+
+    /// The events published so far and not yet taken.
+    fn events(&mut self) -> Vec<Value> {
+        let mut events = Vec::new();
+        while let Ok(line) = self.heard.try_recv() {
+            events.push(serde_json::from_slice(&line).unwrap());
+        }
+        events
+    }
+
+    /// Waits for the next event.
+    async fn next_event(&mut self) -> Value {
+        let line = self.heard.recv().await.expect("the events closed");
+        serde_json::from_slice(&line).unwrap()
+    }
+
+    async fn apply(&self, layout: Layout) -> Value {
+        let params = ApplyParams {
+            target: Target::Layout { layout },
+            save: true,
+        };
+        json_of(self.applies.apply(1, params).await)
+    }
+
+    async fn trial(&self, timeout_secs: u32) -> Value {
+        let params = TrialApplyParams {
+            target: Target::Layout { layout: extended() },
+            timeout_secs,
+        };
+        json_of(self.applies.trial_apply(2, params).await)
+    }
+}
+
+/// A response as the JSON a client reads.
+fn json_of(response: Response) -> Value {
+    serde_json::to_value(response).unwrap()
+}
+
+fn error_code(answer: &Value) -> &str {
+    answer["error"]["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not an error: {answer}"))
+}
+
+fn shows(display: &FakeDisplay, layout: &ResolvedLayout) -> bool {
+    recovery::shows(&display.backend().query().unwrap(), layout)
+}
+
+fn profile_names(dir: &TempDir) -> Vec<String> {
+    let listing = ProfileStore::new(dir.path().join("config"))
+        .profiles()
+        .list()
+        .unwrap();
+    listing.items.into_iter().map(|s| s.value.name).collect()
+}
+
+fn journal_exists(dir: &TempDir) -> bool {
+    dir.path().join("state").join(JOURNAL_FILE).exists()
+}
+
+#[test]
+fn an_apply_through_the_daemon_is_applied_saved_and_announced() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        let answer = daemon.apply(extended()).await;
+        let result = &answer["result"];
+        assert_eq!(result["saved"], true, "{answer}");
+        assert_eq!(result["save"], "created", "{answer}");
+        let profile = result["profile"].as_str().unwrap().to_owned();
+        assert!(!result["fingerprint"].as_str().unwrap().is_empty());
+        assert!(shows(&display, &extended_resolved()));
+        assert_eq!(profile_names(&dir), [profile]);
+        assert!(!journal_exists(&dir));
+        assert_eq!(
+            daemon.events(),
+            [json!({"event": "applied", "by": "client", "profile": null})]
+        );
+    });
+}
+
+#[test]
+fn a_failed_apply_answers_apply_failed_with_where_it_failed() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    display.fail_apply_at(
+        Step::on(ConnectorName::new("DP-1"), ApplyStep::Primary),
+        "bad match",
+    );
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        let answer = daemon.apply(extended()).await;
+        assert_eq!(error_code(&answer), "apply_failed");
+        let failure = json!({"output": "DP-1", "step": "primary", "rollback": "succeeded"});
+        assert_eq!(answer["error"]["data"], failure);
+        let events = daemon.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "apply_failed");
+        assert_eq!(events[0]["message"], answer["error"]["message"]);
+        for key in ["output", "step", "rollback"] {
+            assert_eq!(events[0][key], failure[key], "{key}");
+        }
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(profile_names(&dir).is_empty());
+
+        // Refused before anything changed: no such profile.
+        let params = ApplyParams {
+            target: Target::Profile {
+                name: "nowhere".into(),
+            },
+            save: true,
+        };
+        let answer = json_of(daemon.applies.apply(3, params).await);
+        assert_eq!(error_code(&answer), "apply_failed");
+        assert_eq!(
+            answer["error"]["data"],
+            json!({"output": null, "step": null, "rollback": "not_needed"})
+        );
+    });
+}
+
+#[test]
+fn a_trial_is_saved_only_once_confirmed() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        let answer = daemon.trial(15).await;
+        assert_eq!(answer["result"], json!({"timeout_secs": 15}));
+        assert_eq!(
+            daemon.events(),
+            [json!({"event": "trial_started", "timeout_secs": 15})]
+        );
+        assert!(daemon.applies.trial_running());
+        assert!(shows(&display, &extended_resolved()));
+        assert!(profile_names(&dir).is_empty(), "saved before the confirm");
+        assert!(journal_exists(&dir), "a trial keeps its record");
+
+        let answer = json_of(daemon.applies.confirm(4).await);
+        assert_eq!(answer["result"]["saved"], true, "{answer}");
+        assert_eq!(answer["result"]["save"], "created", "{answer}");
+        assert!(answer["result"]["fingerprint"].is_string(), "{answer}");
+        assert_eq!(
+            daemon.events(),
+            [json!({"event": "trial_ended", "outcome": "confirmed"})]
+        );
+        assert!(!daemon.applies.trial_running());
+        assert_eq!(profile_names(&dir).len(), 1);
+        assert!(!journal_exists(&dir));
+
+        // The timer of the confirmed trial is gone: its deadline passes without effect.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(shows(&display, &extended_resolved()));
+        assert_eq!(daemon.events(), Vec::<Value>::new());
+    });
+}
+
+#[test]
+fn a_trial_is_reverted_when_its_time_is_up() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        let start = tokio::time::Instant::now();
+        daemon.trial(20).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        let ended = daemon.next_event().await;
+        assert_eq!(
+            ended,
+            json!({"event": "trial_ended", "outcome": "timed_out"})
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(20));
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(profile_names(&dir).is_empty());
+        assert!(!journal_exists(&dir));
+        assert!(!daemon.applies.trial_running());
+    });
+}
+
+#[test]
+fn a_confirmation_at_the_deadline_is_too_late() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(5).await;
+        daemon.events();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        // Whether the timer or the confirmation gets to the engine first, the trial is
+        // taken back and the confirmation refused.
+        let answer = json_of(daemon.applies.confirm(4).await);
+        assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+        assert_eq!(
+            daemon.next_event().await,
+            json!({"event": "trial_ended", "outcome": "timed_out"})
+        );
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(profile_names(&dir).is_empty());
+        assert!(!daemon.applies.trial_running());
+    });
+}
+
+#[test]
+fn a_trial_can_be_reverted() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(15).await;
+        daemon.events();
+        let answer = json_of(daemon.applies.revert(5).await);
+        assert_eq!(answer["result"], json!({}), "{answer}");
+        assert_eq!(
+            daemon.events(),
+            [json!({"event": "trial_ended", "outcome": "reverted"})]
+        );
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(profile_names(&dir).is_empty());
+        assert!(!journal_exists(&dir));
+        assert!(!daemon.applies.trial_running());
+    });
+}
+
+#[test]
+fn one_trial_at_a_time_and_no_apply_beside_it() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        assert_eq!(
+            error_code(&json_of(daemon.applies.confirm(1).await)),
+            "invalid_state"
+        );
+        assert_eq!(
+            error_code(&json_of(daemon.applies.revert(1).await)),
+            "invalid_state"
+        );
+        daemon.trial(15).await;
+        assert_eq!(error_code(&daemon.trial(15).await), "invalid_state");
+        assert_eq!(error_code(&daemon.apply(extended()).await), "invalid_state");
+        assert_eq!(display.applied().len(), 1);
+    });
+}
+
+#[test]
+fn a_paused_daemon_carries_out_the_applies_a_client_asks_for() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        daemon.events();
+        assert_eq!(daemon.apply(extended()).await["result"]["saved"], true);
+        assert!(shows(&display, &extended_resolved()));
+
+        let undo = json_of(
+            daemon
+                .applies
+                .apply(
+                    3,
+                    ApplyParams {
+                        target: Target::Layout {
+                            layout: crabrandr_core::model::Layout {
+                                outputs: [(
+                                    crabrandr_core::model::MonitorId::Internal,
+                                    crate::testutil::enabled(0, true),
+                                )]
+                                .into(),
+                            },
+                        },
+                        save: false,
+                    },
+                )
+                .await,
+        );
+        assert!(undo["result"].is_object(), "{undo}");
+        assert_eq!(daemon.trial(15).await["result"]["timeout_secs"], 15);
+        assert_eq!(json_of(daemon.applies.revert(4).await)["result"], json!({}));
+        daemon.trial(15).await;
+        assert_eq!(
+            json_of(daemon.applies.confirm(5).await)["result"]["saved"],
+            true
+        );
+        assert!(shows(&display, &extended_resolved()));
+        assert!(daemon.pause.is_paused());
+        let events: Vec<Value> = daemon.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "trial_ended")
+                .count(),
+            2,
+            "{events:?}"
+        );
+    });
+}
+
+#[test]
+fn a_pause_during_a_trial_answers_at_once_and_the_trial_still_reverts() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        let start = tokio::time::Instant::now();
+        daemon.trial(10).await;
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "pause waited for the trial"
+        );
+        assert!(daemon.applies.trial_running());
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        assert_eq!(daemon.next_event().await["event"], "paused");
+        // Taking the trial back is part of the user's trial, paused or not.
+        assert_eq!(
+            daemon.next_event().await,
+            json!({"event": "trial_ended", "outcome": "timed_out"})
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert!(shows(&display, &laptop_resolved()));
+    });
+}
+
+#[test]
+fn a_paused_daemon_applies_nothing_by_itself() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let hooks = HookRecorder::default();
+    let mut config = display_config(dir.path(), &display);
+    config.hooks.pre_apply = vec!["pre".to_owned()];
+    config.hooks.post_apply = vec!["post".to_owned()];
+    config.runner = Box::new(hooks.clone());
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        daemon.events();
+        let applies = daemon.applies.clone();
+        let automatic = || applies.apply_automatic(LayoutSource::Layout(extended()), true);
+        let refused = automatic().await.unwrap_err();
+        assert!(
+            matches!(refused, AutoApplyError::Engine(EngineError::NotStarted)),
+            "{refused:?}"
+        );
+        assert!(display.applied().is_empty());
+        assert!(profile_names(&dir).is_empty());
+        // The pause gate is passed after `pre_apply`, so that hook ran; nothing followed.
+        assert_eq!(hooks.calls(), [("pre".to_owned(), "pre_apply".to_owned())]);
+        assert_eq!(daemon.events(), Vec::<Value>::new());
+
+        daemon.pause.resume().unwrap();
+        daemon.events();
+        let applied = automatic().await.unwrap();
+        assert!(
+            matches!(applied.saved, SaveResult::Created(_)),
+            "{applied:?}"
+        );
+        assert!(shows(&display, &extended_resolved()));
+        assert_eq!(
+            daemon.events(),
+            [json!({"event": "applied", "by": "daemon", "profile": null})]
+        );
+
+        // Nor beside a trial the user runs.
+        daemon.trial(15).await;
+        let refused = automatic().await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                AutoApplyError::Engine(EngineError::TrialInProgress)
+            ),
+            "{refused:?}"
+        );
+    });
+}
+
+#[test]
+fn the_daemon_runs_the_configured_hooks_around_the_applies_of_clients() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let hooks = HookRecorder::default();
+    let mut config = display_config(dir.path(), &display);
+    config.hooks.pre_apply = vec!["pre".to_owned()];
+    config.hooks.post_apply = vec!["post".to_owned()];
+    config.runner = Box::new(hooks.clone());
+    in_virtual_time(async {
+        let daemon = Daemon::start_with(config).await;
+        let both = [
+            ("pre".to_owned(), "pre_apply".to_owned()),
+            ("post".to_owned(), "post_apply".to_owned()),
+        ];
+        daemon.apply(extended()).await;
+        assert_eq!(hooks.calls(), both);
+        // A trial runs both; confirming and reverting run none (R-DMN-4).
+        daemon.trial(15).await;
+        json_of(daemon.applies.confirm(4).await);
+        daemon.trial(15).await;
+        json_of(daemon.applies.revert(5).await);
+        assert_eq!(hooks.calls(), [&both[..], &both[..], &both[..]].concat());
+    });
+}
+
+#[test]
+fn a_trial_cut_short_by_the_daemon_going_down_is_reverted_at_the_next_start() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(15).await;
+        assert!(shows(&display, &extended_resolved()));
+    });
+    // The runtime is gone with the timer: the daemon died mid-trial.
+    assert!(journal_exists(&dir));
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(!daemon.applies.trial_running());
+    });
+    assert!(!journal_exists(&dir));
+    assert!(profile_names(&dir).is_empty());
+}
+
+/// A display config whose connection fails while `reachable` is false, counting attempts.
+fn flaky_config(
+    dir: &TempDir,
+    display: &FakeDisplay,
+    reachable: Arc<AtomicBool>,
+    attempts: Arc<AtomicUsize>,
+) -> DisplayConfig {
+    let mut config = display_config(dir.path(), display);
+    let mut connect = config.connect;
+    config.connect = Box::new(move || {
+        attempts.fetch_add(1, SeqCst);
+        if reachable.load(SeqCst) {
+            connect()
+        } else {
+            anyhow::bail!("the test keeps the display away")
+        }
+    });
+    config
+}
+
+#[test]
+fn an_unreachable_display_leaves_the_daemon_answering_a_clear_error() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let config = flaky_config(&dir, &display, reachable.clone(), attempts.clone());
+    in_virtual_time(async {
+        let daemon = Daemon::start_with(config).await;
+        let answer = daemon.apply(extended()).await;
+        assert_eq!(error_code(&answer), "internal");
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains("cannot reach the display"), "{message}");
+        assert!(display.applied().is_empty());
+
+        reachable.store(true, SeqCst);
+        assert!(daemon.applies.reconnect().await);
+        assert_eq!(daemon.apply(extended()).await["result"]["saved"], true);
+        assert!(shows(&display, &extended_resolved()));
+        assert_eq!(attempts.load(SeqCst), 3);
+    });
+}
+
+#[test]
+fn a_lost_connection_is_replaced_by_the_next_request() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let config = flaky_config(
+        &dir,
+        &display,
+        Arc::new(AtomicBool::new(true)),
+        attempts.clone(),
+    );
+    in_virtual_time(async {
+        let daemon = Daemon::start_with(config).await;
+        display.drop_connection();
+        let answer = daemon.apply(extended()).await;
+        assert_eq!(error_code(&answer), "apply_failed", "{answer}");
+        assert_eq!(answer["error"]["data"]["rollback"], "not_needed");
+        assert_eq!(attempts.load(SeqCst), 1);
+
+        assert_eq!(daemon.apply(extended()).await["result"]["saved"], true);
+        assert_eq!(attempts.load(SeqCst), 2);
+        assert!(shows(&display, &extended_resolved()));
+    });
+}
+
+#[test]
+fn a_trial_whose_revert_lost_the_connection_is_taken_back_once_the_display_is_back() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        let start = tokio::time::Instant::now();
+        daemon.trial(10).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        display.drop_connection();
+        // The timer fires; taking the trial back fails with the connection.
+        let failed = daemon.next_event().await;
+        assert_eq!(failed["event"], "apply_failed", "{failed}");
+        assert_eq!(failed["rollback"], "unknown");
+        assert!(daemon.applies.trial_running());
+        assert!(daemon.applies.revert_pending());
+        assert!(shows(&display, &extended_resolved()));
+        assert!(journal_exists(&dir));
+
+        // The daemon connects again by itself, and the recovery takes the trial back.
+        assert_eq!(
+            daemon.next_event().await,
+            json!({"event": "trial_ended", "outcome": "timed_out"})
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(10) + REVERT_RETRY);
+        assert!(!daemon.applies.trial_running());
+        assert!(!daemon.applies.revert_pending());
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(!journal_exists(&dir));
+        assert!(profile_names(&dir).is_empty());
+    });
+}
+
+#[test]
+fn a_trial_whose_time_is_up_while_the_display_is_away_is_reverted_once_it_is_back() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let config = flaky_config(&dir, &display, reachable.clone(), attempts.clone());
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(10).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        reachable.store(false, SeqCst);
+        display.drop_connection();
+        assert_eq!(daemon.next_event().await["event"], "apply_failed");
+
+        // A minute later the display is still away: the revert is pending, and a client
+        // asking to apply hears why nothing happens.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(attempts.load(SeqCst) > 2, "no retries");
+        assert!(daemon.applies.trial_running());
+        assert!(daemon.applies.revert_pending());
+        let answer = daemon.apply(extended()).await;
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cannot reach the display"),
+            "{answer}"
+        );
+        assert!(journal_exists(&dir));
+
+        reachable.store(true, SeqCst);
+        let back = tokio::time::Instant::now();
+        assert_eq!(
+            daemon.next_event().await,
+            json!({"event": "trial_ended", "outcome": "timed_out"})
+        );
+        assert!(back.elapsed() <= REVERT_RETRY, "{:?}", back.elapsed());
+        assert!(!daemon.applies.revert_pending());
+        assert!(!daemon.applies.trial_running());
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(!journal_exists(&dir));
+    });
+}
+
+// --- The client side ---------------------------------------------------------------------
+
+/// The store and state directories in `dir`, as [`display_config`] places them.
+fn dirs(dir: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    (dir.path().join("config"), dir.path().join("state"))
+}
+
+/// What an in-process apply works with, without hooks.
+fn direct<'a>(
+    (store, state): &'a (std::path::PathBuf, std::path::PathBuf),
+    backend: &'a mut dyn crabrandr_core::backend::DisplayBackend,
+) -> Direct<'a> {
+    static NO_HOOKS: std::sync::LazyLock<HooksConfig> =
+        std::sync::LazyLock::new(|| crabrandr_core::config::Config::default().hooks);
+    Direct {
+        backend,
+        store_root: store,
+        state_dir: state,
+        settings: Settings::default(),
+        hooks: &NO_HOOKS,
+        runner: Box::new(HookRecorder::default()),
+    }
+}
+
+fn request(layout: Layout) -> ApplyRequest {
+    ApplyRequest {
+        source: LayoutSource::Layout(layout),
+        save: true,
+        lid: None,
+    }
+}
+
+#[test]
+fn without_a_daemon_the_client_applies_in_process() {
+    let runtime = TempDir::new();
+    let dir = TempDir::new();
+    let display = laptop_only();
+    assert!(matches!(
+        client::route(Some(&runtime.socket())).unwrap(),
+        Route::Direct
+    ));
+    assert!(matches!(client::route(None).unwrap(), Route::Direct));
+    let mut backend = display.backend();
+    let dirs = dirs(&dir);
+    let direct = direct(&dirs, &mut backend);
+    let outcome = Route::Direct.apply(&request(extended()), direct).unwrap();
+    assert!(
+        matches!(outcome.saved, SaveResult::Created(_)),
+        "{outcome:?}"
+    );
+    assert!(!outcome.fingerprint.is_empty());
+    assert!(outcome.warnings.is_empty(), "{outcome:?}");
+    assert!(shows(&display, &extended_resolved()));
+    assert_eq!(profile_names(&dir).len(), 1);
+}
+
+#[test]
+fn the_in_process_path_settles_an_earlier_trial_first() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    // A trial left behind by a process that died.
+    in_virtual_time(async {
+        Daemon::start(&dir, &display).await.trial(15).await;
+    });
+    let mut backend = display.backend();
+    let dirs = dirs(&dir);
+    let direct = direct(&dirs, &mut backend);
+    let outcome: ApplyOutcome = client::apply_direct(&request(extended()), direct).unwrap();
+    assert_eq!(outcome.warnings.len(), 1, "{outcome:?}");
+    assert!(outcome.warnings[0].contains("cut short"), "{outcome:?}");
+    // Back to the layout before the trial, then the new apply.
+    let applied = display.applied();
+    assert_eq!(
+        &applied[applied.len() - 2..],
+        [laptop_resolved(), extended_resolved()]
+    );
+    assert!(!journal_exists(&dir));
+}
+
+#[test]
+fn with_a_daemon_running_the_client_applies_through_it() {
+    let runtime = TempDir::new();
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let daemon =
+        TestDaemon::start_with_display(&runtime.socket(), display_config(dir.path(), &display))
+            .unwrap();
+    let mut route = client::route(Some(&runtime.socket())).unwrap();
+    assert!(matches!(route, Route::Daemon(_)));
+    // The backend of the CLI stays unused: the daemon applies.
+    let other = laptop_only();
+    let mut unused = other.backend();
+    let dirs = dirs(&dir);
+    let direct = direct(&dirs, &mut unused);
+    let outcome = route.apply(&request(extended()), direct).unwrap();
+    assert!(
+        matches!(outcome.saved, SaveResult::Created(_)),
+        "{outcome:?}"
+    );
+    assert!(!outcome.fingerprint.is_empty());
+    assert!(shows(&display, &extended_resolved()));
+    assert!(other.applied().is_empty());
+
+    // A refusal carries the code and, for apply_failed, where it failed.
+    let Route::Daemon(client) = &mut route else {
+        unreachable!()
+    };
+    let error = client
+        .apply(
+            Target::Profile {
+                name: "nowhere".into(),
+            },
+            true,
+        )
+        .unwrap_err();
+    let refused = error.downcast_ref::<Refused>().expect("a refusal");
+    assert_eq!(refused.0.code, ErrorCode::ApplyFailed);
+    assert_eq!(
+        refused.0.data,
+        Some(json!({"output": null, "step": null, "rollback": "not_needed"}))
+    );
+    daemon.stop();
+}
+
+#[test]
+fn the_client_runs_a_trial_through_the_daemon() {
+    let runtime = TempDir::new();
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let daemon =
+        TestDaemon::start_with_display(&runtime.socket(), display_config(dir.path(), &display))
+            .unwrap();
+    let mut client = Client::connect(&runtime.socket()).unwrap().unwrap();
+    client.hello().unwrap();
+    let started = client
+        .trial_apply(Target::Layout { layout: extended() }, 600)
+        .unwrap();
+    assert_eq!(started.timeout_secs, 600);
+    assert!(client.status().unwrap().trial);
+    assert!(profile_names(&dir).is_empty());
+    client.revert().unwrap();
+    assert!(shows(&display, &laptop_resolved()));
+    assert!(!client.status().unwrap().trial);
+
+    client
+        .trial_apply(Target::Layout { layout: extended() }, 600)
+        .unwrap();
+    let confirmed = client.confirm().unwrap();
+    assert!(confirmed.saved);
+    assert_eq!(profile_names(&dir).len(), 1);
+    assert!(shows(&display, &extended_resolved()));
+    daemon.stop();
+}
+
+#[test]
+fn a_socket_directory_open_to_others_is_no_reason_to_apply_in_process() {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime = TempDir::new();
+    std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(client::route(Some(&runtime.socket())).is_err());
+}
