@@ -379,6 +379,9 @@ finish within 30 seconds, `pause` fails with an error, but the daemon starts no 
 waits that long for the answer). If a `resume` arrives while `pause` waits, `pause` fails: the
 daemon is active. `resume` removes the file, or an empty directory in its place; if the path
 holds something else, the error names the path to remove by hand.
+`pause` also fails if the file cannot be written; the daemon then stays active. If a later
+update of the file failed, the next `pause` tries again and says so if it still cannot: the
+daemon is paused, but a restarted one reads what was saved before.
 
 With no daemon running, they exit with 1 and `crabrandr: no daemon is running`. Output is one
 line of text, or with `--json`:

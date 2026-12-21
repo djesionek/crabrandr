@@ -653,6 +653,18 @@ fn pause_answer(id: u64, result: Result<(), PauseError>) -> Response {
                 ),
             )
         }
+        Err(PauseError::NotKept { path, source }) => {
+            tracing::error!(path = %path.display(), error = %source, "cannot keep the pause state in its file");
+            Response::error(
+                Some(id),
+                ErrorCode::Internal,
+                format!(
+                    "paused, but cannot save the pause state in {}: {source}; a restarted \
+                     daemon reads what was saved before (remove that path if it is in the way)",
+                    path.display()
+                ),
+            )
+        }
         Err(PauseError::ResumedMeanwhile) => Response::error(
             Some(id),
             ErrorCode::InvalidState,

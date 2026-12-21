@@ -1219,6 +1219,66 @@ fn a_failed_save_names_the_path_and_leaves_no_temporary_file() {
     daemon.stop();
 }
 
+/// Puts a non-empty directory where the pause file is, so that writing it fails.
+fn block_pause_file(path: &std::path::Path) {
+    fs::remove_file(path).unwrap();
+    fs::create_dir(path).unwrap();
+    fs::write(path.join("keep"), "mine").unwrap();
+}
+
+#[test]
+fn a_failed_update_of_the_pause_file_is_told_to_the_next_pause() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("crabrandr.paused");
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    assert!(call(&mut raw, 2, "pause")["result"].is_object());
+    block_pause_file(&path);
+    // An apply of the user's while paused changes what the file is to keep.
+    let setup = "a".repeat(64);
+    daemon.pause.chosen(Some(&setup));
+
+    let answer = call(&mut raw, 3, "pause");
+    assert_eq!(error_code(&answer), "internal");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("paused, but cannot save"), "{message}");
+    assert!(message.contains(path.to_str().unwrap()), "{message}");
+    assert!(status_paused(&mut raw, 4), "the pause stays");
+
+    // With the way clear, pausing again writes what was not saved.
+    fs::remove_dir_all(&path).unwrap();
+    assert!(call(&mut raw, 5, "pause")["result"].is_object());
+    let kept = fs::read_to_string(&path).unwrap();
+    assert_eq!(kept.lines().nth(1), Some(setup.as_str()));
+    daemon.stop();
+}
+
+#[test]
+fn a_pause_waiting_for_an_apply_is_told_when_the_file_cannot_be_updated() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("crabrandr.paused");
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    let permit = daemon.pause.permit().unwrap();
+    raw.send_line(&json!({"id": 2, "method": "pause"}).to_string());
+    let start = std::time::Instant::now();
+    while !daemon.pause.is_paused() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    block_pause_file(&path);
+    daemon.pause.chosen(Some(&"a".repeat(64)));
+    drop(permit);
+
+    let answer = raw.recv().unwrap();
+    assert_eq!(error_code(&answer), "internal");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("paused, but cannot save"), "{message}");
+    daemon.stop();
+}
+
 #[test]
 fn concurrent_pauses_and_resumes_leave_every_subscriber_with_the_final_state() {
     const CLIENTS: usize = 6;

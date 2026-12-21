@@ -764,6 +764,114 @@ fn a_layout_made_by_hand_after_a_change_and_back_is_kept_on_resume() {
 }
 
 #[test]
+fn a_change_made_outside_the_daemon_between_plug_and_unplug_is_kept_on_resume() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = panel_only();
+    in_virtual_time(async {
+        let mut daemon = paused_on_the_panel(&dir, &display).await;
+        display.connect(monitor_1());
+        refused(&mut daemon).await;
+        // By hand (`xrandr`), while the other monitor is there.
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        daemon.no_apply().await;
+        display.disconnect(&ConnectorName::new("DP-1"));
+        // Back on the setup paused on, which does not show its profile's layout.
+        refused(&mut daemon).await;
+        assert!(!shows(&display, &small_panel_resolved()));
+        let on_screen = display.applied();
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert_eq!(display.applied(), on_screen);
+        assert!(!shows(&display, &small_panel_resolved()));
+    });
+}
+
+#[test]
+fn a_trial_confirmed_while_paused_is_kept_on_resume() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = panel_only();
+    in_virtual_time(async {
+        let mut daemon = paused_on_the_panel(&dir, &display).await;
+        display.connect(monitor_1());
+        refused(&mut daemon).await;
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        daemon.no_apply().await;
+        // A trial of what is on screen changes no output, so no look follows that could
+        // settle the setup: only the confirmation can.
+        let params = TrialApplyParams {
+            target: Target::Layout { layout: mirrored() },
+            timeout_secs: 15,
+        };
+        for response in [
+            daemon.applies.trial_apply(1, params).await,
+            daemon.applies.confirm(2).await,
+        ] {
+            assert!(
+                matches!(response, crate::protocol::Response::Ok { .. }),
+                "{response:?}"
+            );
+        }
+        daemon.no_apply().await;
+        // Then by hand, on the same setup: the confirmed trial still stands for it.
+        display.backend().apply(&extended_resolved()).unwrap();
+        daemon.no_apply().await;
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert!(shows(&display, &extended_resolved()));
+    });
+}
+
+/// The daemon is paused by `pause` before it first looks, on a panel that does not show its
+/// profile's layout: resuming applies the profile, as a start would.
+async fn resumed_without_a_setup_paused_on(
+    config: DisplayConfig,
+    pause: PauseState,
+    events: Events,
+    profile: &str,
+) {
+    let mut daemon = Daemon::start_with(config, pause, events).await;
+    refused(&mut daemon).await;
+    daemon.no_apply().await;
+    daemon.pause.resume().unwrap();
+    daemon.applied(profile).await;
+}
+
+#[test]
+fn a_pause_before_the_first_look_owes_the_profile_on_resume() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let display = panel_only();
+    display.backend().apply(&full_panel_resolved()).unwrap();
+    in_virtual_time(async {
+        let events = Events::default();
+        let pause = PauseState::in_memory(events.clone());
+        pause.pause(PAUSE_WAIT).await.unwrap();
+        let config = display_config(dir.path(), &display);
+        resumed_without_a_setup_paused_on(config, pause, events, &profiles.alone).await;
+        assert!(shows(&display, &small_panel_resolved()));
+    });
+}
+
+#[test]
+fn a_pause_file_with_the_time_alone_owes_the_profile_on_resume() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let display = panel_only();
+    display.backend().apply(&full_panel_resolved()).unwrap();
+    let file = dir.path().join("crabrandr.paused");
+    std::fs::write(&file, "1700000000\n").unwrap();
+    in_virtual_time(async {
+        let (pause, events) = pause_in(&file);
+        assert!(pause.is_paused());
+        let config = display_config(dir.path(), &display);
+        resumed_without_a_setup_paused_on(config, pause, events, &profiles.alone).await;
+        assert!(shows(&display, &small_panel_resolved()));
+    });
+}
+
+#[test]
 fn a_change_after_the_users_own_apply_while_paused_is_applied_on_resume() {
     let dir = TempDir::new();
     let profiles = save_profiles(&dir);

@@ -38,6 +38,12 @@
 //! its setup is not that one; whatever settles a setup forgets what was owed. The file
 //! keeps the settled fingerprint next to the time, unless a look is owed then, so a
 //! daemon restarted while paused owes its first look only if the setup differs from it.
+//! With no setup kept (paused before the first look, a look owed, or a file with the time
+//! alone), the first look the pause refuses is owed.
+//!
+//! A later rewrite of the file that fails does not undo the pause. It is logged, and the
+//! next answer to `pause`, also one still waiting for an apply, tries again and reports a
+//! failure ([`PauseError::NotKept`]).
 
 use std::{
     fs, io,
@@ -61,6 +67,9 @@ pub enum PauseError {
     ApplyStillRunning,
     /// A `resume` came while `pause` waited: the daemon is active, not paused.
     ResumedMeanwhile,
+    /// The state is paused (and stays so), but the file could not be brought up to date: a
+    /// restarted daemon reads what was written before.
+    NotKept { path: PathBuf, source: io::Error },
 }
 
 struct Inner {
@@ -73,6 +82,8 @@ struct Inner {
     owed: bool,
     /// The fingerprint of the setup the loop last looked at, paused or not.
     seen: Option<String>,
+    /// The last rewrite of the file failed, so it lags behind this state.
+    unsaved: bool,
 }
 
 impl Inner {
@@ -158,6 +169,7 @@ impl PauseState {
                 settled,
                 owed: false,
                 seen: None,
+                unsaved: false,
             }),
             running: watch::channel(0).0,
             events,
@@ -191,7 +203,8 @@ impl PauseState {
     }
 
     /// Pauses, publishes `paused` when that changed the state, and waits up to `wait` for
-    /// running applies to finish. Pausing a paused daemon only waits.
+    /// running applies to finish. Pausing a paused daemon only waits, and writes the file
+    /// again if a rewrite of it failed.
     pub async fn pause(&self, wait: Duration) -> Result<(), PauseError> {
         {
             let mut inner = self.0.inner.lock().unwrap();
@@ -218,10 +231,24 @@ impl PauseState {
         if !self.is_paused() {
             return Err(PauseError::ResumedMeanwhile);
         }
-        match drained {
-            Ok(_) => Ok(()),
-            Err(_) => Err(PauseError::ApplyStillRunning),
+        if drained.is_err() {
+            return Err(PauseError::ApplyStillRunning);
         }
+        self.rewrite_unsaved()
+    }
+
+    /// Writes the file once more if the last rewrite of it failed.
+    fn rewrite_unsaved(&self) -> Result<(), PauseError> {
+        let mut inner = self.0.inner.lock().unwrap();
+        let (Some(path), Some(since), true) = (&self.0.file, inner.since, inner.unsaved) else {
+            return Ok(());
+        };
+        write_file(path, since, inner.kept()).map_err(|source| PauseError::NotKept {
+            path: path.clone(),
+            source,
+        })?;
+        inner.unsaved = false;
+        Ok(())
     }
 
     /// Resumes and publishes `resumed` when that changed the state.
@@ -236,6 +263,7 @@ impl PauseState {
             }
             inner.since = None;
             inner.settled = None;
+            inner.unsaved = false;
             tracing::info!("resumed");
             self.0.events.publish(&Event::Resumed);
         }
@@ -262,7 +290,7 @@ impl PauseState {
             }
             LookEnd::Other => {}
         }
-        self.keep(&inner, before);
+        self.keep(&mut inner, before);
     }
 
     /// Notes an apply the user asked for (an `apply`, a confirmed trial) on the setup with
@@ -276,7 +304,7 @@ impl PauseState {
         let before = inner.kept().map(str::to_owned);
         inner.settled = setup.map(str::to_owned).or_else(|| inner.seen.clone());
         inner.owed = false;
-        self.keep(&inner, before);
+        self.keep(&mut inner, before);
     }
 
     /// Whether a look is owed now that the daemon is active; it is owed only once.
@@ -285,16 +313,19 @@ impl PauseState {
         inner.since.is_none() && std::mem::take(&mut inner.owed)
     }
 
-    /// Writes the file again if what it keeps changed from `before`. A failure is logged:
-    /// the daemon stays paused, and at worst a restart looks once more on resume.
-    fn keep(&self, inner: &Inner, before: Option<String>) {
+    /// Writes the file again if what it keeps changed from `before`, or the last rewrite
+    /// failed. A failure is logged and noted for the next answer to `pause`; the daemon
+    /// stays paused.
+    fn keep(&self, inner: &mut Inner, before: Option<String>) {
         let (Some(path), Some(since)) = (&self.0.file, inner.since) else {
             return;
         };
-        if inner.kept() == before.as_deref() {
+        if !inner.unsaved && inner.kept() == before.as_deref() {
             return;
         }
-        if let Err(error) = write_file(path, since, inner.kept()) {
+        let written = write_file(path, since, inner.kept());
+        inner.unsaved = written.is_err();
+        if let Err(error) = written {
             tracing::warn!(path = %path.display(), %error, "cannot update the pause file");
         }
     }
