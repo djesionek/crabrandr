@@ -275,7 +275,30 @@ pub enum Matched {
     SetupChangedBeforePreset { preset: Preset },
 }
 
-/// Why nothing is applied to a setup no profile matches.
+/// The refusal of the first output in `target` that asks for a mode `outputs` do not offer
+/// there.
+fn unavailable_mode(outputs: &[Output], target: &ResolvedLayout) -> Option<ApplyError> {
+    target.outputs.iter().find_map(|(connector, config)| {
+        let mode = config.settings()?.mode;
+        let output = outputs
+            .iter()
+            .find(|output| &output.connector == connector)?;
+        (!output.offers(&mode)).then(|| ApplyError::Rejected {
+            output: Some(connector.clone()),
+            reason: format!(
+                "mode {}x{}{}{} not offered",
+                mode.width,
+                mode.height,
+                if mode.interlaced { "i" } else { "" },
+                mode.refresh
+                    .map(|rate| format!(" at {} Hz", f64::from(rate.millihertz()) / 1000.0))
+                    .unwrap_or_default(),
+            ),
+        })
+    })
+}
+
+/// Why nothing is applied to a setup no profile matches, or whose profile cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoLayout {
     /// `on_unknown_setup = "nothing"`.
@@ -298,6 +321,9 @@ enum Wanted {
 /// What [`Engine::apply_matching_gated`] found and did.
 #[derive(Debug)]
 pub struct MatchAttempt {
+    /// The profile of the setup asks for a mode its monitor does not offer, so it was not
+    /// applied (SPEC §7 case 5): why. `result` is what the setup got instead.
+    pub unavailable: Option<EngineError>,
     /// The setup looked at; `None` if its fingerprint could not be computed.
     pub setup: Option<SeenSetup>,
     /// An apply was started: the gate let it through. An error with this false happened
@@ -707,11 +733,12 @@ impl Engine {
         backend: &mut dyn DisplayBackend,
         lid: Option<LidReading>,
         unchanged_from: Option<&Fingerprint>,
-        held_back: impl FnOnce() -> bool,
+        held_back: impl Fn() -> bool,
         gate: impl FnOnce() -> Option<G>,
     ) -> MatchAttempt {
         let mut attempt = MatchAttempt {
             setup: None,
+            unavailable: None,
             started: false,
             result: Ok(Matched::SameSetup),
         };
@@ -725,14 +752,14 @@ impl Engine {
         backend: &mut dyn DisplayBackend,
         lid: Option<LidReading>,
         unchanged_from: Option<&Fingerprint>,
-        held_back: impl FnOnce() -> bool,
+        held_back: impl Fn() -> bool,
         gate: impl FnOnce() -> Option<G>,
         attempt: &mut MatchAttempt,
     ) -> Result<Matched, EngineError> {
         if self.trial.is_running() {
             return Err(EngineError::TrialInProgress);
         }
-        let outputs = backend.query().map_err(EngineError::Query)?;
+        let mut outputs = backend.query().map_err(EngineError::Query)?;
         let (setup, _) = fingerprint(&outputs, lid, self.settings.lid_aware)?;
         let fingerprint = setup.fingerprint.clone();
         let mut connectors: Vec<ConnectorName> = outputs
@@ -759,17 +786,69 @@ impl Engine {
             return Ok(Matched::SameSetup);
         }
         let listing = listing.map_err(EngineError::Source)?;
-        let wanted = match profile {
+        let unreadable: Vec<String> = listing.problems.into_iter().map(|(name, _)| name).collect();
+        let mut wanted = match profile {
             Some(profile) => Wanted::Profile(profile),
-            None => {
-                let unreadable = listing.problems.into_iter().map(|(name, _)| name).collect();
-                let fallback = match self.settings.on_unknown_setup {
-                    OnUnknownSetup::Preset(preset) => Ok(preset),
-                    OnUnknownSetup::Nothing => Err(NoLayout::Nothing),
-                    OnUnknownSetup::Chooser => Err(NoLayout::NoChooser),
+            None => match self.unknown_setup() {
+                Ok(preset) => Wanted::Preset(preset),
+                Err(fallback) => {
+                    return Ok(Matched::Unknown {
+                        unreadable,
+                        fallback,
+                    });
+                }
+            },
+        };
+        // Twice at most: a profile that asks for a mode its monitor does not offer gives
+        // way to what an unknown setup gets (SPEC §7 case 5).
+        loop {
+            let mut request = match self.request_for(&wanted, &outputs, lid)? {
+                Ok(request) => request,
+                Err(unknown) => return Ok(unknown),
+            };
+            let mut prepared = self.prepare_for(&outputs, &request)?;
+            if recovery::shows(&outputs, &prepared.target) {
+                return Ok(match wanted {
+                    Wanted::Profile(profile) => Matched::AlreadyShown { profile },
+                    Wanted::Preset(preset) => Matched::PresetShown { preset },
+                });
+            }
+            if held_back() {
+                return Err(EngineError::NotStarted);
+            }
+            let mut now_offered = outputs.clone();
+            if self
+                .hooks
+                .has_any(HookEvent::PreApply, prepared.profile_hooks.as_ref())
+            {
+                self.run_hooks(HookEvent::PreApply, &prepared);
+                now_offered = backend.query().map_err(EngineError::Query)?;
+                let (now, _) = self::fingerprint(&now_offered, lid, self.settings.lid_aware)?;
+                if now.fingerprint != fingerprint {
+                    return Ok(match wanted {
+                        Wanted::Profile(profile) => Matched::SetupChanged { profile },
+                        Wanted::Preset(preset) => Matched::SetupChangedBeforePreset { preset },
+                    });
+                }
+                // The hooks may have changed what the monitors offer, or the profile
+                // files: a preset is checked and made anew.
+                request = match self.request_for(&wanted, &now_offered, lid)? {
+                    Ok(request) => request,
+                    Err(unknown) => return Ok(unknown),
                 };
-                match fallback {
-                    Ok(preset) => Wanted::Preset(preset),
+                prepared = self.prepare_for(&now_offered, &request)?;
+            }
+            // Checked after the hooks, which may add the mode.
+            if let Wanted::Profile(_) = wanted
+                && let Some(error) = unavailable_mode(&now_offered, &prepared.target)
+            {
+                attempt.unavailable = Some(EngineError::apply(error));
+                match self.unknown_setup() {
+                    Ok(preset) => {
+                        wanted = Wanted::Preset(preset);
+                        outputs = now_offered;
+                        continue;
+                    }
                     Err(fallback) => {
                         return Ok(Matched::Unknown {
                             unreadable,
@@ -778,57 +857,31 @@ impl Engine {
                     }
                 }
             }
-        };
-        let mut request = match self.request_for(&wanted, &outputs, lid)? {
-            Ok(request) => request,
-            Err(unknown) => return Ok(unknown),
-        };
-        let mut prepared = self.prepare_for(&outputs, &request)?;
-        if recovery::shows(&outputs, &prepared.target) {
-            return Ok(match wanted {
-                Wanted::Profile(profile) => Matched::AlreadyShown { profile },
-                Wanted::Preset(preset) => Matched::PresetShown { preset },
+            let mut started = false;
+            let gate = || {
+                let held = gate();
+                started = held.is_some();
+                held
+            };
+            let applied = self.apply_through_gate(backend, &request, &prepared, gate);
+            attempt.started = started;
+            return Ok(Matched::Applied {
+                profile: match wanted {
+                    Wanted::Profile(profile) => Some(profile),
+                    Wanted::Preset(_) => None,
+                },
+                applied: applied?,
             });
         }
-        if held_back() {
-            return Err(EngineError::NotStarted);
+    }
+
+    /// What a setup without a usable profile gets (R-DMN-2): a preset, or why nothing.
+    fn unknown_setup(&self) -> Result<Preset, NoLayout> {
+        match self.settings.on_unknown_setup {
+            OnUnknownSetup::Preset(preset) => Ok(preset),
+            OnUnknownSetup::Nothing => Err(NoLayout::Nothing),
+            OnUnknownSetup::Chooser => Err(NoLayout::NoChooser),
         }
-        if self
-            .hooks
-            .has_any(HookEvent::PreApply, prepared.profile_hooks.as_ref())
-        {
-            self.run_hooks(HookEvent::PreApply, &prepared);
-            let outputs = backend.query().map_err(EngineError::Query)?;
-            let (now, _) = self::fingerprint(&outputs, lid, self.settings.lid_aware)?;
-            if now.fingerprint != fingerprint {
-                return Ok(match wanted {
-                    Wanted::Profile(profile) => Matched::SetupChanged { profile },
-                    Wanted::Preset(preset) => Matched::SetupChangedBeforePreset { preset },
-                });
-            }
-            // The hooks may have changed what the monitors offer, or the profile files: a
-            // preset is checked and made anew.
-            request = match self.request_for(&wanted, &outputs, lid)? {
-                Ok(request) => request,
-                Err(unknown) => return Ok(unknown),
-            };
-            prepared = self.prepare_for(&outputs, &request)?;
-        }
-        let mut started = false;
-        let gate = || {
-            let held = gate();
-            started = held.is_some();
-            held
-        };
-        let applied = self.apply_through_gate(backend, &request, &prepared, gate);
-        attempt.started = started;
-        Ok(Matched::Applied {
-            profile: match wanted {
-                Wanted::Profile(profile) => Some(profile),
-                Wanted::Preset(_) => None,
-            },
-            applied: applied?,
-        })
     }
 
     /// Logs that the user's choice for the setup could not be followed, once for each
@@ -1196,21 +1249,27 @@ impl Engine {
         })
     }
 
-    /// The check for a dark screen (SPEC §7 case 7) as the daemon makes it after a look
-    /// that applies nothing: when no connected output is lit, `gate` is asked for leave and
-    /// one output is switched on. A refusal is [`EngineError::NotStarted`]. `gate` is not
-    /// called while an output is lit.
-    pub fn rescue_gated<G>(
+    /// The check for a dark screen (SPEC §7 case 7) as the daemon makes it after a look.
+    /// It takes no leave from anyone: it runs while the daemon is paused too (R-DMN-5).
+    ///
+    /// With `setup_unchanged`, the look saw the setup it had seen before, so whatever is
+    /// on screen was put there on that setup, by the user for all the daemon knows: an
+    /// output is switched on only if none is enabled at all, a panel behind a closed lid
+    /// included.
+    pub fn rescue_after_look(
         &mut self,
         backend: &mut dyn DisplayBackend,
         lid: Option<LidReading>,
-        gate: impl FnOnce() -> Option<G>,
+        setup_unchanged: bool,
     ) -> Result<Option<Rescue>, EngineError> {
-        let outputs = backend.query().map_err(EngineError::Query)?;
-        if recovery::rescue_layout(&outputs, lid).is_none() {
-            return Ok(None);
+        if setup_unchanged {
+            let outputs = backend.query().map_err(EngineError::Query)?;
+            if outputs.iter().any(|output| {
+                output.connection == Connection::Connected && output.current.is_enabled()
+            }) {
+                return Ok(None);
+            }
         }
-        let _held = gate().ok_or(EngineError::NotStarted)?;
         self.rescue(backend, lid)
     }
 

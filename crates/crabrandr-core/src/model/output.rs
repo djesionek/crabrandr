@@ -491,6 +491,21 @@ pub struct Output {
     pub edid: Option<Edid>,
 }
 
+impl Output {
+    /// Whether one of [`modes`](Self::modes) matches `requested`: the same size and scan
+    /// type, and the same refresh rate if the request names one.
+    pub fn offers(&self, requested: &RequestedMode) -> bool {
+        self.modes.iter().any(|mode| {
+            mode.width == requested.width
+                && mode.height == requested.height
+                && mode.interlaced == requested.interlaced
+                && requested
+                    .refresh
+                    .is_none_or(|refresh| Some(refresh) == mode.refresh)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

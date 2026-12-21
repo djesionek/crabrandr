@@ -152,7 +152,7 @@ shown and why. A record left in place (one that could not be read) that a later 
 recovery uses ends this state too: the screen no longer shows the trial.
 
 Pause (R-DMN-5) stops only what the daemon applies by itself, and the `pre_apply` hooks of
-those applies. `apply`, `trial_apply`, `confirm` and `revert` are what a user asked for: they
+those applies. It does not stop the zero-outputs check of SPEC §7 case 7. `apply`, `trial_apply`, `confirm` and `revert` are what a user asked for: they
 are carried out while the daemon is paused, hooks included, and `pause` does not wait for
 them, nor for a running trial, which is still taken back when its time is up. All applies,
 the daemon's own and the requested ones, run one at a time. A setup change the pause held
@@ -194,8 +194,8 @@ Events, `{"event": "<name>", ...}`:
 | Event | Fields | Sent when |
 |---|---|---|
 | `setup_changed` | `setup` (as in `status`) | The loop looked at the setup after a debounced change (or for the first time) and its fingerprint is not the one `status` showed. One per settled change, sent before the daemon's own `applied` for it; never for a layout change on the same setup, such as the daemon's own applies. During a trial it waits until the trial has ended |
-| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request; for `daemon`, the profile of the setup it applied, null for the preset of an unknown setup) | A layout was applied (`daemon`: by the daemon itself, never while paused) |
-| `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed. Not sent when the daemon's own look failed before any apply started (the display or the profiles could not be read, or the profile's layout does not fit the setup): that is only logged |
+| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request; for `daemon`, the profile of the setup it applied, null for the preset of an unknown setup) | A layout was applied (`daemon`: by the daemon itself, never while paused; the zero-outputs check sends none) |
+| `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed. Not sent when the daemon's own look failed before any apply started (the display or the profiles could not be read, or the profile's layout does not fit the setup): that is only logged. A profile that asks for a mode that is not offered is the exception: the daemon sends it, then handles the setup as unknown (SPEC §7 case 5) |
 | `trial_started` | `timeout_secs` | A trial began |
 | `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`, `revert_failed`), `message` (only with `revert_failed`: why the trial could not be taken back) | A trial ended (`reverted`, `timed_out`: the layout before it is back; `revert_failed`: it was to be taken back, but its layout is still shown, unsaved) |
 | `paused`, `resumed` | none | The daemon state changed (not sent for a `pause` of a paused daemon, or a `resume` of an active one) |
@@ -237,7 +237,8 @@ The daemon answers every method above. The match-and-apply loop (M2-05) fills `s
 `status`, sends `setup_changed`, and applies the matching profile by itself (`applied` by
 `daemon`); a setup without a profile gets the preset of `on_unknown_setup = "preset:<name>"`
 (`applied` by `daemon` with `profile: null`) and nothing otherwise, as there is no chooser to
-open yet (R-DMN-2). If no output is lit then, the daemon switches one on (SPEC §7 case 7,
-not while paused), with no event. Requests to apply send
+open yet (R-DMN-2). A setup whose profile asks for a mode that is not offered gets the same,
+after `apply_failed` (SPEC §7 case 5). If no output is lit after a look, the daemon switches
+one on (SPEC §7 case 7, while paused too), with no event. Requests to apply send
 `applied`, `apply_failed`, `trial_started` and `trial_ended`; `pause` and `resume` send
 `paused` and `resumed`.

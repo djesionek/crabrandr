@@ -137,6 +137,35 @@ fn laptop_resolved() -> ResolvedLayout {
     }
 }
 
+#[test]
+fn after_a_look_at_an_unchanged_setup_only_a_wholly_dark_screen_is_lit() {
+    let dir = TempDir::new();
+    let mut engine = Engine::new(
+        dir.path().join("config"),
+        dir.path().join("state"),
+        Settings::default(),
+        Box::new(SystemClock),
+    );
+    // Only the panel is on, behind a closed lid: hidden, but put there on this setup.
+    let display = laptop_only();
+    let kept = engine
+        .rescue_after_look(&mut display.backend(), CLOSED, true)
+        .unwrap();
+    assert_eq!(kept, None);
+    let moved = engine
+        .rescue_after_look(&mut display.backend(), CLOSED, false)
+        .unwrap()
+        .expect("a hidden panel does not count");
+    assert_eq!(moved.output, connector("DP-1"));
+
+    let dark = FakeDisplay::new([output("eDP-1", None, OutputConfig::Disabled)]);
+    let lit = engine
+        .rescue_after_look(&mut dark.backend(), OPEN, true)
+        .unwrap()
+        .expect("nothing is enabled");
+    assert_eq!(lit.output, connector("eDP-1"));
+}
+
 struct Fixture {
     dir: TempDir,
     display: FakeDisplay,

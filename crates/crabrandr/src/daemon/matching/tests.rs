@@ -44,6 +44,7 @@ const POLL: Duration = Duration::from_millis(10);
 const QUIET: Duration = Duration::from_secs(10);
 const OPEN: Option<LidReading> = Some(LidReading::Lid(LidState::Open));
 
+mod rescue;
 mod unknown;
 
 fn in_virtual_time<F: Future>(scenario: F) -> F::Output {
@@ -298,6 +299,12 @@ impl Daemon {
             matches!(&look, Ok(Matched::Applied { profile: Some(name), .. }) if name == profile),
             "expected `{profile}` applied, got {look:?}"
         );
+    }
+
+    /// Takes the look at start, which may apply, then waits for the ones its apply leads to.
+    async fn no_apply_after_one(&mut self) {
+        let _ = self.look().await;
+        self.no_apply().await;
     }
 
     /// Asserts that no look comes within [`QUIET`].

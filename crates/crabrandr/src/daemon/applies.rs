@@ -25,7 +25,8 @@
 //! applied, and drop it before the `post_apply` hooks, so a hook never holds it. An apply a
 //! client asks for (`apply`, `trial_apply`, `confirm`, `revert`) is the user's own choice and
 //! runs while paused; it takes no permit, so `pause` never waits for it, a running trial
-//! included. Recovery takes none either: it finishes what was cut short.
+//! included. Recovery takes none either: it finishes what was cut short. Nor does the check
+//! for a dark screen after a look (SPEC §7 case 7), which runs while paused (R-DMN-5).
 //!
 //! # Shutdown
 //!
@@ -187,6 +188,8 @@ struct Worker {
     /// While a revert is pending: when a try first found the record of the trial
     /// unreadable, since the last try that read it.
     unread_since: Option<Instant>,
+    /// The last check for a dark screen after a look could not switch an output on.
+    rescue_failed: bool,
     /// Events from reconnecting (a trial taken back by the recovery), for the call that
     /// reconnected to publish.
     events: Vec<Event>,
@@ -267,6 +270,46 @@ impl Worker {
         self.events.push(ended);
         self.backend = Some(backend);
         Ok(())
+    }
+
+    /// Switches one output on if the look that just ended (`result`; `looked` is false for
+    /// another automatic apply) left no output lit (SPEC §7 case 7). Pause does not hold
+    /// this back (R-DMN-5).
+    fn rescue_after_look(
+        &mut self,
+        looked: bool,
+        result: &Result<Matched, EngineError>,
+        lid: Option<LidReading>,
+    ) {
+        let setup_unchanged = match result {
+            // The layout wanted is on screen; or a trial runs, which ends by itself.
+            Ok(
+                Matched::Applied { .. }
+                | Matched::AlreadyShown { .. }
+                | Matched::PresetShown { .. },
+            )
+            | Err(EngineError::TrialInProgress) => return,
+            Ok(Matched::SameSetup) => true,
+            _ => false,
+        };
+        // A check that failed is not repeated for the changes its own rollback reports,
+        // which would go on for ever; the next look at a changed setup tries again.
+        // Without a connection, the recovery on reconnecting makes the check.
+        if !looked || self.backend.is_none() || (setup_unchanged && self.rescue_failed) {
+            return;
+        }
+        let (engine, backend) = self.parts();
+        let rescued = engine.rescue_after_look(backend, lid, setup_unchanged);
+        self.check_connection(&rescued);
+        self.rescue_failed = matches!(&rescued, Ok(Some(rescue)) if rescue.result.is_err());
+        match rescued {
+            Ok(None) => {}
+            Ok(Some(rescue)) => {
+                tracing::warn!(?rescue, "no output was lit");
+                self.forget_last_trial(&Ok::<_, EngineError>(()));
+            }
+            Err(error) => tracing::error!(%error, "cannot check that an output is lit"),
+        }
     }
 
     /// The trial is over and the layout before it is back (`outcome`: `reverted` or
@@ -582,6 +625,9 @@ pub enum Automatic {
 pub struct AutoApplied {
     /// The fingerprint of the setup it looked at; `None` if it did not get that far.
     pub setup: Option<Fingerprint>,
+    /// The profile of the setup asks for a mode that is not offered, and `result` is what
+    /// the setup got instead (SPEC §7 case 5).
+    pub unavailable: bool,
     pub result: Result<Matched, AutoApplyError>,
 }
 
@@ -672,6 +718,7 @@ impl Applies {
             previous_back: false,
             revert_failed: None,
             unread_since: None,
+            rescue_failed: false,
             events: Vec::new(),
             link: link.clone(),
         };
@@ -829,6 +876,7 @@ impl Applies {
                     tracing::warn!(%error, "not applying");
                     let refused = AutoApplied {
                         setup: None,
+                        unavailable: false,
                         result: Err(AutoApplyError::NoDisplay(error)),
                     };
                     return (refused, Outcome::answer_none());
@@ -850,6 +898,7 @@ impl Applies {
                         let result = engine.apply_gated(backend, &request, || pause.permit());
                         MatchAttempt {
                             setup: None,
+                            unavailable: None,
                             started: !matches!(
                                 result,
                                 Err(EngineError::NotStarted | EngineError::TrialInProgress)
@@ -873,36 +922,18 @@ impl Applies {
                         });
                 let MatchAttempt {
                     setup,
+                    unavailable,
                     started,
                     result,
                 } = attempt;
                 worker.check_connection(&result);
-                // Nothing is applied to this setup; it must not be left dark for that.
-                let mut dark_and_paused = false;
-                if matches!(result, Ok(Matched::Unknown { .. })) {
-                    let (engine, backend) = worker.parts();
-                    let rescued = engine.rescue_gated(backend, lid, || pause.permit());
-                    worker.check_connection(&rescued);
-                    match rescued {
-                        Ok(None) => {}
-                        Ok(Some(rescue)) => {
-                            tracing::warn!(?rescue, "no output was lit");
-                            worker.forget_last_trial(&Ok::<_, EngineError>(()));
-                        }
-                        Err(EngineError::NotStarted) => dark_and_paused = true,
-                        Err(error) => {
-                            tracing::error!(%error, "cannot check that an output is lit");
-                        }
-                    }
-                }
+                worker.rescue_after_look(looked, &result, lid);
                 // Only an apply may have changed the screen.
                 if !matches!(&result, Ok(matched) if !matches!(matched, Matched::Applied { .. })) {
                     worker.forget_last_trial(&result);
                 }
                 if let Some(setup) = setup.as_ref().filter(|_| looked) {
                     let end = match &result {
-                        // Owed on resume, like any apply the pause held back.
-                        _ if dark_and_paused => LookEnd::Refused,
                         Err(EngineError::NotStarted) => LookEnd::Refused,
                         Ok(
                             Matched::AlreadyShown { .. }
@@ -926,6 +957,11 @@ impl Applies {
                         });
                     }
                     *kept = Some(status);
+                }
+                if let Some(error) = &unavailable {
+                    let message = error_message(error);
+                    tracing::warn!(%message, "the profile of the setup cannot be applied");
+                    outcome.events.extend(failed(0, error).events);
                 }
                 let applied = |profile: Option<String>| Event::Applied {
                     by: Actor::Daemon,
@@ -958,6 +994,7 @@ impl Applies {
                     }
                 };
                 let attempt = AutoApplied {
+                    unavailable: unavailable.is_some(),
                     setup: fingerprint,
                     result: result.map_err(AutoApplyError::Engine),
                 };
