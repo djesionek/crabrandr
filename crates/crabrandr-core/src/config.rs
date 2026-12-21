@@ -32,6 +32,10 @@ pub struct HooksConfig {
     pub hook_timeout_s: u64,
 }
 
+/// The longest a trial apply may wait for its confirmation, in seconds: the largest
+/// `confirm_timeout_s` and `timeout_secs` of a `trial_apply` (R-DMN-7).
+pub const MAX_CONFIRM_TIMEOUT_S: u64 = 180;
+
 /// The whole configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -104,7 +108,7 @@ impl Config {
         set_uint(root, "", "debounce_ms", &mut c.debounce_ms)?;
         set_bool(root, "", "auto_save", &mut c.auto_save)?;
         set_bool(root, "", "lid_aware", &mut c.lid_aware)?;
-        set_uint_min(root, "", "confirm_timeout_s", 1, &mut c.confirm_timeout_s)?;
+        set_confirm_timeout(root, &mut c.confirm_timeout_s)?;
         set_bool(root, "", "tray", &mut c.tray)?;
         if let Some(item) = root.get("on_unknown_setup") {
             c.on_unknown_setup = parse_on_unknown(item)?;
@@ -191,6 +195,21 @@ fn set_uint_min(
             .and_then(|i| u64::try_from(i).ok())
             .filter(|v| *v >= min)
             .ok_or_else(|| invalid(prefix, name, expected, item))?;
+    }
+    Ok(())
+}
+
+fn set_confirm_timeout(t: &Table, out: &mut u64) -> Result<(), ConfigError> {
+    let name = "confirm_timeout_s";
+    if let Some(item) = t.get(name) {
+        *out = item
+            .as_integer()
+            .and_then(|i| u64::try_from(i).ok())
+            .filter(|v| (1..=MAX_CONFIRM_TIMEOUT_S).contains(v))
+            .ok_or_else(|| {
+                // Keep the number in step with `MAX_CONFIRM_TIMEOUT_S`.
+                invalid("", name, "an integer of at least 1 and at most 180", item)
+            })?;
     }
     Ok(())
 }
@@ -354,6 +373,23 @@ mod tests {
             (c.debounce_ms, c.confirm_timeout_s, c.hooks.hook_timeout_s),
             (0, 1, 1)
         );
+    }
+
+    #[test]
+    fn confirm_timeout_is_capped() {
+        let c = Config::parse("confirm_timeout_s = 180").unwrap();
+        assert_eq!(c.confirm_timeout_s, MAX_CONFIRM_TIMEOUT_S);
+        for value in ["181", "600"] {
+            let e = Config::parse(&format!("confirm_timeout_s = {value}"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("`confirm_timeout_s`")
+                    && e.contains(&format!("at most {MAX_CONFIRM_TIMEOUT_S}"))
+                    && e.contains(value),
+                "{e}"
+            );
+        }
     }
 
     #[test]
