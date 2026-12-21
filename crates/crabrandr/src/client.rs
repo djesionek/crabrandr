@@ -186,6 +186,16 @@ impl Client {
         Ok(())
     }
 
+    /// Sets the usual wait for an answer or an event from now on, such as a long one for a
+    /// connection that only waits for events. Requests that may apply wait longer, as
+    /// [`apply_timeout`] says.
+    pub fn set_timeout(&mut self, timeout: Duration) -> anyhow::Result<()> {
+        self.writer.set_read_timeout(Some(timeout))?;
+        self.writer.set_write_timeout(Some(timeout))?;
+        self.timeout = timeout;
+        Ok(())
+    }
+
     /// Sets how long the hooks of one apply may take, as [`hook_wait`] gives it. The daemon
     /// runs the hooks of every apply (R-DMN-4), so a request that may apply waits that much
     /// longer for its answer.
@@ -569,4 +579,33 @@ pub fn error_message(error: &EngineError) -> String {
         }
     }
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Write, os::unix::net::UnixListener, thread};
+
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn a_longer_timeout_waits_for_an_event_the_usual_one_gives_up_on() {
+        let dir = TempDir::new();
+        let socket = dir.socket();
+        let listener = UnixListener::bind(&socket).unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(500));
+            stream.write_all(b"{\"event\": \"paused\"}\n").unwrap();
+            thread::sleep(Duration::from_secs(5));
+        });
+        let mut client = Client::connect_with_timeout(&socket, Duration::from_millis(100))
+            .unwrap()
+            .unwrap();
+        assert!(client.next_event().is_err());
+
+        client.set_timeout(Duration::from_secs(30)).unwrap();
+
+        assert_eq!(client.next_event().unwrap(), Event::Paused);
+    }
 }

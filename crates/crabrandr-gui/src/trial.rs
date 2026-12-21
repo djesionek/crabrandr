@@ -1,0 +1,541 @@
+//! Trial applies (R-GUI-3): the editor's layout goes on screen unsaved and is taken back
+//! unless the user keeps it in time. It is the editor's only way to change the screen.
+//!
+//! [`start`] does all of it on a thread of its own and reports through a stream of
+//! [`Update`]s: first whether the setup is still the one the editor shows, then whether the
+//! trial started, then how it ended. A started trial is kept or taken back through its
+//! [`Control`].
+//!
+//! # Through the daemon (R-DMN-7)
+//!
+//! When a daemon runs, it runs the trial: `trial_apply` with the configured
+//! `confirm_timeout_s`, then `confirm` or `revert`. The countdown shown is the timeout the
+//! daemon answered, at most [`MAX_TIMEOUT_SECS`]. How the trial ended is what the daemon's
+//! `trial_ended` event says, read on a second, subscribed connection opened before the
+//! trial starts; nothing is concluded from the time alone. Should the window be killed, the
+//! daemon takes the trial back when its time is up.
+//!
+//! # In this process (R-GUI-6)
+//!
+//! Without a daemon the engine runs the trial on the thread [`start`] made, which also
+//! keeps the deadline: the layout is taken back when the time is up even if the window
+//! hangs. Dropping the last [`Control`], as unwinding after a panic does, takes the trial
+//! back and waits for that. A process killed outright leaves the engine's record of the
+//! trial, and the next apply in this process or the next daemon start takes it back
+//! (SPEC §7 case 11).
+
+use std::{
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use crabrandr::{
+    client::{self, Client, Refused, Route, error_message, recovery_notes},
+    engine::{
+        ApplyRequest, Engine, EngineError, LayoutSource, RevertReason, SystemClock, TrialEnd,
+    },
+    protocol::{ApplyFailure, Event, Rollback, Target, TrialOutcome},
+};
+use crabrandr_core::model::Layout;
+use iced::futures::{Stream, channel::mpsc as stream};
+
+use crate::{
+    editor::{self, Monitor},
+    session::Session,
+};
+
+/// The longest countdown shown: no trial waits longer (R-DMN-7).
+pub const MAX_TIMEOUT_SECS: u32 = 180;
+
+/// How long the connection that follows a trial waits for the daemon's next event. A
+/// revert may stay pending while the display cannot be reached, so this is long.
+const WATCH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Why something was not done, as the dialog shows it (R-Q-6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub message: String,
+    /// Where an apply failed (R-X11-3), when it was one.
+    pub detail: Option<ApplyFailure>,
+}
+
+impl Failure {
+    pub fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    /// An error of the client: the daemon's refusal with its message and, for
+    /// `apply_failed`, where the apply failed.
+    fn of_client(error: &anyhow::Error) -> Self {
+        match error.downcast_ref::<Refused>() {
+            Some(Refused(body)) => Self {
+                message: body.message.clone(),
+                detail: body.apply_failure(),
+            },
+            None => Self::plain(format!("{error:#}")),
+        }
+    }
+
+    /// An error of the engine in this process, read as the daemon reads it.
+    fn of_engine(error: &EngineError) -> Self {
+        let detail = match error {
+            EngineError::Source(_)
+            | EngineError::Query(_)
+            | EngineError::Setup(_)
+            | EngineError::Resolve(_) => Some(ApplyFailure::REFUSED),
+            EngineError::Apply { error, .. } => Some(ApplyFailure::from(error)),
+            _ => None,
+        };
+        Self {
+            message: error_message(error),
+            detail,
+        }
+    }
+
+    /// The lines of the dialog: the message, then for an apply the output, the step and
+    /// what the screen shows now.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![self.message.clone()];
+        if let Some(detail) = &self.detail {
+            lines.push(match &detail.output {
+                Some(output) => format!("Output: {output}"),
+                None => "Output: none, the failure belongs to no single output".to_owned(),
+            });
+            lines.push(match &detail.step {
+                Some(step) => format!("Step: {step}"),
+                None => "Step: none, the layout was refused before the first step".to_owned(),
+            });
+            lines.push(
+                match detail.rollback {
+                    Rollback::NotNeeded => "Nothing was changed.",
+                    Rollback::Succeeded => "The layout from before is back.",
+                    Rollback::Failed => {
+                        "Restoring the layout from before failed too: the layout may be \
+                         partly applied."
+                    }
+                    Rollback::Unknown => {
+                        "The connection to the display was lost: what the screen shows is \
+                         unknown."
+                    }
+                }
+                .to_owned(),
+            );
+        }
+        lines
+    }
+}
+
+/// How a trial ended. Only what the daemon or the engine said: never a guess from the
+/// clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// Kept: the layout stays.
+    Confirmed,
+    /// Taken back on request: the layout from before is back.
+    Reverted,
+    /// Not kept in time: the layout from before is back.
+    TimedOut,
+    /// It was to be taken back, but its layout is still shown, unsaved; why.
+    RevertFailed(String),
+    /// The daemon ended the trial with an outcome this build does not know.
+    Unknown,
+    /// The connection that followed the trial failed before it ended; why.
+    Lost(String),
+}
+
+/// What [`start`] reports, in this order: [`Update::SetupChanged`] or [`Update::Refused`]
+/// alone, or [`Update::Started`] and later [`Update::Ended`].
+#[derive(Debug, Clone)]
+pub enum Update {
+    /// The monitors connected now are not those the editor was given: nothing was applied.
+    /// These are the monitors now.
+    SetupChanged(Vec<Monitor>),
+    /// No trial started, and nothing changed except as the failure says.
+    Refused(Failure),
+    Started {
+        control: Arc<Control>,
+        /// When the layout is taken back unless kept.
+        deadline: Instant,
+        /// The countdown in seconds, at most [`MAX_TIMEOUT_SECS`].
+        timeout_secs: u32,
+        /// Problems that did not stop the trial, one line each.
+        warnings: Vec<String>,
+    },
+    Ended(Ended),
+}
+
+/// The answer to [`Control::confirm`] or [`Control::revert`]: warnings that did not make it
+/// fail, or why it failed. How the trial ended comes as [`Update::Ended`] either way.
+pub type Answer = Result<Vec<String>, Failure>;
+
+/// Keeps or takes back a running trial.
+pub struct Control {
+    way: Way,
+}
+
+enum Way {
+    Daemon(std::sync::Mutex<Client>),
+    Direct(Worker),
+}
+
+impl std::fmt::Debug for Control {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let way = match self.way {
+            Way::Daemon(_) => "daemon",
+            Way::Direct(_) => "in process",
+        };
+        f.debug_struct("Control").field("way", &way).finish()
+    }
+}
+
+impl Control {
+    /// Keeps the layout. Too late once the time is up: the trial is taken back instead.
+    /// Blocks.
+    pub fn confirm(&self) -> Answer {
+        match &self.way {
+            Way::Daemon(client) => lock(client)
+                .confirm()
+                .map(|result| result.warnings)
+                .map_err(|error| Failure::of_client(&error)),
+            Way::Direct(worker) => worker.ask(Command::Confirm),
+        }
+    }
+
+    /// Takes the layout back now. Blocks.
+    pub fn revert(&self) -> Answer {
+        match &self.way {
+            Way::Daemon(client) => lock(client)
+                .revert()
+                .map(|result| result.warnings)
+                .map_err(|error| Failure::of_client(&error)),
+            Way::Direct(worker) => worker.ask(Command::Revert),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Control {
+    /// A control whose trial has ended: it asks nothing of anyone.
+    pub(crate) fn ended() -> Arc<Self> {
+        let (commands, _) = mpsc::channel();
+        let (_, done) = mpsc::channel();
+        Arc::new(Self {
+            way: Way::Direct(Worker {
+                commands: Some(commands),
+                done: std::sync::Mutex::new(done),
+            }),
+        })
+    }
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The thread that runs a trial in this process.
+struct Worker {
+    commands: Option<mpsc::Sender<Command>>,
+    /// Closed by the worker when it is done. In a mutex only to be shared.
+    done: std::sync::Mutex<mpsc::Receiver<()>>,
+}
+
+enum Command {
+    Confirm(mpsc::Sender<Answer>),
+    Revert(mpsc::Sender<Answer>),
+}
+
+impl Worker {
+    fn ask(&self, command: fn(mpsc::Sender<Answer>) -> Command) -> Answer {
+        let over = || Failure::plain("the trial has already ended");
+        let (reply, answer) = mpsc::channel();
+        match &self.commands {
+            Some(commands) if commands.send(command(reply)).is_ok() => {
+                answer.recv().unwrap_or_else(|_| Err(over()))
+            }
+            _ => Err(over()),
+        }
+    }
+}
+
+impl Drop for Worker {
+    /// Takes a running trial back and waits until the worker is done: the screen must not
+    /// keep a layout nobody can keep any more.
+    fn drop(&mut self) {
+        self.commands = None;
+        let done = self
+            .done
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = done.recv();
+    }
+}
+
+/// The confirmation timeout to ask for: the configured one, within 1 to
+/// [`MAX_TIMEOUT_SECS`] seconds.
+fn requested_timeout(session: &Session) -> u32 {
+    let secs = session.settings.confirm_timeout.as_secs();
+    u32::try_from(secs)
+        .unwrap_or(u32::MAX)
+        .clamp(1, MAX_TIMEOUT_SECS)
+}
+
+/// Whether the monitors connected now differ from `seen` in anything but their settings:
+/// another monitor, connector, mode list or capability.
+pub fn setup_changed(seen: &[Monitor], now: &[Monitor]) -> bool {
+    let setup = |monitors: &[Monitor]| -> Vec<_> {
+        monitors
+            .iter()
+            .map(|m| {
+                (
+                    m.connector.clone(),
+                    m.monitor.clone(),
+                    m.modes.clone(),
+                    m.preferred_mode,
+                    m.capabilities.clone(),
+                )
+            })
+            .collect()
+    };
+    setup(seen) != setup(now)
+}
+
+type Out = stream::UnboundedSender<Update>;
+
+/// Starts a trial of `layout`, made in an editor that shows `seen`, on a thread of its own;
+/// see the [module docs](self). The monitors are read again first: if the setup changed
+/// since `seen` was read, nothing is applied.
+pub fn start(
+    session: Arc<Session>,
+    seen: Vec<Monitor>,
+    layout: Layout,
+) -> impl Stream<Item = Update> + Send + 'static {
+    let (out, updates) = stream::unbounded();
+    thread::spawn(move || run(&session, &seen, layout, &out));
+    updates
+}
+
+fn send(out: &Out, update: Update) {
+    // A window that stopped listening has closed; a running trial is still taken back.
+    let _ = out.unbounded_send(update);
+}
+
+fn run(session: &Session, seen: &[Monitor], layout: Layout, out: &Out) {
+    let refused = |failure| send(out, Update::Refused(failure));
+    let now = match editor::read(session) {
+        Ok(now) => now,
+        Err(error) => {
+            return refused(Failure::plain(format!(
+                "cannot read the monitors again before applying: {error:#}; nothing was applied"
+            )));
+        }
+    };
+    if setup_changed(seen, &now) {
+        return send(out, Update::SetupChanged(now));
+    }
+    let timeout_secs = requested_timeout(session);
+    match client::route(session.socket.as_deref()) {
+        Ok(Route::Daemon(requests)) => through_daemon(session, requests, layout, timeout_secs, out),
+        Ok(Route::Direct) => in_process(session, layout, timeout_secs, out),
+        Err(error) => refused(Failure::plain(format!("{error:#}"))),
+    }
+}
+
+/// A second connection to the daemon that receives its events.
+fn follow(session: &Session) -> anyhow::Result<Client> {
+    let socket = session.socket.as_deref().expect("a daemon was found there");
+    let mut watcher =
+        Client::connect(socket)?.ok_or_else(|| anyhow::anyhow!("the daemon has stopped"))?;
+    watcher.hello()?;
+    watcher.subscribe()?;
+    watcher.set_timeout(WATCH_TIMEOUT)?;
+    Ok(watcher)
+}
+
+fn through_daemon(
+    session: &Session,
+    mut requests: Client,
+    layout: Layout,
+    timeout_secs: u32,
+    out: &Out,
+) {
+    // Subscribed before the trial starts, so that its end cannot be missed.
+    let mut watcher = match follow(session) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            return send(
+                out,
+                Update::Refused(Failure::plain(format!(
+                    "cannot follow a trial on the daemon: {error:#}; nothing was applied"
+                ))),
+            );
+        }
+    };
+    requests.set_hook_wait(client::hook_wait(&session.hooks, &session.store_root));
+    let answered = match requests.trial_apply(Target::Layout { layout }, timeout_secs) {
+        Ok(answer) => answer.timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
+        Err(error) => return send(out, Update::Refused(Failure::of_client(&error))),
+    };
+    send(
+        out,
+        Update::Started {
+            control: Arc::new(Control {
+                way: Way::Daemon(std::sync::Mutex::new(requests)),
+            }),
+            deadline: Instant::now() + Duration::from_secs(answered.into()),
+            timeout_secs: answered,
+            warnings: Vec::new(),
+        },
+    );
+    send(out, Update::Ended(wait_for_end(&mut watcher)));
+}
+
+/// How the trial ended, as the daemon's `trial_ended` says: the first after the trial's
+/// `trial_started`, so that the end of an earlier trial is not taken for it.
+fn wait_for_end(watcher: &mut Client) -> Ended {
+    let mut started = false;
+    loop {
+        match watcher.next_event() {
+            Ok(Event::TrialStarted { .. }) => started = true,
+            Ok(Event::TrialEnded { outcome, message }) if started => {
+                return match outcome {
+                    TrialOutcome::Confirmed => Ended::Confirmed,
+                    TrialOutcome::Reverted => Ended::Reverted,
+                    TrialOutcome::TimedOut => Ended::TimedOut,
+                    TrialOutcome::RevertFailed => Ended::RevertFailed(
+                        message.unwrap_or_else(|| "the daemon did not say why".to_owned()),
+                    ),
+                    TrialOutcome::Unknown => Ended::Unknown,
+                };
+            }
+            Ok(_) => {}
+            Err(error) => return Ended::Lost(format!("{error:#}")),
+        }
+    }
+}
+
+fn in_process(session: &Session, layout: Layout, timeout_secs: u32, out: &Out) {
+    let refused = |failure| send(out, Update::Refused(failure));
+    let mut backend = match (session.connect)() {
+        Ok(backend) => backend,
+        Err(error) => return refused(Failure::plain(format!("{error:#}"))),
+    };
+    let backend = backend.as_mut();
+    let mut engine = Engine::configured(
+        &session.store_root,
+        &session.state_dir,
+        session.settings.clone(),
+        Box::new(SystemClock),
+        &session.hooks,
+        (session.runner)(),
+    );
+    // As before any apply in this process: an apply or trial cut short earlier is settled
+    // first.
+    let report = match engine.recover(backend, (session.lid)()) {
+        Ok(report) => report,
+        Err(error) => {
+            return refused(Failure::plain(format!(
+                "cannot check for an interrupted apply: {error}"
+            )));
+        }
+    };
+    let (warnings, failed) = recovery_notes(&report);
+    if failed {
+        return refused(Failure::plain(warnings.join("; ")));
+    }
+    let request = ApplyRequest {
+        source: LayoutSource::Layout(layout),
+        save: true,
+        lid: (session.lid)(),
+    };
+    let timeout = Duration::from_secs(timeout_secs.into());
+    let deadline = match engine.trial_apply_for(backend, &request, timeout) {
+        Ok(started) => started.deadline,
+        Err(error) => return refused(Failure::of_engine(&error)),
+    };
+    let (commands, received) = mpsc::channel();
+    let (done, finished) = mpsc::channel::<()>();
+    send(
+        out,
+        Update::Started {
+            control: Arc::new(Control {
+                way: Way::Direct(Worker {
+                    commands: Some(commands),
+                    done: std::sync::Mutex::new(finished),
+                }),
+            }),
+            deadline,
+            timeout_secs,
+            warnings,
+        },
+    );
+    loop {
+        let lid = (session.lid)();
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let (result, reply) = match received.recv_timeout(wait) {
+            Ok(Command::Confirm(reply)) => (engine.confirm(backend, lid), Some(reply)),
+            Ok(Command::Revert(reply)) => (engine.revert(backend, lid), Some(reply)),
+            // Nobody can keep it any more.
+            Err(mpsc::RecvTimeoutError::Disconnected) => (engine.revert(backend, lid), None),
+            Err(mpsc::RecvTimeoutError::Timeout) => match engine.poll(backend, lid) {
+                Ok(None) => continue,
+                Ok(Some(end)) => (Ok(end), None),
+                Err(error) => (Err(error), None),
+            },
+        };
+        let (answer, ended) = settle(result, engine.trial_deadline().is_none());
+        if let Some(reply) = reply {
+            let _ = reply.send(answer);
+        }
+        if let Some(ended) = ended {
+            send(out, Update::Ended(ended));
+            drop(done);
+            return;
+        }
+    }
+}
+
+/// What the engine's answer means for the one who asked, and how the trial ended, if it
+/// did (`over`).
+fn settle(result: Result<TrialEnd, EngineError>, over: bool) -> (Answer, Option<Ended>) {
+    match result {
+        Ok(TrialEnd::Confirmed(_, problems)) => (
+            Ok(problems.iter().map(ToString::to_string).collect()),
+            Some(Ended::Confirmed),
+        ),
+        Ok(TrialEnd::Reverted {
+            reason,
+            record_problem,
+        }) => {
+            let warnings: Vec<String> = record_problem.iter().map(ToString::to_string).collect();
+            match reason {
+                RevertReason::Requested => (Ok(warnings), Some(Ended::Reverted)),
+                RevertReason::Expired => {
+                    let mut message = "too late: the time was up".to_owned();
+                    for warning in warnings {
+                        message.push_str("; ");
+                        message.push_str(&warning);
+                    }
+                    (Err(Failure::plain(message)), Some(Ended::TimedOut))
+                }
+            }
+        }
+        // Confirmed, then the save failed: the layout stays.
+        Err(error @ EngineError::Save(_)) => {
+            (Err(Failure::of_engine(&error)), Some(Ended::Confirmed))
+        }
+        Err(error) if over => (
+            Err(Failure::of_engine(&error)),
+            Some(Ended::RevertFailed(error_message(&error))),
+        ),
+        Err(error) => (Err(Failure::of_engine(&error)), None),
+    }
+}
+
+#[cfg(test)]
+mod tests;

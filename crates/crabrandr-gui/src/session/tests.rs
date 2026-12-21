@@ -112,7 +112,7 @@ impl ProcessRunner for RecordingRunner {
 pub(crate) struct Harness {
     pub(crate) dir: TempDir,
     pub(crate) session: Session,
-    display: FakeDisplay,
+    pub(crate) display: FakeDisplay,
     hooks_run: Arc<Mutex<Vec<CommandSpec>>>,
 }
 
