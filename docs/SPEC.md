@@ -285,6 +285,11 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   automatic apply that `resume` itself makes. The restore that belongs to an apply the user
   asked for (an apply, or a trial and its confirmation or revert) runs while paused, like
   its apply; it is dropped if the setup changes before it could run.
+  A layout made outside the daemon (§7 case 10) that was seen while paused is never saved,
+  neither then nor on `resume`: it counts as seen while paused when an event of its change
+  came, the change settled, or it would have been saved while paused. A look made while
+  paused takes the layout on screen as one the daemon knows. Whether such a change should
+  be saved after all is open (Q7).
   The paused state is kept in a small file in the runtime directory next to the
   socket: it survives a daemon restart or crash within the login session (a restart must not
   silently resume applying) and ends with the session, because the runtime directory is
@@ -692,6 +697,22 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
    workspaces remembered for the profile being applied, unless `restore.windows = false`.
 10. Daemon and manual `xrandr`/ARandR use at the same time → daemon detects a layout it did
     not apply and, with `auto_save`, treats it as a user change for the current setup.
+    The daemon reads the layout on screen anew after everything of its own that touches the
+    display (any apply, trials, their reverts, recovery and the rescue of case 7 included,
+    and any hook, which may change the layout too); a layout that differs from it on the
+    same setup was made outside. It is saved only once it stayed: after a burst of changes
+    in which no monitor came or went has settled (`debounce_ms`), the same layout must still
+    be shown `debounce_ms` later with no change reported in between, so an `xrandr` run
+    output by output is saved when it is done. Saving is that of R-PROF-7: the setup's
+    preferred profile gets the layout (a new profile when it has none), and nothing is
+    saved while a profile file cannot be read or when the preferred one of several cannot
+    be followed. Never saved: what a monitor plugged in or out leaves on screen, the layout
+    found at start or after the display was reached again, anything while a trial runs or
+    its revert is pending, a layout with no output lit (as in case 7) or with an output
+    showing a mode it does not offer, and a change seen while paused (R-DMN-5). A change
+    seen during a trial is looked at once the trial is over. Any other layout made outside
+    that is not saved (`auto_save = false` included) is not looked at again; the next
+    change is.
 11. crabrandr dies during an apply (killed, crashed, or the connection to the display
     system is lost) → the screen may show part of the new layout, possibly with no output
     lit, and the display system cannot tell. Before every apply crabrandr writes a small
@@ -730,6 +751,11 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
 - **Q1 — Tray under i3bar.** i3bar only shows XEmbed tray icons; current Rust tray crates
   speak StatusNotifierItem. Needs a spike: XEmbed directly, or require a bridge such as
   `snixembed`. Blocks R-TRAY-1 only.
+
+- **Q7 — Layouts made outside the daemon while paused.** Should a layout made by hand
+  while the daemon is paused be saved (§7 case 10), at once or on `resume`? For now it
+  never is (R-DMN-5), as pause means "hands off"; saving it would remember what the user
+  chose by hand.
 
 Q2–Q6 were decided on 2026-12-19 and are recorded in §1 ("Decisions already made") and in
 the requirements they affect.

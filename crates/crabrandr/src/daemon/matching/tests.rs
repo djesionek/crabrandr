@@ -45,6 +45,7 @@ const QUIET: Duration = Duration::from_secs(10);
 const OPEN: Option<LidReading> = Some(LidReading::Lid(LidState::Open));
 
 mod chooser;
+mod external;
 mod lid;
 mod notices;
 mod rescue;
@@ -243,6 +244,8 @@ struct Daemon {
     applies: Applies,
     pause: PauseState,
     looks: mpsc::UnboundedReceiver<Look>,
+    /// What became of each layout made outside the daemon that stayed.
+    externals: mpsc::UnboundedReceiver<External>,
     heard: mpsc::Receiver<Arc<[u8]>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -274,18 +277,21 @@ impl Daemon {
         events.subscribe(queue, Arc::new(Notify::new()));
         let applies = Applies::start(config, events.clone(), pause.clone()).await;
         let (sender, looks) = mpsc::unbounded_channel();
+        let (external, externals) = mpsc::unbounded_channel();
         let config = MatchConfig {
             debounce: DEBOUNCE,
             lid,
             chooser,
         };
-        let matching =
-            MatchLoop::new(applies.clone(), events, config).observed(Intake::Poll(POLL), sender);
+        let matching = MatchLoop::new(applies.clone(), events, config)
+            .observed(Intake::Poll(POLL), sender)
+            .externals(external);
         let task = tokio::spawn(matching.run());
         Self {
             applies,
             pause,
             looks,
+            externals,
             heard,
             task,
         }

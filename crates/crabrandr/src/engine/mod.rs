@@ -707,8 +707,22 @@ impl Engine {
         lid: Option<LidReading>,
     ) -> Option<Fingerprint> {
         let outputs = backend.query().ok()?;
-        let (setup, _) = fingerprint(&outputs, lid, self.settings.lid_aware).ok()?;
+        self.fingerprint_of(&outputs, lid)
+    }
+
+    /// The fingerprint of the setup `outputs` show; `None` if it cannot be told.
+    pub fn fingerprint_of(
+        &self,
+        outputs: &[Output],
+        lid: Option<LidReading>,
+    ) -> Option<Fingerprint> {
+        let (setup, _) = fingerprint(outputs, lid, self.settings.lid_aware).ok()?;
         Some(setup.fingerprint)
+    }
+
+    /// Whether applied layouts are saved as profiles (`auto_save`, R-PROF-7).
+    pub fn auto_save(&self) -> bool {
+        self.settings.auto_save
     }
 
     /// The profile that matches the setup on screen (R-WM-1); `None` when no profile does,
