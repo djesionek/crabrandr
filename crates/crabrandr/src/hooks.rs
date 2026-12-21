@@ -80,6 +80,7 @@ use std::{
         unix::process::CommandExt,
     },
     process::{Child, Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -486,8 +487,8 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
 /// (no `unsafe` here); the handler stays installed after the listener and the throwaway
 /// runtime are dropped, and hooks start with the default disposition again.
 ///
-/// [`SystemRunner::run`] calls it once, before the first hook is started, so no entry point
-/// has to remember it. It only enters the throwaway runtime (it does not block on it), so
+/// [`SystemRunner::run`] calls it through [`ensure_sigchld_reset`], so no entry point has to
+/// remember it. It only enters the throwaway runtime (it does not block on it), so
 /// it is fine to call from inside another tokio runtime, as the daemon does.
 fn reset_sigchld() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -500,6 +501,34 @@ fn reset_sigchld() -> io::Result<()> {
     // this one never blocks.
     runtime.shutdown_background();
     drop(listener?);
+    Ok(())
+}
+
+/// Runs [`reset_sigchld`] until it has succeeded once in this process. A failure is not
+/// remembered: the usual cause, too many open files, passes, and the next hook tries again.
+///
+/// A panic is turned into an error too: tokio panics if it cannot create the socket pair of
+/// its signal driver, and that must not unwind into the apply. The panic hook still reports
+/// it, and the pair stays uncreated, so a later call can succeed.
+fn ensure_sigchld_reset() -> io::Result<()> {
+    // Two threads may both find it unset and reset; doing it twice is harmless.
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    std::panic::catch_unwind(reset_sigchld)
+        .unwrap_or_else(|panic| {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
+            Err(io::Error::other(format!("it panicked: {message}")))
+        })
+        .map_err(|error| {
+            io::Error::new(error.kind(), format!("could not reset SIGCHLD: {error}"))
+        })?;
+    DONE.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -530,17 +559,8 @@ fn kill_group(group: Option<rustix::process::Pid>) {
 
 impl ProcessRunner for SystemRunner {
     fn run(&self, spec: &CommandSpec, timeout: Duration) -> io::Result<ProcessResult> {
-        static RESET: std::sync::OnceLock<Result<(), (io::ErrorKind, String)>> =
-            std::sync::OnceLock::new();
-        // Once per process, before any hook starts; a failure is reported for every hook.
-        if let Err((kind, message)) =
-            RESET.get_or_init(|| reset_sigchld().map_err(|error| (error.kind(), error.to_string())))
-        {
-            return Err(io::Error::new(
-                *kind,
-                format!("could not reset SIGCHLD: {message}"),
-            ));
-        }
+        // Before any hook starts; while it fails no hook is started.
+        ensure_sigchld_reset()?;
         let mut child = Command::new(&spec.program)
             .args(&spec.args)
             .env_clear()
@@ -620,11 +640,11 @@ fn await_finish(
         if now >= deadline {
             // Killing by group id is safe only because nothing in this crate reaps children
             // elsewhere (no `wait(-1)`, no other `Child` waited for behind our back) and
-            // SIGCHLD is not ignored (`SystemRunner::run` resets it before the first hook is started, even
-            // if we were started with it ignored): an unreaped or failed-to-wait child stays
-            // a zombie that holds its pid (and so the group id), so the id cannot be reused
-            // by an unrelated process before this kill. The same holds for the kill after
-            // a failed wait above.
+            // SIGCHLD is not ignored (`SystemRunner::run` starts no hook before it has reset
+            // it, even if we were started with it ignored): an unreaped or failed-to-wait
+            // child stays a zombie that holds its pid (and so the group id), so the id cannot
+            // be reused by an unrelated process before this kill. The same holds for the kill
+            // after a failed wait above.
             kill_group(group);
             // Reaped once killed; bounded in case something unkillable holds it.
             let reap_by = Instant::now() + REAP_GRACE;
