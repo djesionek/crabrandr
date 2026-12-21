@@ -1,15 +1,19 @@
 //! Graphical application: editor, chooser popup and tray icon.
 
-use std::{process::ExitCode, sync::Arc};
+use std::{ffi::OsString, process::ExitCode, sync::Arc};
 
-use crabrandr_gui::{app, chooser, session::Session};
+use crabrandr::lid::LogindLidSource;
+use crabrandr_core::{backend::DisplayBackend, lid::LidSource};
+use crabrandr_gui::{app, chooser, session::Session, watch};
 use crabrandr_x11::X11Backend;
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    let popup = match (args.next(), args.next()) {
-        (None, _) => false,
-        (Some(command), None) if command == "chooser" => true,
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let popup = match args.as_slice() {
+        [] => false,
+        [command] if command == "chooser" => true,
+        // Started by the editor itself, never by hand: no window (crabrandr_gui::watch).
+        [command, rest @ ..] if command == watch::COMMAND => return watch_trial(rest),
         _ => {
             eprintln!("usage: crabrandr-gui [chooser]");
             return ExitCode::from(2);
@@ -36,4 +40,26 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The helper that takes back the editor's trial should the editor be gone.
+fn watch_trial(args: &[OsString]) -> ExitCode {
+    let connect = || {
+        let backend = X11Backend::connect(None).map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(Box::new(backend) as Box<dyn DisplayBackend>)
+    };
+    // Without logind the lid state is unknown, which is not an error.
+    let lid = || {
+        LogindLidSource::connect()
+            .and_then(|source| source.current())
+            .ok()
+    };
+    watch::main(
+        args,
+        &watch::Reach {
+            connect: &connect,
+            lid: &lid,
+            stop_editor: &watch::editor_killer(),
+        },
+    )
 }

@@ -86,7 +86,7 @@ fn display() -> FakeDisplay {
 }
 
 /// A layout that moves that monitor to x = 100.
-fn moved() -> LayoutSource {
+pub(crate) fn moved() -> LayoutSource {
     let connector = ConnectorName::new("DP-1");
     let monitor = identify(&connector, None, Some(&video_mode()), false).id;
     LayoutSource::Layout(Layout {
@@ -136,6 +136,7 @@ pub(crate) fn harness() -> Harness {
         connect: Box::new(move || Ok(Box::new(backend.backend()))),
         lid: Box::new(|| None),
         runner: Box::new(move || Box::new(RecordingRunner(recorded.clone()))),
+        watcher: idle_watcher(),
     };
     Harness {
         dir,
@@ -143,6 +144,19 @@ pub(crate) fn harness() -> Harness {
         display,
         hooks_run,
     }
+}
+
+/// A helper for a trial in this process that gets ready and then does nothing, however
+/// its input ends: the tests that use it look at the trial in this process alone.
+pub(crate) fn idle_watcher() -> WatcherCommand {
+    Box::new(|| {
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            &format!("echo '{}' && exec cat >/dev/null", crate::watch::READY),
+        ]);
+        Ok(command)
+    })
 }
 
 /// A stand-in daemon: answers `hello`, and `apply` with `refusal` or success. Returns the

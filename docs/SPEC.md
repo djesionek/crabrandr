@@ -446,10 +446,31 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   there are, and says when entries could not be listed.
 - **R-GUI-6** Works without the daemon running (direct apply through the backend).
   Without the daemon a trial (R-GUI-3) runs in the editor's own process, which keeps its
-  deadline. If that process is killed before the trial ends, the trial's layout stays
-  until crabrandr runs again, whose recovery takes it back (§7 case 11); the editor says
-  so while the countdown runs. A take-back that loses the connection to the display is
-  reported as leaving the screen unknown, never as a layout still shown: the record stays
+  deadline. Before anything is applied, the editor takes the apply lock (§7 case 11) and
+  starts a helper process that leaves the editor's session, so that signals for the
+  editor's terminal or process group do not reach it, and has a process name of its own
+  (`crabrandr-watch`), so that killing the editor by its name does not kill it; while
+  another process holds the lock, or if the helper cannot be started or does not get
+  ready, no trial starts and nothing is applied. When the trial has ended (kept, taken back, or failed to be taken
+  back), the editor lets go of the lock and tells the helper, which exits without touching
+  the display. If the editor's process ends before that, however it ends (SIGKILL
+  included), the helper takes the lock, which went with that process, and runs the
+  recovery of §7 case 11 at once: a trial whose record is left is taken back. A kept
+  trial left no record and a trial taken back neither, so the helper never takes back a
+  kept layout and never takes a trial back twice. If another process gets the lock first
+  (a daemon that started during the trial and waited for it, or an apply), its own
+  recovery takes the trial back, and the helper leaves it to it. If the helper cannot
+  reach the display, the record stays for the next apply or daemon start. An editor that
+  is stopped (`SIGSTOP`, or Ctrl-Z in its terminal) or stuck holds the lock without ending
+  the trial, so the helper is told the longest the trial may take: when it starts, the
+  trial's timeout plus three applies (the recovery before, the trial's own, its
+  take-back), each as long as its hooks may run plus 30 seconds; once the trial is on, the
+  time to its deadline plus one such apply. When that has passed and the editor has
+  neither ended the trial nor gone, the helper kills the editor (`SIGKILL`) and takes the
+  trial back as for an editor killed outright. The helper says what it did in one line on
+  the editor's error output. The editor says while the countdown runs that a helper takes
+  the layout back should the window be killed. A take-back that loses the connection to
+  the display is reported as leaving the screen unknown, never as a layout still shown: the record stays
   for that recovery. A take-back that fails is judged as the daemon judges it: when the
   recovery run after a failed rollback brings the layout from before back with an output
   lit, the trial counts as taken back, with a warning; when that recovery loses the
@@ -606,8 +627,20 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
     the failure is reported and the record is dropped when that left the screen as it was
     (the previous layout cannot be had, such as when its monitor is gone); it is kept, for
     the next start, when restoring failed too or the connection was lost. Either way case
-    7 applies next. A record that cannot be read or removed never keeps case 7 from
-    running: the problem is reported together with what case 7 did. After a failed apply
+    7 applies next. Only one process at a time applies with the record: whoever does holds
+    a lock on `apply.lock` beside it, which the system lets go of when the process ends,
+    and settles a record it finds before anything else. An apply in the CLI's or the
+    editor's own process holds it while it runs, a trial in the editor's process (R-GUI-6)
+    until the trial has ended, and the daemon from before its recovery at start until it
+    exits. An apply in a process that finds the lock held applies nothing and says that
+    another crabrandr process is applying a layout; a daemon that finds it held at start
+    waits until it is let go, and only then runs its recovery and serves clients; a stop
+    of the daemon during that wait ends it, as the wait for an engine call does. A lock
+    that cannot be taken for another reason than being held (such as a file system
+    without `flock`) is never taken for free: an apply in the CLI's or the editor's own
+    process, and a trial in the editor's process, is refused and applies nothing, while
+    the daemon, the one place left to apply, logs it and goes on without the lock. A
+    record that cannot be read or removed never keeps case 7 from running: the problem is reported together with what case 7 did. After a failed apply
     it is reported together with the apply's own error, never instead of it.
 
 ## 8. Open questions

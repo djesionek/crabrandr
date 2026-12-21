@@ -24,6 +24,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
+    apply_lock,
     engine::{
         ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport, SaveResult,
         Settings, SystemClock,
@@ -511,8 +512,17 @@ pub fn outcome_of(result: ApplyResult) -> ApplyOutcome {
 /// runs, as at any start: an apply or a trial cut short earlier, with no daemon to take it
 /// back, is settled before the new one, and reported as warnings. When that leaves the
 /// screen in doubt (taking the earlier apply back failed, or lighting a dark screen did),
-/// nothing new is applied and the error says what happened.
+/// nothing new is applied and the error says what happened. The [`apply_lock`] is held
+/// throughout; when another process holds it, nothing is applied.
 pub fn apply_direct(request: &ApplyRequest, direct: Direct<'_>) -> anyhow::Result<ApplyOutcome> {
+    let _lock = apply_lock::try_take(direct.state_dir)
+        .with_context(|| {
+            format!(
+                "cannot take the lock {}",
+                apply_lock::path(direct.state_dir).display()
+            )
+        })?
+        .ok_or_else(|| anyhow::anyhow!("{}; nothing was applied", apply_lock::BUSY))?;
     let mut engine = Engine::configured(
         direct.store_root,
         direct.state_dir,

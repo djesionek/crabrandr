@@ -4,7 +4,10 @@
 //!
 //! Everything here blocks; the window calls it off the UI thread.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::Context;
 use crabrandr::{
@@ -27,6 +30,9 @@ pub type Connect = Box<dyn Fn() -> anyhow::Result<Box<dyn DisplayBackend>> + Sen
 pub type Lid = Box<dyn Fn() -> Option<LidReading> + Send + Sync>;
 /// Makes what runs the hooks of one apply.
 pub type Runner = Box<dyn Fn() -> Box<dyn ProcessRunner> + Send + Sync>;
+/// Makes the command that starts the helper of a trial in this process
+/// ([`watch`](crate::watch)).
+pub type WatcherCommand = Box<dyn Fn() -> std::io::Result<Command> + Send + Sync>;
 
 /// Where an apply would go right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +59,7 @@ pub struct Session {
     pub connect: Connect,
     pub lid: Lid,
     pub runner: Runner,
+    pub watcher: WatcherCommand,
 }
 
 impl Session {
@@ -80,6 +87,17 @@ impl Session {
         let store_root = config_dir.context("cannot find the config directory: set HOME")?;
         let state_dir = state_dir.context("cannot find the state directory: set HOME")?;
         let config = load_config(&store_root)?;
+        let watcher = {
+            let (store_root, state_dir) = (store_root.clone(), state_dir.clone());
+            Box::new(move || {
+                let mut command = Command::new(std::env::current_exe()?);
+                command
+                    .arg(crate::watch::COMMAND)
+                    .arg(&store_root)
+                    .arg(&state_dir);
+                Ok(command)
+            })
+        };
         Ok(Self {
             socket,
             settings: Settings::from_config(&config),
@@ -100,6 +118,7 @@ impl Session {
                     .ok()
             }),
             runner: Box::new(|| Box::new(SystemRunner)),
+            watcher,
         })
     }
 
