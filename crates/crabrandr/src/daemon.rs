@@ -46,6 +46,7 @@ mod applies;
 mod lid;
 mod link;
 mod matching;
+mod notify;
 mod pause;
 mod wm;
 
@@ -54,6 +55,7 @@ pub use applies::{
 };
 pub use lid::{LidChanges, watch_lid};
 pub use matching::{MatchConfig, MatchLoop, RETRY_FIRST, RETRY_MAX};
+pub use notify::Notices;
 pub use pause::{ApplyPermit, LookEnd, PauseError, PauseState, Resumed};
 pub use wm::{ConnectWm, Wm, WmConfig, WmLoop};
 

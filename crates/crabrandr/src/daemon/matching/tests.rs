@@ -46,6 +46,7 @@ const OPEN: Option<LidReading> = Some(LidReading::Lid(LidState::Open));
 
 mod chooser;
 mod lid;
+mod notices;
 mod rescue;
 mod unknown;
 

@@ -47,6 +47,8 @@ pub struct Config {
     pub on_unknown_setup: OnUnknownSetup,
     pub confirm_timeout_s: u64,
     pub tray: bool,
+    /// Desktop notifications for the daemon's failures (R-Q-6).
+    pub notifications: bool,
     pub restore: RestoreConfig,
     pub hooks: HooksConfig,
 }
@@ -60,6 +62,7 @@ impl Default for Config {
             on_unknown_setup: OnUnknownSetup::Chooser,
             confirm_timeout_s: 15,
             tray: true,
+            notifications: true,
             restore: RestoreConfig {
                 workspaces: true,
                 windows: true,
@@ -112,6 +115,7 @@ impl Config {
         set_bool(root, "", "lid_aware", &mut c.lid_aware)?;
         set_confirm_timeout(root, &mut c.confirm_timeout_s)?;
         set_bool(root, "", "tray", &mut c.tray)?;
+        set_bool(root, "", "notifications", &mut c.notifications)?;
         if let Some(item) = root.get("on_unknown_setup") {
             c.on_unknown_setup = parse_on_unknown(item)?;
         }
@@ -265,7 +269,7 @@ mod tests {
         let c = Config::parse("").unwrap();
         assert_eq!(c, Config::default());
         assert_eq!(c.debounce_ms, 500);
-        assert!(c.auto_save && c.lid_aware && c.tray);
+        assert!(c.auto_save && c.lid_aware && c.tray && c.notifications);
         assert_eq!(c.on_unknown_setup, OnUnknownSetup::Chooser);
         assert_eq!(c.confirm_timeout_s, 15);
         assert!(c.restore.workspaces && c.restore.windows && c.restore.focus);
@@ -307,6 +311,16 @@ mod tests {
         assert!(c.restore.windows);
         assert_eq!(c.hooks.post_apply, ["a"]);
         assert_eq!(c.debounce_ms, 500);
+    }
+
+    #[test]
+    fn notifications_can_be_disabled() {
+        assert!(
+            !Config::parse("notifications = false")
+                .unwrap()
+                .notifications
+        );
+        assert!(err("notifications = 0").contains("`notifications`"));
     }
 
     #[test]
