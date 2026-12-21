@@ -266,6 +266,12 @@ impl WmIntegration for I3Wm {
         Ok(token)
     }
 
+    /// The peer of the IPC socket. i3 restarts in place by executing itself again, which
+    /// keeps the process id.
+    fn process(&mut self) -> Result<Option<u32>, WmError> {
+        Ok(self.client.peer_pid())
+    }
+
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
         let kinds = [
             EventKind::Workspace,

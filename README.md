@@ -134,7 +134,9 @@ unless you redirect it yourself.
 
 Each profile keeps its own arrangement of workspaces and windows. When a profile becomes
 active again, they go back to where they were when it was last active: a window you moved
-while another profile was active returns to the workspace remembered for this one.
+while another profile was active returns to the workspace remembered for this one, if that
+workspace still exists (i3 closes a workspace once it is empty). A paused daemon moves
+nothing by itself.
 
 This is on by default. Each part can be switched off in `config.toml`:
 

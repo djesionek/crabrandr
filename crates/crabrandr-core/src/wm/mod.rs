@@ -273,6 +273,11 @@ pub trait WmIntegration {
     /// it: see [`SnapshotTracker`](snapshot::SnapshotTracker#reading-the-state).
     fn barrier(&mut self) -> Result<u64, WmError>;
 
+    /// The id of the window manager process that answered the last call, `None` when it
+    /// cannot be told. A restart in place keeps it, a window manager started anew has
+    /// another one.
+    fn process(&mut self) -> Result<Option<u32>, WmError>;
+
     /// Starts delivering events. The subscription owns its connection and thread and stops
     /// them when dropped; a lost connection arrives as an `Err` item, and the channel
     /// closes when delivery ends.

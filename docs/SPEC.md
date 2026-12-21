@@ -409,7 +409,9 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   on, and nothing else stops them until the restore is due but events missed over the
   restart, that restore is empty and updates resume with what i3 shows, also while paused
   (R-DMN-5). A window moved just before the restart thereby stays where it was put. i3 has
-  to be back within 30 s of announcing it; after that the snapshot is restored as usual.
+  to be back within 30 s of announcing it, as the same process (the peer of the IPC
+  socket): an i3 started anew, say after a failed restart, or one whose process cannot be
+  told, is restored as usual, which while paused means not touched and not recorded.
 - **R-WM-4** Windows are matched by X11 window id: no two live windows share one, and it
   survives an i3 restart. Container ids are not used for matching, since i3 can give the
   container id of a closed window to a new one. If the window with a snapshot window's X11

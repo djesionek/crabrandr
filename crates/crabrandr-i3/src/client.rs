@@ -48,6 +48,17 @@ fn open_stream(path: &Path, timeout: Duration) -> Result<UnixStream> {
     Ok(stream)
 }
 
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let peer = rustix::net::sockopt::socket_peercred(stream).ok()?;
+    u32::try_from(peer.pid.as_raw_pid()).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_pid(_: &UnixStream) -> Option<u32> {
+    None
+}
+
 #[derive(Deserialize)]
 pub(crate) struct SuccessReply {
     pub success: bool,
@@ -105,6 +116,12 @@ impl Client {
             timeout: DEFAULT_TIMEOUT,
             stream: Some(stream),
         })
+    }
+
+    /// The process id of the peer of the current connection, which is i3; `None` while not
+    /// connected, and where the system cannot tell. It says who answered the last request.
+    pub fn peer_pid(&self) -> Option<u32> {
+        peer_pid(self.stream.as_ref()?)
     }
 
     /// Bounds every write and read; exceeding it yields [`Error::Timeout`]. Connecting is

@@ -48,9 +48,10 @@
 //! An in-place restart keeps windows and workspaces where they are and gives every
 //! container a new id. The restart alone moves nothing: when the window manager announces
 //! it while the tracker is recording, and nothing else suspends the tracker since, the due
-//! restore is empty and recording goes on, paused or not. A restore that was already due is
-//! planned from what the restarted window manager shows, matching windows by X11 window id
-//! (R-WM-4).
+//! restore is empty and recording goes on, paused or not. That takes the process that was
+//! restored or recorded last: another one, started anew after a failed restart, gets an
+//! ordinary restore. A restore that was already due is planned from what the restarted
+//! window manager shows, matching windows by X11 window id (R-WM-4).
 //!
 //! # Without a window manager
 //!
@@ -245,6 +246,8 @@ pub struct WmLoop {
     /// The setup, and the time of the last display change, for which nothing is restored or
     /// recorded as the profile restored last is gone.
     held: Option<(Fingerprint, Option<Instant>)>,
+    /// The window manager process last restored or recorded.
+    process: Option<u32>,
     /// When the window manager last announced a restart.
     restarting: Option<Instant>,
     /// Something happened since the last snapshot update.
@@ -271,6 +274,7 @@ impl WmLoop {
             restored: None,
             last: None,
             held: None,
+            process: None,
             restarting: None,
             dirty: false,
         }
@@ -576,7 +580,8 @@ impl WmLoop {
     async fn restore(&mut self, profile: &ActiveProfile) -> Next {
         // Taken before anything is read: a later suspension outdates all of it.
         let read = self.link.tracker().begin_read();
-        let Some(outputs) = self.ask(|wm| wm.outputs()).await else {
+        let Some((outputs, process)) = self.ask(|wm| Ok((wm.outputs()?, wm.process()?))).await
+        else {
             return self.retry_at;
         };
         if self.overtaken(read) {
@@ -594,6 +599,8 @@ impl WmLoop {
         // Nothing to put back: the restarted window manager kept the arrangement, and what
         // it shows may hold changes made just before the restart.
         let restarted = self.link.tracker().only_restarted()
+            && process.is_some()
+            && process == self.process
             && self
                 .restarting
                 .is_some_and(|since| since.elapsed() < RESTART_TIME)
@@ -614,6 +621,7 @@ impl WmLoop {
         };
         let resumed = self.link.tracker().finish_restore(ticket, &executed);
         if resumed {
+            self.process = process;
             self.link.restored();
             tracing::debug!(profile = %profile.name, "restore done; recording again");
             self.backoff.reset();
@@ -697,7 +705,10 @@ impl WmLoop {
     /// Records what the window manager shows, if the tracker lets it (R-WM-1, R-WM-2).
     async fn record(&mut self, profile: &ActiveProfile) -> Next {
         let ticket = self.link.tracker().begin_read();
-        let Some((outputs, state)) = self.ask(|wm| Ok((wm.outputs()?, wm.state()?))).await else {
+        let Some((outputs, state, process)) = self
+            .ask(|wm| Ok((wm.outputs()?, wm.state()?, wm.process()?)))
+            .await
+        else {
             return self.retry_at;
         };
         let mut stored = self.load(&profile.name)?;
@@ -711,12 +722,13 @@ impl WmLoop {
         );
         match update {
             SnapshotUpdate::Updated(snapshot) => {
+                self.process = process;
                 stored.snapshot = snapshot;
                 if let Err(error) = self.store.save(&profile.name, &mut stored) {
                     self.report_store(&error);
                 }
             }
-            SnapshotUpdate::Unchanged => {}
+            SnapshotUpdate::Unchanged => self.process = process,
             SnapshotUpdate::Ignored(reason) => {
                 tracing::debug!(?reason, "not recording the workspaces");
             }

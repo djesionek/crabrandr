@@ -112,6 +112,7 @@ impl Wm {
     }
 
     fn connector(&self) -> ConnectWm {
+        self.fake.set_process(Some(1));
         let wm = self.clone();
         Box::new(move || Ok(Box::new(wm.clone()) as super::Wm))
     }
@@ -176,6 +177,10 @@ impl WmIntegration for Wm {
             self.fake.emit(Ok(event));
         }
         self.fake.barrier()
+    }
+
+    fn process(&mut self) -> Result<Option<u32>, WmError> {
+        self.fake.process()
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
@@ -753,21 +758,94 @@ fn a_restart_moves_nothing_and_tracking_goes_on_also_while_paused() {
 
 #[test]
 fn a_restart_that_breaks_a_read_still_moves_nothing() {
+    for call in [Call::State, Call::Barrier] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            wm.show(&DOCKED, docked_state());
+            let daemon = Daemon::start(wm.connector()).await;
+            quiet().await;
+
+            wm.show(&DOCKED, restarted_state(docked_state(), "1"));
+            wm.fake
+                .fail_next(call, WmError::Connection("gone".to_owned()));
+            wm.emit(WmEvent::WindowsChanged);
+            // The announcement is behind the event that led to the failed read.
+            wm.emit(WmEvent::Restarting);
+            quiet().await;
+            assert_eq!(wm.commands(), [], "{call:?}");
+            assert_eq!(recorded_window(&daemon), "1", "{call:?}");
+        });
+    }
+}
+
+fn move_window_back() -> WmCommand {
+    WmCommand::MoveWindowToWorkspace {
+        window: ContainerId::new(99),
+        workspace: "2".to_owned(),
+    }
+}
+
+/// A window manager started anew within the restart's time, or one whose process cannot be
+/// told, is not the one that restarted in place: what it shows is not recorded over the
+/// snapshot.
+#[test]
+fn a_new_window_manager_process_after_a_restart_is_restored() {
+    for (before, after) in [(Some(1), Some(2)), (Some(1), None), (None, None)] {
+        for paused in [false, true] {
+            in_virtual_time(async {
+                let wm = Wm::default();
+                wm.show(&DOCKED, docked_state());
+                let connect = wm.connector();
+                wm.fake.set_process(before);
+                let daemon = Daemon::start(connect).await;
+                quiet().await;
+                if paused {
+                    pause(&daemon).await;
+                }
+
+                wm.fake.set_process(after);
+                wm.show(&DOCKED, restarted_state(docked_state(), "1"));
+                restart(&wm);
+                quiet().await;
+                let case = format!("process: {before:?} then {after:?}, paused: {paused}");
+                if paused {
+                    assert_eq!(wm.commands(), [], "{case}");
+                    // Nor later: it is still not what the user arranged.
+                    wm.emit(WmEvent::WindowsChanged);
+                    quiet().await;
+                } else {
+                    assert!(wm.commands().contains(&move_window_back()), "{case}");
+                }
+                assert_eq!(recorded_window(&daemon), "2", "{case}");
+            });
+        }
+    }
+}
+
+#[test]
+fn another_profile_preferred_over_a_restart_is_restored() {
     in_virtual_time(async {
         let wm = Wm::default();
         wm.show(&DOCKED, docked_state());
         let daemon = Daemon::start(wm.connector()).await;
         quiet().await;
+        let store = SnapshotStore::new(daemon.dir.path().join("state"));
+        let mut snapshot = store.load(&daemon.docked).unwrap().unwrap();
+        snapshot.snapshot.windows[0].workspace = "1".to_owned();
+        let other = daemon.prefer_another();
+        store.save(&other, &mut snapshot).unwrap();
 
-        wm.show(&DOCKED, restarted_state(docked_state(), "1"));
-        wm.fake
-            .fail_next(Call::State, WmError::Connection("gone".to_owned()));
-        wm.emit(WmEvent::WindowsChanged);
-        // The announcement is behind the event that led to the failed read.
-        wm.emit(WmEvent::Restarting);
+        wm.show(&DOCKED, restarted_state(docked_state(), "2"));
+        restart(&wm);
         quiet().await;
-        assert_eq!(wm.commands(), []);
-        assert_eq!(recorded_window(&daemon), "1");
+        assert!(
+            wm.commands().contains(&WmCommand::MoveWindowToWorkspace {
+                window: ContainerId::new(99),
+                workspace: "1".to_owned(),
+            }),
+            "{:?}",
+            wm.commands()
+        );
     });
 }
 
