@@ -1,9 +1,12 @@
 //! The daemon's apply path against the fake display, in virtual time: no test sleeps in
 //! real time, and every wait is bounded by [`VIRTUAL_LIMIT`] with a message.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
 };
 
 use crabrandr_core::{
@@ -2290,7 +2293,9 @@ fn the_client_waits_for_the_hooks_the_daemon_runs() {
     let Route::Daemon(client) = &mut route else {
         panic!("the daemon should take the apply");
     };
-    // Without the hooks the client would wait 0.2 s + 2 x 0.1 s; the hooks take 1.2 s.
+    // As for a daemon that reports no bound. Without the hooks the client would wait
+    // 0.2 s + 2 x 0.1 s; the hooks take 1.2 s.
+    client.forget_reported_bound();
     client.set_apply_bound(Duration::from_millis(100));
     let other = laptop_only();
     let mut unused = other.backend();
@@ -2399,7 +2404,9 @@ fn a_client_that_stops_waiting_says_the_daemon_may_still_apply() {
     let Route::Daemon(client) = &mut route else {
         panic!("the daemon should take the apply");
     };
-    // The client waits 0.2 s + 2 x 0.1 s; the daemon's hooks take 1.2 s.
+    // As for a daemon that reports no bound: the client waits 0.2 s + 2 x 0.1 s; the
+    // daemon's hooks take 1.2 s.
+    client.forget_reported_bound();
     client.set_apply_bound(Duration::from_millis(100));
     let other = laptop_only();
     let mut unused = other.backend();
@@ -2427,6 +2434,221 @@ fn a_client_that_stops_waiting_says_the_daemon_may_still_apply() {
     assert!(shows(&display, &extended_resolved()));
     assert_eq!(profile_names(&dir).len(), 1);
     daemon.stop();
+}
+
+/// The bound of one engine call of a daemon that runs one `pre_apply` and one `post_apply`
+/// hook with a timeout of 1 s.
+const WITH_TWO_HOOKS: Duration = Duration::from_millis(30_000 + 2 * 1500);
+
+/// A daemon with two slow global hooks, which the client's configuration does not have.
+fn slow_daemon(
+    runtime: &TempDir,
+    dir: &TempDir,
+    display: &FakeDisplay,
+    each: Duration,
+) -> (TestDaemon, HookRecorder) {
+    let recorder = HookRecorder::default();
+    let mut config = display_config(dir.path(), display);
+    config.hooks = HooksConfig {
+        pre_apply: vec!["slow-pre".into()],
+        post_apply: vec!["slow-post".into()],
+        hook_timeout_s: 1,
+    };
+    config.runner = Box::new(SlowHooks(each, recorder.clone()));
+    let daemon = TestDaemon::start_with_display(&runtime.socket(), config).unwrap();
+    (daemon, recorder)
+}
+
+fn reported_bound(client: &mut Client) -> Duration {
+    Duration::from_millis(client.hello().unwrap().apply_bound_ms.unwrap())
+}
+
+/// Applies as the CLI does, with hooks configured nowhere on its side and a usual wait of
+/// 0.2 s. The estimate for an old daemon would be 0.2 s + 2 x 0.1 s.
+fn apply_as_the_cli(runtime: &TempDir, dir: &TempDir) -> anyhow::Result<ApplyOutcome> {
+    let mut route =
+        client::route_with_timeout(Some(&runtime.socket()), Duration::from_millis(200)).unwrap();
+    let Route::Daemon(client) = &mut route else {
+        panic!("the daemon should take the apply");
+    };
+    client.set_apply_bound(Duration::from_millis(100));
+    let other = laptop_only();
+    let mut unused = other.backend();
+    let dirs = dirs(dir);
+    route.apply(&request(extended()), direct(&dirs, &mut unused))
+}
+
+#[test]
+fn the_client_waits_as_long_as_the_daemon_says_its_longer_hooks_take() {
+    let runtime = TempDir::new();
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let (daemon, recorder) = slow_daemon(&runtime, &dir, &display, Duration::from_millis(600));
+    let mut client = Client::connect(&runtime.socket()).unwrap().unwrap();
+    // Nothing queued: its own apply and one that may get in first.
+    assert_eq!(reported_bound(&mut client), 2 * WITH_TWO_HOOKS);
+
+    let outcome = apply_as_the_cli(&runtime, &dir).unwrap();
+
+    assert!(
+        matches!(outcome.saved, SaveResult::Created(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(recorder.calls().len(), 2);
+    assert!(shows(&display, &extended_resolved()));
+    daemon.stop();
+}
+
+#[test]
+fn the_client_waits_for_two_applies_queued_ahead() {
+    let runtime = TempDir::new();
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let (daemon, recorder) = slow_daemon(&runtime, &dir, &display, Duration::from_millis(300));
+    let ahead: Vec<_> = (0..2)
+        .map(|_| {
+            let socket = runtime.socket();
+            std::thread::spawn(move || {
+                let mut client = Client::connect(&socket).unwrap().unwrap();
+                client.hello().unwrap();
+                client.apply(Target::Layout { layout: extended() }, false)
+            })
+        })
+        .collect();
+    let mut watcher = Client::connect(&runtime.socket()).unwrap().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while reported_bound(&mut watcher) != 4 * WITH_TWO_HOOKS {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the two applies were never both counted"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let outcome = apply_as_the_cli(&runtime, &dir).unwrap();
+
+    // It was answered after both, and reports its own result: the one apply that saves.
+    assert!(
+        matches!(outcome.saved, SaveResult::Created(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(recorder.calls().len(), 6);
+    for apply in ahead {
+        assert!(!apply.join().unwrap().unwrap().saved);
+    }
+    // Answered calls are no longer counted.
+    assert_eq!(reported_bound(&mut watcher), 2 * WITH_TWO_HOOKS);
+    daemon.stop();
+}
+
+#[test]
+fn the_reported_bound_counts_the_hooks_of_the_profile_with_the_most() {
+    use crabrandr_core::model::{Fingerprint, Hooks, Profile};
+    let dir = TempDir::new();
+    let display = laptop_only();
+    ProfileStore::new(dir.path().join("config"))
+        .profiles()
+        .create(Profile {
+            name: "hooked".into(),
+            fingerprint: Fingerprint::new("fp-hooked"),
+            layout: extended(),
+            hooks: Hooks {
+                pre_apply: vec!["a".into()],
+                post_apply: vec!["b".into()],
+            },
+        })
+        .unwrap();
+    let mut config = display_config(dir.path(), &display);
+    config.hooks.hook_timeout_s = 7;
+    in_virtual_time(async {
+        let daemon = Daemon::start_with(config).await;
+        assert_eq!(
+            daemon.applies.apply_bound().await,
+            2 * (PAUSE_WAIT + 2 * Duration::from_millis(7500))
+        );
+    });
+}
+
+/// A scripted daemon: it answers each `hello` with the next of `bounds` as its
+/// `apply_bound_ms` (`None`: without the field, as an older daemon), and any other request
+/// after `delay`. The thread returns the methods it was asked.
+fn scripted_daemon(
+    socket: &Path,
+    bounds: Vec<Option<u64>>,
+    delay: Duration,
+) -> std::thread::JoinHandle<Vec<String>> {
+    use std::io::{BufRead, Write};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut bounds = bounds.into_iter();
+        let mut methods = Vec::new();
+        for line in std::io::BufReader::new(stream.try_clone().unwrap()).lines() {
+            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let method = request["method"].as_str().unwrap().to_owned();
+            let result = if method == "hello" {
+                let mut hello = json!({"version": 1, "daemon": "0.0.0"});
+                if let Some(bound) = bounds.next().flatten() {
+                    hello["apply_bound_ms"] = bound.into();
+                }
+                hello
+            } else {
+                std::thread::sleep(delay);
+                json!({"saved": false})
+            };
+            methods.push(method);
+            let answer = json!({"id": request["id"], "result": result});
+            // The client may have gone.
+            let _ = writeln!(stream, "{answer}");
+        }
+        methods
+    })
+}
+
+/// A client with a usual wait of 0.2 s that has said `hello` to the daemon on `socket`.
+fn impatient_client(socket: &Path) -> Client {
+    let mut client = Client::connect_with_timeout(socket, Duration::from_millis(200))
+        .unwrap()
+        .unwrap();
+    client.hello().unwrap();
+    client
+}
+
+#[test]
+fn a_daemon_that_reports_no_bound_gets_the_estimate() {
+    for (hook_wait, waits) in [(Duration::from_secs(5), true), (Duration::ZERO, false)] {
+        let runtime = TempDir::new();
+        let asked = scripted_daemon(&runtime.socket(), vec![None], Duration::from_millis(1000));
+        let mut client = impatient_client(&runtime.socket());
+        client.set_apply_bound(Duration::from_millis(100));
+        client.set_hook_wait(hook_wait);
+
+        let result = client.apply(Target::Layout { layout: extended() }, false);
+
+        assert_eq!(result.is_ok(), waits, "{result:?}");
+        drop(client);
+        // No second `hello`: there is nothing to ask an old daemon again.
+        assert_eq!(asked.join().unwrap(), ["hello", "apply"]);
+    }
+}
+
+#[test]
+fn the_bound_is_asked_again_right_before_the_apply() {
+    let runtime = TempDir::new();
+    // Applies got queued between the first `hello` and the apply.
+    let asked = scripted_daemon(
+        &runtime.socket(),
+        vec![Some(1), Some(30_000)],
+        Duration::from_millis(1000),
+    );
+    let mut client = impatient_client(&runtime.socket());
+
+    client
+        .apply(Target::Layout { layout: extended() }, false)
+        .unwrap();
+
+    drop(client);
+    assert_eq!(asked.join().unwrap(), ["hello", "hello", "apply"]);
 }
 
 #[test]

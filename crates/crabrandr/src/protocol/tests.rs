@@ -222,9 +222,22 @@ fn ok_response_shapes() {
                 &HelloResult {
                     version: 1,
                     daemon: "0.0.0".into(),
+                    apply_bound_ms: None,
                 },
             ),
             json!({"id": 1, "result": {"version": 1, "daemon": "0.0.0"}}),
+        ),
+        (
+            Response::ok(
+                1,
+                &HelloResult {
+                    version: 1,
+                    daemon: "0.0.0".into(),
+                    apply_bound_ms: Some(65_000),
+                },
+            ),
+            json!({"id": 1, "result":
+                {"version": 1, "daemon": "0.0.0", "apply_bound_ms": 65000}}),
         ),
         (
             Response::ok(

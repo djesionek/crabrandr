@@ -65,7 +65,7 @@ the range the daemon speaks. Both are 1 today.
 
 | Method | Params | Result |
 |---|---|---|
-| `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>"}` |
+| `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>", "apply_bound_ms": n}` (`apply_bound_ms`: see Applies) |
 | `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool, "revert_pending": true (only while a revert is pending), "revert_failed": string (only after a trial that could not be taken back, until something is applied), "revert_asked": true (only with `revert_pending` or `revert_failed`, when a `revert` asked for it before the deadline)}` |
 | `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | an apply result (below) |
 | `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}`, the timeout the daemon uses: at least 1. `n` above 180 is refused with `invalid_params` |
@@ -104,11 +104,23 @@ after a lost connection, is not such a case: a later `revert` fails with `invali
 its connections are closed by then (SPEC R-DMN-8). The trial is also kept in the apply record
 (SPEC §7 case 11): a daemon that crashes during a trial, or cannot reach the display when it
 stops, takes it back at its next start, before it serves anyone. Applies
-run one at a time in the order they arrive. A client waits for the answer to a request that
-may apply for its usual timeout plus twice what one apply may take: the 30 seconds of `pause`
-below, plus every hook the apply may run, each for `hook_timeout_s` (at least 1) and 0.5
-seconds. The daemon runs the hooks of every apply (R-DMN-4), and twice covers an apply queued
-ahead.
+run one at a time in the order they arrive.
+
+**How long to wait.** The daemon reports in `hello` how long a request that may apply
+(`apply`, `trial_apply`, `confirm`, `revert`) may take if sent now, as `apply_bound_ms`,
+in milliseconds. It is one share for each apply or other use of the display running or
+queued in the daemon, one for the request itself, and one for an apply that may get in
+first (the daemon's own after a setup change, or another client's). A share is the 30 seconds
+of `pause` below plus every hook an apply may run, before and after the layout, each for
+`hook_timeout_s` (at least 1) and 0.5 seconds: the global hooks the daemon runs (R-DMN-4)
+and those of the saved profile that has the most. A client waits its usual timeout plus the
+bound. The number changes with the queue, so a client sends `hello` again right before the
+request; a later `hello` on a connection is answered like the first. The bound is not a
+promise: two applies that get in between that `hello` and the request can exceed it. A
+client whose wait runs out reports that the daemon may still apply, and does not apply by
+itself. A daemon older than the field, or one with no display to apply to, does not send it;
+a client then estimates the wait as its usual timeout plus twice one share, with the hooks
+of its own configuration.
 
 A target of kind `preset` answers `not_implemented`: the daemon does not make presets by name
 yet. `crabrandr preset` makes the layout itself and sends it as a `layout` target. A request that

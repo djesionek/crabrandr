@@ -570,11 +570,19 @@ async fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
         Call::Hello(params) => match SupportedVersions::CURRENT.negotiate(&params) {
             Some(version) => {
                 state.greeted = true;
+                let apply_bound_ms = match &shared.applies {
+                    Some(applies) => {
+                        let bound = applies.apply_bound().await;
+                        Some(u64::try_from(bound.as_millis()).unwrap_or(u64::MAX))
+                    }
+                    None => None,
+                };
                 Response::ok(
                     id,
                     &HelloResult {
                         version,
                         daemon: env!("CARGO_PKG_VERSION").to_owned(),
+                        apply_bound_ms,
                     },
                 )
             }
