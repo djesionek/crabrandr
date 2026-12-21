@@ -173,6 +173,37 @@ fn display_for(
     }
 }
 
+fn real_main(cli: &Cli) -> anyhow::Result<()> {
+    let root =
+        paths::config_dir_from_env().context("cannot find the config directory: set HOME")?;
+    let config = Config::load(&root.join("config.toml")).context("cannot load config.toml")?;
+    // Only `apply` and `save` need it, and they say so when it is missing.
+    let state_dir = paths::state_dir_from_env();
+    // The error's own line says what failed and why ("cannot connect to the X server: …");
+    // it also carries the reason as its source, which `{:#}` would print a second time.
+    let mut backend = X11Backend::connect(None).map_err(|error| anyhow::anyhow!("{error}"))?;
+    // Without logind the lid state is unknown, which is not an error.
+    let lid: Option<LidReading> = LogindLidSource::connect()
+        .and_then(|source| source.current())
+        .ok();
+    let socket = paths::socket_path_from_env();
+    let mut env = Env {
+        backend: &mut backend,
+        store_root: &root,
+        state_dir: state_dir.as_deref(),
+        auto_save: config.auto_save,
+        lid,
+        lid_aware: config.lid_aware,
+        socket: socket.as_deref(),
+        hooks: config.hooks.clone(),
+        hook_runner: None,
+    };
+    let mut stdout = std::io::stdout().lock();
+    cli::run(cli, &mut env, &mut stdout)?;
+    stdout.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,35 +241,4 @@ mod tests {
         assert!(display("notifications = true").notices.is_enabled());
         assert!(!display("notifications = false").notices.is_enabled());
     }
-}
-
-fn real_main(cli: &Cli) -> anyhow::Result<()> {
-    let root =
-        paths::config_dir_from_env().context("cannot find the config directory: set HOME")?;
-    let config = Config::load(&root.join("config.toml")).context("cannot load config.toml")?;
-    // Only `apply` and `save` need it, and they say so when it is missing.
-    let state_dir = paths::state_dir_from_env();
-    // The error's own line says what failed and why ("cannot connect to the X server: …");
-    // it also carries the reason as its source, which `{:#}` would print a second time.
-    let mut backend = X11Backend::connect(None).map_err(|error| anyhow::anyhow!("{error}"))?;
-    // Without logind the lid state is unknown, which is not an error.
-    let lid: Option<LidReading> = LogindLidSource::connect()
-        .and_then(|source| source.current())
-        .ok();
-    let socket = paths::socket_path_from_env();
-    let mut env = Env {
-        backend: &mut backend,
-        store_root: &root,
-        state_dir: state_dir.as_deref(),
-        auto_save: config.auto_save,
-        lid,
-        lid_aware: config.lid_aware,
-        socket: socket.as_deref(),
-        hooks: config.hooks.clone(),
-        hook_runner: None,
-    };
-    let mut stdout = std::io::stdout().lock();
-    cli::run(cli, &mut env, &mut stdout)?;
-    stdout.flush()?;
-    Ok(())
 }

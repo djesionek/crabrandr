@@ -58,7 +58,8 @@ use crate::engine::SaveKind;
 ///
 /// Decided (SPEC §1, was Q7): no, pause means "hands off". A change seen while paused (an
 /// event of its burst came while paused, or the daemon was paused when it settled or when
-/// it would have been saved) is taken as known and never saved, neither then nor on `resume`. A look made while
+/// it would have been saved) is taken as known and never saved, neither then nor on
+/// `resume`. A look made while
 /// paused takes the layout on screen as known too, and so does `resume`
 /// ([`Applies::note_resumed`](super::Applies::note_resumed)): a change made while paused
 /// may be read only after it.
@@ -78,7 +79,8 @@ impl Screen {
     }
 }
 
-/// What became of a layout made outside the daemon ([`Applies::save_external`](super::Applies::save_external)).
+/// What became of a layout made outside the daemon
+/// ([`Applies::save_external`](super::Applies::save_external)).
 ///
 /// [`Applies::save_external`]: super::Applies::save_external
 #[derive(Debug)]

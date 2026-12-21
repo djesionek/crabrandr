@@ -1963,6 +1963,14 @@ fn save_current_with_a_name_renames_the_profile_of_the_setup() {
 }
 
 #[test]
+fn a_taken_name_is_not_said_to_belong_to_another_setup() {
+    // A save that lands on another profile of the same setup is refused with it too.
+    let message = SaveCurrentError::NameTaken("work".to_owned()).to_string();
+    assert!(message.contains("`work` exists already"), "{message}");
+    assert!(!message.contains("another setup"), "{message}");
+}
+
+#[test]
 fn save_current_does_not_take_over_a_profile_of_another_setup() {
     let f = Fixture::new(laptop_only());
     let other = Fingerprint::new("7".repeat(64));
