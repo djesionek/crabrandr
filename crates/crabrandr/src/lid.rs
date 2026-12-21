@@ -148,6 +148,11 @@ impl LidSource for LogindLidSource {
             };
             let closed: bool = zbus::block_on(change.get()).map_err(unavailable)?;
             let reading = reading_from_logind(true, closed);
+            // What the signal says is a read too: it stands while a later read fails.
+            *self
+                .last_read
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = reading;
             if reading != self.last {
                 self.last = reading;
                 return Ok(reading);
@@ -260,6 +265,24 @@ mod tests {
             read.recv_timeout(CALL_TIMEOUT * 5),
             Ok(Ok(LidReading::Lid(LidState::Closed)))
         );
+    }
+
+    #[test]
+    fn a_state_read_from_a_signal_stands_while_logind_hangs() {
+        let (mut source, closed, hung, server) = hanging_logind();
+        closed.store(true, SeqCst);
+        zbus::block_on(async {
+            let logind = server.object_server().interface::<_, Logind>(PATH).await?;
+            let emitter = logind.signal_emitter();
+            logind.get().await.lid_closed_changed(emitter).await
+        })
+        .unwrap();
+        assert_eq!(
+            source.wait_for_change(),
+            Ok(LidReading::Lid(LidState::Closed))
+        );
+        hung.store(true, SeqCst);
+        assert_eq!(source.current(), Ok(LidReading::Lid(LidState::Closed)));
     }
 
     #[test]
