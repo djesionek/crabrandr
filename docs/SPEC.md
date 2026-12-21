@@ -126,6 +126,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   followed by a zero byte, sorted by bytes. `none` is used without a lid or with
   `lid_aware = false`. When the lid state cannot be read (no logind), it is treated as
   "no lid", so the fingerprint uses `none`; tools report the lid as `unknown`.
+  The running daemon differs once it has read the lid: a later read that fails, or that
+  logind does not answer within 2 s, keeps the last state read, so a logind that hangs,
+  restarts or goes away changes no fingerprint and holds back no trial's revert (R-X11-3).
   Lid state is not RandR data; it is read from logind, and a lid change counts as a setup
   change even when no RandR event accompanies it. The daemon hears of it from logind's
   change signal, debounced like a RandR event (R-X11-4), and does not poll. logind sends

@@ -6,7 +6,7 @@ use std::sync::mpsc as std_mpsc;
 use crabrandr_core::lid::{LidError, LidSource};
 
 use super::*;
-use crate::daemon::{LidChanges, watch_lid};
+use crate::daemon::{LidChanges, RETRY_FIRST, watch_lid};
 
 const CLOSED: LidReading = LidReading::Lid(LidState::Closed);
 const OPENED: LidReading = LidReading::Lid(LidState::Open);
@@ -233,7 +233,8 @@ fn a_lid_source_that_fails_or_stops_does_not_stop_the_loop() {
         script,
         mut probe,
     } = lid;
-    // A failure is retried: the change after it still arrives.
+    // A failure is retried, after a wait: the change after it still arrives.
+    let failed = std::time::Instant::now();
     script
         .send(Err(LidError::Unavailable("gone".to_owned())))
         .unwrap();
@@ -243,6 +244,7 @@ fn a_lid_source_that_fails_or_stops_does_not_stop_the_loop() {
         probe: probe.clone(),
     };
     lid.set(OPENED);
+    assert!(failed.elapsed() >= RETRY_FIRST, "tried again at once");
     probe.mark_unchanged();
     drop(lid);
     // The script's end stops the source, which closes the changes.
