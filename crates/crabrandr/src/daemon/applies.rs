@@ -105,7 +105,7 @@ use tokio::{
 
 use super::{
     Events, LookEnd, Notices, PauseState, Resumed,
-    link::{Watched, WmLink},
+    link::{Touching, Watched, WmLink},
 };
 use crate::{
     apply_lock,
@@ -122,6 +122,10 @@ use crate::{
         TrialOutcome,
     },
 };
+
+pub(super) mod autosave;
+
+pub(crate) use autosave::{External, Screen};
 
 /// How often the daemon tries to reach the display again while a trial's revert is pending.
 pub const REVERT_RETRY: Duration = Duration::from_secs(2);
@@ -229,6 +233,9 @@ struct Worker {
     /// The [`apply_lock`] of `state_dir`, once taken; held until the daemon exits.
     apply_lock: Option<std::fs::File>,
     state_dir: PathBuf,
+    /// The layout the daemon last knew to be on screen; `None` when it cannot tell. See
+    /// [`autosave`].
+    known: Option<Screen>,
 }
 
 impl Worker {
@@ -281,6 +288,8 @@ impl Worker {
         }
         let backend =
             (self.connect)().map_err(|error| format!("cannot reach the display: {error}"))?;
+        // What the display showed while the daemon could not see it is nobody's it knows.
+        self.known = None;
         let mut backend: Box<dyn DisplayBackend> = Box::new(Watched {
             backend,
             link: self.link.clone(),
@@ -777,7 +786,15 @@ pub enum Automatic {
     /// The profile that matches the setup on screen, or the preset for an unknown setup
     /// (R-DMN-2), unless the setup's fingerprint is one of
     /// `unchanged_from`: see [`Engine::apply_matching_gated`]. Never saved.
-    Matching { unchanged_from: Vec<Fingerprint> },
+    ///
+    /// With `note_screen` the layout on screen after the look is taken as the one the
+    /// daemon knows whatever the setup, so it is never saved as made outside the daemon:
+    /// for a look after a monitor came or went (what the plug left on screen is not the
+    /// user's layout, SPEC §7 case 10), at start and on resume.
+    Matching {
+        unchanged_from: Vec<Fingerprint>,
+        note_screen: bool,
+    },
     /// A layout given by the caller.
     Layout { source: LayoutSource, save: bool },
 }
@@ -904,7 +921,10 @@ impl Applies {
                 config.settings,
                 Box::new(clock.clone()),
                 &config.hooks,
-                config.runner,
+                Box::new(Touching {
+                    runner: config.runner,
+                    link: link.clone(),
+                }),
             ),
             backend: None,
             connect: config.connect,
@@ -924,6 +944,7 @@ impl Applies {
             events: Vec::new(),
             link: link.clone(),
             notices: config.notices,
+            known: None,
         };
         Self {
             rescue_failed: worker.rescue_failed.clone(),
@@ -1199,8 +1220,15 @@ impl Applies {
                 let _automatic = worker.link.automatically();
                 let (engine, backend) = worker.parts();
                 let looked = matches!(what, Automatic::Matching { .. });
+                let note_screen = matches!(
+                    what,
+                    Automatic::Matching {
+                        note_screen: true,
+                        ..
+                    }
+                );
                 let attempt = match what {
-                    Automatic::Matching { unchanged_from } => engine.apply_matching_gated(
+                    Automatic::Matching { unchanged_from, .. } => engine.apply_matching_gated(
                         backend,
                         lid,
                         &unchanged_from,
@@ -1254,6 +1282,13 @@ impl Applies {
                 // Only an apply may have changed the screen.
                 if !matches!(&result, Ok(matched) if !matches!(matched, Matched::Applied { .. })) {
                     worker.forget_last_trial(&result);
+                }
+                if looked {
+                    worker.note_after_look(
+                        setup.as_ref().map(|setup| &setup.fingerprint),
+                        note_screen,
+                        pause.is_paused(),
+                    );
                 }
                 if let Some(setup) = setup.as_ref().filter(|_| looked) {
                     let end = match &result {
@@ -1325,6 +1360,60 @@ impl Applies {
             })
             .await;
         result
+    }
+
+    /// Whether the layout on screen was made outside the daemon (SPEC §7 case 10): it
+    /// differs from the one the daemon knows, on the same setup. That layout, for
+    /// [`save_external`](Self::save_external) once it has stayed; `None` otherwise. Never
+    /// one while a trial runs or its revert is pending. A change seen while paused
+    /// (`seen_paused`, or paused now) is taken as known instead, per
+    /// [`SAVE_WHILE_PAUSED`](autosave::SAVE_WHILE_PAUSED). Changes nothing on screen and
+    /// connects to nothing.
+    pub(crate) async fn external_candidate(&self, seen_paused: bool) -> Option<Screen> {
+        let pause = self.pause.clone();
+        let (candidate, _) = self
+            .run(move |worker| {
+                let paused = seen_paused || pause.is_paused();
+                (worker.external_candidate(paused), Outcome::answer_none())
+            })
+            .await;
+        candidate
+    }
+
+    /// On `resume`: takes the layout on screen as the one the daemon knows, unless
+    /// [`SAVE_WHILE_PAUSED`](autosave::SAVE_WHILE_PAUSED). A change made while paused may
+    /// be read only after the resume (the loop was busy, or had not polled yet); it came
+    /// while paused all the same, so it is never saved.
+    pub(crate) async fn note_resumed(&self) {
+        if autosave::SAVE_WHILE_PAUSED {
+            return;
+        }
+        self.run(|worker| {
+            worker.note_screen();
+            ((), Outcome::answer_none())
+        })
+        .await;
+    }
+
+    /// Saves `candidate`, a layout made outside the daemon, as the profile of its setup
+    /// (R-PROF-7), if it is still on screen and the daemon still does not know it. See
+    /// [`autosave`] for what is never saved.
+    pub(crate) async fn save_external(&self, candidate: Screen) -> External {
+        let pause = self.pause.clone();
+        let kept = self.setup.clone();
+        let (external, _) = self
+            .run(move |worker| {
+                let external = worker.save_external(&candidate, pause.is_paused());
+                if matches!(external, External::Saved { .. })
+                    && let Some(fingerprint) = worker.known.as_ref().map(Screen::fingerprint)
+                {
+                    let (engine, _) = worker.parts();
+                    follow_choice(&kept, engine, &fingerprint);
+                }
+                (external, Outcome::answer_none())
+            })
+            .await;
+        external
     }
 
     /// What the daemon shares with its window manager task.
@@ -1671,8 +1760,13 @@ impl Applies {
         let had_trial = worker.engine.trial_deadline().is_some();
         let was_pending = worker.revert_pending;
         let (mut worker, (value, outcome)) = tokio::task::spawn_blocking(move || {
+            let touches = worker.link.touches();
             let result = op(&mut worker);
             worker.place_asked_apply();
+            // The daemon touched the display: what is on screen now is its own doing.
+            if worker.link.touches() != touches {
+                worker.note_screen();
+            }
             (worker, result)
         })
         .await

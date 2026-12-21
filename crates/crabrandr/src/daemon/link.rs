@@ -10,9 +10,18 @@
 //!
 //! It also keeps who may still move windows: a paused daemon moves none (R-DMN-5), except
 //! in the restore that belongs to an apply the user asked for.
+//!
+//! And it counts the daemon's touches of the display: every apply through [`Watched`] and
+//! every hook run through [`Touching`] (a hook may change the layout too). The apply path
+//! uses the count to tell its own changes from changes made outside the daemon (SPEC §7
+//! case 10, see `applies::autosave`).
 
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    io,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -24,6 +33,7 @@ use crabrandr_core::{
 use tokio::{sync::Notify, time::Instant};
 
 use super::PauseState;
+use crate::hooks::{CommandSpec, ProcessResult, ProcessRunner};
 
 /// A handle to what the daemon and its window manager task share. Cloning gives another
 /// handle to the same one.
@@ -37,6 +47,8 @@ struct Shared {
     wake: Notify,
     pause: PauseState,
     owed: Mutex<Owed>,
+    /// How often the daemon touched the display: applies and hooks.
+    touches: AtomicU64,
 }
 
 /// What decides whether the next restore may move windows.
@@ -83,7 +95,18 @@ impl WmLink {
             wake: Notify::new(),
             pause,
             owed: Mutex::default(),
+            touches: AtomicU64::new(0),
         }))
+    }
+
+    /// Notes that the daemon is about to change the display, or to run a hook that may.
+    pub(super) fn touch(&self) {
+        self.0.touches.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How often the daemon touched the display so far.
+    pub(super) fn touches(&self) -> u64 {
+        self.0.touches.load(Ordering::SeqCst)
     }
 
     fn owed(&self) -> MutexGuard<'_, Owed> {
@@ -236,6 +259,7 @@ impl DisplayBackend for Watched {
     }
 
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        self.link.touch();
         self.link.tracker().on_apply();
         {
             let mut owed = self.link.owed();
@@ -254,6 +278,20 @@ impl DisplayBackend for Watched {
 
     fn subscribe(&self) -> Result<EventReceiver, BackendError> {
         self.backend.subscribe()
+    }
+}
+
+/// The hooks as the daemon runs them: each run counts as a touch of the display, as a
+/// hook may change the layout (`xrandr` in a `pre_apply` hook, say).
+pub(super) struct Touching {
+    pub(super) runner: Box<dyn ProcessRunner>,
+    pub(super) link: WmLink,
+}
+
+impl ProcessRunner for Touching {
+    fn run(&self, spec: &CommandSpec, timeout: Duration) -> io::Result<ProcessResult> {
+        self.link.touch();
+        self.runner.run(spec, timeout)
     }
 }
 

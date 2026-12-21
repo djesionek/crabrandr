@@ -105,11 +105,7 @@ impl ProfileStore {
 
     /// Records `name` for the setup so that it stays the one in use, which is no choice of
     /// the user's: nothing is counted.
-    pub(crate) fn keep_choice(
-        &self,
-        fingerprint: &Fingerprint,
-        name: &str,
-    ) -> Result<(), StoreError> {
+    pub fn keep_choice(&self, fingerprint: &Fingerprint, name: &str) -> Result<(), StoreError> {
         let mut doc = read(&self.root)?;
         if chosen(&doc, fingerprint)?.as_deref() == Some(name) {
             return Ok(());

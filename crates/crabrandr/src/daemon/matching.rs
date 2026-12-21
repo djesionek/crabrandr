@@ -20,7 +20,18 @@
 //! - After a settled burst of other changes (a mode, a position, an EDID): only when the
 //!   setup's fingerprint differs from the one it last saw. A changed layout on the same
 //!   setup is not a setup change; the daemon's own applies cause such changes, and so does
-//!   `xrandr` run by hand (SPEC §7 case 10 is M2-09's).
+//!   `xrandr` run by hand.
+//!
+//! # A layout made outside the daemon
+//!
+//! After a settled burst in which no monitor came or went, before the look, the loop asks
+//! whether the layout on screen is one the daemon did not make (SPEC §7 case 10,
+//! [`Applies::external_candidate`]). If it is, and no change is reported for another
+//! `debounce_ms` (at least [`STAY_MIN`]), the loop has it saved as the setup's profile ([`Applies::save_external`],
+//! with `auto_save`, R-PROF-7). A change reported in between drops it; the burst that
+//! change starts is checked on its own. A burst with an event seen while paused is never
+//! saved (R-DMN-5). While a trial runs or its revert is pending the check waits, like a
+//! look.
 //!
 //! The fingerprint it last saw is kept whatever the look led to: applied, already shown,
 //! paused, no profile, or a failed apply. So the events a failed apply and its rollback
@@ -94,7 +105,11 @@ use tokio::{
     time::Instant,
 };
 
-use super::{Applies, AutoApplyError, Automatic, Events, LidChanges, lid};
+use super::{
+    Applies, AutoApplyError, Automatic, Events, LidChanges,
+    applies::{External, Screen},
+    lid,
+};
 use crate::{
     chooser::OpenChooser,
     engine::{EngineError, Matched, NoLayout},
@@ -110,6 +125,11 @@ const LISTENER: &str = "match-and-apply";
 pub const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait before connecting again.
 pub const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The least time a layout made outside the daemon must stay on screen before it is
+/// saved, whatever `debounce_ms`: with a debounce of 0 every step of an `xrandr` run would
+/// otherwise be saved.
+pub(crate) const STAY_MIN: Duration = Duration::from_millis(100);
 
 /// How often the thread that forwards the display's changes checks that the loop still
 /// listens, when no change comes.
@@ -274,6 +294,8 @@ pub struct MatchLoop {
     held: Option<chooser::Held>,
     /// Where every look is reported, in tests.
     looks: Option<mpsc::UnboundedSender<Look>>,
+    /// Where every layout made outside the daemon that stayed is reported, in tests.
+    externals: Option<mpsc::UnboundedSender<External>>,
 }
 
 impl MatchLoop {
@@ -289,6 +311,7 @@ impl MatchLoop {
             offered: HashSet::new(),
             held: None,
             looks: None,
+            externals: None,
         }
     }
 
@@ -297,6 +320,13 @@ impl MatchLoop {
     pub(crate) fn observed(mut self, intake: Intake, looks: mpsc::UnboundedSender<Look>) -> Self {
         self.intake = intake;
         self.looks = Some(looks);
+        self
+    }
+
+    /// Reports what became of every layout made outside the daemon that stayed.
+    #[cfg(test)]
+    pub(crate) fn externals(mut self, externals: mpsc::UnboundedSender<External>) -> Self {
+        self.externals = Some(externals);
         self
     }
 
@@ -336,11 +366,20 @@ impl MatchLoop {
                 .subscribe_internal(LISTENER, queue.clone(), kick.clone());
         let mut debouncer = Debouncer::new(self.config.debounce);
         let mut plugged = false;
+        // An event of the burst under way was seen while paused.
+        let mut seen_paused = false;
+        // A settled burst of layout changes to check for one made outside the daemon:
+        // whether it was seen while paused.
+        let mut check: Option<bool> = None;
+        // A layout made outside the daemon, saved if it stays until then.
+        let mut candidate: Option<(Screen, Instant)> = None;
         let mut due = Some(Due::Always);
         // Changes before this subscription are unknown (R-WM-2).
         self.applies.wm().changes_missed();
         loop {
             if let Some(resumed) = self.applies.take_resumed() {
+                // What is on screen now was there while paused (R-DMN-5).
+                self.applies.note_resumed().await;
                 if resumed.owed {
                     // Look at what the pause held back, a debounce period from now: a
                     // change made just before the resume settles first.
@@ -352,6 +391,16 @@ impl MatchLoop {
                 }
             }
             self.forget_laid_out();
+            if let Some(paused) = check
+                && debouncer.deadline().is_none()
+                && !self.applies.trial_running()
+            {
+                check = None;
+                candidate =
+                    self.applies.external_candidate(paused).await.map(|screen| {
+                        (screen, Instant::now() + self.config.debounce.max(STAY_MIN))
+                    });
+            }
             if let Some(look) = due
                 && debouncer.deadline().is_none()
                 && !self.applies.trial_running()
@@ -370,6 +419,7 @@ impl MatchLoop {
                 self.offer_held().await;
             }
             let deadline = debouncer.deadline().map(Instant::from_std);
+            let stayed = candidate.as_ref().map(|(_, at)| *at);
             tokio::select! {
                 change = changes.next() => match change {
                     Some(Ok(event)) => {
@@ -380,6 +430,9 @@ impl MatchLoop {
                             event,
                             BackendEvent::Connected(_) | BackendEvent::Disconnected(_)
                         );
+                        seen_paused |= self.applies.paused();
+                        // It did not stay.
+                        candidate = None;
                         debouncer.event(Instant::now().into_std());
                         self.applies.display_changed().await;
                     }
@@ -401,8 +454,24 @@ impl MatchLoop {
                 () = sleep_until(deadline), if deadline.is_some() => {
                     if debouncer.poll(Instant::now().into_std()) {
                         let settled = if plugged { Due::Always } else { Due::IfSetupChanged };
+                        // What a monitor that came or went leaves on screen is not the
+                        // user's layout: no check, not even one still waiting.
+                        check = if plugged {
+                            None
+                        } else {
+                            Some(check.unwrap_or(false) || seen_paused)
+                        };
                         plugged = false;
+                        seen_paused = false;
                         due = Some(due.map_or(settled, |due| due.merge(settled)));
+                    }
+                }
+                () = sleep_until(stayed), if stayed.is_some() => {
+                    if let Some((screen, _)) = candidate.take() {
+                        let external = self.applies.save_external(screen).await;
+                        if let Some(externals) = &self.externals {
+                            let _ = externals.send(external);
+                        }
                     }
                 }
                 // A trial that ended or a resume lets a look go ahead; other events only
@@ -446,7 +515,10 @@ impl MatchLoop {
         }
         let attempt = self
             .applies
-            .apply_automatic(Automatic::Matching { unchanged_from })
+            .apply_automatic(Automatic::Matching {
+                unchanged_from,
+                note_screen: due == Due::Always,
+            })
             .await;
         if let Some(setup) = attempt.setup {
             self.last = Some(setup);

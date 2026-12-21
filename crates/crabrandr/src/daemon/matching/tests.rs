@@ -45,6 +45,7 @@ const QUIET: Duration = Duration::from_secs(10);
 const OPEN: Option<LidReading> = Some(LidReading::Lid(LidState::Open));
 
 mod chooser;
+mod external;
 mod lid;
 mod notices;
 mod rescue;
@@ -243,6 +244,8 @@ struct Daemon {
     applies: Applies,
     pause: PauseState,
     looks: mpsc::UnboundedReceiver<Look>,
+    /// What became of each layout made outside the daemon that stayed.
+    externals: mpsc::UnboundedReceiver<External>,
     heard: mpsc::Receiver<Arc<[u8]>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -263,6 +266,15 @@ impl Daemon {
         Self::launch(config, pause, events, lid, None).await
     }
 
+    async fn start_debounced(
+        config: DisplayConfig,
+        pause: PauseState,
+        events: Events,
+        debounce: Duration,
+    ) -> Self {
+        Self::launch_debounced(config, pause, events, None, None, debounce).await
+    }
+
     async fn launch(
         config: DisplayConfig,
         pause: PauseState,
@@ -270,22 +282,36 @@ impl Daemon {
         lid: Option<crate::daemon::LidChanges>,
         chooser: Option<Arc<dyn crate::chooser::OpenChooser>>,
     ) -> Self {
+        Self::launch_debounced(config, pause, events, lid, chooser, DEBOUNCE).await
+    }
+
+    async fn launch_debounced(
+        config: DisplayConfig,
+        pause: PauseState,
+        events: Events,
+        lid: Option<crate::daemon::LidChanges>,
+        chooser: Option<Arc<dyn crate::chooser::OpenChooser>>,
+        debounce: Duration,
+    ) -> Self {
         let (queue, heard) = mpsc::channel(256);
         events.subscribe(queue, Arc::new(Notify::new()));
         let applies = Applies::start(config, events.clone(), pause.clone()).await;
         let (sender, looks) = mpsc::unbounded_channel();
+        let (external, externals) = mpsc::unbounded_channel();
         let config = MatchConfig {
-            debounce: DEBOUNCE,
+            debounce,
             lid,
             chooser,
         };
-        let matching =
-            MatchLoop::new(applies.clone(), events, config).observed(Intake::Poll(POLL), sender);
+        let matching = MatchLoop::new(applies.clone(), events, config)
+            .observed(Intake::Poll(POLL), sender)
+            .externals(external);
         let task = tokio::spawn(matching.run());
         Self {
             applies,
             pause,
             looks,
+            externals,
             heard,
             task,
         }
