@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use iced::{
-    Element, Length, Subscription, Task, Theme, system,
+    Application, Element, Length, Program, Subscription, Task, Theme, system,
     theme::Mode as Appearance,
     widget::{container, text},
 };
@@ -70,15 +70,16 @@ impl App {
         }
     }
 
-    /// The line the window shows.
+    /// The line the window shows. The daemon is looked for once, so the line says when:
+    /// one may start or stop later, and every apply looks again.
     pub fn status_line(&self) -> String {
         match &self.connection {
             Connection::Checking => "Looking for the crabrandr daemon…".to_owned(),
             Connection::Ready(Mode::Daemon) => {
-                "The crabrandr daemon is running: layouts are applied through it.".to_owned()
+                "At start, the crabrandr daemon was running.".to_owned()
             }
             Connection::Ready(Mode::Direct) => {
-                "No daemon is running: layouts are applied directly.".to_owned()
+                "At start, no crabrandr daemon was running.".to_owned()
             }
             Connection::Failed(error) => error.clone(),
         }
@@ -104,32 +105,117 @@ pub async fn probe(session: Arc<Session>) -> Result<Mode, String> {
         .unwrap_or_else(|error| Err(format!("cannot look for the daemon: {error}")))
 }
 
-/// Opens the window and runs until it is closed.
-pub fn run(session: Result<Arc<Session>, String>) -> iced::Result {
-    let boot = move || {
-        let appearance = system::theme().map(Message::AppearanceChanged);
-        let probed = match &session {
-            Ok(session) => Task::perform(probe(Arc::clone(session)), Message::Probed),
-            Err(_) => Task::none(),
-        };
-        (App::new(&session), Task::batch([appearance, probed]))
+/// The state at the start, and what is asked for at once: the system's light or dark
+/// preference and, with a session, where applies go.
+fn boot(session: &Result<Arc<Session>, String>) -> (App, Task<Message>) {
+    let appearance = system::theme().map(Message::AppearanceChanged);
+    let probed = match session {
+        Ok(session) => Task::perform(probe(Arc::clone(session)), Message::Probed),
+        Err(_) => Task::none(),
     };
-    iced::application(boot, App::update, App::view)
+    (App::new(session), Task::batch([appearance, probed]))
+}
+
+/// Everything iced is told about the window. Building it opens nothing, so the tests
+/// check this wiring itself.
+fn application(
+    session: Result<Arc<Session>, String>,
+) -> Application<impl Program<State = App, Message = Message, Theme = Theme>> {
+    iced::application(move || boot(&session), App::update, App::view)
         .title("crabrandr")
         .theme(App::theme)
         .subscription(App::subscription)
-        .run()
+}
+
+/// Opens the window and runs until it is closed.
+pub fn run(session: Result<Arc<Session>, String>) -> iced::Result {
+    application(session).run()
 }
 
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
+    use iced::{futures::StreamExt, window};
+    use iced_futures::{boxed_stream, subscription};
+    use iced_runtime::Action;
+
     use super::*;
     use crate::session::tests::{fake_daemon, harness};
 
     fn started() -> App {
         App::new(&Ok(Arc::new(harness().session)))
+    }
+
+    /// Runs the boot tasks as iced's runtime would, answering a request for the system's
+    /// preference with `system`; the messages they produce.
+    async fn run_boot(task: Task<Message>, system: Appearance) -> Vec<Message> {
+        let mut actions = iced_runtime::task::into_stream(task).expect("no boot task");
+        let mut messages = Vec::new();
+        while let Some(action) = actions.next().await {
+            match action {
+                Action::System(iced_runtime::system::Action::GetTheme(reply)) => {
+                    reply.send(system).unwrap();
+                }
+                Action::Output(message) => messages.push(message),
+                _ => panic!("unexpected boot action"),
+            }
+        }
+        messages
+    }
+
+    #[tokio::test]
+    async fn at_start_the_window_asks_for_the_preference_and_for_the_daemon() {
+        let h = harness();
+        fake_daemon(h.session.socket.as_deref().unwrap(), None);
+        let program = application(Ok(Arc::new(h.session)));
+        let (mut app, task) = program.boot();
+        let window = window::Id::unique();
+        assert_eq!(Program::theme(&program, &app, window), Some(Theme::Light));
+
+        for message in run_boot(task, Appearance::Dark).await {
+            let _ = program.update(&mut app, message);
+        }
+
+        assert_eq!(Program::theme(&program, &app, window), Some(Theme::Dark));
+        assert_eq!(app.connection(), &Connection::Ready(Mode::Daemon));
+    }
+
+    #[tokio::test]
+    async fn without_a_session_only_the_preference_is_asked_for() {
+        let program = application(Err("no session".to_owned()));
+        let (_, task) = program.boot();
+        let messages = run_boot(task, Appearance::Dark).await;
+        assert!(
+            matches!(messages[..], [Message::AppearanceChanged(Appearance::Dark)]),
+            "{messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_of_the_system_preference_changes_the_theme() {
+        let program = application(Err("no session".to_owned()));
+        let (mut app, _) = program.boot();
+        let window = window::Id::unique();
+
+        for (preference, theme) in [
+            (Appearance::Dark, Theme::Dark),
+            (Appearance::Light, Theme::Light),
+        ] {
+            // What the runtime does with an event: every recipe gets it as its input.
+            let recipes = subscription::into_recipes(Program::subscription(&program, &app));
+            let mut messages = Vec::new();
+            for recipe in recipes {
+                let event = subscription::Event::SystemThemeChanged(preference);
+                let events = boxed_stream(iced::futures::stream::iter([event]));
+                messages.extend(recipe.stream(events).collect::<Vec<_>>().await);
+            }
+            assert!(!messages.is_empty(), "nothing listens for {preference:?}");
+            for message in messages {
+                let _ = program.update(&mut app, message);
+            }
+            assert_eq!(Program::theme(&program, &app, window), Some(theme));
+        }
     }
 
     #[test]
@@ -154,10 +240,16 @@ mod tests {
 
         app.update(Message::Probed(Ok(Mode::Daemon)));
         assert_eq!(app.connection(), &Connection::Ready(Mode::Daemon));
-        assert!(app.status_line().contains("daemon is running"));
+        assert!(
+            app.status_line()
+                .contains("the crabrandr daemon was running")
+        );
 
         app.update(Message::Probed(Ok(Mode::Direct)));
-        assert!(app.status_line().contains("applied directly"));
+        assert!(
+            app.status_line()
+                .contains("no crabrandr daemon was running")
+        );
 
         app.update(Message::Probed(Err("it broke".to_owned())));
         assert_eq!(app.status_line(), "it broke");

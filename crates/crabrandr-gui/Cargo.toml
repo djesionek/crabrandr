@@ -26,5 +26,8 @@ iced = { version = "~0.14", default-features = false, features = [
 tokio = { version = "1.54.2", features = ["rt"] }
 
 [dev-dependencies]
+# To run the window's boot tasks and subscription in tests; the versions iced itself uses.
+iced_futures = "~0.14"
+iced_runtime = "~0.14"
 serde_json = "1"
 tokio = { version = "1.54.2", features = ["rt", "macros"] }

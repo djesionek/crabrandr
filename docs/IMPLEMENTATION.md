@@ -23,7 +23,7 @@ Versions and licences were checked on crates.io on 2026-12-19. All are compatibl
 | Errors / logging | `thiserror` in libraries, `anyhow` in binaries, `tracing` | Typed errors where callers branch on them (R-X11-3). |
 | Paths | Hand-written XDG lookup in the binary | `directories` pulls in `option-ext` (MPL-2.0), which `deny.toml` does not allow. The lookup is a few lines: `$XDG_CONFIG_HOME` or `~/.config`, relative values ignored. |
 | Notifications | `notify-rust` | R-Q-6. |
-| GUI | `iced` with its canvas widget | Decided in SPEC §1. |
+| GUI | `iced` 0.14 with the X11 backend and the software renderer (`tiny-skia`), no `wgpu`; its canvas widget (feature added with M5-01) | `iced` is decided in SPEC §1. Backend and renderer are an orchestrator ruling the owner can reverse: the tool must work without GPU drivers, and the spec has no Wayland in v1. |
 | Tray | open — spike M6-01 | i3bar shows XEmbed icons only; see SPEC §8 Q1. |
 | Daemon protocol | JSON lines over a Unix socket | Decided (SPEC §1): small, no extra dependency, scriptable and easy to test. |
 | Dependency policy | `cargo-deny` in CI | Enforces the licence rule and flags advisories. |
