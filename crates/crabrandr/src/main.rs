@@ -133,10 +133,23 @@ fn display_config() -> anyhow::Result<(
         restore: config.restore.clone(),
         settle: matching.debounce,
     };
-    let display = daemon::DisplayConfig {
+    // Without logind the lid state is unknown, which is not an error.
+    let lid = daemon::lid_reader(LogindLidSource::connect, nudge);
+    let display = display_for(&config, store_root, state_dir, lid);
+    Ok((display, matching, wm, config.tray))
+}
+
+/// What the daemon applies with, from the configuration. `lid` reads the lid state.
+fn display_for(
+    config: &Config,
+    store_root: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    lid: daemon::ReadLid,
+) -> daemon::DisplayConfig {
+    daemon::DisplayConfig {
         store_root,
         state_dir,
-        settings: crabrandr::engine::Settings::from_config(&config),
+        settings: crabrandr::engine::Settings::from_config(config),
         hooks: config.hooks.clone(),
         runner: Box::new(crabrandr::hooks::SystemRunner),
         // The error says what failed ("cannot connect to the X server: …"); the daemon puts
@@ -145,11 +158,25 @@ fn display_config() -> anyhow::Result<(
             let backend = X11Backend::connect(None)?;
             Ok(Box::new(backend) as Box<dyn crabrandr_core::backend::DisplayBackend>)
         }),
-        // Without logind the lid state is unknown, which is not an error.
-        lid: daemon::lid_reader(LogindLidSource::connect, nudge),
+        lid,
         notices: daemon::Notices::start(config.notifications),
-    };
-    Ok((display, matching, wm, config.tray))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn display(config: &str) -> daemon::DisplayConfig {
+        let config = Config::parse(config).unwrap();
+        display_for(&config, "store".into(), "state".into(), Box::new(|| None))
+    }
+
+    #[test]
+    fn the_notifications_setting_reaches_the_daemon() {
+        assert!(display("notifications = true").notices.is_enabled());
+        assert!(!display("notifications = false").notices.is_enabled());
+    }
 }
 
 fn real_main(cli: &Cli) -> anyhow::Result<()> {
