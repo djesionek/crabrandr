@@ -174,9 +174,10 @@ fn the_changelog_has_a_section_for_the_workspace_version() {
         changelog.lines().any(|l| l.starts_with(&heading)),
         "{heading}"
     );
-    // The section says what is not known to work yet.
+    // The section says what is not known to work yet, under its "Known open" part.
+    let at = changelog.find("### Known open").expect("### Known open");
+    let changelog = &changelog[at..];
     for open in [
-        "Known open",
         "Q8",
         "Hardware acceptance",
         "#25",
@@ -188,6 +189,16 @@ fn the_changelog_has_a_section_for_the_workspace_version() {
     ] {
         assert!(changelog.contains(open), "{open}");
     }
+}
+
+#[test]
+fn hardware_is_decided_before_publishing_can_be_switched_on() {
+    let text = fs::read_to_string(root().join("dist/RELEASING.md")).unwrap();
+    let hardware = text.find("hardware acceptance").expect("hardware bullet");
+    let switch = text
+        .find("`CRATES_IO_PUBLISH` to `true`")
+        .expect("switch bullet");
+    assert!(hardware < switch);
 }
 
 #[test]
