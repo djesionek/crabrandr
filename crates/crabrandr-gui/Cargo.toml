@@ -16,6 +16,7 @@ anyhow = "1"
 # Software renderer and X11 only: no GPU stack to build, and crabrandr is an X11 tool.
 # Pinned to the minor version (IMPLEMENTATION §7).
 iced = { version = "~0.14", default-features = false, features = [
+    "canvas",
     "crisp",
     "linux-theme-detection",
     "tiny-skia",
@@ -26,12 +27,13 @@ iced = { version = "~0.14", default-features = false, features = [
 tokio = { version = "1.54.2", features = ["rt"] }
 
 [dev-dependencies]
-# To lay out the view and to run the boot tasks and subscription in tests; the versions
+# To lay out and draw the views and to run the boot tasks and subscription in tests; the versions
 # iced itself uses.
 # A bundled font for the drawing tests, so they need none of the system's.
 iced = { version = "~0.14", default-features = false, features = ["fira-sans"] }
 iced_core = "~0.14"
 iced_futures = "~0.14"
+iced_graphics = "~0.14"
 iced_runtime = "~0.14"
 serde_json = "1"
 tokio = { version = "1.54.2", features = ["rt", "macros"] }
