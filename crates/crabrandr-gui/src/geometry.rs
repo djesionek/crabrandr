@@ -4,7 +4,7 @@
 //! Screen coordinates are whole pixels and may be negative while an output is being
 //! dragged. [`origin`] is what brings a finished layout back to 0,0.
 
-use crabrandr_core::model::{OutputSettings, Rotation, ScaleFactor};
+use crabrandr_core::model::OutputSettings;
 
 /// A part of the screen, in screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,22 +60,10 @@ impl Rect {
     }
 }
 
-/// The screen pixels an output with these settings covers: its mode, turned by the
-/// rotation, then multiplied by the scale and rounded up, as the X11 backend plans it.
+/// The screen pixels an output with these settings covers
+/// ([`OutputSettings::footprint`]).
 pub fn footprint(settings: &OutputSettings) -> (i64, i64) {
-    let (mut width, mut height) = (settings.mode.width, settings.mode.height);
-    if matches!(settings.rotation, Rotation::Left | Rotation::Right) {
-        (width, height) = (height, width);
-    }
-    let scaled = |pixels: u32, factor: ScaleFactor| {
-        let fixed = u64::from(pixels) * u64::from(factor.to_fixed());
-        // Below 2^47: a 32-bit size times a 31-bit factor, shifted by 16.
-        fixed.div_ceil(1 << 16) as i64
-    };
-    (
-        scaled(width, settings.scale.x),
-        scaled(height, settings.scale.y),
-    )
+    settings.footprint()
 }
 
 /// How the screen is shown on the canvas: scaled by `scale`, with the screen's 0,0 at

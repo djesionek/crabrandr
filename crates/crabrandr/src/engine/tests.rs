@@ -2529,6 +2529,8 @@ mod matching {
 
 mod migrate;
 
+mod panel_mode;
+
 // --- The chosen profile of a setup (R-PROF-9) --------------------------------------------
 
 mod choice {

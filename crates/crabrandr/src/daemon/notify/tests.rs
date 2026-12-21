@@ -21,7 +21,7 @@ use crabrandr_core::{
 use zbus::{OwnedVariant, connection};
 
 use super::*;
-use crate::engine::SeenSetup;
+use crate::engine::{Applied, SaveResult, SeenSetup};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -329,6 +329,40 @@ fn what_is_no_failure_is_not_told() {
         notices.attempted(&attempt(seen(Some("a"), "one"), result), None);
     }
     assert!(told(&received).is_empty());
+}
+
+#[test]
+fn an_apply_in_the_panels_preferred_mode_is_told_every_time() {
+    let (notices, received) = Notices::queued();
+    let applied = || {
+        let result = Ok(Matched::Applied {
+            profile: Some("a".to_owned()),
+            applied: Applied {
+                fingerprint: Fingerprint::new("one".to_owned()),
+                layout: Default::default(),
+                saved: SaveResult::Off,
+                problems: vec![
+                    RecordProblem::NotRemoved("x".to_owned()),
+                    RecordProblem::PanelMode("eDP-1: another mode".to_owned()),
+                ],
+            },
+        });
+        attempt(seen(Some("a"), "one"), result)
+    };
+    for _ in 0..2 {
+        notices.attempted(&applied(), None);
+        let notices: Vec<_> = received
+            .try_iter()
+            .map(|notice| (notice.summary, notice.body))
+            .collect();
+        assert_eq!(
+            notices,
+            [(
+                "Another panel mode was used".to_owned(),
+                "eDP-1: another mode".to_owned()
+            )]
+        );
+    }
 }
 
 #[test]
