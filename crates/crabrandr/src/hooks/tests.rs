@@ -732,16 +732,18 @@ fn hooks_report_correctly_when_sigchld_is_inherited_as_ignored() {
     );
     // Ignoring a signal is inherited across exec, so the test binary is re-run through an
     // `env` that ignores SIGCHLD: this process's own disposition stays untouched.
-    let mut child = Command::new("/usr/bin/env")
-        .args(["--ignore-signal=CHLD"])
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            SIGCHLD_HELPER_NAME,
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(SIGCHLD_MARKER, "1")
+    let mut env = Command::new("/usr/bin/env");
+    env.arg("--ignore-signal=CHLD")
+        .arg(std::env::current_exe().unwrap());
+    run_helper(env, SIGCHLD_HELPER_NAME, SIGCHLD_MARKER);
+}
+
+/// Runs the helper test `name` of this test binary with `marker` set, through `command`,
+/// which ends with the path of the binary, and fails if the helper did not pass.
+fn run_helper(mut command: Command, name: &str, marker: &str) {
+    let mut child = command
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(marker, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -786,4 +788,116 @@ fn hooks_report_correctly_when_sigchld_is_inherited_as_ignored() {
         out.contains("1 passed"),
         "the helper did not run:\n{out}\n{err}"
     );
+}
+
+/// Set in the environment of the re-run test binary, see `run_with_few_descriptors`.
+const FEW_FDS_MARKER: &str = "CRABRANDR_HOOKS_TEST_FEW_DESCRIPTORS";
+
+/// Re-runs the helper test `name` in a child that has SIGCHLD ignored and at most 32 file
+/// descriptors. This process's own limit and disposition stay untouched.
+fn run_with_few_descriptors(name: &str) {
+    assert!(
+        sh_available()
+            && std::path::Path::new("/usr/bin/env").exists()
+            && std::path::Path::new("/proc/self/status").exists(),
+        "this test needs /bin/sh, /usr/bin/env and /proc"
+    );
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .args([
+            "-c",
+            r#"ulimit -n 32 && exec /usr/bin/env --ignore-signal=CHLD "$0" "$@""#,
+        ])
+        .arg(std::env::current_exe().unwrap());
+    run_helper(shell, name, FEW_FDS_MARKER);
+}
+
+/// Opens files until the process has no descriptor left. Dropping one frees one.
+fn use_up_descriptors() -> Vec<fs::File> {
+    let mut files = Vec::new();
+    loop {
+        match fs::File::open("/dev/null") {
+            Ok(file) => files.push(file),
+            Err(error) => {
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(rustix::io::Errno::MFILE.raw_os_error()),
+                    "{error}"
+                );
+                return files;
+            }
+        }
+        assert!(files.len() < 64, "the descriptor limit is not low");
+    }
+}
+
+/// One hook run with the real runner, as an apply does it.
+fn run_real_hook() -> HookStatus {
+    let exec = HookExec::new(
+        hooks(&["/bin/sh -c 'exit 0'"], &[]),
+        HANG_GUARD,
+        Box::new(SystemRunner),
+    );
+    let fingerprint = Fingerprint::new("test");
+    let outcomes = exec.run(HookEvent::PreApply, None, context(&fingerprint));
+    statuses(&outcomes).remove(0)
+}
+
+/// Child half of `a_failed_sigchld_reset_is_tried_again_for_the_next_hook`.
+#[test]
+fn helper_runs_a_hook_without_descriptors_then_with_them() {
+    if std::env::var_os(FEW_FDS_MARKER).is_none() {
+        return;
+    }
+    let files = use_up_descriptors();
+    let status = run_real_hook();
+    assert!(
+        matches!(&status, HookStatus::SpawnFailed(why) if why.starts_with("could not reset SIGCHLD")),
+        "{status:?}"
+    );
+    drop(files);
+    assert!(sigchld_is_ignored(), "the failed reset changed SIGCHLD");
+    assert_eq!(run_real_hook(), HookStatus::Succeeded);
+    assert!(!sigchld_is_ignored(), "the reset was not tried again");
+}
+
+#[test]
+fn a_failed_sigchld_reset_is_tried_again_for_the_next_hook() {
+    run_with_few_descriptors("hooks::tests::helper_runs_a_hook_without_descriptors_then_with_them");
+}
+
+/// Child half of `a_panic_in_the_sigchld_reset_leaves_the_hook_not_started`. How many
+/// descriptors tokio takes before it creates the socket pair is its own business, so they
+/// are freed one at a time until a hook runs: one of the steps is the one that panics.
+#[test]
+fn helper_frees_descriptors_one_by_one_until_a_hook_runs() {
+    if std::env::var_os(FEW_FDS_MARKER).is_none() {
+        return;
+    }
+    let mut files = use_up_descriptors();
+    let mut panics = 0;
+    loop {
+        // Returning at all shows that nothing unwound out of the hook run.
+        match run_real_hook() {
+            HookStatus::Succeeded => break,
+            HookStatus::SpawnFailed(why) => {
+                if why.starts_with("could not reset SIGCHLD: it panicked: ") {
+                    assert!(why.contains("UnixStream"), "{why}");
+                    panics += 1;
+                }
+            }
+            status => panic!("unexpected: {status:?}"),
+        }
+        assert!(
+            files.pop().is_some(),
+            "no hook ran with all descriptors free"
+        );
+    }
+    assert!(panics > 0, "no step made the reset panic");
+    assert!(!sigchld_is_ignored(), "the reset did not happen");
+}
+
+#[test]
+fn a_panic_in_the_sigchld_reset_leaves_the_hook_not_started() {
+    run_with_few_descriptors("hooks::tests::helper_frees_descriptors_one_by_one_until_a_hook_runs");
 }
