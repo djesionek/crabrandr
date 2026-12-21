@@ -273,18 +273,25 @@ impl App {
     fn ended(&mut self, ended: Ended) -> bool {
         let kept = "Your changes are still in the editor.";
         let status = "`crabrandr status` tells more.";
+        let mut warned = Vec::new();
         let (line, dialog, reload) = match ended {
             Ended::Confirmed => ("Kept the new layout.".to_owned(), None, true),
-            Ended::Reverted => (
-                format!("Taken back: the layout from before is on screen again. {kept}"),
-                None,
-                false,
-            ),
-            Ended::TimedOut => (
-                format!("Not kept in time: the layout from before is on screen again. {kept}"),
-                None,
-                false,
-            ),
+            Ended::Reverted(warnings) => {
+                warned = warnings;
+                (
+                    format!("Taken back: the layout from before is on screen again. {kept}"),
+                    None,
+                    false,
+                )
+            }
+            Ended::TimedOut(warnings) => {
+                warned = warnings;
+                (
+                    format!("Not kept in time: the layout from before is on screen again. {kept}"),
+                    None,
+                    false,
+                )
+            }
             Ended::RevertFailed(why) => {
                 let line = "The layout could not be taken back; it is still shown, unsaved.";
                 let dialog = Dialog::new("Not taken back", vec![line.to_owned(), why]);
@@ -302,6 +309,15 @@ impl App {
                          crabrandr daemon starts."
                             .to_owned(),
                     ],
+                );
+                (line.to_owned(), Some(dialog), true)
+            }
+            Ended::RevertUnsure(why) => {
+                let line = "The layout could not be taken back, and what the screen shows now \
+                            is not known for sure.";
+                let dialog = Dialog::new(
+                    "Not taken back",
+                    vec![line.to_owned(), why, status.to_owned()],
                 );
                 (line.to_owned(), Some(dialog), true)
             }
@@ -328,6 +344,7 @@ impl App {
         // What a running trial needed saying does not outlast it.
         self.outcome.retain(|note| note != trial::NO_DAEMON_NOTE);
         self.outcome.push(line);
+        self.outcome.extend(warned);
         if let Some(dialog) = dialog {
             self.show(dialog);
         }

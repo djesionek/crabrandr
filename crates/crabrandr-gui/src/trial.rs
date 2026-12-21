@@ -24,6 +24,11 @@
 //! trial, and the next apply in this process or the next daemon start takes it back
 //! (SPEC §7 case 11); the window says so while the trial runs ([`NO_DAEMON_NOTE`]). So
 //! does a take-back that loses the connection to the display ([`Ended::RevertPending`]).
+//! A take-back that fails is judged as the daemon judges it: when the recovery the engine
+//! runs after a failed rollback brings the layout from before back, the trial was taken
+//! back; when the recovery fails, or a dark screen had to be lit, the screen is not known
+//! for sure ([`Ended::RevertUnsure`]); only otherwise is the trial's layout still shown
+//! ([`Ended::RevertFailed`]).
 //! A panic on the trial's thread ends the stream with [`Ended::Lost`].
 
 use std::{
@@ -36,7 +41,8 @@ use std::{
 use crabrandr::{
     client::{self, Client, Refused, Route, error_message, recovery_notes},
     engine::{
-        ApplyRequest, Engine, EngineError, LayoutSource, RevertReason, SystemClock, TrialEnd,
+        ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport,
+        RevertReason, SystemClock, TrialEnd,
     },
     protocol::{ApplyFailure, Event, Rollback, Target, TrialOutcome},
 };
@@ -71,6 +77,10 @@ pub struct Failure {
     pub message: String,
     /// Where an apply failed (R-X11-3), when it was one.
     pub detail: Option<ApplyFailure>,
+    /// What the screen shows now, when the end of the trial says it instead of the
+    /// rollback: after a take-back that failed, "the layout from before" would be the
+    /// layout on trial.
+    pub screen: Option<String>,
 }
 
 impl Failure {
@@ -78,6 +88,7 @@ impl Failure {
         Self {
             message: message.into(),
             detail: None,
+            screen: None,
         }
     }
 
@@ -88,6 +99,7 @@ impl Failure {
             Some(Refused(body)) => Self {
                 message: body.message.clone(),
                 detail: body.apply_failure(),
+                screen: None,
             },
             None => Self::plain(format!("{error:#}")),
         }
@@ -106,6 +118,7 @@ impl Failure {
         Self {
             message: error_message(error),
             detail,
+            screen: None,
         }
     }
 
@@ -131,22 +144,26 @@ impl Failure {
                 }
                 None => "Step: unknown".to_owned(),
             });
-            lines.push(
-                match detail.rollback {
-                    Rollback::NotNeeded => "Nothing was changed.",
-                    Rollback::Succeeded => "The layout from before is back.",
-                    Rollback::Failed => {
-                        "Restoring the layout from before failed too: the layout may be \
+            // What the screen shows is said below when the end of the trial says it.
+            if self.screen.is_none() {
+                lines.push(
+                    match detail.rollback {
+                        Rollback::NotNeeded => "Nothing was changed.",
+                        Rollback::Succeeded => "The layout from before is back.",
+                        Rollback::Failed => {
+                            "Restoring the layout from before failed too: the layout may be \
                          partly applied."
-                    }
-                    Rollback::Unknown => {
-                        "The connection to the display was lost: what the screen shows is \
+                        }
+                        Rollback::Unknown => {
+                            "The connection to the display was lost: what the screen shows is \
                          unknown."
+                        }
                     }
-                }
-                .to_owned(),
-            );
+                    .to_owned(),
+                );
+            }
         }
+        lines.extend(self.screen.clone());
         lines
     }
 }
@@ -157,10 +174,12 @@ impl Failure {
 pub enum Ended {
     /// Kept: the layout stays.
     Confirmed,
-    /// Taken back on request: the layout from before is back.
-    Reverted,
-    /// Not kept in time: the layout from before is back.
-    TimedOut,
+    /// Taken back on request: the layout from before is back. Problems that did not stop
+    /// that, one line each.
+    Reverted(Vec<String>),
+    /// Not kept in time: the layout from before is back. Problems that did not stop that,
+    /// one line each.
+    TimedOut(Vec<String>),
     /// It was to be taken back, but its layout is still shown, unsaved; why.
     RevertFailed(String),
     /// In this process: the connection to the display was lost while the layout was being
@@ -168,6 +187,9 @@ pub enum Ended {
     /// trial stays, and the next apply in this process or the next daemon start takes it
     /// back (SPEC §7 case 11).
     RevertPending(String),
+    /// In this process: taking the layout back failed, and what came after it (a recovery
+    /// that failed, a dark screen lit) leaves the screen not known for sure; why.
+    RevertUnsure(String),
     /// The daemon ended the trial with an outcome this build does not know.
     Unknown,
     /// The trial could not be followed to its end: the connection that followed it
@@ -439,8 +461,8 @@ fn wait_for_end(watcher: &mut Client) -> Ended {
             Ok(Event::TrialEnded { outcome, message }) if started => {
                 return match outcome {
                     TrialOutcome::Confirmed => Ended::Confirmed,
-                    TrialOutcome::Reverted => Ended::Reverted,
-                    TrialOutcome::TimedOut => Ended::TimedOut,
+                    TrialOutcome::Reverted => Ended::Reverted(Vec::new()),
+                    TrialOutcome::TimedOut => Ended::TimedOut(Vec::new()),
                     TrialOutcome::RevertFailed => Ended::RevertFailed(
                         message.unwrap_or_else(|| "the daemon did not say why".to_owned()),
                     ),
@@ -513,18 +535,20 @@ fn in_process(session: &Session, layout: Layout, timeout_secs: u32, out: &Out) {
     loop {
         let lid = (session.lid)();
         let wait = deadline.saturating_duration_since(Instant::now());
-        let (result, reply) = match received.recv_timeout(wait) {
-            Ok(Command::Confirm(reply)) => (engine.confirm(backend, lid), Some(reply)),
-            Ok(Command::Revert(reply)) => (engine.revert(backend, lid), Some(reply)),
+        // Whether a take-back here is one because the time is up: only a confirm that came
+        // too late, or the timer, takes the trial back then.
+        let (result, reply, expired) = match received.recv_timeout(wait) {
+            Ok(Command::Confirm(reply)) => (engine.confirm(backend, lid), Some(reply), true),
+            Ok(Command::Revert(reply)) => (engine.revert(backend, lid), Some(reply), false),
             // Nobody can keep it any more.
-            Err(mpsc::RecvTimeoutError::Disconnected) => (engine.revert(backend, lid), None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => (engine.revert(backend, lid), None, false),
             Err(mpsc::RecvTimeoutError::Timeout) => match engine.poll(backend, lid) {
                 Ok(None) => continue,
-                Ok(Some(end)) => (Ok(end), None),
-                Err(error) => (Err(error), None),
+                Ok(Some(end)) => (Ok(end), None, true),
+                Err(error) => (Err(error), None, true),
             },
         };
-        let (answer, ended) = settle(result, engine.trial_deadline().is_none());
+        let (answer, ended) = settle(result, engine.trial_deadline().is_none(), expired);
         if let Some(reply) = reply {
             let _ = reply.send(answer);
         }
@@ -537,8 +561,13 @@ fn in_process(session: &Session, layout: Layout, timeout_secs: u32, out: &Out) {
 }
 
 /// What the engine's answer means for the one who asked, and how the trial ended, if it
-/// did (`over`).
-fn settle(result: Result<TrialEnd, EngineError>, over: bool) -> (Answer, Option<Ended>) {
+/// did (`over`). `expired` says whether the trial was being taken back because its time
+/// was up (the timer, a late confirm) rather than on request.
+fn settle(
+    result: Result<TrialEnd, EngineError>,
+    over: bool,
+    expired: bool,
+) -> (Answer, Option<Ended>) {
     match result {
         Ok(TrialEnd::Confirmed(_, problems)) => (
             Ok(problems.iter().map(ToString::to_string).collect()),
@@ -548,39 +577,123 @@ fn settle(result: Result<TrialEnd, EngineError>, over: bool) -> (Answer, Option<
             reason,
             record_problem,
         }) => {
-            let warnings: Vec<String> = record_problem.iter().map(ToString::to_string).collect();
-            match reason {
-                RevertReason::Requested => (Ok(warnings), Some(Ended::Reverted)),
-                RevertReason::Expired => {
-                    let mut message = "too late: the time was up".to_owned();
-                    for warning in warnings {
-                        message.push_str("; ");
-                        message.push_str(&warning);
-                    }
-                    (Err(Failure::plain(message)), Some(Ended::TimedOut))
-                }
-            }
+            let warnings = record_problem.iter().map(ToString::to_string).collect();
+            let (answer, ended) = back(reason == RevertReason::Expired, warnings);
+            (answer, Some(ended))
         }
         // Confirmed, then the save failed: the layout stays.
         Err(error @ EngineError::Save(_)) => {
             (Err(Failure::of_engine(&error)), Some(Ended::Confirmed))
         }
-        // The screen is unknown and the record stays for the next recovery.
-        Err(
-            error @ EngineError::Apply {
-                error: ApplyError::Backend(BackendError::ConnectionLost(_)),
-                ..
-            },
-        ) if over => (
-            Err(Failure::of_engine(&error)),
-            Some(Ended::RevertPending(error_message(&error))),
-        ),
-        Err(error) if over => (
-            Err(Failure::of_engine(&error)),
-            Some(Ended::RevertFailed(error_message(&error))),
-        ),
+        Err(error) if over => {
+            let (answer, ended) = take_back_failed(&error, expired);
+            (answer, Some(ended))
+        }
         Err(error) => (Err(Failure::of_engine(&error)), None),
     }
+}
+
+/// The layout from before the trial is back (`warnings`, one line each, did not stop
+/// that): the answer to the one who asked, and the end.
+fn back(expired: bool, warnings: Vec<String>) -> (Answer, Ended) {
+    if expired {
+        (
+            Err(Failure::plain("too late: the time was up")),
+            Ended::TimedOut(warnings),
+        )
+    } else {
+        (Ok(Vec::new()), Ended::Reverted(warnings))
+    }
+}
+
+/// How a trial ended whose take-back failed with `error`, judged as the daemon judges it,
+/// with the answer to the one who asked. Every sentence said of the screen must be known
+/// to be true:
+///
+/// - The connection to the display was lost while the record stays: the screen is unknown
+///   and the next recovery takes the trial back ([`Ended::RevertPending`]).
+/// - The rollback failed and the recovery the engine ran at once brought the layout from
+///   before back, leaving an output lit: taken back, with a warning.
+/// - The recovery failed otherwise, or a dark screen was lit: the screen is not known for
+///   sure ([`Ended::RevertUnsure`]).
+/// - Otherwise the take-back failed in a known state, its rollback put the trial's layout
+///   back and the record is gone: it is still shown ([`Ended::RevertFailed`]).
+fn take_back_failed(error: &EngineError, expired: bool) -> (Answer, Ended) {
+    let why = error_message(error);
+    let EngineError::Apply {
+        error: apply,
+        recovery,
+        ..
+    } = error
+    else {
+        return failed_take_back(error, SCREEN_UNSURE, Ended::RevertUnsure(why));
+    };
+    let pending = || failed_take_back(error, SCREEN_UNKNOWN, Ended::RevertPending(why.clone()));
+    let unsure = || failed_take_back(error, SCREEN_UNSURE, Ended::RevertUnsure(why.clone()));
+    match (apply, recovery.as_deref()) {
+        (ApplyError::Backend(BackendError::ConnectionLost(_)), _) => pending(),
+        (ApplyError::RollbackFailed { .. }, Some(Ok(report))) if previous_back(report) => {
+            let mut warning = format!(
+                "taking the layout back failed at first ({apply}); the recovery that followed \
+                 brought the layout from before the trial back"
+            );
+            // What the rescue did and a record left behind, not the record's outcome
+            // said above.
+            let (rest, _) = recovery_notes(&RecoveryReport {
+                record: None,
+                ..report.clone()
+            });
+            for note in rest {
+                warning.push_str("; ");
+                warning.push_str(&note);
+            }
+            back(expired, vec![warning])
+        }
+        (ApplyError::RollbackFailed { .. }, Some(Err(recovered)))
+            if lost_with_record(recovered) =>
+        {
+            pending()
+        }
+        (ApplyError::RollbackFailed { .. }, _) => unsure(),
+        // A dark screen was lit, or lighting one failed: the trial's layout is not what
+        // is shown.
+        (_, Some(Ok(report))) if report.rescue.is_some() => unsure(),
+        _ => failed_take_back(error, SCREEN_TRIAL_SHOWN, Ended::RevertFailed(why.clone())),
+    }
+}
+
+/// What the dialog says the screen shows after a take-back that failed, by its end.
+const SCREEN_TRIAL_SHOWN: &str = "The layout on trial is still shown, unsaved.";
+const SCREEN_UNKNOWN: &str =
+    "The connection to the display was lost: what the screen shows is unknown.";
+const SCREEN_UNSURE: &str = "What the screen shows now is not known for sure.";
+
+fn failed_take_back(error: &EngineError, screen: &str, ended: Ended) -> (Answer, Ended) {
+    let mut failure = Failure::of_engine(error);
+    failure.screen = Some(screen.to_owned());
+    (Err(failure), ended)
+}
+
+/// Whether a recovery run after a failed rollback brought the layout from before back and
+/// left an output lit, as the daemon's take-back judges it.
+fn previous_back(report: &RecoveryReport) -> bool {
+    matches!(
+        report.record,
+        Some(RecordOutcome::PreviousShown | RecordOutcome::Reapplied(Ok(())))
+    ) && !recovery_notes(report).1
+}
+
+/// Whether a recovery failed on a lost connection before it settled the record, which
+/// then stays for the next recovery.
+fn lost_with_record(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::Query(BackendError::ConnectionLost(_))
+            | EngineError::Apply {
+                error: ApplyError::Backend(BackendError::ConnectionLost(_)),
+                ..
+            }
+    )
 }
 
 #[cfg(test)]

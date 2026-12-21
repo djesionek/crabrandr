@@ -148,7 +148,7 @@ fn without_a_daemon_the_window_says_a_kill_leaves_the_layout_while_the_trial_run
     }));
     assert!(app.notes().contains(&note), "{:?}", app.notes());
 
-    app.update(Message::Trial(Update::Ended(Ended::Reverted)));
+    app.update(Message::Trial(Update::Ended(Ended::Reverted(Vec::new()))));
 
     assert!(!app.notes().contains(&note), "{:?}", app.notes());
 }
@@ -203,7 +203,7 @@ fn closing_the_window_takes_a_running_trial_back_and_closes_once_it_ended() {
         Effect::Nothing
     ));
     assert!(matches!(
-        app.update(Message::Trial(Update::Ended(Ended::Reverted))),
+        app.update(Message::Trial(Update::Ended(Ended::Reverted(Vec::new())))),
         Effect::Exit
     ));
 }
@@ -260,11 +260,11 @@ fn after(ended: Ended) -> (Vec<String>, Option<Dialog>, bool, App) {
 fn a_layout_taken_back_leaves_the_edits_to_try_again() {
     for (ended, said) in [
         (
-            Ended::Reverted,
+            Ended::Reverted(Vec::new()),
             "Taken back: the layout from before is on screen again.",
         ),
         (
-            Ended::TimedOut,
+            Ended::TimedOut(Vec::new()),
             "Not kept in time: the layout from before is on screen again.",
         ),
     ] {
@@ -278,6 +278,19 @@ fn a_layout_taken_back_leaves_the_edits_to_try_again() {
             .unwrap()
             .primary;
         assert!(primary, "the edit was lost");
+    }
+}
+
+#[test]
+fn what_did_not_stop_a_take_back_is_said_with_it() {
+    let warning = "taking the layout back failed at first; it was applied again".to_owned();
+    for ended in [
+        Ended::Reverted(vec![warning.clone()]),
+        Ended::TimedOut(vec![warning.clone()]),
+    ] {
+        let (notes, dialog, reload, _) = after(ended);
+        assert!(notes.contains(&warning), "{notes:?}");
+        assert_eq!((dialog, reload), (None, false));
     }
 }
 
@@ -307,6 +320,11 @@ fn an_end_other_than_taken_back_is_never_shown_as_one() {
             "The trial could not be followed to its end: the daemon closed the connection",
         ),
         (
+            Ended::RevertUnsure("recovery failed: DP-1 is gone".to_owned()),
+            "Not taken back",
+            "recovery failed: DP-1 is gone",
+        ),
+        (
             Ended::RevertPending("the connection to the display was lost".to_owned()),
             "Not taken back",
             "The connection to the display was lost while taking the layout back: what the \
@@ -327,7 +345,7 @@ fn an_end_other_than_taken_back_is_never_shown_as_one() {
             assert!(!said.contains(claim), "{ended:?} said {said:?}");
         }
         // Lost on the way back: nobody knows what the screen shows.
-        if matches!(ended, Ended::RevertPending(_)) {
+        if matches!(ended, Ended::RevertPending(_) | Ended::RevertUnsure(_)) {
             assert!(!said.contains("still shown"), "{said:?}");
         }
         assert!(reload, "{ended:?}");
@@ -343,6 +361,7 @@ fn the_answer_and_the_end_of_a_trial_never_hide_each_other() {
             step: Some("configure".to_owned()),
             rollback: Rollback::Failed,
         }),
+        screen: None,
     };
     let answered = Message::Answered(Ask::TakeBack, Err(failure.clone()));
     let ended = || {
@@ -383,6 +402,7 @@ fn a_failed_apply_is_a_dialog_naming_the_output_and_the_step() {
             step: Some("configure".to_owned()),
             rollback: Rollback::Succeeded,
         }),
+        screen: None,
     };
 
     app.update(Message::Trial(Update::Refused(failure.clone())));

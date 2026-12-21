@@ -138,7 +138,7 @@ async fn in_process_taking_back_brings_the_layout_before_back() {
 
     assert_eq!(control.revert(), Ok(Vec::new()));
 
-    assert_eq!(ended(next(&mut updates).await), Ended::Reverted);
+    assert_eq!(ended(next(&mut updates).await), Ended::Reverted(Vec::new()));
     assert_eq!(shown_at(&h), 0);
     // Nothing was saved.
     let profiles = ProfileStore::new(&h.session.store_root).profiles().list();
@@ -172,7 +172,7 @@ async fn in_process_the_layout_is_taken_back_when_the_time_is_up() {
     assert!(deadline <= Instant::now() + Duration::from_secs(1));
 
     // Nobody asks: the worker keeps the deadline itself.
-    assert_eq!(ended(next(&mut updates).await), Ended::TimedOut);
+    assert_eq!(ended(next(&mut updates).await), Ended::TimedOut(Vec::new()));
     assert_eq!(shown_at(&h), 0);
     assert!(Instant::now() >= deadline);
     assert_eq!(
@@ -192,7 +192,7 @@ async fn in_process_dropping_the_control_takes_the_trial_back_before_it_returns(
     drop(control);
 
     assert_eq!(shown_at(&h), 0);
-    assert_eq!(ended(next(&mut updates).await), Ended::Reverted);
+    assert_eq!(ended(next(&mut updates).await), Ended::Reverted(Vec::new()));
 }
 
 #[tokio::test]
@@ -249,6 +249,177 @@ async fn in_process_a_revert_that_loses_the_display_leaves_the_screen_unknown() 
     assert!(record.exists(), "the record of the trial is gone");
 }
 
+/// A backend on `display` that calls `then` once an apply failed and so did its rollback,
+/// before the engine's recovery runs.
+struct AfterRollbackFailure {
+    inner: crabrandr_core::backend::fake::FakeBackend,
+    display: crabrandr_core::backend::fake::FakeDisplay,
+    then: fn(&crabrandr_core::backend::fake::FakeDisplay),
+}
+
+impl DisplayBackend for AfterRollbackFailure {
+    fn query(&self) -> Result<Vec<crabrandr_core::model::Output>, BackendError> {
+        self.inner.query()
+    }
+
+    fn capabilities(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<ConnectorName, crabrandr_core::model::Capabilities>,
+        BackendError,
+    > {
+        self.inner.capabilities()
+    }
+
+    fn apply(&mut self, layout: &crabrandr_core::model::ResolvedLayout) -> Result<(), ApplyError> {
+        let result = self.inner.apply(layout);
+        if matches!(result, Err(ApplyError::RollbackFailed { .. })) {
+            (self.then)(&self.display);
+        }
+        result
+    }
+
+    fn subscribe(&self) -> Result<crabrandr_core::backend::EventReceiver, BackendError> {
+        self.inner.subscribe()
+    }
+}
+
+/// Starts a trial on `h`'s display whose take-back fails on DP-1 and whose rollback fails
+/// too; `then` runs on the display right after that, before the recovery.
+fn start_failing_back(
+    h: &Harness,
+    then: fn(&crabrandr_core::backend::fake::FakeDisplay),
+) -> impl Stream<Item = Update> + Unpin {
+    let mut session = session_of(h);
+    let display = h.display.clone();
+    session.connect = Box::new(move || {
+        Ok(Box::new(AfterRollbackFailure {
+            inner: display.backend(),
+            display: display.clone(),
+            then,
+        }))
+    });
+    let (seen, layout) = edited(&session);
+    Box::pin(start(Arc::new(session), seen, layout))
+}
+
+fn arm_failing_back(h: &Harness) {
+    h.display.fail_apply_at(
+        Step::on(ConnectorName::new("DP-1"), ApplyStep::Configure),
+        "monitor unplugged",
+    );
+    h.display.fail_rollback("the rollback says no");
+}
+
+fn record_of(h: &Harness) -> std::path::PathBuf {
+    h.session
+        .state_dir
+        .join(crabrandr_core::recovery::JOURNAL_FILE)
+}
+
+#[tokio::test]
+async fn in_process_a_take_back_the_recovery_completed_is_taken_back_with_a_warning() {
+    let h = quiet();
+    let mut updates = start_failing_back(&h, |_| {});
+    let (control, ..) = started(next(&mut updates).await);
+    arm_failing_back(&h);
+
+    assert_eq!(control.revert(), Ok(Vec::new()));
+
+    match ended(next(&mut updates).await) {
+        Ended::Reverted(warnings) => {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("the rollback says no"), "{warnings:?}");
+            assert!(warnings[0].contains("the trial back"), "{warnings:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(shown_at(&h), 0);
+    assert!(!record_of(&h).exists(), "the record of the trial stays");
+}
+
+#[tokio::test]
+async fn in_process_a_late_take_back_the_recovery_completed_is_timed_out() {
+    let mut h = quiet();
+    h.session.settings.confirm_timeout = Duration::from_secs(1);
+    let mut updates = start_failing_back(&h, |_| {});
+    let (_control, ..) = started(next(&mut updates).await);
+    arm_failing_back(&h);
+
+    // Nobody asks: the timer takes it back.
+    match ended(next(&mut updates).await) {
+        Ended::TimedOut(warnings) => assert_eq!(warnings.len(), 1, "{warnings:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(shown_at(&h), 0);
+}
+
+#[tokio::test]
+async fn in_process_a_recovery_that_loses_the_display_leaves_the_revert_pending() {
+    let h = quiet();
+    let mut updates = start_failing_back(&h, |display| display.drop_connection());
+    let (control, ..) = started(next(&mut updates).await);
+    arm_failing_back(&h);
+
+    let lines = control.revert().unwrap_err().lines();
+
+    assert_eq!(lines.last().map(String::as_str), Some(SCREEN_UNKNOWN));
+    assert!(
+        !lines.iter().any(|line| line.contains("is back")),
+        "{lines:?}"
+    );
+    assert!(matches!(
+        ended(next(&mut updates).await),
+        Ended::RevertPending(_)
+    ));
+    assert!(record_of(&h).exists(), "the record of the trial is gone");
+}
+
+#[tokio::test]
+async fn in_process_a_recovery_that_fails_leaves_the_screen_unsure() {
+    let h = quiet();
+    let mut updates = start_failing_back(&h, |display| {
+        display.fail_apply_at(
+            Step::on(ConnectorName::new("DP-1"), ApplyStep::Configure),
+            "still unplugged",
+        );
+    });
+    let (control, ..) = started(next(&mut updates).await);
+    arm_failing_back(&h);
+
+    let lines = control.revert().unwrap_err().lines();
+
+    assert_eq!(lines.last().map(String::as_str), Some(SCREEN_UNSURE));
+    assert!(
+        !lines.iter().any(|line| line.contains("is back")),
+        "{lines:?}"
+    );
+    match ended(next(&mut updates).await) {
+        Ended::RevertUnsure(why) => assert!(why.contains("still unplugged"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn in_process_a_failed_take_back_that_lit_a_dark_screen_is_not_said_to_show_the_trial() {
+    let h = quiet();
+    let mut updates = start_on(&h);
+    let (control, ..) = started(next(&mut updates).await);
+    h.display.switch_off_all();
+    h.display.fail_apply_at(
+        Step::on(ConnectorName::new("DP-1"), ApplyStep::Configure),
+        "monitor unplugged",
+    );
+
+    let lines = control.revert().unwrap_err().lines();
+
+    assert_eq!(lines.last().map(String::as_str), Some(SCREEN_UNSURE));
+    match ended(next(&mut updates).await) {
+        Ended::RevertUnsure(why) => assert!(why.contains("switched on"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn only_a_refused_layout_is_said_to_have_failed_before_the_first_step() {
     let failure = |rollback| {
@@ -258,6 +429,7 @@ fn only_a_refused_layout_is_said_to_have_failed_before_the_first_step() {
                 rollback,
                 ..ApplyFailure::REFUSED
             }),
+            screen: None,
         }
         .lines()
     };
@@ -409,11 +581,14 @@ fn a_confirmation_too_late_is_a_trial_timed_out() {
         reason,
         record_problem: None,
     };
-    let (answer, ended) = settle(Ok(reverted(RevertReason::Expired)), true);
-    assert_eq!(ended, Some(Ended::TimedOut));
+    let (answer, ended) = settle(Ok(reverted(RevertReason::Expired)), true, true);
+    assert_eq!(ended, Some(Ended::TimedOut(Vec::new())));
     assert_eq!(answer, Err(Failure::plain("too late: the time was up")));
-    let (answer, ended) = settle(Ok(reverted(RevertReason::Requested)), true);
-    assert_eq!((answer, ended), (Ok(Vec::new()), Some(Ended::Reverted)));
+    let (answer, ended) = settle(Ok(reverted(RevertReason::Requested)), true, false);
+    assert_eq!(
+        (answer, ended),
+        (Ok(Vec::new()), Some(Ended::Reverted(Vec::new())))
+    );
 }
 
 #[test]
@@ -421,7 +596,7 @@ fn a_failure_that_leaves_the_trial_running_does_not_end_it() {
     let error = EngineError::Journal(crabrandr_core::recovery::JournalError::Invalid(
         "disk full".to_owned(),
     ));
-    let (answer, ended) = settle(Err(error), false);
+    let (answer, ended) = settle(Err(error), false, false);
     assert!(answer.is_err());
     assert_eq!(ended, None);
 }
@@ -599,8 +774,8 @@ async fn through_the_daemon_a_countdown_longer_than_the_limit_is_cut_to_it() {
 async fn through_the_daemon_the_end_is_what_the_daemon_said() {
     let cases = [
         (json!({"outcome": "confirmed"}), Ended::Confirmed),
-        (json!({"outcome": "reverted"}), Ended::Reverted),
-        (json!({"outcome": "timed_out"}), Ended::TimedOut),
+        (json!({"outcome": "reverted"}), Ended::Reverted(Vec::new())),
+        (json!({"outcome": "timed_out"}), Ended::TimedOut(Vec::new())),
         (
             json!({"outcome": "revert_failed", "message": "DP-2 is gone"}),
             Ended::RevertFailed("DP-2 is gone".to_owned()),
@@ -634,7 +809,7 @@ async fn through_the_daemon_the_end_comes_without_a_request_when_the_time_is_up(
     daemon.send(&json!({"event": "applied", "by": "daemon", "profile": null}));
     daemon.send(&json!({"event": "trial_ended", "outcome": "timed_out"}));
 
-    assert_eq!(ended(next(&mut updates).await), Ended::TimedOut);
+    assert_eq!(ended(next(&mut updates).await), Ended::TimedOut(Vec::new()));
 }
 
 #[tokio::test]
@@ -664,7 +839,7 @@ async fn through_the_daemon_a_late_confirmation_is_refused_and_the_end_is_the_da
         control.confirm(),
         Err(Failure::plain("the confirmation came too late"))
     );
-    assert_eq!(ended(next(&mut updates).await), Ended::TimedOut);
+    assert_eq!(ended(next(&mut updates).await), Ended::TimedOut(Vec::new()));
 }
 
 #[tokio::test]
@@ -719,6 +894,7 @@ fn a_failure_without_an_apply_is_its_message_alone() {
             step: Some("primary".to_owned()),
             rollback: Rollback::Unknown,
         }),
+        screen: None,
     };
     assert_eq!(
         unknown.lines()[3],
