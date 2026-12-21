@@ -330,5 +330,6 @@ pub fn display_config(dir: &Path, display: &FakeDisplay) -> DisplayConfig {
                 crabrandr_core::lid::LidState::Open,
             ))
         }),
+        notices: Default::default(),
     }
 }

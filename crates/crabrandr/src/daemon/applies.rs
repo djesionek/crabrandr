@@ -102,7 +102,7 @@ use tokio::{
 };
 
 use super::{
-    Events, LookEnd, PauseState, Resumed,
+    Events, LookEnd, Notices, PauseState, Resumed,
     link::{Watched, WmLink},
 };
 use crate::{
@@ -153,6 +153,8 @@ pub struct DisplayConfig {
     pub runner: Box<dyn ProcessRunner>,
     pub connect: Connect,
     pub lid: ReadLid,
+    /// Where failures of what the daemon does by itself are told (R-Q-6).
+    pub notices: Notices,
 }
 
 /// The engine's clock: the runtime's time, as read right before the engine call.
@@ -217,6 +219,7 @@ struct Worker {
     events: Vec<Event>,
     /// Told of every apply, for the window manager task (R-WM-2).
     link: WmLink,
+    notices: Notices,
     /// The [`apply_lock`] of `state_dir`, once taken; held until the daemon exits.
     apply_lock: Option<std::fs::File>,
     state_dir: PathBuf,
@@ -432,6 +435,7 @@ impl Worker {
     /// is applied `status` and a `revert` say so too.
     fn end_unreverted(&mut self, why: String) -> Event {
         tracing::error!(%why, "the trial cannot be taken back; its layout stays");
+        self.notices.unreverted(&why);
         self.revert_failed = Some(why.clone());
         self.late_revert = None;
         self.dropped = None;
@@ -880,6 +884,7 @@ impl Applies {
             rescue_failed: false,
             events: Vec::new(),
             link: link.clone(),
+            notices: config.notices,
         };
         Self {
             worker: Arc::new(AsyncMutex::new(worker)),
@@ -1158,6 +1163,7 @@ impl Applies {
                         }
                     }
                 };
+                worker.notices.attempted(&attempt, named.as_deref());
                 let fingerprint =
                     attempt
                         .fingerprint()

@@ -141,6 +141,7 @@ fn display_config() -> anyhow::Result<(daemon::DisplayConfig, daemon::MatchConfi
             Ok(Box::new(backend) as Box<dyn crabrandr_core::backend::DisplayBackend>)
         }),
         lid: Box::new(move || lid.as_ref().and_then(|source| source.current().ok())),
+        notices: daemon::Notices::start(config.notifications),
     };
     Ok((display, matching, wm))
 }

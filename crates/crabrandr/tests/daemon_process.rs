@@ -47,9 +47,13 @@ fn isolate<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
     command
         .env_remove("DISPLAY")
         .env_remove("I3SOCK")
-        // No daemon under test reaches the machine's logind.
+        // No daemon under test reaches the machine's logind or notification service.
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}", home.join("no-bus").display()),
+        )
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={}", home.join("no-bus").display()),
         )
         .env("HOME", home)
