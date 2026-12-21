@@ -192,6 +192,11 @@ impl Panel {
         self.replace
     }
 
+    /// Whether the notes include a warning of the parser, which the user is to read.
+    pub fn has_warnings(&self) -> bool {
+        self.notes.iter().any(|note| note.starts_with("Warning: "))
+    }
+
     pub fn notes(&self) -> &[String] {
         &self.notes
     }
@@ -425,11 +430,12 @@ impl Panel {
     }
 }
 
-/// Whether `typed` can be the name of a new script: not a folder, and not only `.sh`.
+/// Whether `typed` can be the name of a new script: not a folder, and not only `.sh` or
+/// spaces.
 fn names_a_file(typed: &str) -> bool {
     let last = typed.rsplit('/').next().unwrap_or(typed);
     let stem = last.strip_suffix(".sh").unwrap_or(last);
-    typed != "~" && !matches!(stem, "" | "." | "..")
+    typed != "~" && !matches!(stem.trim(), "" | "." | "..")
 }
 
 /// The folders, but for hidden ones, and the `*.sh` files of `folder`, folders first, each

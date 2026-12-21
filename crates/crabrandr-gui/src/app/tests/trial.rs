@@ -256,7 +256,7 @@ fn a_window_asked_to_close_stays_when_the_trial_never_started() {
 }
 
 fn no_waiting_lines(dialog: &Dialog) {
-    for line in STILL_TRIAL.iter().chain(&STILL_SCRIPT) {
+    for line in STILL_TRIAL.iter().chain(&STILL_SCRIPT).chain(&STILL_KEEP) {
         assert!(!dialog.lines.iter().any(|said| said == line), "{dialog:?}");
     }
 }
@@ -323,6 +323,102 @@ fn a_window_closing_while_keeping_hears_whether_the_layout_was_saved() {
                 assert_eq!(dialog.lines, ["the profile was not saved"]);
             }
         }
+    }
+}
+
+/// A window asked to close with Keep asked and its trial ended, the answer not come.
+fn awaiting_the_answer_to_keep() -> App {
+    let mut app = loaded();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+    app.update(Message::Ask(Ask::Keep));
+    app.update(Message::CloseRequested);
+    app.update(Message::Trial(Update::Ended(Ended::Confirmed)));
+    app
+}
+
+#[test]
+fn an_answer_to_keep_that_never_comes_is_waited_for_and_then_said_so() {
+    let mut app = awaiting_the_answer_to_keep();
+    // Asking again does not quit at once.
+    assert!(matches!(
+        app.update(Message::CloseRequested),
+        Effect::Nothing
+    ));
+    waited(&mut app);
+    assert_eq!(app.dialog().unwrap().lines, STILL_KEEP);
+    assert!(matches!(
+        app.update(Message::CloseRequested),
+        Effect::Abandon
+    ));
+}
+
+#[test]
+fn a_notice_of_a_trial_that_has_not_ended_goes_when_the_trial_ends_awaiting_keep() {
+    let mut app = loaded();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+    app.update(Message::Ask(Ask::Keep));
+    app.update(Message::CloseRequested);
+    waited(&mut app);
+    assert_eq!(app.dialog().unwrap().lines, STILL_TRIAL);
+
+    app.update(Message::Trial(Update::Ended(Ended::Confirmed)));
+
+    assert_eq!(app.dialog(), None);
+    // The wait for the answer is a new one, with its own notice.
+    assert!(matches!(
+        app.update(Message::CloseRequested),
+        Effect::Nothing
+    ));
+    waited(&mut app);
+    assert_eq!(app.dialog().unwrap().lines, STILL_KEEP);
+}
+
+#[test]
+fn a_take_back_answered_already_ended_is_no_failure() {
+    let mut app = loaded();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+    app.update(Message::Ask(Ask::TakeBack));
+    let late = Failure::plain(crate::trial::ALREADY_ENDED);
+    app.update(Message::Answered(Ask::TakeBack, Err(late.clone())));
+    assert_eq!(app.dialog(), None);
+    app.update(Message::Trial(Update::Ended(Ended::Reverted(Vec::new()))));
+    assert_eq!(app.dialog(), None);
+
+    // Any other failure of a take-back, and the same words for a Keep, are said.
+    for (ask, failure) in [
+        (Ask::TakeBack, Failure::plain("the display is gone")),
+        (Ask::Keep, late),
+    ] {
+        let mut app = loaded();
+        running(&mut app, Instant::now() + Duration::from_secs(15));
+        app.update(Message::Ask(ask));
+        app.update(Message::Answered(ask, Err(failure)));
+        assert!(app.dialog().is_some(), "{ask:?}");
+    }
+}
+
+#[test]
+fn after_a_refused_apply_that_could_not_roll_back_the_monitors_are_read_again() {
+    for (rollback, reads) in [
+        (Rollback::Failed, true),
+        (Rollback::Unknown, true),
+        (Rollback::Succeeded, false),
+        (Rollback::NotNeeded, false),
+    ] {
+        let mut app = loaded();
+        app.update(Message::Apply);
+        let failure = Failure {
+            message: "step 'configure' failed on DP-1: gone".to_owned(),
+            detail: Some(ApplyFailure {
+                output: Some("DP-1".to_owned()),
+                step: Some("configure".to_owned()),
+                rollback,
+            }),
+            screen: None,
+        };
+        let effect = app.update(Message::Trial(Update::Refused(failure)));
+        assert_eq!(matches!(effect, Effect::Reload), reads, "{rollback:?}");
+        assert_eq!(app.dialog().unwrap().title, "Apply failed");
     }
 }
 

@@ -185,7 +185,7 @@ duplicates and deletes profiles. **Import script…** and **Export script…** d
 ## The tray icon
 
 With `tray = true` (the default) the daemon starts `crabrandr-gui tray`, an icon for i3bar
-or any other XEmbed tray. A right click opens a menu: the current profile, the presets, the
+or any other XEmbed tray. A right click opens a menu: the name of the setup's profile, the presets, the
 profiles of this setup, pause or resume of the daemon, and the editor. A left click opens the
 chooser. Hosts that accept only StatusNotifier items show no icon. `tray = false` turns it
 off. Without the daemon, `crabrandr-gui tray` runs it by hand (pause and resume are then

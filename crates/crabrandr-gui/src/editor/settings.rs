@@ -87,11 +87,22 @@ impl<T> fmt::Display for Choice<T> {
     }
 }
 
-fn rate_label(rate: Option<RefreshRate>) -> String {
-    rate.map_or_else(
-        || "Automatic".to_owned(),
-        |rate| format!("{:.2} Hz", rate.hz()),
-    )
+/// How a rate is written: two decimals, three where another of `rates` would read the
+/// same (60.000 and 59.999 Hz).
+pub(super) fn rate_label(rate: Option<RefreshRate>, rates: &[Option<RefreshRate>]) -> String {
+    let Some(rate) = rate else {
+        return "Automatic".to_owned();
+    };
+    let short = |rate: RefreshRate| format!("{:.2}", rate.hz());
+    let clash = rates
+        .iter()
+        .flatten()
+        .any(|&other| other != rate && short(other) == short(rate));
+    if clash {
+        format!("{:.3} Hz", rate.hz())
+    } else {
+        format!("{} Hz", short(rate))
+    }
 }
 
 fn rotation_label(rotation: Rotation) -> String {
@@ -217,15 +228,35 @@ impl Monitor {
             .collect()
     }
 
-    /// The usual factors, and the current one if it is none of them.
-    pub(super) fn scales(&self, settings: &OutputSettings) -> Vec<Scale> {
-        let mut scales: Vec<Scale> = SCALES
+    /// The usual factors the output supports.
+    fn usual_scales(&self, settings: &OutputSettings) -> Vec<Scale> {
+        SCALES
             .into_iter()
             .filter_map(|factor| Scale::uniform(factor).ok())
             .filter(|&s| self.supports(settings.rotation, settings.reflection, s))
-            .collect();
-        if !scales.contains(&settings.scale) {
-            scales.push(settings.scale);
+            .collect()
+    }
+
+    /// The scale the list shows as current: a usual factor the current scale is within
+    /// 1/65536 of on both axes (what a round trip through RandR's fixed point may leave),
+    /// else the current scale itself.
+    pub(super) fn shown_scale(&self, settings: &OutputSettings) -> Scale {
+        let near = |a: u32, b: u32| a.abs_diff(b) <= 1;
+        self.usual_scales(settings)
+            .into_iter()
+            .find(|s| {
+                near(s.x.to_fixed(), settings.scale.x.to_fixed())
+                    && near(s.y.to_fixed(), settings.scale.y.to_fixed())
+            })
+            .unwrap_or(settings.scale)
+    }
+
+    /// The usual factors, and the current one if it is none of them.
+    pub(super) fn scales(&self, settings: &OutputSettings) -> Vec<Scale> {
+        let mut scales = self.usual_scales(settings);
+        let shown = self.shown_scale(settings);
+        if !scales.contains(&shown) {
+            scales.push(shown);
             scales.sort_by_key(|s| (s.x, s.y));
         }
         scales
@@ -261,7 +292,22 @@ impl Editor {
         }
     }
 
-    /// An output turned on goes to the right of all others, so it covers none of them.
+    /// Why the selected output cannot be turned on or off, if it cannot.
+    pub(super) fn toggle_blocked(&self) -> Option<&'static str> {
+        let monitor = self.selected()?;
+        if self.can_toggle() {
+            None
+        } else if monitor.config.is_enabled() {
+            Some("The last enabled output cannot be turned off.")
+        } else if monitor.default_mode().is_none() {
+            Some("This output offers no mode, so it cannot be turned on.")
+        } else {
+            Some("No CRTC can drive this output, so it cannot be turned on.")
+        }
+    }
+
+    /// An output turned on goes to the right of all others, level with the rightmost one,
+    /// so it covers none of them and does not start detached.
     fn enable(&self, mode: Mode) -> OutputSettings {
         let rects = self.placed().1;
         let edge = |to: i64| i32::try_from(to).unwrap_or(i32::MAX);
@@ -269,7 +315,12 @@ impl Editor {
             mode: mode.into(),
             position: Position {
                 x: edge(rects.iter().map(|r| r.right()).max().unwrap_or(0)),
-                y: edge(rects.iter().map(|r| r.y).min().unwrap_or(0)),
+                y: edge(
+                    rects
+                        .iter()
+                        .max_by_key(|r| (r.right(), Reverse(r.y)))
+                        .map_or(0, |rightmost| rightmost.y),
+                ),
             },
             rotation: Rotation::Normal,
             reflection: Reflection::Normal,
@@ -373,6 +424,7 @@ impl Editor {
         let mut settings = row![enabled].spacing(16).align_y(iced::Center);
         if let Some(current) = monitor.config.settings() {
             let resolution = Resolution::of(current.mode);
+            let rates = monitor.rates(resolution);
             settings = settings
                 .push(list(
                     "Resolution",
@@ -383,9 +435,9 @@ impl Editor {
                 ))
                 .push(list(
                     "Rate",
-                    monitor.rates(resolution),
+                    rates.clone(),
                     current.mode.refresh,
-                    rate_label,
+                    move |rate| rate_label(rate, &rates),
                     Edit::Refresh,
                 ))
                 .push(list(
@@ -405,7 +457,7 @@ impl Editor {
                 .push(list(
                     "Scale",
                     monitor.scales(current),
-                    current.scale,
+                    monitor.shown_scale(current),
                     scale_label,
                     Edit::Scale,
                 ))
@@ -416,8 +468,8 @@ impl Editor {
                 );
         }
         let mut panel = column![outputs, settings.wrap()].spacing(8);
-        if self.is_last_enabled() {
-            panel = panel.push(text("The last enabled output cannot be turned off."));
+        if let Some(reason) = self.toggle_blocked() {
+            panel = panel.push(text(reason));
         }
         panel.into()
     }

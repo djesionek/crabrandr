@@ -77,6 +77,10 @@ pub const MAX_TIMEOUT_SECS: u32 = 180;
 /// revert may stay pending while the display cannot be reached, so this is long.
 const WATCH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// What a request is answered with once the trial in this process has ended. How it ended
+/// follows as [`Update::Ended`].
+pub const ALREADY_ENDED: &str = "the trial has already ended";
+
 /// Why a trial ended as [`Ended::Lost`] when its thread panicked.
 const STOPPED: &str = "the trial stopped unexpectedly";
 
@@ -341,7 +345,7 @@ enum Command {
 
 impl Worker {
     fn ask(&self, command: fn(mpsc::Sender<Answer>) -> Command) -> Answer {
-        let over = || Failure::plain("the trial has already ended");
+        let over = || Failure::plain(ALREADY_ENDED);
         let (reply, answer) = mpsc::channel();
         match &self.commands {
             Some(commands) if commands.send(command(reply)).is_ok() => {
