@@ -377,7 +377,10 @@ fn subscription_translates_events_and_stops_when_dropped() {
         let (mut s, _) = listener.accept().unwrap();
         let (kind, payload) = recv(&mut s).unwrap();
         assert_eq!(kind, 2);
-        assert_eq!(payload, r#"["workspace","output","window","shutdown"]"#);
+        assert_eq!(
+            payload,
+            r#"["workspace","output","window","shutdown","tick"]"#
+        );
         send(&mut s, 2, &fixture("subscribe_reply.json"));
         send(&mut s, 0x8000_0000, &fixture("event_workspace_focus.json"));
         send(&mut s, 0x8000_0001, &fixture("event_output.json"));
@@ -419,5 +422,52 @@ fn subscription_translates_events_and_stops_when_dropped() {
     );
     drop(subscription);
     // The server loop only ends once i3's connection of the subscription was closed.
+    join(server, "the fake i3 server thread");
+}
+
+#[test]
+fn barrier_is_announced_after_the_events_sent_before_it() {
+    let dir = Dir::new("tick");
+    let server_path = dir.socket();
+    let listener = UnixListener::bind(&server_path).unwrap();
+    let server = thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut events, _) = listener.accept().unwrap();
+        let (kind, _) = recv(&mut events).unwrap();
+        assert_eq!(kind, 2);
+        send(&mut events, 2, &fixture("subscribe_reply.json"));
+        // i3's tick on subscribing, and somebody else's: neither is a barrier.
+        send(&mut events, 0x8000_0007, r#"{"first":true,"payload":""}"#);
+        send(
+            &mut events,
+            0x8000_0007,
+            r#"{"first":false,"payload":"crabrandr-barrier:0:1"}"#,
+        );
+        let (kind, payload) = recv(&mut client).unwrap();
+        assert_eq!(kind, 10);
+        send(&mut events, 0x8000_0001, &fixture("event_output.json"));
+        send(
+            &mut events,
+            0x8000_0007,
+            &format!(r#"{{"first":false,"payload":"{payload}"}}"#),
+        );
+        send(&mut client, 10, r#"{"success":true}"#);
+        // Until the subscription is dropped.
+        let _ = recv(&mut events);
+    });
+
+    let mut wm = I3Wm::connect_to(&server_path).unwrap();
+    let subscription = wm.subscribe().unwrap();
+    let token = wm.barrier().unwrap();
+    let next = || {
+        within_guard(
+            subscription.recv_timeout(HANG_GUARD),
+            "an event of the barrier",
+        )
+        .unwrap()
+    };
+    assert_eq!(next(), WmEvent::OutputsChanged);
+    assert_eq!(next(), WmEvent::Barrier(token));
+    drop(subscription);
     join(server, "the fake i3 server thread");
 }

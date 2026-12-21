@@ -46,6 +46,7 @@ pub enum Call {
     Outputs,
     State,
     Execute,
+    Barrier,
     Subscribe,
 }
 
@@ -64,6 +65,7 @@ struct Inner {
     executed: Vec<WmCommand>,
     subscribers: Vec<(u64, Sender<Result<WmEvent, WmError>>)>,
     next_subscriber: u64,
+    next_barrier: u64,
 }
 
 /// The guard of a fake subscription: forgets the subscription when it is dropped, as a real
@@ -197,6 +199,17 @@ impl WmIntegration for FakeWm {
                 None => CommandOutcome::Succeeded,
             })
             .collect())
+    }
+
+    fn barrier(&mut self) -> Result<u64, WmError> {
+        let token = {
+            let mut inner = self.lock();
+            inner.scripted_failure(Call::Barrier)?;
+            inner.next_barrier += 1;
+            inner.next_barrier
+        };
+        self.emit(Ok(WmEvent::Barrier(token)));
+        Ok(token)
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {

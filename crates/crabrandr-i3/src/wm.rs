@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -20,6 +20,26 @@ use crate::{Client, Error, Event, EventKind, Node, Subscription};
 
 /// How often the forwarding thread checks whether it should stop.
 const STOP_POLL: Duration = Duration::from_millis(20);
+
+/// What a tick payload of this crate starts with; the process id keeps the ticks of other
+/// programs, another crabrandr included, apart.
+const BARRIER_PREFIX: &str = "crabrandr-barrier";
+
+/// The next barrier's token, unique within the process.
+static BARRIERS: AtomicU64 = AtomicU64::new(0);
+
+fn barrier_payload(token: u64) -> String {
+    format!("{BARRIER_PREFIX}:{}:{token}", std::process::id())
+}
+
+/// The token of a tick this process sent as a barrier.
+fn barrier_token(payload: &str) -> Option<u64> {
+    let rest = payload.strip_prefix(BARRIER_PREFIX)?.strip_prefix(':')?;
+    let (process, token) = rest.split_once(':')?;
+    (process.parse() == Ok(std::process::id()))
+        .then(|| token.parse().ok())
+        .flatten()
+}
 
 /// i3 behind the window manager seam of the core.
 #[derive(Debug)]
@@ -238,12 +258,21 @@ impl WmIntegration for I3Wm {
         commands.iter().map(|c| self.execute_one(c)).collect()
     }
 
+    fn barrier(&mut self) -> Result<u64, WmError> {
+        let token = BARRIERS.fetch_add(1, Ordering::Relaxed);
+        self.client
+            .send_tick(&barrier_payload(token))
+            .map_err(wm_error)?;
+        Ok(token)
+    }
+
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
         let kinds = [
             EventKind::Workspace,
             EventKind::Output,
             EventKind::Window,
             EventKind::Shutdown,
+            EventKind::Tick,
         ];
         let subscription = match &self.socket {
             Some(path) => Subscription::subscribe_at(path, &kinds),
@@ -269,6 +298,7 @@ fn translate(event: Event) -> Option<WmEvent> {
             "exit" => WmEvent::Exiting,
             _ => WmEvent::Resync,
         }),
+        Event::Tick { payload } => barrier_token(&payload).map(WmEvent::Barrier),
         Event::Reconnected | Event::Unparsed { .. } => Some(WmEvent::Resync),
         Event::Other { .. } => None,
     }

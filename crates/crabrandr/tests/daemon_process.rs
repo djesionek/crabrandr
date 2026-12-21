@@ -46,6 +46,7 @@ impl Drop for TempDir {
 fn isolate<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
     command
         .env_remove("DISPLAY")
+        .env_remove("I3SOCK")
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home)
         .env("XDG_STATE_HOME", home)

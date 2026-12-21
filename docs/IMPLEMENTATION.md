@@ -92,6 +92,9 @@ pub trait WmIntegration {
     fn outputs(&mut self) -> Result<Vec<WmOutput>, WmError>;
     fn state(&mut self) -> Result<WmState, WmError>;
     fn execute(&mut self, commands: &[WmCommand]) -> Result<Vec<CommandOutcome>, WmError>;
+    /// Announces `WmEvent::Barrier` with the returned token after every event sent so far
+    /// (for i3, `SEND_TICK`).
+    fn barrier(&mut self) -> Result<u64, WmError>;
     /// The handle owns the receiver and the backend's thread and connection; dropping it
     /// stops them.
     fn subscribe(&self) -> Result<WmSubscription, WmError>;

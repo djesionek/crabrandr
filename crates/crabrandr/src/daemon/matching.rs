@@ -106,18 +106,18 @@ pub(crate) type Look = Result<Matched, AutoApplyError>;
 
 /// The waits between tries to connect: [`RETRY_FIRST`], doubled up to [`RETRY_MAX`].
 #[derive(Debug, Clone, Default)]
-struct Backoff {
+pub(super) struct Backoff {
     next: Option<Duration>,
 }
 
 impl Backoff {
-    fn next(&mut self) -> Duration {
+    pub(super) fn next(&mut self) -> Duration {
         let wait = self.next.unwrap_or(RETRY_FIRST);
         self.next = Some((wait * 2).min(RETRY_MAX));
         wait
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.next = None;
     }
 }
@@ -299,6 +299,8 @@ impl MatchLoop {
         let mut debouncer = Debouncer::new(self.config.debounce);
         let mut plugged = false;
         let mut due = Some(Due::Always);
+        // Changes before this subscription are unknown (R-WM-2).
+        self.applies.wm().changes_missed();
         loop {
             if self.applies.take_owed() {
                 // Resumed: what the pause held back is looked at now.
@@ -319,6 +321,8 @@ impl MatchLoop {
                 change = changes.next() => match change {
                     Some(Ok(event)) => {
                         tracing::debug!(?event, "the display changed");
+                        // Before the debounce settles (R-WM-2).
+                        self.applies.wm().setup_changed();
                         plugged |= matches!(
                             event,
                             BackendEvent::Connected(_) | BackendEvent::Disconnected(_)
@@ -435,6 +439,11 @@ impl MatchLoop {
                 }
             }
         };
+        // A profile may be active now, though nothing was applied. Until the first look
+        // that is done, the window manager task restores nothing.
+        if matches!(after, After::Done) {
+            self.applies.wm().looked(self.last.as_ref());
+        }
         if let Some(looks) = &self.looks {
             let _ = looks.send(attempt.result);
         }

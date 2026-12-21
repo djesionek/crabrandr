@@ -14,6 +14,7 @@ use crabrandr_core::{
     config::Config,
     lid::{LidReading, LidSource},
 };
+use crabrandr_i3::I3Wm;
 use crabrandr_x11::X11Backend;
 
 /// `crabrandr debug dump` is handled before the clap tree sees the arguments, until it
@@ -93,14 +94,15 @@ fn run_daemon(args: &DaemonArgs) -> anyhow::Result<()> {
         .init();
     let socket = paths::socket_path_from_env()
         .context("cannot place the daemon socket: set XDG_RUNTIME_DIR to an absolute path")?;
-    let (display, matching) = display_config()?;
-    daemon::run(&socket, display, matching)
+    let (display, matching, wm) = display_config()?;
+    daemon::run(&socket, display, matching, wm)
 }
 
 /// What the daemon applies with: the X display, logind's lid state, the user's directories,
 /// and the configuration. A configuration that cannot be loaded stops the daemon before it
 /// takes the socket; it never starts with the defaults instead.
-fn display_config() -> anyhow::Result<(daemon::DisplayConfig, daemon::MatchConfig)> {
+fn display_config() -> anyhow::Result<(daemon::DisplayConfig, daemon::MatchConfig, daemon::WmConfig)>
+{
     let store_root =
         paths::config_dir_from_env().context("cannot find the config directory: set HOME")?;
     let state_dir =
@@ -112,6 +114,12 @@ fn display_config() -> anyhow::Result<(daemon::DisplayConfig, daemon::MatchConfi
     let lid = LogindLidSource::connect().ok();
     let matching = daemon::MatchConfig {
         debounce: std::time::Duration::from_millis(config.debounce_ms),
+    };
+    let wm = daemon::WmConfig {
+        connect: Box::new(|| Ok(Box::new(I3Wm::connect()?) as daemon::Wm)),
+        state_dir: state_dir.clone(),
+        restore: config.restore.clone(),
+        settle: matching.debounce,
     };
     let display = daemon::DisplayConfig {
         store_root,
@@ -127,7 +135,7 @@ fn display_config() -> anyhow::Result<(daemon::DisplayConfig, daemon::MatchConfi
         }),
         lid: Box::new(move || lid.as_ref().and_then(|source| source.current().ok())),
     };
-    Ok((display, matching))
+    Ok((display, matching, wm))
 }
 
 fn real_main(cli: &Cli) -> anyhow::Result<()> {

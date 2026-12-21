@@ -122,6 +122,7 @@ pub enum EventKind {
     Output,
     Window,
     Shutdown,
+    Tick,
 }
 
 impl EventKind {
@@ -131,6 +132,7 @@ impl EventKind {
             EventKind::Output => "output",
             EventKind::Window => "window",
             EventKind::Shutdown => "shutdown",
+            EventKind::Tick => "tick",
         }
     }
 }
@@ -147,6 +149,12 @@ struct WorkspaceEventBody {
 #[derive(Debug, Deserialize)]
 struct ChangeBody {
     change: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TickEventBody {
+    #[serde(default)]
+    payload: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,6 +181,9 @@ pub enum Event {
     },
     /// i3 is going away; `change` is `restart` or `exit`.
     Shutdown { change: String },
+    /// Someone sent `SEND_TICK` with this payload; i3 also sends one with an empty payload
+    /// on subscribing. Everything i3 sent before the tick was sent arrives before it.
+    Tick { payload: String },
     /// A subscribed event type this crate does not model.
     Other { kind: u32 },
     /// An event arrived that could not be parsed. State may have changed unseen:
@@ -207,6 +218,9 @@ impl Event {
             }
             6 => Event::Shutdown {
                 change: serde_json::from_slice::<ChangeBody>(payload)?.change,
+            },
+            7 => Event::Tick {
+                payload: serde_json::from_slice::<TickEventBody>(payload)?.payload,
             },
             other => Event::Other { kind: other },
         })

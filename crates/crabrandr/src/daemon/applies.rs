@@ -93,13 +93,16 @@ use tokio::{
     task::AbortHandle,
 };
 
-use super::{Events, LookEnd, PauseState};
+use super::{
+    Events, LookEnd, PauseState,
+    link::{Watched, WmLink},
+};
 use crate::{
     client::error_message,
     engine::{
-        ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT, MatchAttempt,
-        Matched, RecordOutcome, RecordProblem, RecoveryReport, SaveResult, SeenSetup, Settings,
-        TrialEnd,
+        ActiveProfile, ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT,
+        MatchAttempt, Matched, RecordOutcome, RecordProblem, RecoveryReport, SaveResult, SeenSetup,
+        Settings, TrialEnd,
     },
     hooks::ProcessRunner,
     protocol::{
@@ -187,6 +190,8 @@ struct Worker {
     /// Events from reconnecting (a trial taken back by the recovery), for the call that
     /// reconnected to publish.
     events: Vec<Event>,
+    /// Told of every apply, for the window manager task (R-WM-2).
+    link: WmLink,
 }
 
 impl Worker {
@@ -196,13 +201,21 @@ impl Worker {
         if self.backend.is_some() {
             return Ok(());
         }
-        let mut backend =
+        let backend =
             (self.connect)().map_err(|error| format!("cannot reach the display: {error}"))?;
+        let mut backend: Box<dyn DisplayBackend> = Box::new(Watched {
+            backend,
+            link: self.link.clone(),
+        });
         let lid = (self.lid)();
         let trial = self.engine.trial_deadline();
-        let recovered = self.engine.recover(&mut *backend, lid);
-        log_recovery(&recovered);
         let taking_back = trial.is_some() || self.revert_pending;
+        // Taking back the user's trial is their apply; anything else the recovery puts on
+        // screen is the daemon's own (R-DMN-5).
+        let automatic = (!taking_back).then(|| self.link.automatically());
+        let recovered = self.engine.recover(&mut *backend, lid);
+        drop(automatic);
+        log_recovery(&recovered);
         if !taking_back && settled_record(&recovered) {
             // A record left after a trial ended unreverted was used: the screen no longer
             // follows from that trial, so nothing more is said about it.
@@ -458,6 +471,20 @@ impl Worker {
     }
 
     /// The engine and the connection, after [`ensure_backend`](Self::ensure_backend).
+    /// Notes the setup of an apply the user asked for, so that its restore runs even
+    /// while paused (R-DMN-5).
+    fn place_asked_apply(&mut self) {
+        if !self.link.unplaced() {
+            return;
+        }
+        let lid = (self.lid)();
+        let setup = self
+            .backend
+            .as_deref()
+            .and_then(|backend| self.engine.setup_fingerprint(backend, lid));
+        self.link.applied_on(setup);
+    }
+
     fn parts(&mut self) -> (&mut Engine, &mut dyn DisplayBackend) {
         let backend = self
             .backend
@@ -608,6 +635,7 @@ pub struct Applies {
     setup: Arc<Mutex<Option<SetupStatus>>>,
     /// Set by [`stop`](Self::stop): no further engine call starts.
     stopping: Arc<AtomicBool>,
+    link: WmLink,
 }
 
 impl Applies {
@@ -624,6 +652,7 @@ impl Applies {
     /// needs to [`stop`](Self::stop) while the first connection and recovery run.
     pub(super) fn new(config: DisplayConfig, events: Events, pause: PauseState) -> Self {
         let clock = RuntimeClock::new();
+        let link = WmLink::new(pause.clone());
         let worker = Worker {
             engine: Engine::configured(
                 config.store_root,
@@ -644,6 +673,7 @@ impl Applies {
             revert_failed: None,
             unread_since: None,
             events: Vec::new(),
+            link: link.clone(),
         };
         Self {
             worker: Arc::new(AsyncMutex::new(worker)),
@@ -651,6 +681,7 @@ impl Applies {
             events,
             pause,
             setup: Arc::default(),
+            link,
             stopping: Arc::default(),
         }
     }
@@ -803,6 +834,7 @@ impl Applies {
                     return (refused, Outcome::answer_none());
                 }
                 let lid = (worker.lid)();
+                let _automatic = worker.link.automatically();
                 let (engine, backend) = worker.parts();
                 let looked = matches!(what, Automatic::Matching { .. });
                 let attempt = match what {
@@ -933,6 +965,33 @@ impl Applies {
             })
             .await;
         result
+    }
+
+    /// What the daemon shares with its window manager task.
+    pub(super) fn wm(&self) -> &WmLink {
+        &self.link
+    }
+
+    /// The profile of the setup on screen; `None` while the display cannot be reached, a
+    /// trial runs or its revert is pending, or no profile matches.
+    pub(super) async fn active_profile(&self) -> Option<ActiveProfile> {
+        let (active, _) = self
+            .run(|worker| {
+                if worker.revert_pending || worker.backend.is_none() {
+                    return (None, Outcome::answer_none());
+                }
+                let lid = (worker.lid)();
+                let (engine, backend) = worker.parts();
+                let result = engine.active_profile(backend, lid);
+                worker.check_connection(&result);
+                let active = result.unwrap_or_else(|error| {
+                    tracing::debug!(%error, "cannot tell which profile is active");
+                    None
+                });
+                (active, Outcome::answer_none())
+            })
+            .await;
+        active
     }
 
     /// The setup the daemon's last look at the display saw, for `status`; `None` before
@@ -1220,6 +1279,7 @@ impl Applies {
         let was_pending = worker.revert_pending;
         let (mut worker, (value, outcome)) = tokio::task::spawn_blocking(move || {
             let result = op(&mut worker);
+            worker.place_asked_apply();
             (worker, result)
         })
         .await

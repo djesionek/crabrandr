@@ -5,7 +5,8 @@
 //! answers them. Applies requested by clients run through [`Applies`], which owns the
 //! engine and the connection to the display (R-DMN-7). The match-and-apply loop
 //! ([`MatchLoop`], R-DMN-1) applies through [`Applies::apply_automatic`], which takes its
-//! permits from [`PauseState`].
+//! permits from [`PauseState`]. Around those applies the window manager task ([`WmLoop`])
+//! keeps and restores workspaces and windows (SPEC §4.4).
 //!
 //! On shutdown the daemon starts no further apply, waits up to [`SHUTDOWN_WAIT`] for the
 //! one under way, and only then removes the socket and lets the lock go ([`Stopped`]), so
@@ -42,14 +43,17 @@ use tokio::{
 };
 
 mod applies;
+mod link;
 mod matching;
 mod pause;
+mod wm;
 
 pub use applies::{
     Applies, AutoApplied, AutoApplyError, Automatic, Connect, DisplayConfig, REVERT_RETRY, ReadLid,
 };
 pub use matching::{MatchConfig, MatchLoop, RETRY_FIRST, RETRY_MAX};
 pub use pause::{ApplyPermit, LookEnd, PauseError, PauseState};
+pub use wm::{ConnectWm, Wm, WmConfig, WmLoop};
 
 use crate::{
     paths::{self, RuntimeDirError},
@@ -854,8 +858,13 @@ fn termination(abandon: Arc<Notify>) -> io::Result<impl Future<Output = ()>> {
 /// `crabrandr daemon`: serves on `socket` in the foreground until SIGINT or SIGTERM (a
 /// second one cuts short the wait for a running apply), applying
 /// layouts to the display `display` connects to, and the profile of each setup it sees
-/// ([`MatchLoop`]).
-pub fn run(socket: &Path, display: DisplayConfig, matching: MatchConfig) -> anyhow::Result<()> {
+/// ([`MatchLoop`]), and keeping and restoring its workspaces ([`WmLoop`]).
+pub fn run(
+    socket: &Path,
+    display: DisplayConfig,
+    matching: MatchConfig,
+    wm: WmConfig,
+) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -864,7 +873,15 @@ pub fn run(socket: &Path, display: DisplayConfig, matching: MatchConfig) -> anyh
         let shutdown = termination(abandon.clone())?;
         let mut server = Server::bind(socket)?;
         server.abandon = abandon;
-        let stopped = run_server(server, Some(display), Some(matching), shutdown, |_| {}).await?;
+        let events = server.events();
+        // The window manager task starts with the match-and-apply loop, once the display is
+        // attached, and stops with the runtime.
+        let restore = |server: &Server| {
+            if let Some(applies) = server.applies.clone() {
+                tokio::spawn(WmLoop::new(applies, events, wm).run());
+            }
+        };
+        let stopped = run_server(server, Some(display), Some(matching), shutdown, restore).await?;
         anyhow::Ok(stopped)
     })?;
     stopped.shut_down(runtime);

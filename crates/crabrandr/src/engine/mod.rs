@@ -52,7 +52,7 @@ use crabrandr_core::{
     lid::LidReading,
     model::{
         Connection, ConnectorName, Fingerprint, Hooks, Layout, Output, OutputConfig, Profile,
-        ResolveError, ResolvedLayout, SetupError,
+        ResolveError, ResolvedLayout, Setup, SetupError,
     },
     preset::{self, Preset, PresetError, PresetMonitor},
     recovery::{self, ApplyJournal, ApplyRecord, Decision, JournalError, RecordKind},
@@ -323,6 +323,17 @@ pub struct SeenSetup {
     /// The saved profile with this fingerprint; `None` also when the profiles could not
     /// be read.
     pub profile: Option<String>,
+}
+
+/// The profile of the setup on screen ([`Engine::active_profile`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveProfile {
+    pub name: String,
+    pub fingerprint: Fingerprint,
+    /// Which connector each monitor is on now.
+    pub setup: Setup,
+    /// The profile's layout.
+    pub layout: Layout,
 }
 
 /// A problem with the record of an apply under way (the [`ApplyJournal`]) that the engine
@@ -603,6 +614,45 @@ impl Engine {
     /// When the running trial is reverted unless confirmed, or `None` when none runs.
     pub fn trial_deadline(&self) -> Option<Instant> {
         self.trial.deadline()
+    }
+
+    /// The fingerprint of the setup on screen; `None` if it cannot be told.
+    pub fn setup_fingerprint(
+        &self,
+        backend: &dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Option<Fingerprint> {
+        let outputs = backend.query().ok()?;
+        let (setup, _) = fingerprint(&outputs, lid, self.settings.lid_aware).ok()?;
+        Some(setup.fingerprint)
+    }
+
+    /// The profile that matches the setup on screen (R-WM-1); `None` when no profile does,
+    /// and while a trial runs.
+    pub fn active_profile(
+        &self,
+        backend: &dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Result<Option<ActiveProfile>, EngineError> {
+        if self.trial.is_running() {
+            return Ok(None);
+        }
+        let outputs = backend.query().map_err(EngineError::Query)?;
+        let (setup, _) = fingerprint(&outputs, lid, self.settings.lid_aware)?;
+        let listing = self.store.profiles().list().map_err(EngineError::Source)?;
+        let profile = self
+            .store
+            .match_setup(
+                listing.items.iter().map(|stored| &stored.value),
+                &setup.fingerprint,
+            )
+            .profile;
+        Ok(profile.map(|profile| ActiveProfile {
+            name: profile.name.clone(),
+            fingerprint: setup.fingerprint.clone(),
+            setup: setup.setup.clone(),
+            layout: profile.layout.clone(),
+        }))
     }
 
     /// Applies the requested layout and saves it per R-PROF-7, running the hooks around
