@@ -438,10 +438,16 @@ async fn a_failed_import_keeps_a_window_asked_to_close_and_unticks_replace() {
     w.script(Script::Replace(true)).await;
     let import = w.app.update(Message::Scripts(Script::Accept));
     w.app.update(Message::CloseRequested);
+    w.app.update(Message::Tick(Instant::now() + CLOSE_WAIT));
+    assert_eq!(w.app.dialog().unwrap().title, "Still waiting");
     w.run(import).await;
 
     assert!(!w.exited);
-    assert_eq!(w.app.dialog().unwrap().title, "Not imported");
+    let dialog = w.app.dialog().unwrap();
+    assert_eq!(dialog.title, "Not imported");
+    for line in STILL_SCRIPT {
+        assert!(!dialog.lines.iter().any(|said| said == line), "{dialog:?}");
+    }
     assert!(!w.notes().is_empty());
     assert!(!w.app.scripts().replace());
     // The window works again, and closes when asked anew.

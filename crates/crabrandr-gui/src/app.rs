@@ -190,6 +190,9 @@ pub struct App {
     close_asked: Option<Instant>,
     /// The window waited [`CLOSE_WAIT`] and said so: the next close request quits.
     overdue: bool,
+    /// The trial ended while the window waited to close and Keep was not yet answered: the
+    /// answer is waited for, as it may say that the layout was not saved.
+    keep_unanswered: bool,
     /// The list of profiles is shown in place of the editor.
     listing: bool,
     profiles: profiles::Panel,
@@ -219,6 +222,7 @@ impl App {
             closing: false,
             close_asked: None,
             overdue: false,
+            keep_unanswered: false,
             listing: false,
             profiles: profiles::Panel::default(),
             scripts: scripts::Panel::new(
@@ -257,7 +261,7 @@ impl App {
                 }
             }
             Message::Escape => return self.ask(Ask::TakeBack),
-            Message::Answered(ask, answer) => self.answered(ask, answer),
+            Message::Answered(ask, answer) => return self.answered(ask, answer),
             Message::Tick(now) => self.tick(now),
             Message::CloseRequested => return self.close(),
             Message::Dismiss => self.dialog = None,
@@ -337,9 +341,9 @@ impl App {
         let finishes = self.scripts.working();
         let effect = self.scripts.update(message);
         if let Some((title, why)) = self.scripts.take_failure() {
-            self.show(Dialog::new(title, vec![why]));
             // The window stays, for the failure and the warnings to be read.
             self.keep_open();
+            self.show(Dialog::new(title, vec![why]));
         }
         if finishes && !self.scripts.working() && self.closing {
             return Effect::Exit;
@@ -365,6 +369,8 @@ impl App {
         match update {
             Update::SetupChanged(monitors) => {
                 self.trial = Trial::None;
+                // The window stays, for this to be read.
+                self.keep_open();
                 self.editor.load(monitors);
                 self.dialog = Some(Dialog::new(
                     "Not applied",
@@ -382,6 +388,8 @@ impl App {
             }
             Update::Refused(failure) => {
                 self.trial = Trial::None;
+                // Even a layout refused unchanged is to be read before the window goes.
+                self.keep_open();
                 self.dialog = Some(Dialog::new("Apply failed", failure.lines()));
             }
             Update::Started {
@@ -400,6 +408,10 @@ impl App {
                     asked,
                 };
                 if let Some(ask) = asked {
+                    // The take-back asked only now gets a full wait of its own.
+                    self.drop_waiting();
+                    self.overdue = false;
+                    self.close_asked = Some(self.now);
                     return Effect::Ask(ask, control);
                 }
                 // The lid may have changed since the list was read, and with it what
@@ -411,6 +423,13 @@ impl App {
                 };
             }
             Update::Ended(ended) => {
+                let keeping = matches!(
+                    self.trial,
+                    Trial::Running {
+                        asked: Some(Ask::Keep),
+                        ..
+                    }
+                );
                 self.trial = Trial::None;
                 // Anything but kept or taken back is to be read before the window goes.
                 if !matches!(
@@ -420,6 +439,10 @@ impl App {
                     self.keep_open();
                 }
                 let reload = self.ended(ended);
+                if self.closing && keeping {
+                    self.keep_unanswered = true;
+                    return Effect::Nothing;
+                }
                 if !self.closing && reload {
                     // A kept trial may have saved a profile or changed which one is used.
                     return if self.listing {
@@ -555,7 +578,7 @@ impl App {
         }
     }
 
-    fn answered(&mut self, ask: Ask, answer: Answer) {
+    fn answered(&mut self, ask: Ask, answer: Answer) -> Effect {
         match answer {
             Ok(warnings) => self.outcome.extend(warnings),
             Err(failure) => {
@@ -563,12 +586,23 @@ impl App {
                     Ask::Keep => "Not kept",
                     Ask::TakeBack => "Not taken back",
                 };
+                // The window stays, for the failure to be read.
+                self.keep_open();
                 self.show(Dialog::new(title, failure.lines()));
             }
         }
         // A request that failed while the trial goes on can be made again.
         if let Trial::Running { asked, .. } = &mut self.trial {
             *asked = None;
+        }
+        if !std::mem::take(&mut self.keep_unanswered) {
+            Effect::Nothing
+        } else if self.closing {
+            Effect::Exit
+        } else if self.listing {
+            Effect::ReloadAll
+        } else {
+            Effect::Reload
         }
     }
 
@@ -595,10 +629,28 @@ impl App {
         self.busy() || self.scripts.working()
     }
 
+    /// Gives up closing, and with it what was said about waiting for it.
     fn keep_open(&mut self) {
+        self.drop_waiting();
         self.closing = false;
         self.close_asked = None;
         self.overdue = false;
+    }
+
+    /// Takes the lines of the "Still waiting" notice away, once they no longer hold.
+    fn drop_waiting(&mut self) {
+        if !self.overdue {
+            return;
+        }
+        if let Some(dialog) = &mut self.dialog {
+            dialog.lines.retain(|line| {
+                let line = line.as_str();
+                !STILL_TRIAL.contains(&line) && !STILL_SCRIPT.contains(&line)
+            });
+            if dialog.lines.is_empty() {
+                self.dialog = None;
+            }
+        }
     }
 
     fn tick(&mut self, now: Instant) {
@@ -806,7 +858,7 @@ const STILL_TRIAL: [&str; 4] = [
 /// The same for an import or export.
 const STILL_SCRIPT: [&str; 2] = [
     "The import or export has not finished: the display may not answer.",
-    "Close the window again to quit now; the file may then not be written.",
+    "Close the window again to quit now; the file may then be missing or incomplete.",
 ];
 
 /// What the dialog says about the record of a trial that leaves the screen unsure.

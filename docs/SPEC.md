@@ -451,11 +451,14 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   kept and listed. An output being enabled gets its preferred mode, right of the others.
 - **R-GUI-3** Apply with a confirmation countdown: the new layout is reverted after 15 s
   unless the user confirms. A window asked to close takes a running trial back and closes
-  once it has ended. It stays open if the trial ends other than kept or taken back, so that
-  this can be read. A daemon or display that hangs may never end it: after 10 s the window
-  says so, and what then happens to the trial (R-GUI-6), and the next close request quits.
-  The same holds for an import or export that does not finish. The window never quits on
-  its own.
+  once it has ended. It stays open if the trial ends other than kept or taken back, so
+  that this can be read; so it does if the apply is refused or fails, the monitors turn
+  out changed, or a Keep or take-back fails. A Keep not yet answered when the trial ends
+  is waited for, as the answer may say that the layout was not saved. A daemon or display
+  that hangs may never end a trial: after 10 s the window says so, and what then happens
+  to the trial (R-GUI-6), and the next close request quits; a trial that only starts after
+  that gets 10 s of its own. The same holds for an import or export that does not finish.
+  The window never quits on its own.
 - **R-GUI-4** Profile management: list, rename, delete, duplicate, apply; show which
   profile matches the current setup. The profile marked is the one the setup uses
   (R-PROF-9); other profiles of the setup are named as such. Rename, duplicate and delete

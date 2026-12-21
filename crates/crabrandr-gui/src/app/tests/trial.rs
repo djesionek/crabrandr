@@ -225,12 +225,122 @@ fn closing_while_a_trial_starts_takes_it_back_as_soon_as_it_runs() {
     }));
 
     assert!(is_ask(&effect, Ask::TakeBack));
-    // A trial that never started closes at once.
+}
+
+#[test]
+fn a_window_asked_to_close_stays_when_the_trial_never_started() {
+    for (update, title) in [
+        (Update::Refused(Failure::plain("no")), "Apply failed"),
+        (
+            Update::SetupChanged(vec![monitor("eDP-1", 0)]),
+            "Not applied",
+        ),
+    ] {
+        for late in [false, true] {
+            let mut app = loaded();
+            app.update(Message::Apply);
+            app.update(Message::CloseRequested);
+            if late {
+                waited(&mut app);
+            }
+
+            let effect = app.update(Message::Trial(update.clone()));
+
+            assert!(matches!(effect, Effect::Nothing), "{title}: {effect:?}");
+            let dialog = app.dialog().unwrap();
+            assert_eq!(dialog.title, title);
+            no_waiting_lines(dialog);
+            assert!(matches!(app.update(Message::CloseRequested), Effect::Exit));
+        }
+    }
+}
+
+fn no_waiting_lines(dialog: &Dialog) {
+    for line in STILL_TRIAL.iter().chain(&STILL_SCRIPT) {
+        assert!(!dialog.lines.iter().any(|said| said == line), "{dialog:?}");
+    }
+}
+
+#[test]
+fn a_trial_that_starts_after_the_wait_gets_a_wait_of_its_own() {
     let mut app = loaded();
     app.update(Message::Apply);
     app.update(Message::CloseRequested);
-    let refused = Update::Refused(Failure::plain("no"));
-    assert!(matches!(app.update(Message::Trial(refused)), Effect::Exit));
+    waited(&mut app);
+    // As long ago as the wait took.
+    app.close_asked = Instant::now().checked_sub(CLOSE_WAIT);
+
+    let effect = app.update(Message::Trial(Update::Started {
+        control: Control::ended(),
+        deadline: Instant::now() + Duration::from_secs(15),
+        timeout_secs: 15,
+        warnings: Vec::new(),
+    }));
+
+    assert!(is_ask(&effect, Ask::TakeBack));
+    assert_eq!(app.dialog(), None);
+    app.update(Message::Tick(Instant::now()));
+    assert_eq!(app.dialog(), None);
+    assert!(matches!(
+        app.update(Message::CloseRequested),
+        Effect::Nothing
+    ));
+    waited(&mut app);
+    assert!(matches!(
+        app.update(Message::CloseRequested),
+        Effect::Abandon
+    ));
+}
+
+#[test]
+fn a_window_closing_while_keeping_hears_whether_the_layout_was_saved() {
+    let failed = || Err(Failure::plain("the profile was not saved"));
+    for answer_first in [true, false] {
+        for answer in [failed(), Ok(Vec::new())] {
+            let kept = answer.is_ok();
+            let mut app = loaded();
+            running(&mut app, Instant::now() + Duration::from_secs(15));
+            app.update(Message::Ask(Ask::Keep));
+            app.update(Message::CloseRequested);
+            let answered = Message::Answered(Ask::Keep, answer);
+            let ended = Message::Trial(Update::Ended(Ended::Confirmed));
+            let (first, second) = if answer_first {
+                (answered, ended)
+            } else {
+                (ended, answered)
+            };
+
+            let early = app.update(first);
+            assert!(matches!(early, Effect::Nothing), "{early:?}");
+            let effect = app.update(second);
+
+            if kept {
+                assert!(matches!(effect, Effect::Exit), "{effect:?}");
+            } else {
+                assert!(matches!(effect, Effect::Reload), "{effect:?}");
+                let dialog = app.dialog().unwrap();
+                assert_eq!(dialog.title, "Not kept");
+                assert_eq!(dialog.lines, ["the profile was not saved"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_keep_that_fails_after_the_wait_keeps_the_window_open_on_a_running_trial() {
+    let mut app = loaded();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+    app.update(Message::Ask(Ask::Keep));
+    app.update(Message::CloseRequested);
+    waited(&mut app);
+
+    app.update(Message::Answered(Ask::Keep, Err(Failure::plain("no"))));
+
+    let dialog = app.dialog().unwrap();
+    assert_eq!(dialog.title, "Not kept");
+    assert_eq!(dialog.lines, ["no"]);
+    let ended = Update::Ended(Ended::TimedOut(Vec::new()));
+    assert!(!matches!(app.update(Message::Trial(ended)), Effect::Exit));
 }
 
 #[test]
@@ -307,7 +417,14 @@ fn a_window_asked_to_close_stays_when_the_trial_was_not_surely_kept_or_taken_bac
         let effect = app.update(Message::Trial(Update::Ended(ended.clone())));
 
         assert!(matches!(effect, Effect::Reload), "{ended:?}: {effect:?}");
-        assert!(app.dialog().is_some(), "{ended:?}");
+        let dialog = app.dialog().expect("a dialog");
+        let title = match ended {
+            Ended::Unknown => "Trial ended",
+            Ended::Lost(_) => "Trial lost",
+            _ => "Not taken back",
+        };
+        assert_eq!(dialog.title, title);
+        no_waiting_lines(dialog);
         // Read, the window closes as usual.
         assert!(matches!(app.update(Message::CloseRequested), Effect::Exit));
     }
