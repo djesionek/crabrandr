@@ -1,4 +1,5 @@
-//! The editor's canvas (R-GUI-1): the outputs drawn to scale, arranged by dragging.
+//! The editor's canvas (R-GUI-1): the outputs drawn to scale, arranged by dragging. The
+//! settings of the selected output (R-GUI-2) are in [`settings`].
 //!
 //! [`Editor`] holds the layout and what a drag does to it; it changes nothing but its own
 //! copy. The canvas widget only turns pointer events into [`Input`]s and draws.
@@ -8,15 +9,20 @@
 //! 0,0 again, as the X screen does ([`Editor::update`] on [`Input::Release`]).
 
 use crabrandr_core::model::{
-    ConnectorName, Layout, MonitorId, OutputConfig, OutputSettings, Position,
+    Capabilities, ConnectorName, Layout, Mode, MonitorId, OutputConfig, OutputSettings, Position,
 };
 use iced::{
     Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, alignment, keyboard, mouse,
     widget::{Action, canvas},
 };
 
+use crabrandr::cli::Current;
+
+pub mod settings;
+
+pub use settings::{Edit, Resolution};
+
 use crate::{
-    chooser,
     geometry::{Finding, Rect, Viewport, draw_order, findings, footprint, hit, origin, snap},
     session::Session,
 };
@@ -36,17 +42,32 @@ pub struct Monitor {
     pub connector: ConnectorName,
     pub monitor: MonitorId,
     pub config: OutputConfig,
+    /// Every mode the output offers.
+    pub modes: Vec<Mode>,
+    pub preferred_mode: Option<Mode>,
+    /// `None` when the backend cannot tell, which offers everything.
+    pub capabilities: Option<Capabilities>,
 }
 
 /// The connected monitors and how they are configured now. Reads only; blocks.
 pub fn read(session: &Session) -> anyhow::Result<Vec<Monitor>> {
-    Ok(chooser::current(session)?
+    let backend = (session.connect)()?;
+    let current = Current::read(
+        backend.as_ref(),
+        (session.lid)(),
+        session.settings.lid_aware,
+    )?;
+    let mut capabilities = backend.capabilities()?;
+    Ok(current
         .monitors
         .into_iter()
         .map(|connected| Monitor {
+            capabilities: capabilities.remove(&connected.connector),
             connector: connected.connector,
             monitor: connected.monitor,
             config: connected.current,
+            modes: connected.modes,
+            preferred_mode: connected.preferred_mode,
         })
         .collect())
 }
@@ -82,6 +103,8 @@ struct Drag {
 pub struct Editor {
     monitors: Vec<Monitor>,
     drag: Option<Drag>,
+    /// Which of the monitors the settings are shown for.
+    selected: usize,
 }
 
 fn rect(settings: &OutputSettings) -> Rect {
@@ -116,6 +139,7 @@ impl Editor {
     pub fn load(&mut self, monitors: Vec<Monitor>) {
         self.monitors = monitors;
         self.drag = None;
+        self.selected = 0;
     }
 
     /// The layout as edited so far.
@@ -152,7 +176,11 @@ impl Editor {
                 let (monitors, rects) = self.placed();
                 let view = Viewport::fit(&rects, canvas);
                 let point = view.point_to_screen(at);
-                self.drag = hit(&rects, point).map(|i| Drag {
+                let taken = hit(&rects, point);
+                if let Some(i) = taken {
+                    self.selected = monitors[i];
+                }
+                self.drag = taken.map(|i| Drag {
                     monitor: monitors[i],
                     view,
                     pressed: at,
@@ -187,14 +215,19 @@ impl Editor {
             }
             Input::Release => {
                 if self.drag.take().is_some_and(|drag| drag.started) {
-                    let (monitors, rects) = self.placed();
-                    let (x, y) = origin(&rects);
-                    for (monitor, rect) in monitors.into_iter().zip(rects) {
-                        let to = position(rect.x - x, rect.y - y);
-                        self.move_to(monitor, to);
-                    }
+                    self.normalize();
                 }
             }
+        }
+    }
+
+    /// Moves all enabled outputs together so that the layout starts at 0,0.
+    fn normalize(&mut self) {
+        let (monitors, rects) = self.placed();
+        let (x, y) = origin(&rects);
+        for (monitor, rect) in monitors.into_iter().zip(rects) {
+            let to = position(rect.x - x, rect.y - y);
+            self.move_to(monitor, to);
         }
     }
 
@@ -235,6 +268,7 @@ impl Editor {
                 area: area(rects[i]),
                 flagged: flagged(i),
                 dragged: self.drag.is_some_and(|drag| drag.monitor == monitors[i]),
+                selected: self.selected == monitors[i],
             })
             .collect();
         // Mirrored outputs cover each other, so they share one label.
@@ -343,6 +377,8 @@ pub struct Shape {
     /// Overlaps another or has a gap to one.
     pub flagged: bool,
     pub dragged: bool,
+    /// The settings shown are this output's.
+    pub selected: bool,
 }
 
 /// What the canvas draws, in canvas pixels.
@@ -427,6 +463,8 @@ impl canvas::Program<Input> for Canvas<'_> {
             };
             let edge = if shape.flagged {
                 palette.danger.base.color
+            } else if shape.selected {
+                palette.primary.strong.color
             } else {
                 palette.background.strongest.color
             };
@@ -434,7 +472,9 @@ impl canvas::Program<Input> for Canvas<'_> {
             frame.fill(&path, fill.color);
             frame.stroke(
                 &path,
-                canvas::Stroke::default().with_color(edge).with_width(2.0),
+                canvas::Stroke::default()
+                    .with_color(edge)
+                    .with_width(if shape.selected { 4.0 } else { 2.0 }),
             );
         }
         let shade = Color {

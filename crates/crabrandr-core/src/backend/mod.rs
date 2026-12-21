@@ -6,11 +6,12 @@
 
 pub mod fake;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
-use crate::model::{ConnectorName, LayoutError, Output, ResolvedLayout};
+use crate::model::{Capabilities, ConnectorName, LayoutError, Output, ResolvedLayout};
 
 /// A connection to a display system: query outputs, apply layouts, report changes.
 ///
@@ -29,6 +30,13 @@ pub trait DisplayBackend: Send {
     ///
     /// Core builds the [`Setup`](crate::model::Setup) from these afterwards.
     fn query(&self) -> Result<Vec<Output>, BackendError>;
+
+    /// How each output can be turned, mirrored and scaled (R-X11-1), so an editor offers
+    /// only that. An output left out is one the backend cannot tell about; the default
+    /// leaves out all. [`apply`](Self::apply) checks what it is given either way.
+    fn capabilities(&self) -> Result<BTreeMap<ConnectorName, Capabilities>, BackendError> {
+        Ok(BTreeMap::new())
+    }
 
     /// Applies `layout`. Outputs the layout does not list are turned off.
     ///

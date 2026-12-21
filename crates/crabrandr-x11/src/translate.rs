@@ -1,11 +1,14 @@
 //! Turns a [`RandrState`] into core [`Output`]s (R-X11-1). Pure: no connection involved.
 
+use std::collections::BTreeMap;
+
 use crabrandr_core::model::{
-    Connection, ConnectorName, Edid, Mode, Output, OutputConfig, OutputSettings, Position,
-    Reflection, RefreshRate, Rotation, Scale, ScaleFactor,
+    Capabilities, Connection, ConnectorName, Edid, Mode, Orientation, Output, OutputConfig,
+    OutputSettings, Position, Reflection, RefreshRate, Rotation, Scale, ScaleFactor,
 };
 use x11rb::protocol::randr;
 
+use crate::plan::rotation_bits;
 use crate::state::{CrtcInfo, ModeInfo, OutputInfo, Property, RandrState};
 
 /// A state that refers to something it does not contain. A consistent snapshot of one
@@ -27,6 +30,44 @@ pub fn outputs(state: &RandrState) -> Result<Vec<Output>, TranslateError> {
         .outputs
         .iter()
         .map(|output| translate_output(state, output))
+        .collect()
+}
+
+/// What each output's CRTCs can do, by connector: a rotation and reflection is supported if
+/// one CRTC the output can use has all its bits, and scalable if such a CRTC takes
+/// transforms. The plan picks CRTCs by the same rule.
+pub fn capabilities(state: &RandrState) -> BTreeMap<ConnectorName, Capabilities> {
+    use Reflection::{X, Xy, Y};
+    use Rotation::{Inverted, Left, Right};
+
+    state
+        .outputs
+        .iter()
+        .map(|output| {
+            let mut orientations = Vec::new();
+            for rotation in [Rotation::Normal, Left, Inverted, Right] {
+                for reflection in [Reflection::Normal, X, Y, Xy] {
+                    let bits = rotation_bits(rotation, reflection);
+                    let mut able = state
+                        .crtcs
+                        .iter()
+                        .filter(|crtc| output.crtcs.contains(&crtc.id))
+                        .filter(|crtc| crtc.rotations & bits == bits)
+                        .peekable();
+                    if able.peek().is_some() {
+                        orientations.push(Orientation {
+                            rotation,
+                            reflection,
+                            scalable: able.any(|crtc| crtc.transforms),
+                        });
+                    }
+                }
+            }
+            (
+                ConnectorName::new(String::from_utf8_lossy(&output.name)),
+                Capabilities { orientations },
+            )
+        })
         .collect()
 }
 
@@ -360,6 +401,42 @@ mod tests {
             ],
             primary: 0x42,
         }
+    }
+
+    #[test]
+    fn an_output_can_do_what_one_of_its_crtcs_can() {
+        let mut state = docked();
+        state.outputs[0].crtcs = vec![0x30, 0x31];
+        state.outputs[1].crtcs = vec![0x31];
+        state.crtcs[0].rotations = ROTATE_0 | ROTATE_90;
+        state.crtcs[1].rotations = ROTATE_0 | REFLECT_X;
+        state.crtcs[1].transforms = false;
+
+        let able = capabilities(&state);
+        let of = |connector: &str| {
+            able[&ConnectorName::new(connector)]
+                .orientations
+                .iter()
+                .map(|o| (o.rotation, o.reflection, o.scalable))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of("eDP-1"),
+            [
+                (Rotation::Normal, Reflection::Normal, true),
+                (Rotation::Normal, Reflection::X, false),
+                (Rotation::Left, Reflection::Normal, true),
+            ]
+        );
+        assert_eq!(
+            of("DP-2"),
+            [
+                (Rotation::Normal, Reflection::Normal, false),
+                (Rotation::Normal, Reflection::X, false),
+            ]
+        );
+        // No CRTC, nothing it can do.
+        assert!(of("HDMI-1").is_empty());
     }
 
     #[test]

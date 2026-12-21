@@ -18,10 +18,11 @@
 //! them, rolling back on a refusal, then lets the server go. Until the first request
 //! nothing changes: every error up to there means the screen is as it was.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use crabrandr_core::backend::{ApplyError, BackendError, DisplayBackend, EventReceiver};
-use crabrandr_core::model::{Output, ResolvedLayout};
+use crabrandr_core::model::{Capabilities, ConnectorName, Output, ResolvedLayout};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::errors::{ConnectError, ConnectionError, ReplyError};
@@ -743,6 +744,10 @@ fn failed(error: ReplyError) -> BackendError {
 }
 
 impl DisplayBackend for X11Backend {
+    fn capabilities(&self) -> Result<BTreeMap<ConnectorName, Capabilities>, BackendError> {
+        Ok(translate::capabilities(&self.read_raw_state()?))
+    }
+
     /// Reads what the server knows now, without making it re-probe its outputs.
     fn query(&self) -> Result<Vec<Output>, BackendError> {
         self.guard(|| read_outputs(|| self.read_state()))

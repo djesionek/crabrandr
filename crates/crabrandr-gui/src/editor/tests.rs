@@ -38,6 +38,9 @@ fn monitor(connector: &str, config: OutputConfig) -> Monitor {
         connector: ConnectorName::new(connector),
         monitor: MonitorId::Edid(EdidHash::from_hex(&format!("{id:064x}")).unwrap()),
         config,
+        modes: Vec::new(),
+        preferred_mode: None,
+        capabilities: None,
     }
 }
 
@@ -750,3 +753,5 @@ fn overlaps_and_gaps_are_drawn_in_red() {
 
     assert!(!pixels(&two()).chunks(4).any(reddish));
 }
+
+mod settings;

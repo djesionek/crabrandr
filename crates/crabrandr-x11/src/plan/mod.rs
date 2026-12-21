@@ -658,7 +658,7 @@ fn select_mode<'a>(
     })
 }
 
-fn rotation_bits(rotation: Rotation, reflection: Reflection) -> u16 {
+pub(crate) fn rotation_bits(rotation: Rotation, reflection: Reflection) -> u16 {
     let rotation = match rotation {
         Rotation::Normal => randr::Rotation::ROTATE0,
         Rotation::Left => randr::Rotation::ROTATE90,

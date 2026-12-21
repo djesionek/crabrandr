@@ -451,6 +451,30 @@ impl TryFrom<String> for Edid {
     }
 }
 
+/// A rotation and reflection an output can show together (R-X11-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Orientation {
+    pub rotation: Rotation,
+    pub reflection: Reflection,
+    /// Whether the output can also be scaled while shown this way.
+    pub scalable: bool,
+}
+
+/// How an output can be turned, mirrored and scaled (R-X11-1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub orientations: Vec<Orientation>,
+}
+
+impl Capabilities {
+    /// Whether the output can show this rotation and reflection, scaled if `scaled`.
+    pub fn supports(&self, rotation: Rotation, reflection: Reflection, scaled: bool) -> bool {
+        self.orientations.iter().any(|o| {
+            o.rotation == rotation && o.reflection == reflection && (o.scalable || !scaled)
+        })
+    }
+}
+
 /// One output as the display backend reports it (R-X11-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
