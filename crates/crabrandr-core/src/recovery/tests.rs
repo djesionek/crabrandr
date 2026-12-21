@@ -440,3 +440,43 @@ fn journal_reads_bytes_that_are_not_utf8_as_no_record() {
     assert!(matches!(error, JournalError::Invalid(_)), "{error}");
     assert!(error.to_string().contains("not UTF-8"), "{error}");
 }
+
+#[test]
+fn journal_does_not_block_on_what_is_not_a_file() {
+    let dir = TempDir::new();
+    fs::create_dir_all(&dir.0).unwrap();
+    let journal = ApplyJournal::new(&dir.0);
+    let fifo = dir.0.join("fifo");
+    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RWXU).unwrap();
+
+    let check = |what: &str| {
+        // In a thread of its own: a read that blocks fails the test instead of hanging it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = journal.clone();
+        std::thread::spawn(move || sender.send(reader.read()));
+        let error = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("reading {what} blocked"))
+            .unwrap_err();
+        assert!(matches!(error, JournalError::Io { .. }), "{what}: {error}");
+        assert!(
+            error.to_string().ends_with(": not a file"),
+            "{what}: {error}"
+        );
+    };
+
+    fs::rename(&fifo, journal.path()).unwrap();
+    check("a FIFO");
+
+    fs::rename(journal.path(), &fifo).unwrap();
+    std::os::unix::fs::symlink(&fifo, journal.path()).unwrap();
+    check("a link to a FIFO");
+
+    fs::remove_file(journal.path()).unwrap();
+    fs::create_dir(journal.path()).unwrap();
+    check("a directory");
+
+    fs::remove_dir(journal.path()).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(journal.path()).unwrap();
+    check("a socket");
+}

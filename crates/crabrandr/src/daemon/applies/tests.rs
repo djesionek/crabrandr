@@ -956,6 +956,30 @@ fn a_pending_revert_whose_record_is_a_directory_ends_the_trial() {
 }
 
 #[test]
+fn a_pending_revert_whose_record_is_a_fifo_ends_the_trial() {
+    // In a thread of its own: a read that blocks fails the test instead of hanging it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let test = std::thread::spawn(move || {
+        a_pending_revert_without_a_usable_record_ends_the_trial(
+            |journal| {
+                std::fs::remove_file(journal).unwrap();
+                rustix::fs::mkfifoat(rustix::fs::CWD, journal, rustix::fs::Mode::RWXU).unwrap();
+            },
+            "is not a file",
+        );
+        sender.send(()).unwrap();
+    });
+    // A panic in the test drops the sender: that is reported by the join, not as a block.
+    let waited = receiver.recv_timeout(std::time::Duration::from_secs(10));
+    assert_ne!(
+        waited,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "reading the record blocked"
+    );
+    test.join().unwrap();
+}
+
+#[test]
 fn a_trial_that_cannot_be_taken_back_still_gets_an_output_lit() {
     let dir = TempDir::new();
     let display = laptop_only();
