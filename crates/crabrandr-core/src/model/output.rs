@@ -383,6 +383,24 @@ pub struct OutputSettings {
     pub primary: bool,
 }
 
+impl OutputSettings {
+    /// The screen pixels an output with these settings covers, across and down: its mode,
+    /// turned by the rotation, then multiplied by the scale and rounded up, as the X11
+    /// backend plans it.
+    pub fn footprint(&self) -> (i64, i64) {
+        let (mut width, mut height) = (self.mode.width, self.mode.height);
+        if matches!(self.rotation, Rotation::Left | Rotation::Right) {
+            (width, height) = (height, width);
+        }
+        let scaled = |pixels: u32, factor: ScaleFactor| {
+            let fixed = u64::from(pixels) * u64::from(factor.to_fixed());
+            // Below 2^47: a 32-bit size times a 31-bit factor, shifted by 16.
+            fixed.div_ceil(1 << 16) as i64
+        };
+        (scaled(width, self.scale.x), scaled(height, self.scale.y))
+    }
+}
+
 /// Whether an output is on, and if so how it is configured.
 ///
 /// Serialised with a `state` field, so it fits a TOML table as well as a JSON object:

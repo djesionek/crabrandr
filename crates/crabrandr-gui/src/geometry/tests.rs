@@ -1,4 +1,4 @@
-use crabrandr_core::model::{OutputSettings, Position, RequestedMode, Scale};
+use crabrandr_core::model::{OutputSettings, Position, RequestedMode, Rotation, Scale};
 
 use super::*;
 

@@ -105,7 +105,16 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   identity, so the same monitor on another dock port is still the same monitor. The internal
   panel of a laptop (R-PROF-8) is the exception: its identity is the generic marker
   `internal`, whatever its EDID, so a profile works on any laptop. If the stored mode is not
-  offered by the panel at hand, its preferred mode is used. A monitor without a usable EDID
+  offered by the panel at hand (R-PROF-8), its preferred mode is used when a saved profile is
+  applied; an unbound layout, a preset or the editor's layout gets no such replacement. The
+  profile is not changed, also where it is saved again, and the user is told: a warning of
+  the apply or the confirmed trial, and a line in the log. In the preferred mode's size
+  (after rotation and scale) the outputs wholly right of the panel move by the difference in
+  width and those wholly below it by the difference in height. If that would add an overlap,
+  part outputs that shared an edge or mirrored each other, or change the space between
+  outputs facing each other across a gap, or if the panel names no preferred mode, the mode
+  counts as missing (§7 case 5). What is compared with the screen, recorded for a trial and
+  restored is the layout with the replacement. A monitor without a usable EDID
   (missing, shorter than the base block, bad header) is identified by `fallback:<hash>`,
   the lowercase hex SHA-256 of `fallback`, a zero byte, the connector name, a zero byte and
   the preferred mode as `<w>x<h>@<millihertz>` (`i` after the height if interlaced, or
@@ -199,7 +208,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   setup says it again only if the reason changed or the setup got a layout in between. If no
   output is then lit, §7 case 7 applies.
 - **R-DMN-3** The daemon does nothing if the current layout already equals the profile's, or
-  the preset's for an unknown setup.
+  the preset's for an unknown setup. The profile's layout is the resolved one (R-PROF-1).
+  Where it replaces a panel's mode and there is a `pre_apply` hook, which may add the stored
+  mode, the hooks run first, unless the daemon is paused.
 - **R-DMN-4** Hooks: per profile and globally, `pre_apply` and `post_apply` commands. They
   receive the profile name and fingerprint in environment variables. A failing or hanging
   hook (timeout default 10 s) is logged and does not block the apply. Hooks run on every
@@ -618,8 +629,8 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
    R-DMN-2), with the chooser where one can be opened; case 7 follows if no output is lit.
    The profile is left as it is. The check runs after the `pre_apply` hooks, which may add
    the mode; they run once per look, so not again for the preset. An apply the user asks
-   for only fails. R-PROF-1's preferred mode for the internal panel is not implemented yet
-   (#157): until then a mode missing on the panel is treated like any other.
+   for only fails. A mode missing on the internal panel is replaced by its preferred mode
+   instead (R-PROF-1), and counts as missing only where that cannot be done.
 6. Lid closed while docked → own fingerprint (R-PROF-3); internal panel disabled by profile.
 7. Last external monitor unplugged while internal is disabled → never zero outputs
    (R-X11-5): enable the internal panel with its preferred mode. With the lid closed, or

@@ -53,8 +53,9 @@ use crabrandr_core::{
     lid::LidReading,
     model::{
         Connection, ConnectorName, Fingerprint, Hooks, Layout, Output, OutputConfig, Profile,
-        ResolveError, ResolvedLayout, Setup, SetupError,
+        RequestedMode, ResolveError, ResolvedLayout, Setup, SetupError,
     },
+    panel::{self, PanelMode},
     preset::{self, Preset, PresetError, PresetMonitor},
     recovery::{self, ApplyJournal, ApplyRecord, Decision, JournalError, RecordKind},
     store::{Collection, Fallback, Listing, ProfileStore, StoreError, Stored, generated_name},
@@ -293,17 +294,30 @@ fn unavailable_mode(outputs: &[Output], target: &ResolvedLayout) -> Option<Apply
             .find(|output| &output.connector == connector)?;
         (!output.offers(&mode)).then(|| ApplyError::Rejected {
             output: Some(connector.clone()),
-            reason: format!(
-                "mode {}x{}{}{} not offered",
-                mode.width,
-                mode.height,
-                if mode.interlaced { "i" } else { "" },
-                mode.refresh
-                    .map(|rate| format!(" at {} Hz", f64::from(rate.millihertz()) / 1000.0))
-                    .unwrap_or_default(),
-            ),
+            reason: format!("mode {} not offered", mode_text(&mode)),
         })
     })
+}
+
+/// `mode` as messages name it.
+fn mode_text(mode: &RequestedMode) -> String {
+    format!(
+        "{}x{}{}{}",
+        mode.width,
+        mode.height,
+        if mode.interlaced { "i" } else { "" },
+        mode.refresh
+            .map(|rate| format!(" at {} Hz", f64::from(rate.millihertz()) / 1000.0))
+            .unwrap_or_default(),
+    )
+}
+
+/// Logs that the preferred mode of a panel is on screen instead of the stored one, which
+/// is all the user hears of it where the daemon applies by itself.
+fn log_panel_modes(replaced: &[PanelMode]) {
+    for panel in replaced {
+        tracing::warn!("{}", RecordProblem::from(panel));
+    }
 }
 
 /// Why nothing is applied to a setup no profile matches, or whose profile cannot be used.
@@ -397,6 +411,11 @@ pub enum RecordProblem {
     /// so the next match may take another profile of the setup.
     #[error("the chosen profile was not remembered: {0}")]
     NotRemembered(String),
+    /// The internal panel does not offer the mode of the profile, so its preferred mode
+    /// was applied (R-PROF-1). The profile is not changed. Nothing to do with the record;
+    /// it is reported the same way.
+    #[error("{0}")]
+    PanelMode(String),
     /// The layout was applied but not saved: the setup has several profiles and which one
     /// is preferred cannot be told (R-PROF-9).
     #[error(
@@ -404,6 +423,18 @@ pub enum RecordProblem {
          {CHOOSE_FIRST}"
     )]
     Undecided(Fallback),
+}
+
+impl From<&PanelMode> for RecordProblem {
+    fn from(panel: &PanelMode) -> Self {
+        Self::PanelMode(format!(
+            "{}: mode {} is not offered, so the panel's preferred mode {} was used; the \
+             profile is unchanged",
+            panel.output,
+            mode_text(&panel.stored),
+            mode_text(&panel.used),
+        ))
+    }
 }
 
 /// What the user can do when a save is refused because the preferred profile is unknown.
@@ -579,6 +610,12 @@ struct Prepared {
     save: PendingSave,
     /// The hooks of the profile applied, if the source was one.
     profile_hooks: Option<Hooks>,
+    /// The modes of the profile that `target` replaces with the panel's preferred one
+    /// (R-PROF-1).
+    panel_modes: Vec<PanelMode>,
+    /// Why the panel's preferred mode cannot stand in for the stored one; `target` then
+    /// still asks for the stored mode and must not be applied.
+    unfit: Option<ApplyError>,
 }
 
 /// What to do after an apply failed and left the screen in a known state.
@@ -596,6 +633,8 @@ enum AfterFailure {
 struct PendingTrial {
     previous: ResolvedLayout,
     save: PendingSave,
+    /// Reported when the trial is confirmed.
+    panel_modes: Vec<PanelMode>,
 }
 
 impl Engine {
@@ -729,6 +768,9 @@ impl Engine {
             return Err(EngineError::TrialInProgress);
         }
         let prepared = self.prepare_after_pre_hooks(backend, request)?;
+        if let Some(error) = &prepared.unfit {
+            return Err(EngineError::apply(error.clone()));
+        }
         self.apply_through_gate(backend, request, &prepared, gate)
     }
 
@@ -827,7 +869,15 @@ impl Engine {
                 Err(unknown) => return Ok(unknown),
             };
             let mut prepared = self.prepare_for(&outputs, &request)?;
-            if recovery::shows(&outputs, &prepared.target) {
+            let shown = recovery::shows(&outputs, &prepared.target);
+            let run_hooks = attempt.unavailable.is_none()
+                && self
+                    .hooks
+                    .has_any(HookEvent::PreApply, prepared.profile_hooks.as_ref());
+            // A `pre_apply` hook may add the mode the panel is missing, so its preferred
+            // mode on screen is not the answer before the hooks have run.
+            let await_hooks = run_hooks && !prepared.panel_modes.is_empty() && !held_back();
+            if shown && !await_hooks {
                 return Ok(match wanted {
                     Wanted::Profile(profile) => Matched::AlreadyShown { profile },
                     Wanted::Preset(preset) => Matched::PresetShown { preset },
@@ -838,11 +888,7 @@ impl Engine {
             }
             let mut now_offered = outputs.clone();
             // Once a look: the preset that stands in for a profile runs none again.
-            if attempt.unavailable.is_none()
-                && self
-                    .hooks
-                    .has_any(HookEvent::PreApply, prepared.profile_hooks.as_ref())
-            {
+            if run_hooks {
                 self.run_hooks(HookEvent::PreApply, &prepared);
                 now_offered = backend.query().map_err(EngineError::Query)?;
                 let (now, _) = self::fingerprint(&now_offered, lid, self.settings.lid_aware)?;
@@ -859,10 +905,23 @@ impl Engine {
                     Err(unknown) => return Ok(unknown),
                 };
                 prepared = self.prepare_for(&now_offered, &request)?;
+                // Still the preferred mode, and it is on screen (R-DMN-3).
+                if await_hooks
+                    && !prepared.panel_modes.is_empty()
+                    && recovery::shows(&now_offered, &prepared.target)
+                    && let Wanted::Profile(profile) = &wanted
+                {
+                    return Ok(Matched::AlreadyShown {
+                        profile: profile.clone(),
+                    });
+                }
             }
             // Checked after the hooks, which may add the mode.
             if let Wanted::Profile(_) = wanted
-                && let Some(error) = unavailable_mode(&now_offered, &prepared.target)
+                && let Some(error) = prepared
+                    .unfit
+                    .clone()
+                    .or_else(|| unavailable_mode(&now_offered, &prepared.target))
             {
                 attempt.unavailable = Some(EngineError::apply(error));
                 match self.unknown_setup() {
@@ -1034,12 +1093,17 @@ impl Engine {
     ) -> Result<Applied, EngineError> {
         self.execute(backend, RecordKind::Apply, prepared, request.lid)?;
         let record_problem = self.try_forget();
+        log_panel_modes(&prepared.panel_modes);
         let (saved, not_saved) = self.save(&prepared.save).map_err(EngineError::Save)?;
         Ok(Applied {
             fingerprint: prepared.save.fingerprint.clone(),
             layout: prepared.target.clone(),
             saved,
-            problems: record_problem.into_iter().chain(not_saved).collect(),
+            problems: record_problem
+                .into_iter()
+                .chain(not_saved)
+                .chain(prepared.panel_modes.iter().map(RecordProblem::from))
+                .collect(),
         })
     }
 
@@ -1105,13 +1169,18 @@ impl Engine {
             return Err(EngineError::TrialInProgress);
         }
         let prepared = self.prepare_after_pre_hooks(backend, request)?;
+        if let Some(error) = &prepared.unfit {
+            return Err(EngineError::apply(error.clone()));
+        }
         self.execute(backend, RecordKind::Trial, &prepared, request.lid)?;
+        log_panel_modes(&prepared.panel_modes);
         self.run_hooks(HookEvent::PostApply, &prepared);
         let timeout = timeout.max(MIN_CONFIRM_TIMEOUT);
         let previous = prepared.previous.clone();
         let pending = PendingTrial {
             previous: prepared.previous,
             save: prepared.save,
+            panel_modes: prepared.panel_modes,
         };
         let fingerprint = pending.save.fingerprint.clone();
         let deadline = self
@@ -1149,7 +1218,11 @@ impl Engine {
         match self.trial.confirm(now) {
             Ok(pending) => {
                 let (saved, not_saved) = self.save(&pending.save).map_err(EngineError::Save)?;
-                Ok(TrialEnd::Confirmed(saved, not_saved.into_iter().collect()))
+                let problems = not_saved
+                    .into_iter()
+                    .chain(pending.panel_modes.iter().map(RecordProblem::from))
+                    .collect();
+                Ok(TrialEnd::Confirmed(saved, problems))
             }
             Err(TrialError::Expired) => {
                 let pending = self.trial.poll(now).expect("an expired trial is due");
@@ -1407,7 +1480,26 @@ impl Engine {
             LayoutSource::Layout(layout) => (layout.clone(), None, None),
         };
         let (setup, identities) = fingerprint(outputs, request.lid, self.settings.lid_aware)?;
-        let target = layout.resolve(&setup.setup).map_err(EngineError::Resolve)?;
+        let mut target = layout.resolve(&setup.setup).map_err(EngineError::Resolve)?;
+        // Only a stored profile: any other layout was made for the monitors at hand.
+        let mut panel_modes = Vec::new();
+        let mut unfit = None;
+        if source_profile.is_some() {
+            match panel::use_preferred_modes(outputs, &mut target) {
+                Ok(replaced) => panel_modes = replaced,
+                Err(panel) => {
+                    unfit = Some(ApplyError::Rejected {
+                        output: Some(panel.output),
+                        reason: format!(
+                            "mode {} not offered, and the preferred mode {} does not fit the \
+                             layout without changing how the outputs are arranged",
+                            mode_text(&panel.stored),
+                            mode_text(&panel.preferred),
+                        ),
+                    });
+                }
+            }
+        }
         target.validate().map_err(EngineError::apply)?;
         if !target.outputs.values().any(OutputConfig::is_enabled) {
             return Err(EngineError::apply(ApplyError::NoEnabledOutput));
@@ -1423,6 +1515,8 @@ impl Engine {
                 identities,
             },
             profile_hooks,
+            panel_modes,
+            unfit,
         })
     }
 
