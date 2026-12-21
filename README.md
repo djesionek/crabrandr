@@ -42,19 +42,23 @@ man -M ~/.local/share/man crabrandr
 ## First steps
 
 Arrange the screens with `crabrandr-gui` (or with any tool you use now), then save the
-result for the monitors that are connected:
+result for the monitors that are connected. `save <name>` does not add a second profile for a
+setup: if the connected setup has a profile under another name already, `save` renames it and
+replaces its layout.
 
 ```sh
 crabrandr status            # monitors, setup fingerprint, matching profile, daemon
 crabrandr save desk         # the layout on screen is now the profile `desk`
 crabrandr list              # profiles and unbound layouts; `*` marks the current setup
 crabrandr apply desk
-crabrandr preset mirror     # extend-right, extend-left, extend-above, mirror,
+crabrandr preset --no-save mirror   # try a preset and keep `desk` as it is; the presets are
+                            # extend-right, extend-left, extend-above, mirror,
                             # external-only, internal-only
 crabrandr export desk       # the profile as an ARandR script
 ```
 
-`apply` and `preset` also save what they applied as the profile of the connected setup;
+Without `--no-save`, `preset`, and `apply` of an unbound layout, also save what they applied
+as the profile of the connected setup, replacing its layout;
 `--no-save` or `auto_save = false` prevents that. Every command takes `--json`.
 
 With the daemon running (below), the profile of a setup is applied when its monitors are
@@ -200,7 +204,7 @@ can have hooks of its own, which run after the global ones.
 
 ## Profile files
 
-Profiles are TOML files, `profiles/<name>.toml` beside `config.toml`, one per setup. You
+Profiles are TOML files, `profiles/<name>.toml` beside `config.toml`, one file per profile. You
 may edit them: comments and unknown keys are kept when crabrandr writes them again. This is
 a profile of a laptop with one external monitor, with the line breaks added for reading
 (crabrandr writes `layout` on one line):
@@ -248,8 +252,8 @@ crabrandr import ~/.screenlayout/desk.sh --name desk
 ```
 
 - Run it with the monitors of that script connected. If every output the script switches on
-  is connected, and every connected output is named in the script, it becomes the profile of
-  this setup. Matching is by connector name only: a script says nothing about which monitor
+  is connected, and every connected output is named in the script with a `--mode` or `--off`, it
+  becomes the profile of this setup. Matching is by connector name only: a script says nothing about which monitor
   was there.
 - Otherwise it is stored as an *unbound layout* and the output says which connectors did not
   match. `crabrandr apply <name>` applies it only if its monitors can be found.
@@ -263,7 +267,9 @@ crabrandr import ~/.screenlayout/desk.sh --name desk
 - `crabrandr export [name] -o <file>` writes a script ARandR can open, for the way back.
   An existing file is not overwritten.
 
-Key bindings that run `~/.screenlayout/*.sh` can run `crabrandr apply <name>` instead.
+Key bindings that run `~/.screenlayout/*.sh` can run `crabrandr apply --no-save <name>`
+instead. Keep the `--no-save`: a plain apply of an unbound layout saves it as the profile of
+the connected setup and replaces what that profile held.
 
 ## Coming from autorandr
 
@@ -272,8 +278,21 @@ scripts, and `import` refuses them. Recreate each profile on the hardware it is 
 
 1. Turn off whatever runs autorandr by itself (its service, udev rule or a line in your
    window manager's config), so that two tools do not fight over the screens.
-2. With the monitors connected, load the profile: `autorandr --load <profile>`.
-3. `crabrandr save <name>`.
+2. If the crabrandr daemon is running, run `crabrandr pause` (or stop the daemon). Otherwise
+   it saves each layout that autorandr loads over the profile of the setup.
+3. With the monitors connected, load the profile: `autorandr --load <profile>`.
+4. Save it: `crabrandr save <name>`.
+
+`save <name>` does not add a second profile for a setup: if the connected setup has a profile
+already, that profile is renamed to `<name>` and gets the layout on screen. So do not repeat step 4 for a
+second autorandr profile of the same monitors (extend and mirror, say). Instead:
+
+1. In the editor, under **Profiles…**, duplicate the first profile under the second name.
+2. Choose the copy: `crabrandr apply <copy>`.
+3. Load the second layout: `autorandr --load <profile>`.
+4. Save it with no name, which writes to the copy: `crabrandr save`.
+
+When everything is recreated, run `crabrandr resume` (or start the daemon again).
 
 Only mode, rate, position, rotation, reflection, scale and the primary output are saved:
 not DPI, gamma, panning or other transforms. Move what your autorandr hooks did to
