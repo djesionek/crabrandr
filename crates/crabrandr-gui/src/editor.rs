@@ -142,6 +142,11 @@ impl Editor {
         self.selected = 0;
     }
 
+    /// The monitors as last read, with the settings as edited so far.
+    pub fn monitors(&self) -> &[Monitor] {
+        &self.monitors
+    }
+
     /// The layout as edited so far.
     pub fn layout(&self) -> Layout {
         Layout {

@@ -3,19 +3,40 @@
 //! The light or dark appearance follows the system's preference, which iced reads from the
 //! desktop portal (`org.freedesktop.appearance color-scheme`) and reports on changes.
 //! Without a preference the window is light.
+//!
+//! # Applying (R-GUI-3)
+//!
+//! Apply is a trial apply ([`trial`]): the layout is taken back unless the user keeps it
+//! before the countdown ends. Escape takes it back at once, and so does closing the window,
+//! which closes once the trial has ended. While a trial runs the editor takes no edits.
+//! Failures are shown in a dialog naming the output and the step (R-X11-3, R-Q-6).
+//!
+//! What the editor holds after a trial: a layout taken back (on request or in time) leaves
+//! the edits in the editor, to change and try again; after any other end the monitors are
+//! read again, so the editor shows what the screen shows.
+//!
+//! [`App::update`] decides what a message does and answers with an [`Effect`]; nothing else
+//! applies anything.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use iced::{
-    Application, Element, Length, Program, Subscription, Task, Theme, system,
+    Application, Element, Length, Program, Subscription, Task, Theme,
+    keyboard::{self, Key as Pressed, key::Named},
+    system,
     theme::Mode as Appearance,
-    widget::{column, container, text},
+    widget::{button, center, column, container, opaque, row, stack, text},
+    window,
 };
 
 use crate::{
     chooser::blocking,
     editor::{self, Edit, Editor, Input, Monitor},
     session::{Mode, Session},
+    trial::{self, Answer, Control, Ended, Failure, Update},
 };
 
 /// What the window knows about where applies go.
@@ -27,18 +48,86 @@ pub enum Connection {
     Failed(String),
 }
 
+/// What the user asked of a running trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    Keep,
+    TakeBack,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     /// The answer to [`probe`].
     Probed(Result<Mode, String>),
     /// The system's light or dark preference, at the start and on every change.
     AppearanceChanged(Appearance),
-    /// The connected monitors, read at the start.
+    /// The connected monitors, read at the start and after a trial.
     Loaded(Result<Vec<Monitor>, String>),
     /// The pointer on the canvas.
     Canvas(Input),
     /// A choice of output or of one of its settings.
     Setting(Edit),
+    /// The Apply button.
+    Apply,
+    /// What the trial reports.
+    Trial(Update),
+    /// The Keep or the Take back button.
+    Ask(Ask),
+    /// The answer to a [`Message::Ask`].
+    Answered(Ask, Answer),
+    Escape,
+    /// The time, while a countdown runs.
+    Tick(Instant),
+    CloseRequested,
+    /// The dialog's button.
+    Dismiss,
+}
+
+/// What [`App::update`] wants done.
+#[derive(Debug)]
+pub enum Effect {
+    Nothing,
+    /// Start a trial of `layout`, made for the monitors `seen`.
+    Start {
+        seen: Vec<Monitor>,
+        layout: crabrandr_core::model::Layout,
+    },
+    /// Keep or take back the trial.
+    Ask(Ask, Arc<Control>),
+    /// Read the monitors again.
+    Reload,
+    /// Close the window.
+    Exit,
+}
+
+/// Where the trial is.
+#[derive(Debug, Clone)]
+pub enum Trial {
+    None,
+    /// Asked for; no answer yet.
+    Starting,
+    Running {
+        control: Arc<Control>,
+        deadline: Instant,
+        timeout_secs: u32,
+        asked: Option<Ask>,
+    },
+}
+
+/// A message the user has to dismiss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dialog {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+impl Dialog {
+    fn new(title: &str, lines: Vec<String>) -> Self {
+        Self {
+            title: title.to_owned(),
+            lines,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -48,6 +137,14 @@ pub struct App {
     editor: Editor,
     /// Why the monitors could not be read.
     unread: Option<String>,
+    trial: Trial,
+    /// The last time a countdown tick brought.
+    now: Instant,
+    /// What the last apply led to, one line each.
+    outcome: Vec<String>,
+    dialog: Option<Dialog>,
+    /// The window is to close once no trial runs.
+    closing: bool,
 }
 
 impl App {
@@ -63,18 +160,251 @@ impl App {
             appearance: Appearance::None,
             editor: Editor::default(),
             unread: None,
+            trial: Trial::None,
+            now: Instant::now(),
+            outcome: Vec::new(),
+            dialog: None,
+            closing: false,
         }
     }
 
-    pub fn update(&mut self, message: Message) {
+    pub fn update(&mut self, message: Message) -> Effect {
         match message {
             Message::Probed(Ok(mode)) => self.connection = Connection::Ready(mode),
             Message::Probed(Err(error)) => self.connection = Connection::Failed(error),
             Message::AppearanceChanged(appearance) => self.appearance = appearance,
-            Message::Loaded(Ok(monitors)) => self.editor.load(monitors),
+            Message::Loaded(Ok(monitors)) => {
+                self.unread = None;
+                self.editor.load(monitors);
+            }
             Message::Loaded(Err(error)) => self.unread = Some(error),
+            // The layout on trial is what the editor shows: it stays as it is.
+            Message::Canvas(_) | Message::Setting(_) if self.busy() => {}
             Message::Canvas(input) => self.editor.update(input),
             Message::Setting(edit) => self.editor.edit(edit),
+            Message::Apply => return self.apply(),
+            Message::Trial(update) => return self.trial_update(update),
+            Message::Ask(ask) => return self.ask(ask),
+            Message::Escape if self.dialog.is_some() && !self.busy() => self.dialog = None,
+            Message::Escape => return self.ask(Ask::TakeBack),
+            Message::Answered(ask, answer) => self.answered(ask, answer),
+            Message::Tick(now) => self.now = now,
+            Message::CloseRequested => return self.close(),
+            Message::Dismiss => self.dialog = None,
+        }
+        Effect::Nothing
+    }
+
+    /// Whether a trial is asked for or runs.
+    fn busy(&self) -> bool {
+        !matches!(self.trial, Trial::None)
+    }
+
+    fn apply(&mut self) -> Effect {
+        if self.busy() || self.closing || self.editor.monitors().is_empty() {
+            return Effect::Nothing;
+        }
+        self.trial = Trial::Starting;
+        self.outcome.clear();
+        self.dialog = None;
+        Effect::Start {
+            seen: self.editor.monitors().to_vec(),
+            layout: self.editor.layout(),
+        }
+    }
+
+    fn trial_update(&mut self, update: Update) -> Effect {
+        match update {
+            Update::SetupChanged(monitors) => {
+                self.trial = Trial::None;
+                self.editor.load(monitors);
+                self.dialog = Some(Dialog::new(
+                    "Not applied",
+                    vec![
+                        "The connected monitors changed since they were read: nothing was \
+                         applied."
+                            .to_owned(),
+                        "The editor shows them as they are now.".to_owned(),
+                    ],
+                ));
+            }
+            Update::Refused(failure) => {
+                self.trial = Trial::None;
+                self.dialog = Some(Dialog::new("Apply failed", failure.lines()));
+            }
+            Update::Started {
+                control,
+                deadline,
+                timeout_secs,
+                warnings,
+            } => {
+                self.now = Instant::now();
+                self.outcome = warnings;
+                let asked = self.closing.then_some(Ask::TakeBack);
+                self.trial = Trial::Running {
+                    control: Arc::clone(&control),
+                    deadline,
+                    timeout_secs,
+                    asked,
+                };
+                if let Some(ask) = asked {
+                    return Effect::Ask(ask, control);
+                }
+                return Effect::Nothing;
+            }
+            Update::Ended(ended) => {
+                self.trial = Trial::None;
+                let reload = self.ended(ended);
+                if !self.closing && reload {
+                    return Effect::Reload;
+                }
+            }
+        }
+        if self.closing {
+            Effect::Exit
+        } else {
+            Effect::Nothing
+        }
+    }
+
+    /// Shows how the trial ended; whether the monitors are to be read again. After a
+    /// layout taken back the editor keeps the edits; after anything else it is to show
+    /// what the screen shows.
+    fn ended(&mut self, ended: Ended) -> bool {
+        let kept = "Your changes are still in the editor.";
+        let status = "`crabrandr status` tells more.";
+        let mut warned = Vec::new();
+        let (line, dialog, reload) = match ended {
+            Ended::Confirmed => ("Kept the new layout.".to_owned(), None, true),
+            Ended::Reverted(warnings) => {
+                warned = warnings;
+                (
+                    format!("Taken back: the layout from before is on screen again. {kept}"),
+                    None,
+                    false,
+                )
+            }
+            Ended::TimedOut(warnings) => {
+                warned = warnings;
+                (
+                    format!("Not kept in time: the layout from before is on screen again. {kept}"),
+                    None,
+                    false,
+                )
+            }
+            Ended::RevertFailed(why) => {
+                let line = "The layout could not be taken back; it is still shown, unsaved.";
+                let dialog = Dialog::new("Not taken back", vec![line.to_owned(), why]);
+                (line.to_owned(), Some(dialog), true)
+            }
+            Ended::RevertPending(why) => {
+                let line = "The connection to the display was lost while taking the layout \
+                            back: what the screen shows is unknown.";
+                let dialog = Dialog::new(
+                    "Not taken back",
+                    vec![
+                        line.to_owned(),
+                        why,
+                        "The layout from before is restored at the next apply or when the \
+                         crabrandr daemon starts."
+                            .to_owned(),
+                    ],
+                );
+                (line.to_owned(), Some(dialog), true)
+            }
+            Ended::RevertUnsure(why) => {
+                let line = "The layout could not be taken back, and what the screen shows now \
+                            is not known for sure.";
+                let dialog = Dialog::new(
+                    "Not taken back",
+                    vec![line.to_owned(), why, status.to_owned()],
+                );
+                (line.to_owned(), Some(dialog), true)
+            }
+            Ended::Unknown => {
+                let line = "The daemon ended the trial in a way this version does not know: \
+                            whether the layout was kept or taken back is unknown.";
+                let dialog = Dialog::new("Trial ended", vec![line.to_owned(), status.to_owned()]);
+                (line.to_owned(), Some(dialog), true)
+            }
+            Ended::Lost(why) => {
+                let line = "Lost track of the trial: whether the layout was kept or taken back \
+                            is unknown.";
+                let dialog = Dialog::new(
+                    "Trial lost",
+                    vec![
+                        format!("The trial could not be followed to its end: {why}"),
+                        line.to_owned(),
+                        status.to_owned(),
+                    ],
+                );
+                (line.to_owned(), Some(dialog), true)
+            }
+        };
+        // What a running trial needed saying does not outlast it.
+        self.outcome.retain(|note| note != trial::NO_DAEMON_NOTE);
+        self.outcome.push(line);
+        self.outcome.extend(warned);
+        if let Some(dialog) = dialog {
+            self.show(dialog);
+        }
+        reload
+    }
+
+    /// Opens `dialog`, or adds its lines to the one open: the answer to a request and the
+    /// end of the trial may come in either order, and neither may hide the other.
+    fn show(&mut self, dialog: Dialog) {
+        match &mut self.dialog {
+            Some(open) => {
+                for line in dialog.lines {
+                    if !open.lines.contains(&line) {
+                        open.lines.push(line);
+                    }
+                }
+            }
+            None => self.dialog = Some(dialog),
+        }
+    }
+
+    fn ask(&mut self, ask: Ask) -> Effect {
+        match &mut self.trial {
+            Trial::Running {
+                control,
+                asked: asked @ None,
+                ..
+            } => {
+                *asked = Some(ask);
+                Effect::Ask(ask, Arc::clone(control))
+            }
+            _ => Effect::Nothing,
+        }
+    }
+
+    fn answered(&mut self, ask: Ask, answer: Answer) {
+        match answer {
+            Ok(warnings) => self.outcome.extend(warnings),
+            Err(failure) => {
+                let title = match ask {
+                    Ask::Keep => "Not kept",
+                    Ask::TakeBack => "Not taken back",
+                };
+                self.show(Dialog::new(title, failure.lines()));
+            }
+        }
+        // A request that failed while the trial goes on can be made again.
+        if let Trial::Running { asked, .. } = &mut self.trial {
+            *asked = None;
+        }
+    }
+
+    /// A request to close: at once without a trial, otherwise once it has ended, which
+    /// taking it back brings about.
+    fn close(&mut self) -> Effect {
+        self.closing = true;
+        match &self.trial {
+            Trial::None => Effect::Exit,
+            Trial::Starting => Effect::Nothing,
+            Trial::Running { .. } => self.ask(Ask::TakeBack),
         }
     }
 
@@ -84,6 +414,14 @@ impl App {
 
     pub fn editor(&self) -> &Editor {
         &self.editor
+    }
+
+    pub fn trial(&self) -> &Trial {
+        &self.trial
+    }
+
+    pub fn dialog(&self) -> Option<&Dialog> {
+        self.dialog.as_ref()
     }
 
     pub fn theme(&self) -> Theme {
@@ -105,11 +443,56 @@ impl App {
         }
     }
 
+    /// The line next to the Apply button, or the countdown and the buttons of a trial.
+    pub fn trial_line(&self) -> String {
+        match &self.trial {
+            Trial::None => String::new(),
+            Trial::Starting => "Applying…".to_owned(),
+            Trial::Running {
+                asked: Some(Ask::Keep),
+                ..
+            } => "Keeping the layout…".to_owned(),
+            Trial::Running {
+                asked: Some(Ask::TakeBack),
+                ..
+            } => "Taking the layout back…".to_owned(),
+            Trial::Running { deadline, .. } => match left(*deadline, self.now) {
+                0 => "Time is up: waiting for the layout to be taken back…".to_owned(),
+                secs => format!("Keep this layout? It is taken back in {secs} s."),
+            },
+        }
+    }
+
     /// The text under the canvas.
     pub fn notes(&self) -> Vec<String> {
         let mut notes: Vec<String> = self.unread.iter().cloned().collect();
+        notes.extend(self.outcome.iter().cloned());
         notes.extend(self.editor.notes());
         notes
+    }
+
+    fn controls(&self) -> Element<'_, Message> {
+        let running = |asked: Option<Ask>| {
+            let open = asked.is_none();
+            row![
+                text(self.trial_line()),
+                button("Keep").on_press_maybe(open.then_some(Message::Ask(Ask::Keep))),
+                button("Take back (Esc)")
+                    .on_press_maybe(open.then_some(Message::Ask(Ask::TakeBack))),
+            ]
+            .spacing(8)
+            .into()
+        };
+        match &self.trial {
+            Trial::None => {
+                let can = !self.editor.monitors().is_empty() && !self.closing;
+                button("Apply")
+                    .on_press_maybe(can.then_some(Message::Apply))
+                    .into()
+            }
+            Trial::Starting => text(self.trial_line()).into(),
+            Trial::Running { asked, .. } => running(*asked),
+        }
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -119,15 +502,58 @@ impl App {
             text("Drag an output to move it. Hold Shift to place it without snapping."),
             self.editor.view().map(Message::Canvas),
             self.editor.panel().map(Message::Setting),
+            self.controls(),
         ]
         .extend(notes)
         .spacing(8);
-        container(column).padding(16).center(Length::Fill).into()
+        let base = container(column).padding(16).center(Length::Fill);
+        match &self.dialog {
+            None => base.into(),
+            Some(dialog) => {
+                let lines = dialog.lines.iter().map(|line| text(line.as_str()).into());
+                let body = column![text(dialog.title.as_str()).size(20)]
+                    .extend(lines)
+                    .push(button("OK").on_press(Message::Dismiss))
+                    .spacing(8)
+                    .max_width(600);
+                let boxed = container(body).padding(16).style(container::bordered_box);
+                stack![base, opaque(center(boxed))].into()
+            }
+        }
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        system::theme_changes().map(Message::AppearanceChanged)
+        let ticks = match self.trial {
+            Trial::Running { .. } => iced::time::every(TICK).map(Message::Tick),
+            _ => Subscription::none(),
+        };
+        Subscription::batch([
+            system::theme_changes().map(Message::AppearanceChanged),
+            keyboard::listen().filter_map(|event| escape(&event).then_some(Message::Escape)),
+            window::close_requests().map(|_| Message::CloseRequested),
+            ticks,
+        ])
     }
+}
+
+/// How often the countdown is redrawn.
+const TICK: Duration = Duration::from_millis(250);
+
+/// Whole seconds from `now` to `deadline`, rounded up.
+fn left(deadline: Instant, now: Instant) -> u64 {
+    let left = deadline.saturating_duration_since(now);
+    left.as_secs() + u64::from(left.subsec_nanos() > 0)
+}
+
+/// Whether `event` is a press of Escape.
+fn escape(event: &keyboard::Event) -> bool {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: Pressed::Named(Named::Escape),
+            ..
+        }
+    )
 }
 
 /// The theme for the system's preference; light without one.
@@ -160,15 +586,63 @@ fn boot(session: &Result<Arc<Session>, String>) -> (App, Task<Message>) {
     (App::new(session), Task::batch([appearance, asked]))
 }
 
+/// Carries out what [`App::update`] asked for.
+fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Message> {
+    match effect {
+        Effect::Nothing => Task::none(),
+        Effect::Exit => iced::exit(),
+        Effect::Ask(ask, control) => Task::perform(answer(ask, control), move |answer| {
+            Message::Answered(ask, answer)
+        }),
+        Effect::Start { seen, layout } => match session {
+            Ok(session) => Task::run(
+                trial::start(Arc::clone(session), seen, layout),
+                Message::Trial,
+            ),
+            Err(error) => Task::done(Message::Trial(Update::Refused(Failure::plain(error)))),
+        },
+        Effect::Reload => match session {
+            Ok(session) => {
+                Task::perform(blocking(Arc::clone(session), editor::read), Message::Loaded)
+            }
+            Err(_) => Task::none(),
+        },
+    }
+}
+
+/// Keeps or takes back the trial on a thread of its own: the daemon may take a while.
+async fn answer(ask: Ask, control: Arc<Control>) -> Answer {
+    tokio::task::spawn_blocking(move || match ask {
+        Ask::Keep => control.confirm(),
+        Ask::TakeBack => control.revert(),
+    })
+    .await
+    .unwrap_or_else(|error| Err(Failure::plain(format!("the task failed: {error}"))))
+}
+
+/// The main window: closing it is a message, so that a running trial is taken back first.
+fn window_settings() -> window::Settings {
+    window::Settings {
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    }
+}
+
 /// Everything iced is told about the window. Building it opens nothing, so the tests
 /// check this wiring itself.
 fn application(
     session: Result<Arc<Session>, String>,
 ) -> Application<impl Program<State = App, Message = Message, Theme = Theme>> {
-    iced::application(move || boot(&session), App::update, App::view)
-        .title("crabrandr")
-        .theme(App::theme)
-        .subscription(App::subscription)
+    let booted = session.clone();
+    iced::application(
+        move || boot(&booted),
+        move |app: &mut App, message| perform(app.update(message), &session),
+        App::view,
+    )
+    .title("crabrandr")
+    .window(window_settings())
+    .theme(App::theme)
+    .subscription(App::subscription)
 }
 
 /// Opens the window and runs until it is closed.
@@ -194,6 +668,8 @@ mod tests {
 
     use super::*;
     use crate::session::tests::{fake_daemon, harness};
+
+    mod trial;
 
     fn started() -> App {
         App::new(&Ok(Arc::new(harness().session)))
@@ -550,12 +1026,12 @@ mod tests {
         let limits = Limits::new(iced::Size::ZERO, WINDOW);
         let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
         let rows = node.children()[0].children();
-        // The status, the hint, the canvas, the settings and the note.
-        assert_eq!(rows.len(), 5);
+        // The status, the hint, the canvas, the settings, the Apply button and the note.
+        assert_eq!(rows.len(), 6);
         let canvas = rows[2].bounds();
         assert_eq!(canvas.width, 1024.0 - 32.0);
         assert!(canvas.height > 600.0, "{canvas:?}");
-        let note = rows[4].bounds();
+        let note = rows[5].bounds();
         assert!(note.y + note.height <= 768.0 - 32.0, "{note:?}");
     }
 

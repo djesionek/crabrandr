@@ -393,6 +393,18 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   profile matches the current setup.
 - **R-GUI-5** Import an ARandR script as layout; export the current layout as ARandR script.
 - **R-GUI-6** Works without the daemon running (direct apply through the backend).
+  Without the daemon a trial (R-GUI-3) runs in the editor's own process, which keeps its
+  deadline. If that process is killed before the trial ends, the trial's layout stays
+  until crabrandr runs again, whose recovery takes it back (§7 case 11); the editor says
+  so while the countdown runs. A take-back that loses the connection to the display is
+  reported as leaving the screen unknown, never as a layout still shown: the record stays
+  for that recovery. A take-back that fails is judged as the daemon judges it: when the
+  recovery run after a failed rollback brings the layout from before back with an output
+  lit, the trial counts as taken back, with a warning; when that recovery loses the
+  connection before settling the record, the revert is pending as above; when it fails
+  otherwise, or a dark screen had to be lit, the editor says what the screen shows is not
+  known for sure. Only a take-back whose rollback restored the trial's layout reports that
+  layout as still shown.
 
 ### 4.7 Tray
 

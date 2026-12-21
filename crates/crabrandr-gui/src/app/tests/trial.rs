@@ -1,0 +1,615 @@
+//! The window around a trial apply (R-GUI-3): what each message does, and the whole of it
+//! through the program on a fake display.
+
+use iced::keyboard::{Location, Modifiers, key::Physical};
+use iced_runtime::task::into_stream;
+
+use super::*;
+use crate::{
+    session::tests::Harness,
+    trial::{Failure, MAX_TIMEOUT_SECS},
+};
+use crabrandr::protocol::{ApplyFailure, Rollback};
+
+/// A window with two monitors loaded.
+fn loaded() -> App {
+    let mut app = started();
+    app.update(Message::Loaded(Ok(vec![
+        monitor("eDP-1", 0),
+        monitor("DP-1", 1920),
+    ])));
+    app
+}
+
+/// `app` with a trial running that ends at `deadline`.
+fn running(app: &mut App, deadline: Instant) {
+    assert!(matches!(app.update(Message::Apply), Effect::Start { .. }));
+    let effect = app.update(Message::Trial(Update::Started {
+        control: Control::ended(),
+        deadline,
+        timeout_secs: 15,
+        warnings: Vec::new(),
+    }));
+    assert!(matches!(effect, Effect::Nothing), "{effect:?}");
+}
+
+fn is_ask(effect: &Effect, ask: Ask) -> bool {
+    matches!(effect, Effect::Ask(asked, _) if *asked == ask)
+}
+
+#[test]
+fn apply_starts_a_trial_of_the_edited_layout_for_the_monitors_shown() {
+    let mut app = loaded();
+    app.update(Message::Setting(Edit::Select(1)));
+    app.update(Message::Setting(Edit::Primary(true)));
+    let edited = app.editor().layout();
+
+    match app.update(Message::Apply) {
+        Effect::Start { seen, layout } => {
+            assert_eq!(layout, edited);
+            assert_eq!(seen, app.editor().monitors());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(app.trial_line(), "Applying…");
+    // One at a time.
+    assert!(matches!(app.update(Message::Apply), Effect::Nothing));
+}
+
+#[test]
+fn nothing_is_applied_before_the_monitors_are_read() {
+    let mut app = started();
+    assert!(matches!(app.update(Message::Apply), Effect::Nothing));
+    assert!(matches!(app.trial(), Trial::None));
+}
+
+#[test]
+fn while_a_trial_runs_the_editor_takes_no_edits() {
+    let mut app = loaded();
+    let before = app.editor().layout();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+
+    app.update(Message::Setting(Edit::Enabled(false)));
+    let canvas = (800.0, 600.0);
+    let right = app.editor().scene(canvas).boxes[1].area.center();
+    for input in [
+        Input::Press {
+            at: (right.x.into(), right.y.into()),
+            canvas,
+        },
+        Input::Move {
+            at: (10.0, 500.0),
+            snap: false,
+        },
+        Input::Release,
+    ] {
+        app.update(Message::Canvas(input));
+    }
+
+    assert_eq!(app.editor().layout(), before);
+}
+
+#[test]
+fn the_countdown_runs_down_to_the_deadline_and_claims_nothing_after() {
+    let mut app = loaded();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    running(&mut app, deadline);
+    assert_eq!(
+        app.trial_line(),
+        "Keep this layout? It is taken back in 15 s."
+    );
+
+    app.update(Message::Tick(deadline - Duration::from_millis(3500)));
+    assert_eq!(
+        app.trial_line(),
+        "Keep this layout? It is taken back in 4 s."
+    );
+
+    app.update(Message::Tick(deadline));
+    assert_eq!(
+        app.trial_line(),
+        "Time is up: waiting for the layout to be taken back…"
+    );
+    // Only the end the trial reports says what happened.
+    assert!(matches!(app.trial(), Trial::Running { .. }));
+}
+
+#[test]
+fn the_countdown_is_the_one_of_the_trial() {
+    let mut app = loaded();
+    app.update(Message::Apply);
+    let deadline = Instant::now() + Duration::from_secs(MAX_TIMEOUT_SECS.into());
+    app.update(Message::Trial(Update::Started {
+        control: Control::ended(),
+        deadline,
+        timeout_secs: MAX_TIMEOUT_SECS,
+        warnings: vec!["an earlier apply was cut short".to_owned()],
+    }));
+    assert_eq!(
+        app.trial_line(),
+        "Keep this layout? It is taken back in 180 s."
+    );
+    assert!(
+        app.notes()
+            .contains(&"an earlier apply was cut short".to_owned())
+    );
+}
+
+#[test]
+fn without_a_daemon_the_window_says_a_kill_leaves_the_layout_while_the_trial_runs() {
+    let note = crate::trial::NO_DAEMON_NOTE.to_owned();
+    let mut app = loaded();
+    app.update(Message::Apply);
+    app.update(Message::Trial(Update::Started {
+        control: Control::ended(),
+        deadline: Instant::now() + Duration::from_secs(15),
+        timeout_secs: 15,
+        warnings: vec![note.clone()],
+    }));
+    assert!(app.notes().contains(&note), "{:?}", app.notes());
+
+    app.update(Message::Trial(Update::Ended(Ended::Reverted(Vec::new()))));
+
+    assert!(!app.notes().contains(&note), "{:?}", app.notes());
+}
+
+#[test]
+fn escape_takes_the_trial_back_at_once_and_only_once() {
+    let mut app = loaded();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+
+    assert!(is_ask(&app.update(Message::Escape), Ask::TakeBack));
+    assert_eq!(app.trial_line(), "Taking the layout back…");
+    assert!(matches!(app.update(Message::Escape), Effect::Nothing));
+    assert!(matches!(
+        app.update(Message::Ask(Ask::Keep)),
+        Effect::Nothing
+    ));
+}
+
+#[test]
+fn keep_confirms_the_trial() {
+    let mut app = loaded();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+    assert!(is_ask(&app.update(Message::Ask(Ask::Keep)), Ask::Keep));
+    assert_eq!(app.trial_line(), "Keeping the layout…");
+}
+
+#[test]
+fn a_request_that_failed_while_the_trial_runs_can_be_made_again() {
+    let mut app = loaded();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+    app.update(Message::Ask(Ask::Keep));
+
+    app.update(Message::Answered(
+        Ask::Keep,
+        Err(Failure::plain("the record could not be removed")),
+    ));
+
+    let dialog = app.dialog().unwrap();
+    assert_eq!(dialog.title, "Not kept");
+    assert_eq!(dialog.lines, ["the record could not be removed"]);
+    assert!(is_ask(&app.update(Message::Escape), Ask::TakeBack));
+}
+
+#[test]
+fn closing_the_window_takes_a_running_trial_back_and_closes_once_it_ended() {
+    let mut app = loaded();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+
+    assert!(is_ask(&app.update(Message::CloseRequested), Ask::TakeBack));
+    assert!(matches!(
+        app.update(Message::Answered(Ask::TakeBack, Ok(Vec::new()))),
+        Effect::Nothing
+    ));
+    assert!(matches!(
+        app.update(Message::Trial(Update::Ended(Ended::Reverted(Vec::new())))),
+        Effect::Exit
+    ));
+}
+
+#[test]
+fn closing_while_a_trial_starts_takes_it_back_as_soon_as_it_runs() {
+    let mut app = loaded();
+    app.update(Message::Apply);
+    assert!(matches!(
+        app.update(Message::CloseRequested),
+        Effect::Nothing
+    ));
+
+    let effect = app.update(Message::Trial(Update::Started {
+        control: Control::ended(),
+        deadline: Instant::now() + Duration::from_secs(15),
+        timeout_secs: 15,
+        warnings: Vec::new(),
+    }));
+
+    assert!(is_ask(&effect, Ask::TakeBack));
+    // A trial that never started closes at once.
+    let mut app = loaded();
+    app.update(Message::Apply);
+    app.update(Message::CloseRequested);
+    let refused = Update::Refused(Failure::plain("no"));
+    assert!(matches!(app.update(Message::Trial(refused)), Effect::Exit));
+}
+
+#[test]
+fn closing_without_a_trial_closes_at_once() {
+    let mut app = loaded();
+    assert!(matches!(app.update(Message::CloseRequested), Effect::Exit));
+}
+
+/// What the window shows after `ended`: the notes, the dialog and whether it reads the
+/// monitors again.
+fn after(ended: Ended) -> (Vec<String>, Option<Dialog>, bool, App) {
+    let mut app = loaded();
+    app.update(Message::Setting(Edit::Select(1)));
+    app.update(Message::Setting(Edit::Primary(true)));
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+    let effect = app.update(Message::Trial(Update::Ended(ended)));
+    assert!(matches!(app.trial(), Trial::None));
+    let reload = match effect {
+        Effect::Reload => true,
+        Effect::Nothing => false,
+        other => panic!("{other:?}"),
+    };
+    (app.notes(), app.dialog().cloned(), reload, app)
+}
+
+#[test]
+fn a_layout_taken_back_leaves_the_edits_to_try_again() {
+    for (ended, said) in [
+        (
+            Ended::Reverted(Vec::new()),
+            "Taken back: the layout from before is on screen again.",
+        ),
+        (
+            Ended::TimedOut(Vec::new()),
+            "Not kept in time: the layout from before is on screen again.",
+        ),
+    ] {
+        let (notes, dialog, reload, app) = after(ended);
+        assert!(notes[0].starts_with(said), "{notes:?}");
+        assert!(notes[0].ends_with("Your changes are still in the editor."));
+        assert_eq!((dialog, reload), (None, false));
+        let primary = app.editor().monitors()[1]
+            .config
+            .settings()
+            .unwrap()
+            .primary;
+        assert!(primary, "the edit was lost");
+    }
+}
+
+#[test]
+fn what_did_not_stop_a_take_back_is_said_with_it() {
+    let warning = "taking the layout back failed at first; it was applied again".to_owned();
+    for ended in [
+        Ended::Reverted(vec![warning.clone()]),
+        Ended::TimedOut(vec![warning.clone()]),
+    ] {
+        let (notes, dialog, reload, _) = after(ended);
+        assert!(notes.contains(&warning), "{notes:?}");
+        assert_eq!((dialog, reload), (None, false));
+    }
+}
+
+#[test]
+fn a_kept_layout_is_read_back() {
+    let (notes, dialog, reload, _) = after(Ended::Confirmed);
+    assert_eq!(notes[0], "Kept the new layout.");
+    assert_eq!((dialog, reload), (None, true));
+}
+
+#[test]
+fn an_end_other_than_taken_back_is_never_shown_as_one() {
+    for (ended, title, line) in [
+        (
+            Ended::RevertFailed("DP-2 is gone".to_owned()),
+            "Not taken back",
+            "DP-2 is gone",
+        ),
+        (
+            Ended::Unknown,
+            "Trial ended",
+            "`crabrandr status` tells more.",
+        ),
+        (
+            Ended::Lost("the daemon closed the connection".to_owned()),
+            "Trial lost",
+            "The trial could not be followed to its end: the daemon closed the connection",
+        ),
+        (
+            Ended::RevertUnsure("recovery failed: DP-1 is gone".to_owned()),
+            "Not taken back",
+            "recovery failed: DP-1 is gone",
+        ),
+        (
+            Ended::RevertPending("the connection to the display was lost".to_owned()),
+            "Not taken back",
+            "The connection to the display was lost while taking the layout back: what the \
+             screen shows is unknown.",
+        ),
+    ] {
+        let (notes, dialog, reload, _) = after(ended.clone());
+        let dialog = dialog.unwrap_or_else(|| panic!("no dialog for {ended:?}"));
+        assert_eq!(dialog.title, title);
+        assert!(dialog.lines.contains(&line.to_owned()), "{dialog:?}");
+        let said = notes.join(" ") + &dialog.lines.join(" ");
+        for claim in [
+            "Taken back",
+            "taken back:",
+            "from before is on screen",
+            "Kept",
+        ] {
+            assert!(!said.contains(claim), "{ended:?} said {said:?}");
+        }
+        // Lost on the way back: nobody knows what the screen shows.
+        if matches!(ended, Ended::RevertPending(_) | Ended::RevertUnsure(_)) {
+            assert!(!said.contains("still shown"), "{said:?}");
+        }
+        assert!(reload, "{ended:?}");
+    }
+}
+
+#[test]
+fn the_answer_and_the_end_of_a_trial_never_hide_each_other() {
+    let failure = Failure {
+        message: "step 'configure' failed on DP-1: gone".to_owned(),
+        detail: Some(ApplyFailure {
+            output: Some("DP-1".to_owned()),
+            step: Some("configure".to_owned()),
+            rollback: Rollback::Failed,
+        }),
+        screen: None,
+    };
+    let answered = Message::Answered(Ask::TakeBack, Err(failure.clone()));
+    let ended = || {
+        Message::Trial(Update::Ended(Ended::RevertFailed(
+            "DP-1 is gone".to_owned(),
+        )))
+    };
+    for answer_first in [true, false] {
+        let mut app = loaded();
+        running(&mut app, Instant::now() + Duration::from_secs(15));
+        app.update(Message::Ask(Ask::TakeBack));
+        if answer_first {
+            app.update(answered.clone());
+            app.update(ended());
+        } else {
+            app.update(ended());
+            app.update(answered.clone());
+        }
+
+        let lines = &app.dialog().unwrap().lines;
+        for line in failure.lines().iter().chain([&"DP-1 is gone".to_owned()]) {
+            assert!(
+                lines.contains(line),
+                "{answer_first}: {line:?} lost: {lines:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_failed_apply_is_a_dialog_naming_the_output_and_the_step() {
+    let mut app = loaded();
+    app.update(Message::Apply);
+    let failure = Failure {
+        message: "step 'configure' failed on DP-1: no CRTC".to_owned(),
+        detail: Some(ApplyFailure {
+            output: Some("DP-1".to_owned()),
+            step: Some("configure".to_owned()),
+            rollback: Rollback::Succeeded,
+        }),
+        screen: None,
+    };
+
+    app.update(Message::Trial(Update::Refused(failure.clone())));
+
+    let dialog = app.dialog().unwrap();
+    assert_eq!(dialog.title, "Apply failed");
+    assert_eq!(dialog.lines, failure.lines());
+    assert!(dialog.lines.contains(&"Output: DP-1".to_owned()));
+    assert!(dialog.lines.contains(&"Step: configure".to_owned()));
+    assert!(matches!(app.trial(), Trial::None));
+
+    // Shown in the window, over the editor, until dismissed.
+    let mut view = app.view();
+    let mut tree = Tree::new(view.as_widget());
+    let limits = Limits::new(iced::Size::ZERO, WINDOW);
+    let node = view.as_widget_mut().layout(&mut tree, &renderer(), &limits);
+    assert_eq!(node.children().len(), 2, "no dialog over the window");
+    drop(view);
+    app.update(Message::Escape);
+    assert!(app.dialog().is_none());
+    app.update(Message::Trial(Update::Refused(failure)));
+    app.update(Message::Dismiss);
+    assert!(app.dialog().is_none());
+}
+
+#[test]
+fn a_setup_that_changed_is_shown_and_nothing_applied() {
+    let mut app = loaded();
+    app.update(Message::Apply);
+    let now = vec![monitor("eDP-1", 0)];
+
+    app.update(Message::Trial(Update::SetupChanged(now.clone())));
+
+    assert_eq!(app.editor().monitors(), now);
+    let dialog = app.dialog().unwrap();
+    assert_eq!(dialog.title, "Not applied");
+    assert!(matches!(app.trial(), Trial::None));
+}
+
+#[test]
+fn closing_the_main_window_is_a_message() {
+    assert!(!window_settings().exit_on_close_request);
+}
+
+/// The messages the program's subscription makes of `event`.
+async fn messages_of(
+    program: &impl Program<State = App, Message = Message>,
+    app: &App,
+    event: iced::Event,
+) -> Vec<Message> {
+    let mut messages = Vec::new();
+    for recipe in subscription::into_recipes(Program::subscription(program, app)) {
+        let event = subscription::Event::Interaction {
+            window: window::Id::unique(),
+            event: event.clone(),
+            status: iced::event::Status::Ignored,
+        };
+        let events = boxed_stream(iced::futures::stream::iter([event]));
+        // The countdown's ticks never end: what comes within a moment is enough.
+        let moment = tokio::time::sleep(Duration::from_millis(300));
+        let stream = recipe.stream(events).take_until(moment);
+        messages.extend(stream.collect::<Vec<_>>().await);
+    }
+    messages
+        .into_iter()
+        .filter(|message| !matches!(message, Message::Tick(_)))
+        .collect()
+}
+
+/// Runs `task` and what follows from it, as the runtime would; whether it asked to exit.
+async fn drive(
+    program: &impl Program<State = App, Message = Message>,
+    app: &mut App,
+    task: Task<Message>,
+) -> bool {
+    let mut tasks = vec![task];
+    let mut exited = false;
+    while let Some(task) = tasks.pop() {
+        let Some(mut actions) = into_stream(task) else {
+            continue;
+        };
+        while let Some(action) = actions.next().await {
+            match action {
+                Action::Output(message) => tasks.push(program.update(app, message)),
+                Action::Exit => exited = true,
+                _ => panic!("unexpected action"),
+            }
+        }
+    }
+    exited
+}
+
+fn escape_key() -> iced::Event {
+    let key = keyboard::Key::Named(keyboard::key::Named::Escape);
+    iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+        location: Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    })
+}
+
+/// Where `DP-1` of the harness's display is now.
+fn shown_at(display: &crabrandr_core::backend::fake::FakeDisplay) -> i32 {
+    use crabrandr_core::backend::DisplayBackend;
+    let outputs = display.backend().query().unwrap();
+    outputs[0].current.settings().unwrap().position.x
+}
+
+/// Escape, or a request to close, through the program while a trial runs on a fake
+/// display without a daemon: the layout before is back once the answer is in.
+#[tokio::test]
+async fn escape_or_closing_puts_the_layout_before_back_through_the_program() {
+    for (event, closes) in [
+        (escape_key(), false),
+        (iced::Event::Window(window::Event::CloseRequested), true),
+    ] {
+        let Harness {
+            dir: _dir,
+            session,
+            display,
+            ..
+        } = harness();
+        let program = application(Ok(Arc::new(session)));
+        let (mut app, boot) = program.boot();
+        for message in run_boot(boot, Appearance::Light).await {
+            let _ = program.update(&mut app, message);
+        }
+        let mut moved = app.editor().monitors().to_vec();
+        if let OutputConfig::Enabled(settings) = &mut moved[0].config {
+            settings.position.x = 100;
+        }
+        let _ = program.update(&mut app, Message::Loaded(Ok(moved)));
+
+        let mut trial = into_stream(program.update(&mut app, Message::Apply)).unwrap();
+        let Some(Action::Output(message)) = trial.next().await else {
+            panic!("no message");
+        };
+        let task = program.update(&mut app, message);
+        assert!(!drive(&program, &mut app, task).await);
+        assert_eq!(shown_at(&display), 100);
+        assert!(matches!(app.trial(), Trial::Running { .. }));
+
+        for message in messages_of(&program, &app, event.clone()).await {
+            let task = program.update(&mut app, message);
+            assert!(!drive(&program, &mut app, task).await);
+        }
+        assert_eq!(shown_at(&display), 0, "{event:?}");
+
+        let Some(Action::Output(message)) = trial.next().await else {
+            panic!("no end");
+        };
+        let task = program.update(&mut app, message);
+        assert_eq!(drive(&program, &mut app, task).await, closes, "{event:?}");
+        assert!(
+            app.notes()[0].starts_with("Taken back"),
+            "{:?}",
+            app.notes()
+        );
+    }
+}
+
+/// Keep through the program while a trial runs on a fake display without a daemon: the
+/// layout stays, and the monitors are read back.
+#[tokio::test]
+async fn keep_through_the_program_keeps_the_layout() {
+    let Harness {
+        dir: _dir,
+        session,
+        display,
+        ..
+    } = harness();
+    let program = application(Ok(Arc::new(session)));
+    let (mut app, boot) = program.boot();
+    for message in run_boot(boot, Appearance::Light).await {
+        let _ = program.update(&mut app, message);
+    }
+    let mut moved = app.editor().monitors().to_vec();
+    if let OutputConfig::Enabled(settings) = &mut moved[0].config {
+        settings.position.x = 100;
+    }
+    let _ = program.update(&mut app, Message::Loaded(Ok(moved)));
+    let mut trial = into_stream(program.update(&mut app, Message::Apply)).unwrap();
+    let Some(Action::Output(message)) = trial.next().await else {
+        panic!("no message");
+    };
+    let task = program.update(&mut app, message);
+    assert!(!drive(&program, &mut app, task).await);
+
+    let task = program.update(&mut app, Message::Ask(Ask::Keep));
+    assert!(!drive(&program, &mut app, task).await);
+    let Some(Action::Output(message)) = trial.next().await else {
+        panic!("no end");
+    };
+    let task = program.update(&mut app, message);
+    assert!(!drive(&program, &mut app, task).await);
+
+    assert_eq!(shown_at(&display), 100);
+    assert_eq!(app.notes()[0], "Kept the new layout.");
+    let x = app.editor().monitors()[0]
+        .config
+        .settings()
+        .unwrap()
+        .position
+        .x;
+    assert_eq!(x, 100);
+}
