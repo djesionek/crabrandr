@@ -1,0 +1,73 @@
+# Changelog
+
+All notable changes are listed here, newest first. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - unreleased
+
+The first release. It lists what is in `master`. **Everything below is tested against a fake
+display, recorded RandR and i3 fixtures and, in CI, a private Xvfb with i3. Nothing has been
+accepted on real monitors, docks or laptop lids yet** (see "Known open").
+
+### Added
+
+Layout model and storage (M1)
+
+- Monitor identity from EDID, the setup fingerprint and profiles stored per setup, with a
+  config file that has defaults (R-PROF, R-CFG).
+- ARandR script import and export, with round-trip tests, as `crabrandr import` and
+  `crabrandr export`.
+- X11 (RandR) backend: query outputs, modes and EDID; plan the request sequence for a layout;
+  apply it with rollback; use the internal panel's preferred mode when a stored mode is gone
+  (R-X11-3, R-X11-5, R-PROF-1).
+- Command line: `status`, `list`, `save`, `apply`, `import`, `export`, JSON output and exit
+  codes, and `debug dump` for RandR fixtures.
+
+Daemon (M2)
+
+- `crabrandr daemon` with a debounced event loop, a socket protocol, and a systemd user unit
+  (`dist/systemd`) with autostart notes.
+- Match-and-apply loop: a known monitor setup gets its profile; lid changes trigger a new
+  evaluation; applies go through the daemon.
+- Presets (`extend-right`, `extend-left`, `extend-above`, `mirror`, `external-only`,
+  `internal-only`) and `crabrandr preset`; the unknown-setup handling (a preset or nothing).
+- Auto-save of layout changes and detection of changes made by other tools.
+- Hooks with a timeout, `pause` and `resume`, desktop notifications for daemon failures,
+  and screen rescue for zero outputs and missing modes.
+- Trial applies with a revert timer (at most 180 s) that is taken back on SIGTERM, and on a
+  killed GUI.
+
+i3 integration (M3)
+
+- i3 IPC client; per-profile snapshots of workspaces and windows with an output guard;
+  restore planning and execution when a profile is applied; survives an i3 restart.
+- Window restore is on by default and can be switched off (`restore.windows`, decision Q3,
+  SPEC §1).
+- An integration test under Xvfb and i3 in CI.
+
+Graphical tools (M4, M5, M6)
+
+- `crabrandr-gui`: the editor (canvas, per-output settings, apply with a revert countdown,
+  profile management, ARandR import and export) and the chooser popup, started from a
+  command, for an unknown setup or after a failed apply.
+- A tray icon and menu for XEmbed hosts such as i3bar (SPEC §8 Q1).
+
+Documentation and packaging (M6)
+
+- Man pages (`dist/man`), `docs/CLI.md`, an Arch `PKGBUILD` (`dist/aur`), a desktop entry,
+  and a release workflow that checks the tag against the version and does a `cargo publish`
+  dry run; publishing is off until the owner turns it on (`dist/RELEASING.md`).
+
+### Known open
+
+- **Hardware acceptance is not done:** #25 (M1), #40 (M2), #52 (M3), #57 (M4), #63 (M5) and
+  #66 (M6-03, performance checks). Keep a way back, for example a known-good `xrandr`
+  command, when you try 0.1 on a real machine.
+- **Q8:** a tray icon on StatusNotifier-only hosts is open (#203, SPEC §8 Q8). The tray works
+  where XEmbed icons are shown.
+- Captured EDID fixtures from real monitors are missing (#91).
+- Leftovers from reviews are open as issues (for example #151, #152, #156, #160, #168, #169,
+  #171, #179, #182, #184, #186, #189, #191, #194, #196, #200, #205, #207); none was judged to
+  block the release.
+- Publishing: no crate is on crates.io and there is no AUR package yet (#68).

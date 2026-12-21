@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "crabrandr"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "crabrandr-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rustix 1.1.6",
  "serde",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "crabrandr-gui"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "cosmic-text",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "crabrandr-i3"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crabrandr-core",
  "rustix 1.1.6",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "crabrandr-x11"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crabrandr-core",
  "rustix 1.1.6",

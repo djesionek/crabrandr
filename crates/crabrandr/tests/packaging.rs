@@ -165,3 +165,47 @@ fn a_tag_publishes_only_after_the_owner_turned_publishing_on() {
             .any(|l| l.contains("secrets.CARGO_REGISTRY_TOKEN"))
     );
 }
+
+#[test]
+fn the_changelog_has_a_section_for_the_workspace_version() {
+    let changelog = fs::read_to_string(root().join("CHANGELOG.md")).unwrap();
+    let heading = format!("## [{}] - ", env!("CARGO_PKG_VERSION"));
+    assert!(
+        changelog.lines().any(|l| l.starts_with(&heading)),
+        "{heading}"
+    );
+    // The section says what is not known to work yet.
+    for open in [
+        "Known open",
+        "Q8",
+        "Hardware acceptance",
+        "#25",
+        "#40",
+        "#52",
+        "#57",
+        "#63",
+        "#66",
+    ] {
+        assert!(changelog.contains(open), "{open}");
+    }
+}
+
+#[test]
+fn every_step_of_the_release_checklist_says_who_does_it() {
+    let text = fs::read_to_string(root().join("dist/RELEASING.md")).unwrap();
+    let steps: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    assert!(steps.len() >= 8, "{steps:?}");
+    for step in steps {
+        assert!(
+            step.contains("**agent-done**") || step.contains("**owner**"),
+            "{step}"
+        );
+    }
+    let bullets = text.lines().filter(|l| l.starts_with("- "));
+    for bullet in bullets {
+        assert!(bullet.contains("**owner**"), "{bullet}");
+    }
+}
