@@ -144,6 +144,12 @@ const LOCK_RETRY: Duration = Duration::from_millis(200);
 /// one that is not started (R-DMN-8). A fifteenth of the bound when that is less.
 const REVERT_MARGIN: Duration = Duration::from_secs(2);
 
+/// The margin [`Applies::stop`] keeps for a bound of `wait`: [`REVERT_MARGIN`], or a
+/// fifteenth of `wait` when that is less.
+fn revert_margin(wait: Duration) -> Duration {
+    REVERT_MARGIN.min(wait / 15)
+}
+
 /// Opens a connection to the display system: at start, and when a request finds the last
 /// one lost.
 pub type Connect = Box<dyn FnMut() -> anyhow::Result<Box<dyn DisplayBackend>> + Send>;
@@ -1003,7 +1009,7 @@ impl Applies {
     /// The engine keeps the trial's record until the layout before it is back, so a revert
     /// cut short that way is finished by the next start.
     pub(super) async fn stop(&self, wait: Duration) -> bool {
-        self.stop_keeping(wait, REVERT_MARGIN.min(wait / 15)).await
+        self.stop_keeping(wait, revert_margin(wait)).await
     }
 
     /// Whether the revert [`stop`](Self::stop) started is what has not finished.

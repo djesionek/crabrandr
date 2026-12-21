@@ -3028,6 +3028,28 @@ fn stopping_with_too_little_time_left_starts_no_revert_and_keeps_the_record() {
     assert_eq!(log.lines_with("its record is kept"), 1);
 }
 
+/// `stop` keeps a margin of two seconds of its bound, a fifteenth of a shorter one, and
+/// never none: with none, a revert that exit cuts would start.
+#[test]
+fn stop_keeps_a_margin_of_its_bound() {
+    assert_eq!(
+        revert_margin(Duration::from_secs(30)),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        revert_margin(Duration::from_secs(300)),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        revert_margin(Duration::from_secs(15)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        revert_margin(Duration::from_secs(3)),
+        Duration::from_millis(200)
+    );
+}
+
 /// The message follows from why the revert failed: with the display away and no record on
 /// disk it is not "its layout stays" (no try is ruled out), and not "its record is kept".
 #[test]

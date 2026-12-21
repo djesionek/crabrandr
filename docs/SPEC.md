@@ -284,9 +284,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   change seen while not paused, which is restored. While nothing about the outputs changed
   it goes on recording, so what the user arranges by hand is what is remembered. That events
   may have been missed (i3 or the display reconnected) does not count as such a change, and
-  an in-place restart of i3 does not end a hold either. The daemon logs at info level, once per
-  hold, that it is not moving or recording; `resume` alone does not restart either, only a
-  later apply or a change seen while not paused. On
+  an in-place restart of i3 does not end a hold either. The daemon logs at info level, once
+  per hold, that it is not moving or recording; `resume` alone does not restart either, only
+  a later apply or a change seen while not paused. On
   `resume` nothing is restored for what happened while paused, except together with an
   automatic apply that `resume` itself makes. The restore that belongs to an apply the user
   asked for (an apply, or a trial and its confirmation or revert) runs while paused, like
@@ -371,9 +371,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   display: the record is kept and the log says so. A revert that has not finished when the
   time is up is logged as such, not as an apply that has not finished. The log line for a
   trial that could not be taken back follows from why: with the record kept the next start
-  takes it back; when no try can (the revert failed with the display there) its layout stays. An apply or a revert that has not finished when the wait ends, a
-  hanging display or hook say, is abandoned: the daemon logs it
-  and exits. What is left behind: the record of §7 case 11, if the apply had got as far as
+  takes it back; when no try can (the revert failed with the display there) its layout
+  stays. An apply or a revert that has not finished when the wait ends, a hanging display
+  or hook say, is abandoned: the daemon logs it and exits. What is left behind: the record of §7 case 11, if the apply had got as far as
   changing the screen, or a trial was not yet taken back, which the next start or CLI apply
   takes back; the screen as the
   apply left it, possibly partly applied; a layout applied but not yet saved stays unsaved;
@@ -777,7 +777,8 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
 
 ## 8. Open questions
 
-Q8 is open.
+Q8, Q9 and Q10 are open. Until they are decided the conservative behaviour below stands: the
+daemon applies nothing it was not asked to, and loses nothing the user chose.
 
 Q2–Q6 were decided on 2026-12-19 and Q7 on 2026-12-21; they are recorded in §1 ("Decisions
 already made") and in the requirements they affect.
@@ -791,6 +792,26 @@ only StatusNotifierItem: such a host shows no icon. Does 0.1 have to reach those
 **Recommendation:** none in 0.1. The tray is optional (R-TRAY-2), and i3bar, the bar of the
 window manager crabrandr integrates with, takes XEmbed. Until this is decided, no
 StatusNotifierItem support and no dependency for it are added.
+
+### Q9 — A change settled during a trial, then `resume`
+
+**Open; the owner decides.** A display change that settles while a trial runs is not looked
+at, and the trial may end by a revert. If the user then pauses and resumes, should the
+daemon apply the profile of the new setup over the reverted layout? Today it does, as
+R-DMN-5 says for a change seen while paused.
+
+**Recommendation:** keep it, since the setup differs from the one the reverted layout was
+made for. The alternative is to apply nothing until the next change. Raised by #168 item 2.
+
+### Q10 — A monitor replugged within the debounce while paused
+
+**Open; the owner decides.** A monitor with nothing to do (no profile asks for it) is
+unplugged and plugged again within the debounce while the daemon is paused. The look after
+the replug finds nothing to do again, so nothing is held and nothing is applied on `resume`.
+Should the layout it had before be put back?
+
+**Recommendation:** no; the daemon does not apply anything it was not asked to while paused.
+Raised by #168 item 3.
 
 ### Q1 — Tray under i3bar (settled by spike M6-01)
 
