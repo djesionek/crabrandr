@@ -473,10 +473,17 @@ impl Server {
             None => true,
         };
         if !finished {
-            tracing::warn!(
-                "an apply has not finished; abandoning it. The next start takes it back \
-                 from its record, if it wrote one"
-            );
+            if self.applies.as_ref().is_some_and(Applies::revert_running) {
+                tracing::warn!(
+                    "the revert of the trial has not finished; abandoning it. The next start \
+                     takes the trial back from its record"
+                );
+            } else {
+                tracing::warn!(
+                    "an apply has not finished; abandoning it. The next start takes it back \
+                     from its record, if it wrote one"
+                );
+            }
         }
         Ok(Stopped {
             held: Some(Held {

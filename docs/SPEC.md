@@ -366,7 +366,12 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   next start or CLI apply takes the trial back. A revert that fails with the display
   reachable ends as in R-DMN-7.
   The wait and this revert together take at most 30 s, hooks included; a second SIGINT or
-  SIGTERM ends it at once. An apply or a revert that has not finished when the wait ends, a
+  SIGTERM ends it at once. With less than 2 s of the 30 s left once the apply under way is
+  over, the revert is not started, so that exit cannot cut it between two requests to the
+  display: the record is kept and the log says so. A revert that has not finished when the
+  time is up is logged as such, not as an apply that has not finished. The log line for a
+  trial that could not be taken back follows from why: with the record kept the next start
+  takes it back; when no try can (the revert failed with the display there) its layout stays. An apply or a revert that has not finished when the wait ends, a
   hanging display or hook say, is abandoned: the daemon logs it
   and exits. What is left behind: the record of §7 case 11, if the apply had got as far as
   changing the screen, or a trial was not yet taken back, which the next start or CLI apply

@@ -1837,6 +1837,90 @@ fn a_shutdown_during_the_first_connection_is_bounded_too() {
     ));
 }
 
+/// What the daemon logs, as text.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// A shutdown wait that runs out during the revert of a trial ends the daemon with no
+/// second signal, says that the revert was abandoned, and leaves the record.
+#[test]
+fn a_revert_that_outlasts_the_shutdown_wait_is_abandoned_and_logged_as_such() {
+    let tmp = TempDir::new();
+    let display = laptop_only();
+    let slot = Arc::new(Mutex::new(None));
+    let config = gated_config_armed_by(&tmp, &display, slot.clone());
+    let log = Log::default();
+    let (ready, listening) = mpsc::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (done, finished) = mpsc::channel();
+    let socket = tmp.socket();
+    let writer = log.clone();
+    std::thread::spawn(move || {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let held = runtime.block_on(async {
+            let mut server = Server::bind(&socket).unwrap();
+            // Far less than the revert takes: nothing but this bound ends it.
+            server.set_shutdown_wait(Duration::from_millis(300));
+            let shutdown = async {
+                let _ = stopped.await;
+            };
+            run_server(server, Some(config), None, shutdown, |_| {
+                ready.send(()).unwrap();
+            })
+            .await
+            .unwrap()
+        });
+        held.shut_down(runtime);
+        done.send(()).unwrap();
+    });
+    listening.recv_timeout(HANG_GUARD).expect("not listening");
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    start_trial(&mut raw);
+    let (gate, reached, _open) = gate();
+    *slot.lock().unwrap() = Some(gate);
+
+    stop.send(()).unwrap();
+    reached.recv_timeout(HANG_GUARD).expect("no revert started");
+    finished
+        .recv_timeout(HANG_GUARD)
+        .expect("the daemon waits for a revert that hangs");
+    assert_eq!(display.applied(), [extended_resolved()]);
+    assert!(journal(&tmp).exists(), "the trial has no record");
+    let text = log.text();
+    assert!(
+        text.contains("the revert of the trial has not finished"),
+        "{text}"
+    );
+    assert!(!text.contains("an apply has not finished"), "{text}");
+}
+
 /// Starts a trial of the extended layout on the daemon `raw` is connected to.
 fn start_trial(raw: &mut Raw) {
     raw.send_line(

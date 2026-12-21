@@ -139,6 +139,11 @@ pub const UNREAD_LIMIT: Duration = Duration::from_secs(60);
 /// How often the daemon tries again to take the [`apply_lock`] another process holds.
 const LOCK_RETRY: Duration = Duration::from_millis(200);
 
+/// The most time a stopping daemon needs left of its bound to start the revert of a trial:
+/// a revert that process exit would cut between two requests to the display is worse than
+/// one that is not started (R-DMN-8). A fifteenth of the bound when that is less.
+const REVERT_MARGIN: Duration = Duration::from_secs(2);
+
 /// Opens a connection to the display system: at start, and when a request finds the last
 /// one lost.
 pub type Connect = Box<dyn FnMut() -> anyhow::Result<Box<dyn DisplayBackend>> + Send>;
@@ -881,6 +886,8 @@ pub struct Applies {
     setup: Arc<Mutex<Option<SetupStatus>>>,
     /// Set by [`stop`](Self::stop): no further engine call starts.
     stopping: Arc<AtomicBool>,
+    /// The revert of [`stop`](Self::stop) is under way.
+    reverting: Arc<AtomicBool>,
     link: WmLink,
     /// The worker's `rescue_failed`.
     rescue_failed: Arc<AtomicBool>,
@@ -955,6 +962,7 @@ impl Applies {
             setup: Arc::default(),
             link,
             stopping: Arc::default(),
+            reverting: Arc::default(),
             queued: Arc::default(),
             hooks,
             store_root,
@@ -995,6 +1003,18 @@ impl Applies {
     /// The engine keeps the trial's record until the layout before it is back, so a revert
     /// cut short that way is finished by the next start.
     pub(super) async fn stop(&self, wait: Duration) -> bool {
+        self.stop_keeping(wait, REVERT_MARGIN.min(wait / 15)).await
+    }
+
+    /// Whether the revert [`stop`](Self::stop) started is what has not finished.
+    pub(super) fn revert_running(&self) -> bool {
+        self.reverting.load(Ordering::SeqCst)
+    }
+
+    /// [`stop`](Self::stop) that starts no revert when less than `margin` of `wait` is left
+    /// once the apply under way is over: the trial's record is kept for the next start.
+    async fn stop_keeping(&self, wait: Duration, margin: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
         self.stopping.store(true, Ordering::SeqCst);
         if self.worker.try_lock().is_err() {
             tracing::info!(
@@ -1010,24 +1030,49 @@ impl Applies {
             if worker.engine.trial_deadline().is_none() && !worker.revert_pending {
                 return;
             }
+            if deadline.saturating_duration_since(tokio::time::Instant::now()) < margin {
+                // Not started, so the exit cannot cut it between two requests.
+                if worker.engine.record_path().exists() {
+                    tracing::warn!(
+                        "too little time is left to take the trial back; its record is kept \
+                         and the next start takes it back"
+                    );
+                } else {
+                    tracing::warn!(
+                        "too little time is left to take the trial back and no record of it \
+                         is kept; its layout may stay"
+                    );
+                }
+                return;
+            }
             tracing::info!("taking back the unconfirmed trial before exiting");
             worker.clock.stamp();
+            self.reverting.store(true, Ordering::SeqCst);
             let (worker, taken_back) = tokio::task::spawn_blocking(move || {
                 let taken_back = worker.take_back_at_exit();
                 (worker, taken_back)
             })
             .await
             .expect("the engine panicked");
-            // No event: every client is gone by now.
+            self.reverting.store(false, Ordering::SeqCst);
+            // No event: every client is gone by now. What is said follows from why the
+            // revert failed, not from what is on disk.
             if let Err(why) = taken_back {
-                if worker.engine.record_path().exists() {
+                if worker.revert_failed.is_some() {
+                    // No try can take it back: the revert ended with the display there.
+                    tracing::warn!(%why, "the trial could not be taken back; its layout stays");
+                } else if worker.engine.record_path().exists() {
                     tracing::warn!(
                         %why,
                         "the trial could not be taken back; its record is kept and the next \
                          start takes it back"
                     );
                 } else {
-                    tracing::warn!(%why, "the trial could not be taken back; its layout stays");
+                    tracing::warn!(
+                        %why,
+                        "the trial could not be taken back and no record of it is kept; its \
+                         layout may stay"
+                    );
                 }
             }
         };

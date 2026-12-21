@@ -3004,6 +3004,71 @@ fn stopping_reports_a_revert_that_fails_with_the_display_there() {
     assert_eq!(log.lines_with(KEPT), 0);
 }
 
+/// With little of the bound left the revert is not started, so exit cannot cut it between
+/// two requests: the record is kept, and the log says so.
+#[test]
+fn stopping_with_too_little_time_left_starts_no_revert_and_keeps_the_record() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let (log, _guard) = Warnings::capture();
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(60).await;
+        // The margin is more than the bound there is.
+        assert!(
+            daemon
+                .applies
+                .stop_keeping(Duration::from_secs(30), Duration::from_secs(31))
+                .await
+        );
+        assert_eq!(display.applied(), [extended_resolved()]);
+        assert!(journal_exists(&dir));
+    });
+    assert_eq!(log.lines_with("too little time is left"), 1);
+    assert_eq!(log.lines_with("its record is kept"), 1);
+}
+
+/// The message follows from why the revert failed: with the display away and no record on
+/// disk it is not "its layout stays" (no try is ruled out), and not "its record is kept".
+#[test]
+fn stopping_says_what_failed_not_what_is_on_disk() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    let (log, _guard) = Warnings::capture();
+    in_virtual_time(async {
+        let daemon = Daemon::start_with(config).await;
+        daemon.trial(60).await;
+        reachable.store(false, SeqCst);
+        display.drop_connection();
+        std::fs::remove_file(dir.path().join("state").join(JOURNAL_FILE)).unwrap();
+        assert!(daemon.applies.stop(VIRTUAL_LIMIT).await);
+    });
+    assert_eq!(log.lines_with("no record of it is kept"), 1);
+    assert_eq!(log.lines_with("its layout stays"), 0);
+    assert_eq!(log.lines_with(KEPT), 0);
+}
+
+/// The connection is found lost while the trial is taken back, and the new connection's
+/// recovery cannot bring the layout before back: that is a trial not taken back, said so
+/// (and not a daemon that merely reconnected).
+#[test]
+fn stopping_reports_a_reconnect_whose_recovery_cannot_restore_the_layout() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let (log, _guard) = Warnings::capture();
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(60).await;
+        display.drop_connection();
+        fail_the_layout_before(&display);
+        assert!(daemon.applies.stop(VIRTUAL_LIMIT).await);
+        assert!(shows(&display, &extended_resolved()), "the trial is shown");
+    });
+    assert_eq!(log.lines_with("could not be taken back"), 1);
+}
+
 #[test]
 fn stopping_leaves_a_confirmed_or_ended_trial_alone() {
     for end in ["confirm", "revert", "timeout"] {
