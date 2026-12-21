@@ -1,0 +1,68 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH crabrandr 1  "crabrandr 0.0.0" 
+.SH NAME
+crabrandr \- Display layout manager for X11
+.SH SYNOPSIS
+\fBcrabrandr\fR [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIsubcommands\fR>
+.SH DESCRIPTION
+Display layout manager for X11
+.SH OPTIONS
+.TP
+\fB\-\-json\fR
+Print machine\-readable JSON on stdout instead of text
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version
+.SH SUBCOMMANDS
+.TP
+crabrandr\-status(1)
+Show the connected monitors, the setup fingerprint and the matching profile
+.TP
+crabrandr\-list(1)
+List saved profiles and unbound layouts
+.TP
+crabrandr\-apply(1)
+Apply a saved profile or an unbound layout
+.TP
+crabrandr\-preset(1)
+Apply a built\-in preset generated for the connected monitors
+.TP
+crabrandr\-save(1)
+Save the layout on screen as the profile for the connected setup
+.TP
+crabrandr\-chooser(1)
+Open the chooser popup (`crabrandr\-gui chooser`)
+.TP
+crabrandr\-import(1)
+Import an ARandR script as a profile for the connected setup, or as an unbound layout
+.TP
+crabrandr\-export(1)
+Write the layout on screen, or a saved profile or layout, as an ARandR script
+.TP
+crabrandr\-daemon(1)
+Run the daemon in the foreground until interrupted
+.TP
+crabrandr\-pause(1)
+Stop the daemon applying layouts by itself, until `resume`
+.TP
+crabrandr\-resume(1)
+Let the daemon apply layouts by itself again
+.SH EXTRA
+Configuration: config.toml, profiles/ and layouts/ (the unbound layouts) are in
+$XDG_CONFIG_HOME/crabrandr, by default ~/.config/crabrandr.
+
+State: the daemon and every apply keep their records in $XDG_STATE_HOME/crabrandr, by
+default ~/.local/state/crabrandr.
+
+Socket: the daemon listens on $XDG_RUNTIME_DIR/crabrandr.sock.
+
+Exit status: 0 on success, 1 on failure, 2 for a usage error. The daemon also exits with 3
+when another daemon is running and with 4 when config.toml cannot be loaded.
+
+Bug reports: `crabrandr debug dump \-\-help` describes how to record the display state.
+.SH VERSION
+v0.0.0

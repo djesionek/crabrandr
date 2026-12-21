@@ -25,6 +25,8 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 thiserror = "2"
 
 [dev-dependencies]
+# The man pages in dist/man are generated from the CLI definition (tests/man_pages.rs).
+clap_mangen = "0.3"
 # A private peer-to-peer connection with a fake logind behind it.
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "p2p", "service"] }
 x11rb = { version = "0.14", default-features = false }
