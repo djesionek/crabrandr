@@ -56,6 +56,7 @@ impl Window {
             connect: Box::new(move || Ok(Box::new(display.backend()))),
             lid: Box::new(|| None),
             runner: Box::new(|| Box::new(NoHooks)),
+            watcher: crate::session::tests::idle_watcher(),
         };
         let mut app = started();
         app.update(Message::Loaded(

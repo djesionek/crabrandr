@@ -20,10 +20,15 @@
 //! Without a daemon the engine runs the trial on the thread [`start`] made, which also
 //! keeps the deadline: the layout is taken back when the time is up even if the window
 //! hangs. Dropping the last [`Control`], as unwinding after a panic does, takes the trial
-//! back and waits for that. A process killed outright leaves the engine's record of the
-//! trial, and the next apply in this process or the next daemon start takes it back
-//! (SPEC §7 case 11); the window says so while the trial runs ([`NO_DAEMON_NOTE`]). So
-//! does a take-back that loses the connection to the display ([`Ended::RevertPending`]).
+//! back and waits for that. The trial holds the [`apply_lock`] from before the engine's
+//! recovery until it has ended, so no other apply, no daemon that starts meanwhile and no
+//! second editor takes it back behind its back; while another process holds the lock, no
+//! trial starts. For a process killed outright, a helper process ([`watch`](crate::watch))
+//! is started before anything is applied, and nothing is applied if it cannot be: once
+//! the process is gone it takes the trial back, the window says so while the trial runs
+//! ([`NO_DAEMON_NOTE`]). If the helper cannot reach the display, the engine's record of
+//! the trial stays and the next apply or daemon start takes it back (SPEC §7 case 11), as
+//! after a take-back that loses the connection to the display ([`Ended::RevertPending`]).
 //! A take-back that fails is judged as the daemon judges it: when the recovery the engine
 //! runs after a failed rollback brings the layout from before back, the trial was taken
 //! back; when the recovery fails, or a dark screen had to be lit, the screen is not known
@@ -39,6 +44,7 @@ use std::{
 };
 
 use crabrandr::{
+    apply_lock,
     client::{self, Client, Refused, Route, error_message, recovery_notes},
     engine::{
         ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport,
@@ -55,6 +61,7 @@ use iced::futures::{Stream, channel::mpsc as stream};
 use crate::{
     editor::{self, Monitor},
     session::Session,
+    watch::Watcher,
 };
 
 /// The longest countdown shown: no trial waits longer (R-DMN-7).
@@ -73,8 +80,9 @@ const DAEMON_GONE: &str = "if the daemon stopped, it takes back a trial that was
                            before it exits or else at its next start";
 
 /// Shown while a trial runs in this process (R-GUI-6).
-pub const NO_DAEMON_NOTE: &str = "No daemon runs: if this window is killed, the layout stays \
-                                  until crabrandr runs again.";
+pub const NO_DAEMON_NOTE: &str = "No daemon runs: if this window is killed, a helper takes \
+                                  the layout back (or, if it cannot reach the display, the \
+                                  next crabrandr run does).";
 
 /// Why something was not done, as the dialog shows it (R-Q-6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,7 +504,85 @@ fn wait_for_end(watcher: &mut Client) -> Ended {
     }
 }
 
+/// What keeps a trial in this process safe from others and from the end of this process:
+/// the [`apply_lock`] and the helper. [`Guard::done`] when the trial needs no taking back
+/// by the helper; dropped otherwise, as when unwinding after a panic, it leaves the trial
+/// to the helper.
+struct Guard {
+    watcher: Option<Watcher>,
+    _lock: std::fs::File,
+}
+
+impl Guard {
+    /// Takes the lock and starts the helper; `None`, after saying why, when either fails:
+    /// nothing may be applied then.
+    fn take(session: &Session, out: &Out) -> Option<Self> {
+        let refused = |message: String| {
+            send(
+                out,
+                Update::Refused(Failure::plain(format!("{message}; nothing was applied"))),
+            );
+        };
+        let lock = match apply_lock::try_take(&session.state_dir) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                refused(apply_lock::BUSY.to_owned());
+                return None;
+            }
+            Err(error) => {
+                refused(format!(
+                    "cannot take the lock {}: {error}",
+                    apply_lock::path(&session.state_dir).display()
+                ));
+                return None;
+            }
+        };
+        match (session.watcher)()
+            .map_err(anyhow::Error::from)
+            .and_then(Watcher::start)
+        {
+            Ok(watcher) => Some(Self {
+                watcher: Some(watcher),
+                _lock: lock,
+            }),
+            Err(error) => {
+                refused(format!(
+                    "cannot start the helper that takes the trial back should this window be \
+                     killed: {error:#}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// The trial has ended, or never started: the helper exits, the lock is let go.
+    fn done(mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.finish();
+        }
+    }
+}
+
 fn in_process(session: &Session, source: LayoutSource, timeout_secs: u32, out: &Out) {
+    let mut guard = Guard::take(session, out);
+    if guard.is_none() {
+        return;
+    }
+    in_process_guarded(session, source, timeout_secs, out, &mut guard);
+    // Whatever returned, the trial needs no taking back by the helper: it never started, or
+    // it has ended.
+    if let Some(guard) = guard {
+        guard.done();
+    }
+}
+
+fn in_process_guarded(
+    session: &Session,
+    source: LayoutSource,
+    timeout_secs: u32,
+    out: &Out,
+    guard: &mut Option<Guard>,
+) {
     let refused = |failure| send(out, Update::Refused(failure));
     let mut backend = match (session.connect)() {
         Ok(backend) => backend,
@@ -574,6 +660,10 @@ fn in_process(session: &Session, source: LayoutSource, timeout_secs: u32, out: &
             let _ = reply.send(answer);
         }
         if let Some(ended) = ended {
+            // Let go first, so that the next trial the window starts finds the lock free.
+            if let Some(guard) = guard.take() {
+                guard.done();
+            }
             send(out, Update::Ended(ended));
             drop(done);
             return;

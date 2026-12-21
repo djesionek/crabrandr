@@ -82,6 +82,7 @@ fn session_of(h: &Harness) -> Session {
         connect: Box::new(move || Ok(Box::new(display.backend()))),
         lid: Box::new(|| None),
         runner: Box::new(|| Box::new(NoHooks)),
+        watcher: crate::session::tests::idle_watcher(),
     }
 }
 
@@ -144,6 +145,102 @@ async fn in_process_taking_back_brings_the_layout_before_back() {
     // Nothing was saved.
     let profiles = ProfileStore::new(&h.session.store_root).profiles().list();
     assert!(profiles.map_or(true, |listed| listed.items.is_empty()));
+}
+
+/// Starts a trial of the edited layout on `h`'s session, with `watcher` as its helper.
+fn start_watched(
+    h: &Harness,
+    watcher: crate::session::WatcherCommand,
+) -> impl Stream<Item = Update> + Unpin {
+    let session = Session {
+        watcher,
+        ..session_of(h)
+    };
+    let (seen, layout) = edited(&session);
+    Box::pin(start(Arc::new(session), seen, layout))
+}
+
+fn journal_left(h: &Harness) -> bool {
+    crabrandr_core::recovery::ApplyJournal::new(&h.session.state_dir)
+        .path()
+        .exists()
+}
+
+#[tokio::test]
+async fn in_process_nothing_is_applied_without_a_helper() {
+    let h = quiet();
+    let mut updates = start_watched(
+        &h,
+        Box::new(|| Ok(std::process::Command::new("/nonexistent/crabrandr-helper"))),
+    );
+    let failure = refused(next(&mut updates).await);
+    assert!(
+        failure.message.contains("cannot start the helper"),
+        "{failure:?}"
+    );
+    assert!(
+        failure.message.ends_with("nothing was applied"),
+        "{failure:?}"
+    );
+    assert_eq!(shown_at(&h), 0);
+    assert!(h.display.applied().is_empty() && !journal_left(&h));
+
+    // One that ends before it is ready is no helper either.
+    let mut updates = start_watched(
+        &h,
+        Box::new(|| {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "exit 0"]);
+            Ok(command)
+        }),
+    );
+    let failure = refused(next(&mut updates).await);
+    assert!(
+        failure.message.contains("before it was ready"),
+        "{failure:?}"
+    );
+    assert!(h.display.applied().is_empty() && !journal_left(&h));
+}
+
+#[tokio::test]
+async fn in_process_no_trial_starts_while_another_process_holds_the_lock() {
+    let h = quiet();
+    let lock = apply_lock::try_take(&h.session.state_dir).unwrap().unwrap();
+    let mut updates = start_on(&h);
+    let failure = refused(next(&mut updates).await);
+    assert_eq!(
+        failure.message,
+        format!("{}; nothing was applied", apply_lock::BUSY)
+    );
+    assert!(h.display.applied().is_empty());
+    drop(lock);
+}
+
+#[tokio::test]
+async fn in_process_the_lock_is_held_and_the_helper_told_once_the_trial_ends() {
+    let h = quiet();
+    let heard = h.dir.path().join("heard");
+    let command = heard.clone();
+    let mut updates = start_watched(
+        &h,
+        Box::new(move || Ok(crate::watch::tests::recording(&command))),
+    );
+    let (control, ..) = started(next(&mut updates).await);
+    // Another apply waits for nothing: it is refused while the trial runs.
+    assert!(
+        apply_lock::try_take(&h.session.state_dir)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(control.confirm(), Ok(Vec::new()));
+    assert_eq!(ended(next(&mut updates).await), Ended::Confirmed);
+    assert!(
+        apply_lock::try_take(&h.session.state_dir)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(crate::watch::tests::wait_for_end(&heard), "done\nend\n");
+    assert_eq!(shown_at(&h), 100);
 }
 
 #[tokio::test]

@@ -485,6 +485,39 @@ fn apply_a_profile_puts_its_layout_on_screen() {
 }
 
 #[test]
+fn apply_is_refused_while_another_process_holds_the_apply_lock() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let fp = current_fingerprint(&display, &tmp.0);
+    create_profile(&tmp.0, "solo", &fp, panel_only(&display, &tmp.0));
+    // As an editor's trial without the daemon holds it, with its record on disk.
+    let lock = crate::apply_lock::try_take(&tmp.0.join("state"))
+        .unwrap()
+        .unwrap();
+    let previous = on_screen(&display);
+    let record = ApplyRecord {
+        kind: RecordKind::Trial,
+        previous: panel_only_on_screen(),
+        target: previous.clone(),
+    };
+    ApplyJournal::new(tmp.0.join("state"))
+        .write(&record)
+        .unwrap();
+
+    let (result, out) = run_with(&["apply", "solo"], &display, &tmp.0, true, None);
+    let line = error_line(&result.unwrap_err());
+    assert!(line.contains("another crabrandr process"), "{line}");
+    assert!(out.is_empty() && display.applied().is_empty());
+    // The trial is not the CLI's to take back.
+    assert!(journal_path(&tmp.0).exists());
+
+    drop(lock);
+    let (result, _) = run_with(&["apply", "solo"], &display, &tmp.0, true, None);
+    result.unwrap();
+    assert_eq!(on_screen(&display), panel_only_on_screen());
+}
+
+#[test]
 fn apply_an_unbound_layout_binds_it_to_the_current_setup() {
     let tmp = TempDir::new();
     let display = desk();

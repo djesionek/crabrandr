@@ -534,6 +534,43 @@ fn a_trial_cut_short_by_the_daemon_going_down_is_reverted_at_the_next_start() {
     assert!(profile_names(&dir).is_empty());
 }
 
+#[test]
+fn a_daemon_leaves_a_trial_alone_while_another_process_holds_the_apply_lock() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        Daemon::start(&dir, &display).await.trial(15).await;
+    });
+    // The trial now stands for one an editor runs without the daemon, holding the lock.
+    assert!(journal_exists(&dir));
+    let lock = apply_lock::try_take(&dir.path().join("state"))
+        .unwrap()
+        .unwrap();
+    in_virtual_time(async {
+        let config = display_config(dir.path(), &display);
+        let start = tokio::spawn(async move { Daemon::start_with(config).await.applies });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!start.is_finished(), "the daemon waits for the lock");
+        assert!(
+            shows(&display, &extended_resolved()),
+            "the trial is left alone"
+        );
+        assert!(journal_exists(&dir));
+        // The editor is gone: the daemon takes the lock and the trial back.
+        drop(lock);
+        let applies = start.await.unwrap();
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(!applies.trial_running());
+        // And keeps the lock while it runs.
+        assert!(
+            apply_lock::try_take(&dir.path().join("state"))
+                .unwrap()
+                .is_none()
+        );
+    });
+    assert!(!journal_exists(&dir));
+}
+
 /// A display config whose connection fails while `reachable` is false, counting attempts.
 fn flaky_config(
     dir: &TempDir,

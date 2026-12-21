@@ -50,6 +50,7 @@ impl Window {
             lid: Box::new(|| None),
             // Neither import nor export runs a hook.
             runner: Box::new(|| panic!("a hook was to be run")),
+            watcher: Box::new(|| panic!("a trial was to be started")),
         }));
         let mut app = App::new(&session);
         app.update(Message::Loaded(Ok(vec![monitor("DP-1", 0)])));

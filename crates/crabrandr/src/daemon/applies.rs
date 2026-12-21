@@ -39,7 +39,10 @@
 //! # The connection to the display
 //!
 //! The daemon connects at start and runs [`Engine::recover`], which takes back a trial or
-//! an apply cut short by a crash (SPEC §7 case 11) before any request is served. A display
+//! an apply cut short by a crash (SPEC §7 case 11) before any request is served. Before
+//! that it takes the [`apply_lock`], and holds it until it exits, waiting while another
+//! process holds it: an editor's trial without the daemon is that process's to end, and
+//! is settled by whoever takes the lock after it. A display
 //! that cannot be reached does not stop the daemon: requests then answer an `internal`
 //! error that says so. When an engine call reports the connection lost, the backend is
 //! dropped; the next request connects again, and runs the recovery first. Reconnecting with
@@ -103,6 +106,7 @@ use super::{
     link::{Watched, WmLink},
 };
 use crate::{
+    apply_lock,
     client::{error_message, hook_wait},
     engine::{
         ActiveProfile, ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT,
@@ -125,6 +129,9 @@ pub const REVERT_RETRY: Duration = Duration::from_secs(2);
 /// one whose revert failed. It counts time, not tries, so a burst of requests cannot reach
 /// it early. A display that cannot be reached has no such bound: it can come back.
 pub const UNREAD_LIMIT: Duration = Duration::from_secs(60);
+
+/// How often the daemon tries again to take the [`apply_lock`] another process holds.
+const LOCK_RETRY: Duration = Duration::from_millis(200);
 
 /// Opens a connection to the display system: at start, and when a request finds the last
 /// one lost.
@@ -776,6 +783,9 @@ pub struct Applies {
     /// The hooks the engine was built with, and where it reads profiles from, likewise.
     hooks: Arc<HooksConfig>,
     store_root: Arc<Path>,
+    /// The [`apply_lock`] of `state_dir`, once taken; held until the last handle goes.
+    apply_lock: Arc<Mutex<Option<std::fs::File>>>,
+    state_dir: Arc<Path>,
 }
 
 impl Applies {
@@ -795,6 +805,7 @@ impl Applies {
         let link = WmLink::new(pause.clone());
         let hooks = Arc::new(config.hooks.clone());
         let store_root = Arc::from(config.store_root.as_path());
+        let state_dir = Arc::from(config.state_dir.as_path());
         let worker = Worker {
             engine: Engine::configured(
                 config.store_root,
@@ -832,6 +843,8 @@ impl Applies {
             queued: Arc::default(),
             hooks,
             store_root,
+            apply_lock: Arc::default(),
+            state_dir,
         }
     }
 
@@ -884,6 +897,7 @@ impl Applies {
     /// Connects to the display if there is no connection, running the recovery first.
     /// Returns whether there is a connection now.
     pub async fn reconnect(&self) -> bool {
+        self.take_apply_lock().await;
         let (connected, _) = self
             .run(|worker| match worker.ensure_backend() {
                 Ok(()) => (true, Outcome::answer_none()),
@@ -894,6 +908,48 @@ impl Applies {
             })
             .await;
         connected
+    }
+
+    /// Takes the [`apply_lock`] unless it is held already, waiting while another process
+    /// holds it, or until the daemon stops. A lock that cannot be taken for another reason
+    /// is logged, and tried again at the next connection.
+    async fn take_apply_lock(&self) {
+        let mut waiting = false;
+        loop {
+            if self.apply_lock.lock().unwrap().is_some() || self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            let dir = self.state_dir.clone();
+            let taken = tokio::task::spawn_blocking(move || apply_lock::try_take(&dir))
+                .await
+                .expect("taking the lock panicked");
+            match taken {
+                Ok(Some(file)) => {
+                    if waiting {
+                        tracing::info!("the other process is done; going on");
+                    }
+                    *self.apply_lock.lock().unwrap() = Some(file);
+                    return;
+                }
+                Ok(None) if !waiting => {
+                    waiting = true;
+                    tracing::info!(
+                        "another crabrandr process applies a layout or runs a trial (an editor \
+                         without the daemon, say); waiting until it is done"
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %apply_lock::path(&self.state_dir).display(),
+                        "cannot take the apply lock; going on without it"
+                    );
+                    return;
+                }
+            }
+            tokio::time::sleep(LOCK_RETRY).await;
+        }
     }
 
     /// The longest a request to apply that arrives now may take to be answered (R-DMN-7):
