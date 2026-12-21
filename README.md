@@ -9,7 +9,7 @@ scripts around it.
 - **Quick chooser** — extend / mirror / external only, one keypress away.
 
 > **Status:** not released yet (version 0.0.0). The command line, daemon, editor, chooser,
-> ARandR import and export and i3 restore are in place; the tray icon is not. The tests run
+> ARandR import and export, i3 restore and the tray icon are in place. The tests run
 > against a fake display and, in CI, under Xvfb with i3. **The acceptance runs on real
 > monitors, docks and laptop lids are still open**, so keep a way back when you try it (a
 > known-good `xrandr` command, for example).
@@ -181,6 +181,16 @@ comes back after `confirm_timeout_s` (15 seconds). **Profiles…** lists, applie
 duplicates and deletes profiles. **Import script…** and **Export script…** do what the
 `import` and `export` commands do. The editor works with or without the daemon.
 
+## The tray icon
+
+With `tray = true` (the default) the daemon starts `crabrandr-gui tray`, an icon for i3bar
+or any other XEmbed tray. A right click opens a menu: the current profile, the presets, the
+profiles of this setup, pause or resume of the daemon, and the editor. A left click opens the
+chooser. Hosts that accept only StatusNotifier items show no icon. `tray = false` turns it
+off. Without the daemon, `crabrandr-gui tray` runs it by hand (pause and resume are then
+greyed out). Keep `tray_output` of the i3 bar block on an output that exists: with
+`tray_output primary` and no primary output the icon is gone until there is one.
+
 ## Configuration
 
 `~/.config/crabrandr/config.toml` (under `$XDG_CONFIG_HOME` if set). The file and every key
@@ -193,7 +203,7 @@ lid_aware = true               # an open and a closed laptop lid are different s
 on_unknown_setup = "chooser"   # or "nothing", or "preset:<name>", e.g. "preset:mirror"
 confirm_timeout_s = 15         # the editor's countdown, 1 to 180
 notifications = true           # desktop notifications when the daemon fails at something
-tray = true                    # no effect yet: there is no tray icon
+tray = true                    # the daemon starts the tray icon; false: no icon
 
 [restore]                      # i3 only
 workspaces = true

@@ -141,7 +141,7 @@ pub fn apply(session: &Session, item: &Item) -> anyhow::Result<ApplyOutcome> {
 
 /// [`apply`] for a pick from a list made for `setup`: nothing is applied once the setup is
 /// another one, as the choice was not made for it and would be saved as its profile.
-fn apply_listed(
+pub(crate) fn apply_listed(
     session: &Session,
     item: &Item,
     setup: &Fingerprint,

@@ -64,7 +64,7 @@ jobs:
       - name: Install Xvfb, i3 and xrandr
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends xvfb xfonts-base i3-wm x11-xserver-utils
+          sudo apt-get install --yes --no-install-recommends xvfb xfonts-base fonts-dejavu-core i3-wm x11-xserver-utils
 
       - name: Install Rust toolchain
         run: |
@@ -80,3 +80,9 @@ jobs:
       # The editor's helper takes back the trial of a killed editor on a real X server.
       - name: Editor trial helper under Xvfb
         run: cargo test -p crabrandr-gui --test watch_process -- --include-ignored
+
+      # The tray icon in i3bar; the daemon it starts from is built first.
+      - name: Tray icon under Xvfb and i3bar
+        run: |
+          cargo build -p crabrandr
+          cargo test -p crabrandr-gui --test tray_xvfb -- --ignored

@@ -79,6 +79,51 @@ fn wrapper_for(cgroup: &str, path: Option<&OsStr>) -> Vec<OsString> {
     SCOPE.iter().map(Into::into).collect()
 }
 
+/// What a long-lived program of the daemon's session starts a window through, so that the
+/// window outlives the daemon's service; empty for directly.
+pub fn scope_wrapper() -> Vec<OsString> {
+    let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    wrapper_for(&cgroup, std::env::var_os("PATH").as_deref())
+}
+
+/// Starts the tray icon (`crabrandr-gui tray`, R-TRAY-1) on the session's display and does
+/// not wait for it. It stays in the daemon's service and ends with it. Without a display
+/// there is nothing to start; one that runs already makes the new one leave.
+pub fn start_tray(enabled: bool) {
+    let display = std::env::var_os("DISPLAY");
+    let Some(mut command) = tray_command(enabled, gui_program(), display) else {
+        return;
+    };
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || match child.wait() {
+                Ok(status) if !status.success() => {
+                    tracing::warn!(%status, "the tray icon stopped");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "cannot wait for the tray icon"),
+            });
+        }
+        Err(error) => tracing::warn!(%error, "cannot start the tray icon"),
+    }
+}
+
+fn tray_command(enabled: bool, program: PathBuf, display: Option<OsString>) -> Option<Command> {
+    // `tray = false` (R-TRAY-2) starts nothing.
+    let display = display.filter(|display| enabled && !display.is_empty())?;
+    let mut command = Command::new(program);
+    command
+        .arg("tray")
+        .env("DISPLAY", display)
+        // Its windows belong on the X display, as the chooser's do.
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        // What stops the daemon from a terminal does not take the icon with it.
+        .process_group(0);
+    Some(command)
+}
+
 /// Becomes the chooser: its exit status and its error line are the command's. Returns only
 /// when it cannot be started.
 pub fn exec() -> anyhow::Error {
