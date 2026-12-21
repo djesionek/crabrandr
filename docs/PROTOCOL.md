@@ -12,6 +12,10 @@ inaccessible to group and others (mode 700). The daemon and every client check t
 refuse otherwise, with an error that names the directory. The daemon takes an exclusive lock
 on `crabrandr.lock` next to the socket for its whole life (so only one daemon runs), replaces
 a stale socket, and removes the socket on exit only while it is still the file it created.
+Told to stop, the daemon closes its connections and waits for a running apply, at most 30
+seconds, before it removes the socket and lets the lock go; an apply it has to abandon
+leaves both to the end of the process. A second SIGINT or SIGTERM ends the wait at once (SPEC
+R-DMN-8).
 
 ## Requests and answers
 

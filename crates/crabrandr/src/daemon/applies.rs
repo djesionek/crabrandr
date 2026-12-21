@@ -27,6 +27,11 @@
 //! runs while paused; it takes no permit, so `pause` never waits for it, a running trial
 //! included. Recovery takes none either: it finishes what was cut short.
 //!
+//! # Shutdown
+//!
+//! [`Applies::stop`] waits, for a bounded time, for the engine call under way, and lets no
+//! further one start: whatever queued for the engine never gets it.
+//!
 //! # The connection to the display
 //!
 //! The daemon connects at start and runs [`Engine::recover`], which takes back a trial or
@@ -70,7 +75,10 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -598,6 +606,8 @@ pub struct Applies {
     pause: PauseState,
     /// What [`setup`](Self::setup) answers.
     setup: Arc<Mutex<Option<SetupStatus>>>,
+    /// Set by [`stop`](Self::stop): no further engine call starts.
+    stopping: Arc<AtomicBool>,
 }
 
 impl Applies {
@@ -605,6 +615,14 @@ impl Applies {
     /// whether the daemon is paused or not. A display that cannot be reached is logged; the
     /// daemon serves all the same. Must run inside the tokio runtime.
     pub async fn start(config: DisplayConfig, events: Events, pause: PauseState) -> Self {
+        let applies = Self::new(config, events, pause);
+        applies.reconnect().await;
+        applies
+    }
+
+    /// [`start`](Self::start) without connecting yet, so the daemon holds the handle it
+    /// needs to [`stop`](Self::stop) while the first connection and recovery run.
+    pub(super) fn new(config: DisplayConfig, events: Events, pause: PauseState) -> Self {
         let clock = RuntimeClock::new();
         let worker = Worker {
             engine: Engine::configured(
@@ -627,15 +645,31 @@ impl Applies {
             unread_since: None,
             events: Vec::new(),
         };
-        let applies = Self {
+        Self {
             worker: Arc::new(AsyncMutex::new(worker)),
             trial: Arc::default(),
             events,
             pause,
             setup: Arc::default(),
-        };
-        applies.reconnect().await;
-        applies
+            stopping: Arc::default(),
+        }
+    }
+
+    /// Starts no further engine call and waits up to `wait` for the one under way, what
+    /// follows it on the runtime included. `false` when it has not finished by then: it
+    /// still runs on the blocking pool, and only the end of the process stops it.
+    pub(super) async fn stop(&self, wait: Duration) -> bool {
+        self.stopping.store(true, Ordering::SeqCst);
+        if self.worker.try_lock().is_ok() {
+            return true;
+        }
+        tracing::info!(
+            ?wait,
+            "waiting for the running apply to finish before exiting"
+        );
+        // The mutex is fair: those queued before this get the engine first, and give it up
+        // at once ([`run`](Self::run)).
+        tokio::time::timeout(wait, self.worker.lock()).await.is_ok()
     }
 
     /// Connects to the display if there is no connection, running the recovery first.
@@ -1176,6 +1210,11 @@ impl Applies {
         op: impl FnOnce(&mut Worker) -> (T, Outcome) + Send + 'static,
     ) -> (T, Option<Response>) {
         let mut worker: OwnedMutexGuard<Worker> = self.worker.clone().lock_owned().await;
+        if self.stopping.load(Ordering::SeqCst) {
+            drop(worker);
+            // The daemon is going down: this call is never made, and ends with the runtime.
+            return std::future::pending().await;
+        }
         worker.clock.stamp();
         let had_trial = worker.engine.trial_deadline().is_some();
         let was_pending = worker.revert_pending;

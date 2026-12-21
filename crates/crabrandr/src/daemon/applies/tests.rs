@@ -2205,3 +2205,78 @@ fn a_huge_hook_timeout_makes_a_long_wait_not_a_panic() {
     assert!(shows(&display, &extended_resolved()));
     daemon.stop();
 }
+
+#[test]
+fn a_stopping_daemon_starts_no_apply_that_was_still_queued() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let entered = Arc::new(AtomicBool::new(false));
+    let (open, release) = std::sync::mpsc::channel::<()>();
+    let mut config = display_config(dir.path(), &display);
+    config.hooks.pre_apply = vec!["wait".into()];
+    config.runner = Box::new(HeldHook {
+        entered: entered.clone(),
+        release: Mutex::new(Some(release)),
+        recorder: HookRecorder::default(),
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let daemon = Daemon::start_with(config).await;
+        let request = || {
+            let applies = daemon.applies.clone();
+            let params = ApplyParams {
+                target: Target::Layout { layout: extended() },
+                save: false,
+            };
+            tokio::spawn(async move { applies.apply(1, params).await })
+        };
+        let running = request();
+        while !entered.load(SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let queued = request();
+        // Enough turns for the second request to reach the queue for the engine.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let applies = daemon.applies.clone();
+        let stop = tokio::spawn(async move { applies.stop(VIRTUAL_LIMIT).await });
+        tokio::task::yield_now().await;
+        open.send(()).unwrap();
+        assert!(stop.await.unwrap(), "the running apply was not waited for");
+        let answer = json_of(running.await.unwrap());
+        assert!(answer["result"].is_object(), "{answer}");
+        // The queued apply has its turn at the engine now, and must not use it.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!queued.is_finished(), "the queued apply ran");
+        assert_eq!(display.applied().len(), 1);
+    });
+}
+
+/// A hook that says it runs and waits to be released, once.
+struct HeldHook {
+    entered: Arc<AtomicBool>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    recorder: HookRecorder,
+}
+
+impl crate::hooks::ProcessRunner for HeldHook {
+    fn run(
+        &self,
+        spec: &crate::hooks::CommandSpec,
+        timeout: Duration,
+    ) -> std::io::Result<crate::hooks::ProcessResult> {
+        self.entered.store(true, SeqCst);
+        // Only the first run waits, so an apply that should not run is not held up too.
+        let release = self.release.lock().unwrap().take();
+        if let Some(release) = release {
+            let _ = release.recv();
+        }
+        self.recorder.run(spec, timeout)
+    }
+}

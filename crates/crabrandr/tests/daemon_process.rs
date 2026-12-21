@@ -77,9 +77,11 @@ struct Process {
 
 impl Process {
     fn spawn(runtime_dir: &Path) -> Self {
-        let mut child = daemon_command(&home_in(runtime_dir), Some(runtime_dir))
-            .spawn()
-            .unwrap();
+        Self::start(daemon_command(&home_in(runtime_dir), Some(runtime_dir)))
+    }
+
+    fn start(mut command: Command) -> Self {
+        let mut child = command.spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (tx, lines) = mpsc::channel();
         thread::spawn(move || {
@@ -105,8 +107,12 @@ impl Process {
     }
 
     fn terminate(&self) {
+        self.signal("-TERM");
+    }
+
+    fn signal(&self, signal: &str) {
         let status = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
+            .args([signal, &self.child.id().to_string()])
             .status()
             .unwrap();
         assert!(status.success(), "kill failed");
@@ -339,4 +345,32 @@ fn running_out_of_file_descriptors_does_not_stop_the_daemon() {
 
     daemon.terminate();
     assert!(daemon.wait().success());
+}
+
+#[test]
+fn a_second_signal_ends_the_wait_for_an_apply_that_hangs() {
+    let tmp = TempDir::new();
+    // An X server that never answers: the connection is made by the listener's backlog,
+    // and the daemon's first connection and recovery hang on it.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let display = server.local_addr().unwrap().port() - 6000;
+    let mut command = daemon_command(&home_in(&tmp.0), Some(&tmp.0));
+    command
+        .env("DISPLAY", format!("127.0.0.1:{display}"))
+        .env_remove("XAUTHORITY");
+    let daemon = Process::start(command);
+    daemon.wait_for_log("listening");
+
+    daemon.terminate();
+    daemon.wait_for_log("waiting for the running apply");
+    let again = std::time::Instant::now();
+    daemon.signal("-INT");
+    daemon.wait_for_log("if it wrote one");
+    assert!(daemon.wait().success());
+    // Without the second signal the daemon waits 30 seconds.
+    assert!(
+        again.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        again.elapsed()
+    );
 }
