@@ -46,7 +46,7 @@ struct DaemonJson {
     paused_since: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trial: Option<bool>,
-    /// Only when true: the trial's time is up and its revert waits for the display.
+    /// Only when true: the trial is to be taken back and that waits for the display.
     #[serde(skip_serializing_if = "Option::is_none")]
     revert_pending: Option<bool>,
     /// Only while the last trial could not be taken back and nothing was applied since: why.
