@@ -657,8 +657,9 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
    the last one (a monitor replugged, a resume and a reconnect included), or whose
    fingerprint cannot be told, what is on screen may have been put there on that setup, so
    an output is enabled only if none is enabled at all, a panel behind a closed lid
-   included. A check that failed is not repeated until a look finds the setup changed, the
-   wanted layout on screen or put there, or an output enabled.
+   included. A check that failed is not repeated until a look finds the setup changed or the
+   wanted layout on screen or put there, a look or a display change finds an output enabled,
+   or an apply or trial apply of a client puts its layout on screen, saved or not.
 8. i3 restarts in place → container ids change; windows are matched by X11 window id
    (R-WM-4).
 9. User moved windows deliberately while another profile was active → they return to the

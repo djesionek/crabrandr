@@ -242,6 +242,105 @@ fn a_screen_lit_by_hand_after_a_failed_rescue_is_rescued_when_dark_again() {
 }
 
 #[test]
+fn a_layout_lit_and_switched_off_within_one_debounce_after_a_failed_rescue_is_rescued() {
+    let dir = TempDir::new();
+    save_profile(&dir, &laptop_only(), external_only());
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = failed_rescue(&dir, &display).await;
+        display.backend().apply(&full_panel_resolved()).unwrap();
+        tokio::time::sleep(DEBOUNCE / 5).await;
+        display.switch_off_all();
+        daemon.no_apply().await;
+        assert_eq!(lit(&display), ["eDP-1"]);
+    });
+}
+
+/// A `post_apply` hook that, once armed, switches every output off, before the daemon can
+/// see any change the apply made.
+#[derive(Clone)]
+struct SwitchOff(FakeDisplay, Arc<AtomicBool>);
+
+impl ProcessRunner for SwitchOff {
+    fn run(&self, _: &CommandSpec, _: Duration) -> io::Result<ProcessResult> {
+        if self.1.load(SeqCst) {
+            self.0.switch_off_all();
+        }
+        Ok(exited())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Request {
+    Apply,
+    ApplyThatCannotSave,
+    TrialApply,
+}
+
+/// A failed rescue, then the panel lit by a request of a client and off again at once.
+fn dark_again_after_a_request(request: Request) {
+    let dir = TempDir::new();
+    save_profile(&dir, &laptop_only(), external_only());
+    let display = laptop_only();
+    let mut config = display_config(dir.path(), &display);
+    let armed = Arc::new(AtomicBool::new(false));
+    config.hooks.post_apply = vec!["post".to_owned()];
+    config.runner = Box::new(SwitchOff(display.clone(), armed.clone()));
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(config).await;
+        daemon.no_apply_after_one().await;
+        let panel = ConnectorName::new("eDP-1");
+        display.fail_apply_at(Step::on(panel, ApplyStep::Primary), "boom");
+        display.disconnect(&dp1());
+        daemon.no_apply().await;
+        assert!(lit(&display).is_empty());
+
+        armed.store(true, SeqCst);
+        let save = matches!(request, Request::ApplyThatCannotSave);
+        if save {
+            // A file where the profile directory should be makes the save fail.
+            let profiles = dir.path().join("config/profiles");
+            std::fs::remove_dir_all(&profiles).unwrap();
+            std::fs::write(&profiles, "not a directory").unwrap();
+        }
+        let target = Target::Layout {
+            layout: small_panel(),
+        };
+        if let Request::TrialApply = request {
+            let params = TrialApplyParams {
+                target,
+                timeout_secs: 60,
+            };
+            daemon.applies.trial_apply(1, params).await;
+            daemon.applies.confirm(2).await;
+        } else {
+            let params = ApplyParams { target, save };
+            let response = daemon.applies.apply(1, params).await;
+            let response = serde_json::to_value(response).unwrap();
+            assert_eq!(response.get("error").is_some(), save, "{response}");
+        }
+        assert!(lit(&display).is_empty(), "the hook did not run");
+        daemon.no_apply().await;
+        assert_eq!(lit(&display), ["eDP-1"]);
+    });
+}
+
+#[test]
+fn a_screen_switched_off_right_after_an_apply_of_a_client_is_rescued() {
+    dark_again_after_a_request(Request::Apply);
+}
+
+#[test]
+fn a_screen_switched_off_right_after_an_apply_that_cannot_save_is_rescued() {
+    dark_again_after_a_request(Request::ApplyThatCannotSave);
+}
+
+#[test]
+fn a_screen_switched_off_right_after_a_trial_apply_is_rescued() {
+    dark_again_after_a_request(Request::TrialApply);
+}
+
+#[test]
 fn a_replug_of_the_same_setup_leaves_a_panel_lit_behind_a_closed_lid() {
     let dir = TempDir::new();
     let display = laptop_only();
