@@ -1,0 +1,495 @@
+//! The editor's canvas (R-GUI-1): the outputs drawn to scale, arranged by dragging.
+//!
+//! [`Editor`] holds the layout and what a drag does to it; it changes nothing but its own
+//! copy. The canvas widget only turns pointer events into [`Input`]s and draws.
+//!
+//! Positions: while an output is being dragged it may lie anywhere, also at negative
+//! positions. Letting go moves all enabled outputs together so that the layout starts at
+//! 0,0 again, as the X screen does ([`Editor::update`] on [`Input::Release`]).
+
+use crabrandr_core::model::{
+    ConnectorName, Layout, MonitorId, OutputConfig, OutputSettings, Position,
+};
+use iced::{
+    Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, alignment, keyboard, mouse,
+    widget::{Action, canvas},
+};
+
+use crate::{
+    chooser,
+    geometry::{Finding, Rect, Viewport, draw_order, findings, footprint, hit, origin, snap},
+    session::Session,
+};
+
+/// How close, in canvas pixels, an edge has to come to snap.
+const SNAP: f64 = 12.0;
+/// How far, in canvas pixels, the pointer has to move before a press is a drag, so that a
+/// click moves nothing.
+const DRAG_START: f64 = 3.0;
+/// The furthest apart a drag takes two positions, so that a layout starting at 0,0 stays
+/// within RandR's 16-bit positions.
+const FURTHEST: i64 = i16::MAX as i64;
+
+/// One connected monitor as the editor shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Monitor {
+    pub connector: ConnectorName,
+    pub monitor: MonitorId,
+    pub config: OutputConfig,
+}
+
+/// The connected monitors and how they are configured now. Reads only; blocks.
+pub fn read(session: &Session) -> anyhow::Result<Vec<Monitor>> {
+    Ok(chooser::current(session)?
+        .monitors
+        .into_iter()
+        .map(|connected| Monitor {
+            connector: connected.connector,
+            monitor: connected.monitor,
+            config: connected.current,
+        })
+        .collect())
+}
+
+/// What the pointer does on the canvas. Points and sizes are in canvas pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Input {
+    Press {
+        at: (f64, f64),
+        canvas: (f64, f64),
+    },
+    Move {
+        at: (f64, f64),
+        /// Off while Shift is held.
+        snap: bool,
+    },
+    Release,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    /// Which of the monitors.
+    monitor: usize,
+    /// Kept for the whole drag: the canvas must not rescale under the pointer.
+    view: Viewport,
+    pressed: (f64, f64),
+    /// From the output's top left corner to where it was taken, in screen pixels.
+    grab: (f64, f64),
+    started: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Editor {
+    monitors: Vec<Monitor>,
+    drag: Option<Drag>,
+}
+
+fn rect(settings: &OutputSettings) -> Rect {
+    let (w, h) = footprint(settings);
+    Rect {
+        x: settings.position.x.into(),
+        y: settings.position.y.into(),
+        w,
+        h,
+    }
+}
+
+/// The coordinate of the dragged output, kept within [`FURTHEST`] of those of all others.
+/// Only it is limited: the others must not move against each other.
+fn within(to: i64, others: impl Iterator<Item = i64> + Clone) -> i64 {
+    let low = others.clone().max().unwrap_or(0) - FURTHEST;
+    let high = others.min().unwrap_or(0) + FURTHEST;
+    // Not `clamp`, which panics on others that are already further apart than that.
+    to.max(low).min(high)
+}
+
+fn position(x: i64, y: i64) -> Position {
+    let clamp = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+    Position {
+        x: clamp(x),
+        y: clamp(y),
+    }
+}
+
+impl Editor {
+    /// Takes the monitors as read from the display, ending any drag.
+    pub fn load(&mut self, monitors: Vec<Monitor>) {
+        self.monitors = monitors;
+        self.drag = None;
+    }
+
+    /// The layout as edited so far.
+    pub fn layout(&self) -> Layout {
+        Layout {
+            outputs: self
+                .monitors
+                .iter()
+                .map(|m| (m.monitor.clone(), m.config))
+                .collect(),
+        }
+    }
+
+    /// The enabled outputs: which monitor, and where.
+    fn placed(&self) -> (Vec<usize>, Vec<Rect>) {
+        self.monitors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| Some((i, rect(m.config.settings()?))))
+            .unzip()
+    }
+
+    fn move_to(&mut self, monitor: usize, to: Position) {
+        if let OutputConfig::Enabled(settings) = &mut self.monitors[monitor].config {
+            settings.position = to;
+        }
+    }
+
+    pub fn update(&mut self, input: Input) {
+        match input {
+            Input::Press { at, canvas } => {
+                // A release that never arrived.
+                self.update(Input::Release);
+                let (monitors, rects) = self.placed();
+                let view = Viewport::fit(&rects, canvas);
+                let point = view.point_to_screen(at);
+                self.drag = hit(&rects, point).map(|i| Drag {
+                    monitor: monitors[i],
+                    view,
+                    pressed: at,
+                    grab: (point.0 - rects[i].x as f64, point.1 - rects[i].y as f64),
+                    started: false,
+                });
+            }
+            Input::Move { at, snap: snapping } => {
+                let Some(mut drag) = self.drag else { return };
+                drag.started |= (at.0 - drag.pressed.0).hypot(at.1 - drag.pressed.1) >= DRAG_START;
+                self.drag = Some(drag);
+                if !drag.started {
+                    return;
+                }
+                let (monitors, mut rects) = self.placed();
+                let Some(i) = monitors.iter().position(|&m| m == drag.monitor) else {
+                    return;
+                };
+                let mut moving = rects.remove(i);
+                let point = drag.view.point_to_screen(at);
+                moving.x = (point.0 - drag.grab.0).round() as i64;
+                moving.y = (point.1 - drag.grab.1).round() as i64;
+                if snapping {
+                    let threshold = (SNAP / drag.view.scale).round() as i64;
+                    (moving.x, moving.y) = snap(moving, &rects, threshold);
+                }
+                let to = position(
+                    within(moving.x, rects.iter().map(|r| r.x)),
+                    within(moving.y, rects.iter().map(|r| r.y)),
+                );
+                self.move_to(drag.monitor, to);
+            }
+            Input::Release => {
+                if self.drag.take().is_some_and(|drag| drag.started) {
+                    let (monitors, rects) = self.placed();
+                    let (x, y) = origin(&rects);
+                    for (monitor, rect) in monitors.into_iter().zip(rects) {
+                        let to = position(rect.x - x, rect.y - y);
+                        self.move_to(monitor, to);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The outputs as they are drawn on a canvas of this size.
+    pub fn scene(&self, canvas: (f64, f64)) -> Scene {
+        let (monitors, rects) = self.placed();
+        let view = self
+            .drag
+            .map_or_else(|| Viewport::fit(&rects, canvas), |drag| drag.view);
+        let area = |r: Rect| {
+            let (x, y) = view.point_to_canvas((r.x as f64, r.y as f64));
+            Rectangle {
+                x: x as f32,
+                y: y as f32,
+                width: (r.w as f64 * view.scale) as f32,
+                height: (r.h as f64 * view.scale) as f32,
+            }
+        };
+        let point = |(x, y): (i64, i64)| {
+            let (x, y) = view.point_to_canvas((x as f64, y as f64));
+            Point::new(x as f32, y as f32)
+        };
+        let mut order = draw_order(&rects);
+        // The dragged output is on top whatever its size.
+        if let Some(drag) = self.drag {
+            order.sort_by_key(|&i| monitors[i] == drag.monitor);
+        }
+        let found = findings(&rects);
+        let flagged = |i| {
+            found.iter().any(|finding| match *finding {
+                Finding::Mirrored(..) => false,
+                Finding::Overlap { a, b, .. } | Finding::Gap { a, b, .. } => a == i || b == i,
+            })
+        };
+        let boxes = order
+            .iter()
+            .map(|&i| Shape {
+                area: area(rects[i]),
+                flagged: flagged(i),
+                dragged: self.drag.is_some_and(|drag| drag.monitor == monitors[i]),
+            })
+            .collect();
+        // Mirrored outputs cover each other, so they share one label.
+        let mut labels: Vec<(Rect, Vec<&Monitor>)> = Vec::new();
+        for (&i, &r) in monitors.iter().zip(&rects) {
+            match labels.iter_mut().find(|(at, _)| *at == r) {
+                Some((_, names)) => names.push(&self.monitors[i]),
+                None => labels.push((r, vec![&self.monitors[i]])),
+            }
+        }
+        let labels = labels
+            .into_iter()
+            .map(|(r, monitors)| (area(r), label(&monitors)))
+            .collect();
+        let overlaps = found
+            .iter()
+            .filter_map(|finding| match *finding {
+                Finding::Overlap { area: shared, .. } => Some(area(shared)),
+                _ => None,
+            })
+            .collect();
+        let gaps = found
+            .iter()
+            .filter_map(|finding| match *finding {
+                Finding::Gap { from, to, .. } => Some((point(from), point(to))),
+                _ => None,
+            })
+            .collect();
+        Scene {
+            boxes,
+            labels,
+            overlaps,
+            gaps,
+        }
+    }
+
+    /// The lines under the canvas: overlaps, gaps and mirrored pairs, then what is off.
+    pub fn notes(&self) -> Vec<String> {
+        let (monitors, rects) = self.placed();
+        let name = |i: usize| &self.monitors[monitors[i]].connector;
+        let mut notes: Vec<String> = findings(&rects)
+            .into_iter()
+            .map(|finding| match finding {
+                Finding::Mirrored(a, b) => format!("Mirrored: {} and {}", name(a), name(b)),
+                Finding::Overlap { a, b, area } => format!(
+                    "Overlap: {} and {} share {}x{} pixels",
+                    name(a),
+                    name(b),
+                    area.w,
+                    area.h
+                ),
+                Finding::Gap { a, b, apart, .. } => {
+                    let how = match apart {
+                        (0, 0) => "touch at a corner only".to_owned(),
+                        (x, 0) => format!("are {x} pixels apart across"),
+                        (0, y) => format!("are {y} pixels apart down"),
+                        (x, y) => format!("are {x} pixels apart across and {y} down"),
+                    };
+                    format!("Gap: {} and {} {how}", name(a), name(b))
+                }
+            })
+            .collect();
+        let off: Vec<&str> = self
+            .monitors
+            .iter()
+            .filter(|m| !m.config.is_enabled())
+            .map(|m| m.connector.as_str())
+            .collect();
+        if !off.is_empty() {
+            notes.push(format!("Off: {}", off.join(", ")));
+        }
+        notes
+    }
+
+    pub fn view(&self) -> Element<'_, Input> {
+        canvas(Canvas(self))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+}
+
+/// The names, the resolution and, where rotation or scale make it differ, the part of the
+/// screen covered.
+fn label(monitors: &[&Monitor]) -> String {
+    let names: Vec<&str> = monitors.iter().map(|m| m.connector.as_str()).collect();
+    let mut lines = vec![names.join(", ")];
+    for settings in monitors.iter().filter_map(|m| m.config.settings()) {
+        let mode = settings.mode;
+        let (w, h) = footprint(settings);
+        let mut line = format!("{}x{}", mode.width, mode.height);
+        if (w, h) != (mode.width.into(), mode.height.into()) {
+            line = format!("{line} as {w}x{h}");
+        }
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+/// One output on the canvas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shape {
+    pub area: Rectangle,
+    /// Overlaps another or has a gap to one.
+    pub flagged: bool,
+    pub dragged: bool,
+}
+
+/// What the canvas draws, in canvas pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scene {
+    /// Bottom first.
+    pub boxes: Vec<Shape>,
+    /// Text centred in the rectangle of its output.
+    pub labels: Vec<(Rectangle, String)>,
+    /// The parts two outputs share without being mirrored.
+    pub overlaps: Vec<Rectangle>,
+    /// Lines across the empty space between outputs.
+    pub gaps: Vec<(Point, Point)>,
+}
+
+struct Canvas<'a>(&'a Editor);
+
+/// The keys held, which the canvas has to remember between events.
+#[derive(Debug, Default)]
+struct Held {
+    modifiers: keyboard::Modifiers,
+}
+
+impl canvas::Program<Input> for Canvas<'_> {
+    type State = Held;
+
+    fn update(
+        &self,
+        held: &mut Held,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Input>> {
+        // Also outside the canvas: a drag goes on there.
+        let at = cursor.position().map(|p| {
+            let p = p - iced::Vector::new(bounds.x, bounds.y);
+            (f64::from(p.x), f64::from(p.y))
+        });
+        match event {
+            canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                held.modifiers = *modifiers;
+                None
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if cursor.is_over(bounds) =>
+            {
+                let canvas = (f64::from(bounds.width), f64::from(bounds.height));
+                Some(Action::publish(Input::Press { at: at?, canvas }).and_capture())
+            }
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if self.0.drag.is_some() => {
+                let snap = !held.modifiers.shift();
+                Some(Action::publish(Input::Move { at: at?, snap }).and_capture())
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if self.0.drag.is_some() =>
+            {
+                Some(Action::publish(Input::Release).and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        _held: &Held,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let scene = self.0.scene((bounds.width.into(), bounds.height.into()));
+        let palette = theme.extended_palette();
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let outline = |area: Rectangle| {
+            canvas::Path::rectangle(area.position(), Size::new(area.width, area.height))
+        };
+        for shape in &scene.boxes {
+            let fill = if shape.dragged {
+                palette.primary.weak
+            } else {
+                palette.background.weak
+            };
+            let edge = if shape.flagged {
+                palette.danger.base.color
+            } else {
+                palette.background.strongest.color
+            };
+            let path = outline(shape.area);
+            frame.fill(&path, fill.color);
+            frame.stroke(
+                &path,
+                canvas::Stroke::default().with_color(edge).with_width(2.0),
+            );
+        }
+        let shade = Color {
+            a: 0.45,
+            ..palette.danger.base.color
+        };
+        for &area in &scene.overlaps {
+            frame.fill(&outline(area), shade);
+        }
+        for &(from, to) in &scene.gaps {
+            let danger = palette.danger.base.color;
+            frame.stroke(
+                &canvas::Path::line(from, to),
+                canvas::Stroke::default().with_color(danger).with_width(3.0),
+            );
+            for end in [from, to] {
+                frame.fill(&canvas::Path::circle(end, 4.0), danger);
+            }
+        }
+        // Last, so that no output hides a name.
+        for (area, content) in scene.labels {
+            let size = (area.height / 6.0).clamp(10.0, 16.0);
+            frame.fill_text(canvas::Text {
+                content,
+                position: area.center(),
+                color: palette.background.base.text,
+                size: size.into(),
+                align_x: iced::widget::text::Alignment::Center,
+                align_y: alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+        }
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        _held: &Held,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if self.0.drag.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        let Some(at) = cursor.position_in(bounds) else {
+            return mouse::Interaction::default();
+        };
+        let (_, rects) = self.0.placed();
+        let view = Viewport::fit(&rects, (bounds.width.into(), bounds.height.into()));
+        match hit(&rects, view.point_to_screen((at.x.into(), at.y.into()))) {
+            Some(_) => mouse::Interaction::Grab,
+            None => mouse::Interaction::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

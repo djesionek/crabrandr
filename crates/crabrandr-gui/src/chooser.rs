@@ -69,7 +69,7 @@ pub struct Choices {
 }
 
 /// The connected setup, read now.
-fn current(session: &Session) -> anyhow::Result<Current> {
+pub(crate) fn current(session: &Session) -> anyhow::Result<Current> {
     let backend = (session.connect)()?;
     Current::read(
         backend.as_ref(),
@@ -444,7 +444,7 @@ fn start_editor() -> Result<(), String> {
 
 /// Runs `work` on a thread of its own, so a slow display or daemon does not freeze the
 /// window.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     session: Arc<Session>,
     work: impl FnOnce(&Session) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, String> {
