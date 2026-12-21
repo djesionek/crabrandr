@@ -405,6 +405,11 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   group of mirrored monitors i3 keeps one active, and a snapshot names whichever monitor
   it kept: a workspace on a mirrored monitor goes to the monitor of that group that i3
   keeps active now.
+  An in-place restart of i3 alone moves nothing: when i3 announces it while updates are
+  on, and nothing else stops them until the restore is due but events missed over the
+  restart, that restore is empty and updates resume with what i3 shows, also while paused
+  (R-DMN-5). A window moved just before the restart thereby stays where it was put. i3 has
+  to be back within 30 s of announcing it; after that the snapshot is restored as usual.
 - **R-WM-4** Windows are matched by X11 window id: no two live windows share one, and it
   survives an i3 restart. Container ids are not used for matching, since i3 can give the
   container id of a closed window to a new one. If the window with a snapshot window's X11
@@ -696,7 +701,8 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
    wanted layout on screen or put there, a look or a display change finds an output enabled,
    or an apply or trial apply of a client puts its layout on screen, saved or not.
 8. i3 restarts in place → container ids change; windows are matched by X11 window id
-   (R-WM-4).
+   (R-WM-4). The restart alone moves nothing and tracking goes on (R-WM-3); a restore
+   that was already due runs against the restarted i3.
 9. User moved windows deliberately while another profile was active → they return to the
    workspaces remembered for the profile being applied, unless `restore.windows = false`.
 10. Daemon and manual `xrandr`/ARandR use at the same time → daemon detects a layout it did

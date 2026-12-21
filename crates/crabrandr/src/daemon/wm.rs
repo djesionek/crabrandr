@@ -43,6 +43,15 @@
 //! seen while active, is restored again. While nothing suspends the tracker it goes on
 //! recording, paused or not. The restore of an apply the user asked for runs all the same.
 //!
+//! # A window manager restart
+//!
+//! An in-place restart keeps windows and workspaces where they are and gives every
+//! container a new id. The restart alone moves nothing: when the window manager announces
+//! it while the tracker is recording, and nothing else suspends the tracker since, the due
+//! restore is empty and recording goes on, paused or not. A restore that was already due is
+//! planned from what the restarted window manager shows, matching windows by X11 window id
+//! (R-WM-4).
+//!
 //! # Without a window manager
 //!
 //! It is connected to only while a profile is active. When it cannot be reached that is
@@ -83,6 +92,14 @@ const BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What to say when the barrier fails: an older i3 does not know `SEND_TICK`.
 const NEEDS_TICK: &str = "crabrandr needs i3 4.15 or later";
+
+/// How long after a failed call the events already on their way are waited for: the
+/// announcement of a restart can arrive after the call that the restart broke.
+const LAST_EVENTS: Duration = Duration::from_millis(500);
+
+/// How long after its announcement a restart explains missed events. A window manager that
+/// comes back later is not the one that restarted in place.
+const RESTART_TIME: Duration = Duration::from_secs(30);
 
 /// How often the forwarding thread checks that the task still listens.
 const FORWARD_CHECK: Duration = Duration::from_millis(250);
@@ -228,6 +245,8 @@ pub struct WmLoop {
     /// The setup, and the time of the last display change, for which nothing is restored or
     /// recorded as the profile restored last is gone.
     held: Option<(Fingerprint, Option<Instant>)>,
+    /// When the window manager last announced a restart.
+    restarting: Option<Instant>,
     /// Something happened since the last snapshot update.
     dirty: bool,
 }
@@ -252,6 +271,7 @@ impl WmLoop {
             restored: None,
             last: None,
             held: None,
+            restarting: None,
             dirty: false,
         }
     }
@@ -412,7 +432,7 @@ impl WmLoop {
     fn heard(&mut self, item: Option<Item>) {
         match item {
             Some(Ok(event)) => {
-                self.link.wm_event(event);
+                self.take_in(event);
                 match event {
                     WmEvent::WorkspacesChanged | WmEvent::WindowsChanged => self.dirty = true,
                     WmEvent::Exiting => self.lose("it is exiting"),
@@ -422,6 +442,31 @@ impl WmLoop {
             Some(Err(error)) => self.lose(&error.to_string()),
             None => self.lose("its events ended"),
         }
+    }
+
+    fn take_in(&mut self, event: WmEvent) {
+        if event == WmEvent::Restarting {
+            self.restarting = Some(Instant::now());
+        }
+        self.link.wm_event(event);
+    }
+
+    /// [`lose`](Self::lose) after a failed call: what the window manager had already sent
+    /// is taken in first, up to an announced restart.
+    async fn lose_after_events(&mut self, why: &str) {
+        let deadline = Instant::now() + LAST_EVENTS;
+        while let Some(session) = self.session.as_mut() {
+            match tokio::time::timeout_at(deadline, session.events.next()).await {
+                Ok(Some(Ok(event))) => {
+                    self.take_in(event);
+                    if event == WmEvent::Restarting {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        self.lose(why);
     }
 
     /// Connects and subscribes.
@@ -503,11 +548,12 @@ impl WmLoop {
         let (answer, token) = match answer {
             Ok((answer, Ok(token))) => (answer, token),
             Ok((_, Err(error))) => {
-                self.lose(&format!("{error}; {NEEDS_TICK}"));
+                self.lose_after_events(&format!("{error}; {NEEDS_TICK}"))
+                    .await;
                 return None;
             }
             Err(error) => {
-                self.lose(&error.to_string());
+                self.lose_after_events(&error.to_string()).await;
                 return None;
             }
         };
@@ -545,13 +591,27 @@ impl WmLoop {
             Some(&outputs),
         )?;
         let at = self.link.settled_at(Duration::ZERO);
+        // Nothing to put back: the restarted window manager kept the arrangement, and what
+        // it shows may hold changes made just before the restart.
+        let restarted = self.link.tracker().only_restarted()
+            && self
+                .restarting
+                .is_some_and(|since| since.elapsed() < RESTART_TIME)
+            && self
+                .restored
+                .as_ref()
+                .is_some_and(|last| last.name == profile.name && last.setup == profile.fingerprint);
         self.restored = Some(Restored::of(profile, at));
-        if !self.link.claim_move(&profile.fingerprint) {
+        let executed = if restarted {
+            tracing::debug!(profile = %profile.name, "the window manager restarted");
+            Ok(Vec::new())
+        } else if self.link.claim_move(&profile.fingerprint) {
+            self.carry_out(profile, outputs, read).await
+        } else {
             // Hands off. What is on screen may be what the window manager made of the
             // change, not what the user arranged: it is not recorded either.
             return None;
-        }
-        let executed = self.carry_out(profile, outputs, read).await;
+        };
         let resumed = self.link.tracker().finish_restore(ticket, &executed);
         if resumed {
             self.link.restored();
