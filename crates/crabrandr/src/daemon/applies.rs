@@ -212,8 +212,9 @@ struct Worker {
     /// While a revert is pending: when a try first found the record of the trial
     /// unreadable, since the last try that read it.
     unread_since: Option<Instant>,
-    /// The last check for a dark screen after a look could not switch an output on.
-    rescue_failed: bool,
+    /// The last check for a dark screen after a look could not switch an output on. Shared
+    /// with [`Applies`], to be read without waiting for the engine.
+    rescue_failed: Arc<AtomicBool>,
     /// Events from reconnecting (a trial taken back by the recovery), for the call that
     /// reconnected to publish.
     events: Vec<Event>,
@@ -363,7 +364,7 @@ impl Worker {
             return;
         }
         if !setup_unchanged {
-            self.rescue_failed = false;
+            self.release_rescue_hold();
         }
         match result {
             // The layout wanted is on screen.
@@ -372,7 +373,7 @@ impl Worker {
                 | Matched::AlreadyShown { .. }
                 | Matched::PresetShown { .. },
             ) => {
-                self.rescue_failed = false;
+                self.release_rescue_hold();
                 return;
             }
             // A trial runs, which ends by itself.
@@ -380,21 +381,20 @@ impl Worker {
             _ => {}
         }
         // Without a connection, the recovery on reconnecting makes the check.
-        let Some(backend) = self.backend.as_deref() else {
+        if self.backend.is_none() {
             return;
-        };
+        }
         // A check that failed is not repeated for the changes its own rollback reports,
         // which would go on for ever. An output that is enabled again ends that.
-        if self.rescue_failed {
-            if backend.query().is_ok_and(|outputs| any_enabled(&outputs)) {
-                self.rescue_failed = false;
-            }
+        if self.rescue_failed.load(Ordering::SeqCst) {
+            self.release_rescue_hold_if_lit();
             return;
         }
         let (engine, backend) = self.parts();
         let rescued = engine.rescue_after_look(backend, lid, setup_unchanged);
         self.check_connection(&rescued);
-        self.rescue_failed = matches!(&rescued, Ok(Some(rescue)) if rescue.result.is_err());
+        let failed = matches!(&rescued, Ok(Some(rescue)) if rescue.result.is_err());
+        self.rescue_failed.store(failed, Ordering::SeqCst);
         match rescued {
             Ok(None) => {}
             Ok(Some(rescue)) => {
@@ -402,6 +402,20 @@ impl Worker {
                 self.forget_last_trial(&Ok::<_, EngineError>(()));
             }
             Err(error) => tracing::error!(%error, "cannot check that an output is lit"),
+        }
+    }
+
+    /// Lets the next look at a dark screen try the rescue again.
+    fn release_rescue_hold(&self) {
+        self.rescue_failed.store(false, Ordering::SeqCst);
+    }
+
+    /// [`release_rescue_hold`](Self::release_rescue_hold) if an output is enabled.
+    fn release_rescue_hold_if_lit(&self) {
+        if let Some(backend) = self.backend.as_deref()
+            && backend.query().is_ok_and(|outputs| any_enabled(&outputs))
+        {
+            self.release_rescue_hold();
         }
     }
 
@@ -829,6 +843,8 @@ pub struct Applies {
     /// Set by [`stop`](Self::stop): no further engine call starts.
     stopping: Arc<AtomicBool>,
     link: WmLink,
+    /// The worker's `rescue_failed`.
+    rescue_failed: Arc<AtomicBool>,
     /// The engine calls that run or wait for the engine, for [`apply_bound`](Self::apply_bound).
     queued: Arc<AtomicUsize>,
     /// The hooks the engine was built with, and where it reads profiles from, likewise.
@@ -881,12 +897,13 @@ impl Applies {
             previous_back: false,
             revert_failed: None,
             unread_since: None,
-            rescue_failed: false,
+            rescue_failed: Arc::default(),
             events: Vec::new(),
             link: link.clone(),
             notices: config.notices,
         };
         Self {
+            rescue_failed: worker.rescue_failed.clone(),
             worker: Arc::new(AsyncMutex::new(worker)),
             trial: Arc::default(),
             events,
@@ -900,6 +917,20 @@ impl Applies {
             chooser_wanted,
             laid_out: Arc::default(),
         }
+    }
+
+    /// The display reported a change. After a failed rescue: an output lit by hand may be
+    /// off again by the time the changes settle, so it is looked for at each of them. The
+    /// changes of the rescue's own rollback find the screen dark and release nothing.
+    pub(super) async fn display_changed(&self) {
+        if !self.rescue_failed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.run(|worker| {
+            worker.release_rescue_hold_if_lit();
+            ((), Outcome::answer_none())
+        })
+        .await;
     }
 
     /// Whether the configuration asks for the chooser (R-DMN-2).
@@ -1059,6 +1090,10 @@ impl Applies {
                 lid,
             };
             let result = engine.apply(backend, &request);
+            // It lit an output, which may be off again before anything looks.
+            if matches!(result, Ok(_) | Err(EngineError::Save(_))) {
+                worker.release_rescue_hold();
+            }
             worker.forget_last_trial(&result);
             worker.check_connection(&result);
             let applied = Event::Applied {
@@ -1358,6 +1393,7 @@ impl Applies {
             worker.check_connection(&result);
             match result {
                 Ok(started) => {
+                    worker.release_rescue_hold();
                     worker.trial_fingerprint = Some(started.fingerprint.to_string());
                     worker.asked_back = false;
                     worker.dropped = None;

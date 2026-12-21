@@ -381,6 +381,7 @@ impl MatchLoop {
                             BackendEvent::Connected(_) | BackendEvent::Disconnected(_)
                         );
                         debouncer.event(Instant::now().into_std());
+                        self.applies.display_changed().await;
                     }
                     Some(Err(error)) => {
                         tracing::warn!(%error, "the display's changes cannot be followed");
