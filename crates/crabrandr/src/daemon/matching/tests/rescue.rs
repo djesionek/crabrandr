@@ -270,8 +270,15 @@ impl ProcessRunner for SwitchOff {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Request {
+    Apply,
+    ApplyThatCannotSave,
+    TrialApply,
+}
+
 /// A failed rescue, then the panel lit by a request of a client and off again at once.
-fn dark_again_after_a_request(trial: bool) {
+fn dark_again_after_a_request(request: Request) {
     let dir = TempDir::new();
     save_profile(&dir, &laptop_only(), external_only());
     let display = laptop_only();
@@ -289,10 +296,17 @@ fn dark_again_after_a_request(trial: bool) {
         assert!(lit(&display).is_empty());
 
         armed.store(true, SeqCst);
+        let save = matches!(request, Request::ApplyThatCannotSave);
+        if save {
+            // A file where the profile directory should be makes the save fail.
+            let profiles = dir.path().join("config/profiles");
+            std::fs::remove_dir_all(&profiles).unwrap();
+            std::fs::write(&profiles, "not a directory").unwrap();
+        }
         let target = Target::Layout {
             layout: small_panel(),
         };
-        if trial {
+        if let Request::TrialApply = request {
             let params = TrialApplyParams {
                 target,
                 timeout_secs: 60,
@@ -300,11 +314,10 @@ fn dark_again_after_a_request(trial: bool) {
             daemon.applies.trial_apply(1, params).await;
             daemon.applies.confirm(2).await;
         } else {
-            let params = ApplyParams {
-                target,
-                save: false,
-            };
-            daemon.applies.apply(1, params).await;
+            let params = ApplyParams { target, save };
+            let response = daemon.applies.apply(1, params).await;
+            let response = serde_json::to_value(response).unwrap();
+            assert_eq!(response.get("error").is_some(), save, "{response}");
         }
         assert!(lit(&display).is_empty(), "the hook did not run");
         daemon.no_apply().await;
@@ -314,12 +327,17 @@ fn dark_again_after_a_request(trial: bool) {
 
 #[test]
 fn a_screen_switched_off_right_after_an_apply_of_a_client_is_rescued() {
-    dark_again_after_a_request(false);
+    dark_again_after_a_request(Request::Apply);
+}
+
+#[test]
+fn a_screen_switched_off_right_after_an_apply_that_cannot_save_is_rescued() {
+    dark_again_after_a_request(Request::ApplyThatCannotSave);
 }
 
 #[test]
 fn a_screen_switched_off_right_after_a_trial_apply_is_rescued() {
-    dark_again_after_a_request(true);
+    dark_again_after_a_request(Request::TrialApply);
 }
 
 #[test]
