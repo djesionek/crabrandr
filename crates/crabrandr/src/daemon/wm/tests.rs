@@ -1522,6 +1522,108 @@ fn a_change_seen_while_paused_is_neither_restored_nor_recorded() {
     });
 }
 
+/// A change seen while paused, `resume`d: recording is held back.
+async fn held_by_the_pause(wm: &Wm) -> Daemon {
+    wm.show(&DOCKED, docked_state());
+    let daemon = Daemon::start(wm.connector()).await;
+    quiet().await;
+    pause(&daemon).await;
+    wm.show(&DOCKED, flickered_state());
+    wm.emit(WmEvent::OutputsChanged);
+    quiet().await;
+    daemon
+}
+
+#[test]
+fn a_held_back_restore_is_logged_once_and_says_that_resume_alone_does_not_end_it() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = held_by_the_pause(&wm).await;
+        daemon.pause.resume().unwrap();
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("`resume` alone does not").count(), 1, "{text}");
+        assert!(text.contains("INFO"), "{text}");
+
+        // A change seen while active ends the hold, and a later hold is logged again.
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        assert!(wm.commands().contains(&move_to_dock()));
+        pause(&daemon).await;
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("`resume` alone does not").count(), 2, "{text}");
+    });
+}
+
+#[test]
+fn a_restart_of_the_window_manager_does_not_end_a_hold_by_the_pause() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = held_by_the_pause(&wm).await;
+        daemon.pause.resume().unwrap();
+        restart(&wm);
+        quiet().await;
+        assert_untouched(&daemon, &wm);
+        wm.emit(WmEvent::Resync);
+        quiet().await;
+        assert_untouched(&daemon, &wm);
+    });
+}
+
+#[test]
+fn a_display_that_reconnects_while_a_restore_is_held_is_not_a_setup_change() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = held_by_the_pause(&wm).await;
+        daemon.pause.resume().unwrap();
+        // The watch of the display starts anew: changes may have been missed, which lifts
+        // nothing (R-DMN-5).
+        daemon.display.drop_connection();
+        quiet().await;
+        quiet().await;
+        assert_untouched(&daemon, &wm);
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        assert_untouched(&daemon, &wm);
+    });
+}
+
+#[test]
+fn a_display_watch_that_starts_anew_suspends_recording_until_a_restore() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        assert!(daemon.applies.wm().tracker().is_tracking());
+
+        // The window manager shows something else, and changes were missed meanwhile: no
+        // event comes for it.
+        wm.show(&DOCKED, flickered_state());
+        daemon.display.drop_connection();
+        quiet().await;
+        quiet().await;
+        assert!(
+            wm.commands().contains(&move_to_dock()),
+            "{:?}",
+            wm.commands()
+        );
+        assert_eq!(daemon.recorded("2"), Some(external_monitor()));
+    });
+}
+
 #[test]
 fn a_connection_lost_after_a_pause_does_not_bring_the_restore_back() {
     in_virtual_time(async {

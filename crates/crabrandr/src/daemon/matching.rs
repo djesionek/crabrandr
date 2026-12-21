@@ -421,6 +421,12 @@ impl MatchLoop {
             let deadline = debouncer.deadline().map(Instant::from_std);
             let stayed = candidate.as_ref().map(|(_, at)| *at);
             tokio::select! {
+                biased;
+                // A trial that ended or a resume lets a look go ahead; other events only
+                // wake it. `queue` is kept, so this never ends. It goes first: what the
+                // daemon itself did (a resume, say) is taken in before the display's changes
+                // that are waiting too, so a `resume` that came first is handled first.
+                _ = heard.recv() => {}
                 change = changes.next() => match change {
                     Some(Ok(event)) => {
                         tracing::debug!(?event, "the display changed");
@@ -474,9 +480,6 @@ impl MatchLoop {
                         }
                     }
                 }
-                // A trial that ended or a resume lets a look go ahead; other events only
-                // wake it. `queue` is kept, so this never ends.
-                _ = heard.recv() => {}
                 () = kick.notified() => {
                     // Fell behind on the daemon's events and was dropped: listen again, and
                     // look, as what it missed may have been waited for.

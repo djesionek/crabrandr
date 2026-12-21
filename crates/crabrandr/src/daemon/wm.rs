@@ -252,6 +252,8 @@ pub struct WmLoop {
     restarting: Option<Instant>,
     /// Something happened since the last snapshot update.
     dirty: bool,
+    /// That a restore the pause refused is held back has been logged, until a restore ends it.
+    hold_logged: bool,
 }
 
 impl WmLoop {
@@ -277,6 +279,7 @@ impl WmLoop {
             process: None,
             restarting: None,
             dirty: false,
+            hold_logged: false,
         }
     }
 
@@ -500,8 +503,9 @@ impl WmLoop {
                     events: Stream::new(subscription, self.intake),
                 });
                 self.reported = false;
-                // Whatever happened before is unknown.
-                self.link.wm_event(WmEvent::Resync);
+                // No resync is needed here: the tracker starts suspended and is suspended
+                // again by `lose`, and it resumes only after a restore, which needs a
+                // connection.
                 true
             }
             Err(error) => {
@@ -617,10 +621,19 @@ impl WmLoop {
         } else {
             // Hands off. What is on screen may be what the window manager made of the
             // change, not what the user arranged: it is not recorded either.
+            if !std::mem::replace(&mut self.hold_logged, true) {
+                tracing::info!(
+                    profile = %profile.name,
+                    "paused: not moving or recording workspaces and windows for a change seen \
+                     while paused; `resume` alone does not restart it, a later apply or a change \
+                     seen while not paused does"
+                );
+            }
             return None;
         };
         let resumed = self.link.tracker().finish_restore(ticket, &executed);
         if resumed {
+            self.hold_logged = false;
             self.process = process;
             self.link.restored();
             tracing::debug!(profile = %profile.name, "restore done; recording again");

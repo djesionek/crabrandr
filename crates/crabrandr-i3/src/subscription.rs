@@ -78,12 +78,38 @@ impl Subscription {
     }
 }
 
-impl Drop for Subscription {
-    fn drop(&mut self) {
+impl Subscription {
+    /// A handle that ends the subscription's thread from another thread without dropping
+    /// the subscription: the event channel then reports a disconnect, so a consumer that
+    /// blocks on it wakes up instead of polling a flag.
+    pub fn stopper(&self) -> Stopper {
+        Stopper {
+            stop: self.stop.clone(),
+            current: self.current.clone(),
+        }
+    }
+}
+
+/// Ends a [`Subscription`]'s thread; see [`Subscription::stopper`].
+#[derive(Debug, Clone)]
+pub struct Stopper {
+    stop: Arc<AtomicBool>,
+    current: SharedStream,
+}
+
+impl Stopper {
+    /// Stops the subscription's thread. It does not wait for it.
+    pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(stream) = self.current.lock().unwrap().take() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.stopper().stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

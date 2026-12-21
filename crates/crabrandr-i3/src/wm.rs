@@ -2,13 +2,9 @@
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use crabrandr_core::model::ConnectorName;
 use crabrandr_core::wm::{
@@ -16,10 +12,7 @@ use crabrandr_core::wm::{
     WmOutput, WmState, WmSubscription, WorkspaceState, X11WindowId,
 };
 
-use crate::{Client, Error, Event, EventKind, Node, Subscription};
-
-/// How often the forwarding thread checks whether it should stop.
-const STOP_POLL: Duration = Duration::from_millis(20);
+use crate::{Client, Error, Event, EventKind, Node, Subscription, subscription::Stopper};
 
 /// What a tick payload of this crate starts with; the process id keeps the ticks of other
 /// programs, another crabrandr included, apart.
@@ -313,7 +306,7 @@ fn translate(event: Event) -> Option<WmEvent> {
 /// Owns the i3 [`Subscription`] on a thread that forwards its events. Dropping it stops
 /// the thread, which drops the subscription and with it i3 connection and reader thread.
 struct Forwarder {
-    stop: Arc<AtomicBool>,
+    stopper: Stopper,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -322,27 +315,22 @@ impl Forwarder {
         subscription: Subscription,
         sender: Sender<Result<WmEvent, WmError>>,
     ) -> std::io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let stopper = subscription.stopper();
+        // The thread blocks on the channel; it wakes when an event comes or when the
+        // stopper ends the subscription's thread, which disconnects the channel.
         let handle = thread::Builder::new()
             .name("crabrandr-i3-forward".into())
             .spawn(move || {
-                while !flag.load(Ordering::SeqCst) {
-                    match subscription.events().recv_timeout(STOP_POLL) {
-                        Ok(event) => {
-                            if let Some(event) = translate(event)
-                                && sender.send(Ok(event)).is_err()
-                            {
-                                return;
-                            }
-                        }
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => return,
+                while let Ok(event) = subscription.events().recv() {
+                    if let Some(event) = translate(event)
+                        && sender.send(Ok(event)).is_err()
+                    {
+                        return;
                     }
                 }
             })?;
         Ok(Self {
-            stop,
+            stopper,
             handle: Some(handle),
         })
     }
@@ -350,7 +338,7 @@ impl Forwarder {
 
 impl Drop for Forwarder {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stopper.stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
