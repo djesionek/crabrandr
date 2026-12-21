@@ -441,7 +441,13 @@ fn a_paused_daemon_applies_nothing_by_itself() {
         daemon.pause.pause(PAUSE_WAIT).await.unwrap();
         daemon.events();
         let applies = daemon.applies.clone();
-        let automatic = || applies.apply_automatic(LayoutSource::Layout(extended()), true);
+        let automatic = || async {
+            let what = Automatic::Layout {
+                source: LayoutSource::Layout(extended()),
+                save: true,
+            };
+            applies.apply_automatic(what).await.result
+        };
         let refused = automatic().await.unwrap_err();
         assert!(
             matches!(refused, AutoApplyError::Engine(EngineError::NotStarted)),
@@ -457,7 +463,7 @@ fn a_paused_daemon_applies_nothing_by_itself() {
         daemon.events();
         let applied = automatic().await.unwrap();
         assert!(
-            matches!(applied.saved, SaveResult::Created(_)),
+            matches!(&applied, Matched::Applied { applied, .. } if matches!(applied.saved, SaveResult::Created(_))),
             "{applied:?}"
         );
         assert!(shows(&display, &extended_resolved()));
@@ -1159,8 +1165,12 @@ fn an_apply_of_the_daemon_ends_what_a_late_revert_may_take_back() {
         );
         daemon
             .applies
-            .apply_automatic(LayoutSource::Layout(extended()), true)
+            .apply_automatic(Automatic::Layout {
+                source: LayoutSource::Layout(extended()),
+                save: true,
+            })
             .await
+            .result
             .unwrap();
 
         let answer = json_of(daemon.applies.revert(4).await);
@@ -1439,8 +1449,12 @@ fn a_paused_apply_of_the_daemon_leaves_a_late_revert_its_answer() {
         daemon.pause.pause(PAUSE_WAIT).await.unwrap();
         let refused = daemon
             .applies
-            .apply_automatic(LayoutSource::Layout(extended()), true)
-            .await;
+            .apply_automatic(Automatic::Layout {
+                source: LayoutSource::Layout(extended()),
+                save: true,
+            })
+            .await
+            .result;
         assert!(matches!(
             refused,
             Err(AutoApplyError::Engine(EngineError::NotStarted))

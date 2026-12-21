@@ -3,9 +3,9 @@
 //! It owns the socket (mode 0600 in a private directory, one daemon at a time through a lock
 //! file, a stale socket is replaced, the file is removed on exit), reads request lines and
 //! answers them. Applies requested by clients run through [`Applies`], which owns the
-//! engine and the connection to the display (R-DMN-7). The match-and-apply loop comes with
-//! M2-05; it applies through [`Applies::apply_automatic`], which takes its permits from
-//! [`PauseState`].
+//! engine and the connection to the display (R-DMN-7). The match-and-apply loop
+//! ([`MatchLoop`], R-DMN-1) applies through [`Applies::apply_automatic`], which takes its
+//! permits from [`PauseState`].
 //!
 //! No client can stall the loop: every connection has its own task and a bounded queue of
 //! outgoing lines, and a connection whose queue is full is disconnected.
@@ -36,9 +36,13 @@ use tokio::{
 };
 
 mod applies;
+mod matching;
 mod pause;
 
-pub use applies::{Applies, AutoApplyError, Connect, DisplayConfig, REVERT_RETRY, ReadLid};
+pub use applies::{
+    Applies, AutoApplied, AutoApplyError, Automatic, Connect, DisplayConfig, REVERT_RETRY, ReadLid,
+};
+pub use matching::{MatchConfig, MatchLoop, RETRY_FIRST, RETRY_MAX};
 pub use pause::{ApplyPermit, PauseError, PauseState};
 
 use crate::{
@@ -655,15 +659,18 @@ fn termination() -> io::Result<impl Future<Output = ()>> {
 }
 
 /// `crabrandr daemon`: serves on `socket` in the foreground until SIGINT or SIGTERM, applying
-/// layouts to the display `display` connects to.
-pub fn run(socket: &Path, display: DisplayConfig) -> anyhow::Result<()> {
+/// layouts to the display `display` connects to, and the profile of each setup it sees
+/// ([`MatchLoop`]).
+pub fn run(socket: &Path, display: DisplayConfig, matching: MatchConfig) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
         let shutdown = termination()?;
         let mut server = Server::bind(socket)?;
-        server.attach_display(display).await;
+        let applies = server.attach_display(display).await;
+        // Stops with the runtime, when serving has ended.
+        tokio::spawn(MatchLoop::new(applies, server.events(), matching).run());
         server.serve(shutdown).await?;
         Ok(())
     })

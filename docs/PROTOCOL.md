@@ -178,7 +178,7 @@ Events, `{"event": "<name>", ...}`:
 | Event | Fields | Sent when |
 |---|---|---|
 | `setup_changed` | `setup` (as in `status`) | A debounced setup change was detected |
-| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request) | A layout was applied (`daemon`: by the daemon itself, never while paused) |
+| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request; for `daemon`, the profile of the setup it applied) | A layout was applied (`daemon`: by the daemon itself, never while paused) |
 | `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed |
 | `trial_started` | `timeout_secs` | A trial began |
 | `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`, `revert_failed`), `message` (only with `revert_failed`: why the trial could not be taken back) | A trial ended (`reverted`, `timed_out`: the layout before it is back; `revert_failed`: it was to be taken back, but its layout is still shown, unsaved) |

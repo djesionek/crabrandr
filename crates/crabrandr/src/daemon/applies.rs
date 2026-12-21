@@ -34,8 +34,8 @@
 //! that cannot be reached does not stop the daemon: requests then answer an `internal`
 //! error that says so. When an engine call reports the connection lost, the backend is
 //! dropped; the next request connects again, and runs the recovery first. Reconnecting with
-//! a backoff and without waiting for a request is the match-and-apply loop's job (M2-05);
-//! [`Applies::reconnect`] is its entry point.
+//! a backoff and without waiting for a request is the match-and-apply loop's job
+//! ([`MatchLoop`](super::MatchLoop)), through [`Applies::subscribe`].
 //!
 //! One case does not wait for that loop: a trial whose time is up while the display cannot
 //! be reached (or whose revert lost the connection) is *revert pending*. The daemon tries to
@@ -75,9 +75,10 @@ use std::{
 };
 
 use crabrandr_core::{
-    backend::{ApplyError, BackendError, DisplayBackend},
+    backend::{ApplyError, BackendError, DisplayBackend, EventReceiver},
     config::{HooksConfig, MAX_CONFIRM_TIMEOUT_S},
     lid::LidReading,
+    model::Fingerprint,
 };
 use tokio::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard},
@@ -88,8 +89,8 @@ use super::{Events, PauseState};
 use crate::{
     client::error_message,
     engine::{
-        Applied, ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT,
-        RecordOutcome, RecordProblem, RecoveryReport, SaveResult, Settings, TrialEnd,
+        ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT, MatchAttempt,
+        Matched, RecordOutcome, RecordProblem, RecoveryReport, SaveResult, Settings, TrialEnd,
     },
     hooks::ProcessRunner,
     protocol::{
@@ -492,7 +493,7 @@ fn settled_record(recovered: &Result<RecoveryReport, EngineError>) -> bool {
 }
 
 /// Whether the error says the backend is finished.
-fn connection_lost(error: &EngineError) -> bool {
+pub(super) fn connection_lost(error: &EngineError) -> bool {
     let lost = |error: &BackendError| matches!(error, BackendError::ConnectionLost(_));
     match error {
         EngineError::Query(error) | EngineError::RescueQuery { error, .. } => lost(error),
@@ -527,6 +528,24 @@ pub enum AutoApplyError {
     /// trial, or what made the apply fail.
     #[error(transparent)]
     Engine(EngineError),
+}
+
+/// What an apply the daemon starts by itself applies ([`Applies::apply_automatic`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Automatic {
+    /// The profile that matches the setup on screen, unless the setup is the one with the
+    /// fingerprint `unchanged_from`: see [`Engine::apply_matching_gated`]. Never saved.
+    Matching { unchanged_from: Option<Fingerprint> },
+    /// A layout given by the caller.
+    Layout { source: LayoutSource, save: bool },
+}
+
+/// What [`Applies::apply_automatic`] found and did.
+#[derive(Debug)]
+pub struct AutoApplied {
+    /// The fingerprint of the setup it looked at; `None` if it did not get that far.
+    pub setup: Option<Fingerprint>,
+    pub result: Result<Matched, AutoApplyError>,
 }
 
 /// The running trial as the daemon tracks it beside the engine.
@@ -691,43 +710,66 @@ impl Applies {
         .await
     }
 
-    /// An apply the daemon starts by itself: the seam for the match-and-apply loop (M2-05).
-    /// It takes a permit from the pause state through [`Engine::apply_gated`], so while
-    /// paused it applies nothing and returns [`EngineError::NotStarted`]; the permit is held
-    /// from right before the layout is applied until it is applied and saved, never during
-    /// a hook. During a trial it is refused with [`EngineError::TrialInProgress`]. Publishes
-    /// `applied` (by `daemon`) or `apply_failed`; a refusal publishes nothing.
-    pub async fn apply_automatic(
-        &self,
-        source: LayoutSource,
-        save: bool,
-    ) -> Result<Applied, AutoApplyError> {
+    /// An apply the daemon starts by itself: the seam for the match-and-apply loop.
+    /// It takes a permit from the pause state through the engine's gate, so while paused it
+    /// applies nothing and returns [`EngineError::NotStarted`]; the permit is held from right
+    /// before the layout is applied until it is applied and saved, never during a hook.
+    /// During a trial it is refused with [`EngineError::TrialInProgress`]. Publishes
+    /// `applied` (by `daemon`) or `apply_failed`; a refusal, or an apply that was not needed
+    /// ([`Matched`] other than `Applied`), publishes nothing.
+    pub async fn apply_automatic(&self, what: Automatic) -> AutoApplied {
         let pause = self.pause.clone();
-        let profile = profile_of(&source);
+        let named = match &what {
+            Automatic::Layout { source, .. } => profile_of(source),
+            Automatic::Matching { .. } => None,
+        };
         let (result, _) = self
             .run(move |worker| {
                 if let Err(error) = worker.ensure_backend() {
                     tracing::warn!(%error, "not applying");
-                    return (
-                        Err(AutoApplyError::NoDisplay(error)),
-                        Outcome::answer_none(),
-                    );
+                    let refused = AutoApplied {
+                        setup: None,
+                        result: Err(AutoApplyError::NoDisplay(error)),
+                    };
+                    return (refused, Outcome::answer_none());
                 }
                 let lid = (worker.lid)();
                 let (engine, backend) = worker.parts();
-                let request = ApplyRequest { source, save, lid };
-                let result = engine.apply_gated(backend, &request, || pause.permit());
+                let MatchAttempt { setup, result } = match what {
+                    Automatic::Matching { unchanged_from } => {
+                        engine.apply_matching_gated(backend, lid, unchanged_from.as_ref(), || {
+                            pause.permit()
+                        })
+                    }
+                    Automatic::Layout { source, save } => {
+                        let request = ApplyRequest { source, save, lid };
+                        let result = engine.apply_gated(backend, &request, || pause.permit());
+                        MatchAttempt {
+                            setup: result.as_ref().ok().map(|done| done.fingerprint.clone()),
+                            result: result.map(|applied| Matched::Applied {
+                                profile: named.clone(),
+                                applied,
+                            }),
+                        }
+                    }
+                };
                 worker.check_connection(&result);
-                worker.forget_last_trial(&result);
-                let applied = Event::Applied {
+                // Only an apply may have changed the screen.
+                if !matches!(&result, Ok(matched) if !matches!(matched, Matched::Applied { .. })) {
+                    worker.forget_last_trial(&result);
+                }
+                let applied = |profile: Option<String>| Event::Applied {
                     by: Actor::Daemon,
                     profile,
                 };
                 let outcome = match &result {
-                    Ok(_) => Outcome::answer_none().with(applied),
+                    Ok(Matched::Applied { profile, .. }) => {
+                        Outcome::answer_none().with(applied(profile.clone()))
+                    }
+                    Ok(_) => Outcome::answer_none(),
                     Err(EngineError::Save(error)) => {
                         tracing::error!(%error, "the layout was applied but not saved");
-                        Outcome::answer_none().with(applied)
+                        Outcome::answer_none().with(applied(named))
                     }
                     Err(EngineError::NotStarted) => {
                         tracing::info!("paused: not applying");
@@ -740,7 +782,35 @@ impl Applies {
                         outcome
                     }
                 };
-                (result.map_err(AutoApplyError::Engine), outcome)
+                let attempt = AutoApplied {
+                    setup,
+                    result: result.map_err(AutoApplyError::Engine),
+                };
+                (attempt, outcome)
+            })
+            .await;
+        result
+    }
+
+    /// Connects if there is no connection (running the recovery first, as every call
+    /// does), and subscribes to the display's changes on it: for the match-and-apply loop,
+    /// which subscribes before it first looks at the setup, so it misses no change. A
+    /// connection the subscription finds lost is dropped, so the next try connects anew.
+    pub async fn subscribe(&self) -> Result<EventReceiver, String> {
+        let (result, _) = self
+            .run(|worker| {
+                if let Err(error) = worker.ensure_backend() {
+                    return (Err(error), Outcome::answer_none());
+                }
+                let (_, backend) = worker.parts();
+                let result = backend.subscribe();
+                if let Err(BackendError::ConnectionLost(_)) = &result {
+                    worker.backend = None;
+                }
+                (
+                    result.map_err(|error| format!("cannot watch the display: {error}")),
+                    Outcome::answer_none(),
+                )
             })
             .await;
         result

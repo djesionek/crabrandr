@@ -2230,4 +2230,169 @@ fn a_trial_can_have_its_own_timeout() {
     assert_eq!(started.deadline, f.clock.now() + MIN_CONFIRM_TIMEOUT);
 }
 
+// --- The daemon's own apply of the profile that matches (R-DMN-1, R-DMN-3) ---------------
+
+mod matching {
+    use super::*;
+    use crate::hooks::{CommandSpec, Finish, ProcessResult};
+
+    /// Records the hooks run; the `pre_apply` hook unplugs `DP-1` when `unplug` is set.
+    #[derive(Clone)]
+    struct Runner {
+        display: FakeDisplay,
+        unplug: bool,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProcessRunner for Runner {
+        fn run(&self, spec: &CommandSpec, _timeout: Duration) -> std::io::Result<ProcessResult> {
+            let event = spec.env["CRABRANDR_HOOK"].clone();
+            if self.unplug && event == "pre_apply" {
+                self.display.disconnect(&connector("DP-1"));
+            }
+            self.calls.lock().unwrap().push(event);
+            Ok(ProcessResult {
+                finish: Finish::Exited(Some(0)),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                truncated: false,
+            })
+        }
+    }
+
+    /// An engine with a `pre` and a `post` hook on [`laptop_only`], and the profile `desk`
+    /// ([`extended`]) for its setup.
+    fn fixture(unplug: bool) -> (Fixture, Runner) {
+        let mut f = Fixture::new(laptop_only());
+        let runner = Runner {
+            display: f.display.clone(),
+            unplug,
+            calls: Arc::default(),
+        };
+        let hooks = Hooks {
+            pre_apply: vec!["pre".into()],
+            post_apply: vec!["post".into()],
+        };
+        f.engine = Engine::new(
+            f.dir.path().join("config"),
+            f.dir.path().join("state"),
+            Settings::default(),
+            Box::new(f.clock.clone()),
+        )
+        .with_hooks(HookExec::new(
+            hooks,
+            Duration::from_secs(10),
+            Box::new(runner.clone()),
+        ));
+        f.create_profile("desk", f.fingerprint(), extended());
+        (f, runner)
+    }
+
+    impl Fixture {
+        fn apply_matching(&mut self, unchanged_from: Option<&Fingerprint>) -> MatchAttempt {
+            self.engine
+                .apply_matching_gated(&mut self.backend, OPEN, unchanged_from, || Some(()))
+        }
+    }
+
+    #[test]
+    fn the_profile_of_the_setup_is_applied_and_not_saved_again() {
+        let (mut f, runner) = fixture(false);
+        let before = f.profiles();
+        let attempt = f.apply_matching(None);
+        let Ok(Matched::Applied { profile, applied }) = attempt.result else {
+            panic!("{attempt:?}");
+        };
+        assert_eq!(profile.as_deref(), Some("desk"));
+        assert_eq!(applied.saved, SaveResult::Off);
+        assert_eq!(attempt.setup, Some(f.fingerprint()));
+        assert!(f.shows(&extended_resolved()));
+        assert_eq!(f.profiles(), before);
+        assert_eq!(*runner.calls.lock().unwrap(), ["pre_apply", "post_apply"]);
+    }
+
+    #[test]
+    fn nothing_happens_when_the_layout_of_the_profile_is_shown() {
+        let (mut f, runner) = fixture(false);
+        f.display.backend().apply(&extended_resolved()).unwrap();
+        let applied_before = f.display.applied().len();
+        let attempt = f.apply_matching(None);
+        assert!(
+            matches!(&attempt.result, Ok(Matched::AlreadyShown { profile }) if profile == "desk"),
+            "{attempt:?}"
+        );
+        assert_eq!(f.display.applied().len(), applied_before);
+        assert!(runner.calls.lock().unwrap().is_empty(), "no hook runs");
+        assert!(!f.journal_exists());
+    }
+
+    #[test]
+    fn nothing_happens_for_a_setup_without_a_profile() {
+        let (mut f, runner) = fixture(false);
+        f.display.disconnect(&connector("DP-1"));
+        let attempt = f.apply_matching(None);
+        assert!(
+            matches!(&attempt.result, Ok(Matched::Unknown { unreadable }) if unreadable.is_empty()),
+            "{attempt:?}"
+        );
+        assert_eq!(attempt.setup, Some(f.fingerprint()));
+        assert!(f.display.applied().is_empty());
+        assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nothing_happens_when_the_setup_is_the_one_seen_last() {
+        let (mut f, runner) = fixture(false);
+        let seen = f.fingerprint();
+        let attempt = f.apply_matching(Some(&seen));
+        assert!(
+            matches!(attempt.result, Ok(Matched::SameSetup)),
+            "{attempt:?}"
+        );
+        assert_eq!(attempt.setup, Some(seen));
+        assert!(f.display.applied().is_empty());
+        assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_profile_is_not_applied_once_the_hooks_saw_its_setup_change() {
+        let (mut f, runner) = fixture(true);
+        let attempt = f.apply_matching(None);
+        assert!(
+            matches!(&attempt.result, Ok(Matched::SetupChanged { profile }) if profile == "desk"),
+            "{attempt:?}"
+        );
+        // The setup it saw last is the one after the change.
+        assert_eq!(attempt.setup, Some(f.fingerprint()));
+        assert!(f.display.applied().is_empty());
+        assert_eq!(*runner.calls.lock().unwrap(), ["pre_apply"]);
+        assert!(!f.journal_exists());
+    }
+
+    #[test]
+    fn a_closed_gate_applies_nothing_and_still_tells_the_setup() {
+        let (mut f, _) = fixture(false);
+        let attempt = f
+            .engine
+            .apply_matching_gated(&mut f.backend, OPEN, None, || None::<()>);
+        assert!(
+            matches!(attempt.result, Err(EngineError::NotStarted)),
+            "{attempt:?}"
+        );
+        assert_eq!(attempt.setup, Some(f.fingerprint()));
+        assert!(f.display.applied().is_empty());
+    }
+
+    #[test]
+    fn a_running_trial_refuses_it() {
+        let (mut f, _) = fixture(false);
+        f.trial(LayoutSource::Layout(extended())).unwrap();
+        let attempt = f.apply_matching(None);
+        assert!(
+            matches!(attempt.result, Err(EngineError::TrialInProgress)),
+            "{attempt:?}"
+        );
+    }
+}
+
 mod migrate;
