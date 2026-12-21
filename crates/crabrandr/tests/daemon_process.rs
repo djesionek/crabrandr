@@ -368,11 +368,18 @@ fn a_stop_while_the_daemon_waits_for_the_apply_lock_ends_that_wait() {
     let daemon = Process::spawn(&tmp.0);
     daemon.wait_for_log("waiting until it is done");
 
+    let stopped = std::time::Instant::now();
     daemon.terminate();
 
     // The wait is an engine call like any other: the stop waits for it, and it gives up.
     daemon.wait_for_log("waiting for the running apply");
     assert!(daemon.wait().success());
+    // A daemon that does not give up waits the 30 seconds a stop may take.
+    assert!(
+        stopped.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        stopped.elapsed()
+    );
     drop(lock);
 }
 

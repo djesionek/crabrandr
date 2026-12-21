@@ -83,7 +83,7 @@ fn main() -> ExitCode {
 }
 
 fn tests() -> ExitCode {
-    let tests: [(&str, fn()); 4] = [
+    let tests: [(&str, fn()); 5] = [
         (
             "a_trial_of_an_editor_killed_outright_is_taken_back",
             a_trial_of_an_editor_killed_outright_is_taken_back,
@@ -99,6 +99,10 @@ fn tests() -> ExitCode {
         (
             "a_stopped_editor_is_killed_once_the_bound_has_passed_and_its_trial_taken_back",
             a_stopped_editor_is_killed_once_the_bound_has_passed_and_its_trial_taken_back,
+        ),
+        (
+            "a_helper_given_a_pid_that_did_not_start_it_kills_nobody_and_is_not_ready",
+            a_helper_given_a_pid_that_did_not_start_it_kills_nobody_and_is_not_ready,
         ),
     ];
     // As the test harness takes them: a name filter, and `--ignored`.
@@ -315,16 +319,21 @@ fn say(line: &str) {
 /// the editor gave unless `BOUND` replaces it. Notes its exit in `helper.log`.
 fn helper_role(dir: &Path) -> ExitCode {
     let connect = connect_to(dir);
+    let editor = std::env::args_os()
+        .nth(2)
+        .expect("the editor gives its pid");
     let bound = std::env::var_os(BOUND)
-        .or_else(|| std::env::args_os().nth(2))
+        .or_else(|| std::env::args_os().nth(3))
         .expect("the editor gives a bound");
     let code = watch::main(
-        &[dir.join("config").into(), dir.join("state").into(), bound],
-        &watch::Reach {
-            connect: &connect,
-            lid: &|| None,
-            stop_editor: &watch::editor_killer(),
-        },
+        &[
+            dir.join("config").into(),
+            dir.join("state").into(),
+            editor,
+            bound,
+        ],
+        &connect,
+        &|| None,
     );
     let mut log = fs::OpenOptions::new()
         .create(true)
@@ -554,6 +563,59 @@ fn a_layout_kept_before_the_editor_is_killed_stays() {
 
     assert_eq!(scene.shown_at(), 100);
     assert!(!scene.record_left());
+}
+
+/// Kills and reaps its process on drop.
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// As by hand: the helper's parent, this process, is not the one the pid names, or there is
+/// no process to open a pidfd for, which fails as a system without pidfds does.
+fn a_helper_given_a_pid_that_did_not_start_it_kills_nobody_and_is_not_ready() {
+    let scene = Scene::new("stranger");
+    let mut bystander = Killed(
+        private_command(&scene.dir, "sleep")
+            .arg("600")
+            .spawn()
+            .unwrap(),
+    );
+    // Above the largest pid Linux gives out.
+    let nobody = i32::MAX.to_string();
+    for editor in [bystander.0.id().to_string(), nobody] {
+        let mut helper = Killed(
+            private_command(&scene.dir, std::env::current_exe().unwrap())
+                .env(ROLE, "helper")
+                .arg(&scene.dir)
+                // The pid, then a bound that passes at once.
+                .args([editor.as_str(), "100"])
+                // Held open, as a terminal is.
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + HANG;
+        let status = loop {
+            if let Some(status) = helper.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < until, "the helper stayed for {editor}");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!status.success(), "{editor}: {status}");
+        let said = std::io::read_to_string(helper.0.stdout.take().unwrap()).unwrap();
+        assert_eq!(said, "", "{editor}");
+        let said = std::io::read_to_string(helper.0.stderr.take().unwrap()).unwrap();
+        assert!(said.contains("could not watch the trial"), "{said}");
+    }
+    assert!(bystander.0.try_wait().unwrap().is_none(), "it was killed");
 }
 
 // ---- Under Xvfb ----
