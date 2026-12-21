@@ -5,7 +5,7 @@ use std::{io::Write, path::Path};
 use anyhow::{Context, bail};
 use serde::Serialize;
 
-use crate::client::Client;
+use crate::client::{Client, Refused};
 
 use super::{Cli, Command};
 
@@ -29,15 +29,20 @@ pub(super) fn run(cli: &Cli, socket: Option<&Path>, out: &mut dyn Write) -> anyh
     };
     client.hello()?;
     if pause {
-        client.pause()
+        client.pause().map_err(|error| {
+            // The daemon says so when the pause is in force but something else failed.
+            let paused = error
+                .downcast_ref::<Refused>()
+                .is_some_and(|refused| refused.0.message.starts_with("paused"));
+            error.context(if paused {
+                "the pause took effect, with a problem"
+            } else {
+                "cannot pause the daemon"
+            })
+        })?;
     } else {
-        client.resume()
+        client.resume().context("cannot resume the daemon")?;
     }
-    .context(if pause {
-        "cannot pause the daemon"
-    } else {
-        "cannot resume the daemon"
-    })?;
     if cli.json {
         serde_json::to_writer_pretty(&mut *out, &PausedJson { paused: pause })?;
         writeln!(out)?;

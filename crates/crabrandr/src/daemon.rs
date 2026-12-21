@@ -52,7 +52,7 @@ pub use applies::{
     Applies, AutoApplied, AutoApplyError, Automatic, Connect, DisplayConfig, REVERT_RETRY, ReadLid,
 };
 pub use matching::{MatchConfig, MatchLoop, RETRY_FIRST, RETRY_MAX};
-pub use pause::{ApplyPermit, LookEnd, PauseError, PauseState};
+pub use pause::{ApplyPermit, LookEnd, PauseError, PauseState, Resumed};
 pub use wm::{ConnectWm, Wm, WmConfig, WmLoop};
 
 use crate::{
@@ -648,20 +648,29 @@ fn pause_answer(id: u64, result: Result<(), PauseError>) -> Response {
                 ErrorCode::Internal,
                 format!(
                     "cannot save the pause state in {}: {source}; the state did not change \
-                     (remove that path if it is in the way)",
+                     (remove that path if it is not a file)",
                     path.display()
                 ),
             )
         }
-        Err(PauseError::NotKept { path, source }) => {
+        Err(PauseError::NotKept {
+            path,
+            source,
+            apply_running,
+        }) => {
             tracing::error!(path = %path.display(), error = %source, "cannot keep the pause state in its file");
             Response::error(
                 Some(id),
                 ErrorCode::Internal,
                 format!(
                     "paused, but cannot save the pause state in {}: {source}; a restarted \
-                     daemon reads what was saved before (remove that path if it is in the way)",
-                    path.display()
+                     daemon reads what was saved before (remove that path if it is not a file){}",
+                    path.display(),
+                    if apply_running {
+                        "; an apply the daemon started by itself is still running"
+                    } else {
+                        ""
+                    }
                 ),
             )
         }

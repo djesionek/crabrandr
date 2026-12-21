@@ -219,14 +219,20 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   resuming applies nothing. What the user did
   by hand while paused wins: an apply the user asked for (`apply`, a preset, a confirmed
   trial) forgets the held-back apply, and so does a later look that finds the layout to
-  apply already shown or nothing to apply to the setup. A held-back apply is not owed for the
-  setup the user paused on, or the setup of the user's last apply while paused; a setup
-  change after that is held back and owed as before. So when the setup changes while paused
-  and returns to that one, `resume` applies nothing, also when the layout on screen was
-  changed outside the daemon in between: the user made it. A confirmed trial counts as the
-  user's apply. A pause from before the daemon's first look at the setup has no setup paused
-  on, so an apply held back then is owed: `resume` applies as a start would, also over a
-  layout made by hand. All applies, automatic or asked for, run one at a time.
+  apply already shown or nothing to apply to the setup. A held-back apply is not owed for
+  the setup the user paused on, or the setup of the user's last apply while paused; a
+  setup change after that is held back and owed as before. Neither is replaced by a look
+  at another setup, and an apply does not replace the setup paused on. The setup of the
+  last look that found nothing to do is not owed either, until an apply is held back for
+  another setup. So when the setup changes while paused and returns to the one paused on
+  or applied to, `resume` applies nothing, also when the layout on screen was changed
+  outside the daemon in between: the user made it. A confirmed trial counts as the user's
+  apply. A pause from before the daemon's first look at the setup has no setup paused on,
+  so an apply held back then is owed: `resume` applies as a start would, also over a
+  layout made by hand. An apply that was held back is looked at `debounce_ms` after
+  `resume`, so that a change made just before it has settled; a change not yet settled at
+  `resume` that ends on a setup the user keeps leads to no apply. All applies, automatic
+  or asked for, run one at a time.
   Paused means hands off the windows too (R-WM): the daemon moves none for a change seen
   while paused, neither after the debounce nor later on `resume`, and it drops a restore
   that comes due or is cut off while paused. Nor does it record what is on screen then:
@@ -242,11 +248,11 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   The paused state is kept in a small file in the runtime directory next to the
   socket: it survives a daemon restart or crash within the login session (a restart must not
   silently resume applying) and ends with the session, because the runtime directory is
-  cleared at logout. The file also keeps the fingerprint of the setup the user settled on
-  while paused (none while an apply is owed), so a daemon restarted while paused owes its
-  first look only when the setup differs from it: a restart alone does not lead to an apply
-  on resume. A file with the time alone (written while an apply was owed, or by an older
-  version) names no such setup: the daemon owes its first look, and `resume` may apply over
+  cleared at logout. The file also keeps the fingerprints of the setups that are not owed
+  (above), also while an apply is owed, so a daemon restarted while paused owes its first
+  look only when the setup is none of them: a restart alone does not lead to an apply on
+  resume. A file with the time alone (written by a pause from before the first look, or by
+  an older version) names no such setup: the daemon owes its first look, and `resume` may apply over
   a layout made by hand. If the file cannot be written, `pause` fails and the state does not
   change. If it cannot be updated later, the daemon stays paused and logs it, and the next
   answer to `pause` tries again and reports the failure. `status` shows since when the

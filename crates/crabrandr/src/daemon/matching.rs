@@ -45,13 +45,14 @@
 //! runs no `pre_apply` hook and applies nothing (R-DMN-5): the engine checks the pause
 //! before the hooks, and the permit taken right before the apply stops one that a pause
 //! during the hooks would let through. A look the pause refused is not lost: on `resume`
-//! the loop looks once more, whatever the setup is then. What the user settled on while
-//! paused wins, though: an apply the user asked for (`apply`, a confirmed trial), or a later
-//! look that found the layout to apply shown or nothing to apply, forgets the refused look, and
-//! so does a refused look at the setup the user had when pausing. A later setup change is
-//! owed again. The pause state ([`PauseState`](super::PauseState)) keeps this, and keeps the
-//! settled setup in its file, so a daemon restarted while paused owes its first look only
-//! when the setup differs. If nothing is owed, resuming applies nothing.
+//! the loop looks once more, `debounce_ms` later. What the user settled on while paused
+//! wins, though: an apply the user asked for (`apply`, a confirmed trial), or a later look
+//! that found the layout to apply shown or nothing to apply, forgets the refused look, and
+//! so does a refused look at a setup the user keeps. A later setup change is owed again.
+//! The pause state ([`PauseState`](super::PauseState)) keeps this, also in its file, so a
+//! daemon restarted while paused owes its first look only when the setup differs. A change
+//! not yet settled at `resume` that ends on a setup the user keeps leads to no apply. If
+//! nothing is owed, resuming applies nothing.
 //!
 //! A setup no profile matches gets the preset of `on_unknown_setup = "preset:<name>"`,
 //! through the same checks as a profile, and nothing otherwise (R-DMN-2); no preset while a
@@ -241,6 +242,9 @@ pub struct MatchLoop {
     intake: Intake,
     /// The fingerprint of the setup last looked at.
     last: Option<Fingerprint>,
+    /// Setups the next look applies nothing to: those the user settled on while paused,
+    /// when a change had not settled yet at `resume`.
+    spared: Vec<Fingerprint>,
     /// What was last logged about each setup that nothing is applied to, so each is said
     /// once.
     said: HashMap<Fingerprint, (Vec<String>, NoLayout)>,
@@ -256,6 +260,7 @@ impl MatchLoop {
             config,
             intake: Intake::Thread,
             last: None,
+            spared: Vec::new(),
             said: HashMap::new(),
             looks: None,
         }
@@ -309,9 +314,16 @@ impl MatchLoop {
         // Changes before this subscription are unknown (R-WM-2).
         self.applies.wm().changes_missed();
         loop {
-            if self.applies.take_owed() {
-                // Resumed: what the pause held back is looked at now.
-                due = Some(due.map_or(Due::Always, |due| due.merge(Due::Always)));
+            if let Some(resumed) = self.applies.take_resumed() {
+                if resumed.owed {
+                    // Look at what the pause held back, a debounce period from now: a
+                    // change made just before the resume settles first.
+                    due = Some(due.map_or(Due::Always, |due| due.merge(Due::Always)));
+                    debouncer.event(Instant::now().into_std());
+                }
+                if debouncer.deadline().is_some() {
+                    self.spared = resumed.kept.into_iter().map(Fingerprint::new).collect();
+                }
             }
             if let Some(look) = due
                 && debouncer.deadline().is_none()
@@ -372,10 +384,10 @@ impl MatchLoop {
 
     /// Looks at the setup and applies its profile if needed.
     async fn look(&mut self, due: Due) -> After {
-        let unchanged_from = match due {
-            Due::Always => None,
-            Due::IfSetupChanged => self.last.clone(),
-        };
+        let mut unchanged_from = self.spared.clone();
+        if due == Due::IfSetupChanged {
+            unchanged_from.extend(self.last.clone());
+        }
         let attempt = self
             .applies
             .apply_automatic(Automatic::Matching { unchanged_from })
@@ -449,6 +461,7 @@ impl MatchLoop {
         // A profile may be active now, though nothing was applied. Until the first look
         // that is done, the window manager task restores nothing.
         if matches!(after, After::Done) {
+            self.spared.clear();
             self.applies.wm().looked(self.last.as_ref());
         }
         if let Some(looks) = &self.looks {

@@ -893,6 +893,153 @@ fn a_change_after_the_users_own_apply_while_paused_is_applied_on_resume() {
     });
 }
 
+#[test]
+fn a_setup_with_nothing_to_apply_does_not_replace_the_one_paused_on() {
+    let dir = TempDir::new();
+    save_profile(&dir, &panel_only(), small_panel());
+    let display = panel_only();
+    in_virtual_time(async {
+        let mut daemon = paused_on_the_panel(&dir, &display).await;
+        display.connect(monitor_1());
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::Unknown { .. })), "{look:?}");
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        daemon.no_apply().await;
+        display.disconnect(&ConnectorName::new("DP-1"));
+        refused(&mut daemon).await;
+        let on_screen = display.applied();
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert_eq!(display.applied(), on_screen);
+    });
+}
+
+#[test]
+fn a_setup_shown_already_does_not_replace_the_one_paused_on() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = panel_only();
+    in_virtual_time(async {
+        let mut daemon = paused_on_the_panel(&dir, &display).await;
+        display.connect(monitor_1());
+        display.backend().apply(&extended_resolved()).unwrap();
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+        display.disconnect(&ConnectorName::new("DP-1"));
+        refused(&mut daemon).await;
+        let on_screen = display.applied();
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert_eq!(display.applied(), on_screen);
+    });
+}
+
+#[test]
+fn the_users_apply_does_not_replace_the_setup_paused_on() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = panel_only();
+    in_virtual_time(async {
+        let mut daemon = paused_on_the_panel(&dir, &display).await;
+        display.connect(monitor_1());
+        refused(&mut daemon).await;
+        daemon.client_apply(mirrored()).await;
+        daemon.no_apply().await;
+        display.disconnect(&ConnectorName::new("DP-1"));
+        refused(&mut daemon).await;
+        let on_screen = display.applied();
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert_eq!(display.applied(), on_screen);
+    });
+}
+
+#[test]
+fn a_restart_keeps_the_setup_paused_on_while_an_apply_is_owed() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = panel_only();
+    display.backend().apply(&small_panel_resolved()).unwrap();
+    let file = dir.path().join("crabrandr.paused");
+    in_virtual_time(async {
+        let (pause, events) = pause_in(&file);
+        let mut daemon =
+            Daemon::start_with(display_config(dir.path(), &display), pause, events).await;
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        display.connect(monitor_1());
+        refused(&mut daemon).await;
+        daemon.stop();
+
+        // Restarted on the other setup, where the apply is owed still, then back.
+        let (pause, events) = pause_in(&file);
+        let mut daemon =
+            Daemon::start_with(display_config(dir.path(), &display), pause, events).await;
+        refused(&mut daemon).await;
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        daemon.no_apply().await;
+        display.disconnect(&ConnectorName::new("DP-1"));
+        refused(&mut daemon).await;
+        let on_screen = display.applied();
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert_eq!(display.applied(), on_screen);
+    });
+}
+
+/// The panel is paused on, the other monitor plugged in, a layout made by hand and the
+/// monitor unplugged; `resume` comes `after` that, within `debounce_ms`.
+fn resume_soon_after_the_return(after: Duration) {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = panel_only();
+    in_virtual_time(async {
+        let mut daemon = paused_on_the_panel(&dir, &display).await;
+        display.connect(monitor_1());
+        refused(&mut daemon).await;
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        daemon.no_apply().await;
+        display.disconnect(&ConnectorName::new("DP-1"));
+        tokio::time::sleep(after).await;
+        let on_screen = display.applied();
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert_eq!(display.applied(), on_screen);
+    });
+}
+
+#[test]
+fn a_resume_before_the_return_has_settled_applies_nothing() {
+    resume_soon_after_the_return(DEBOUNCE / 5);
+}
+
+#[test]
+fn a_resume_before_the_return_is_heard_applies_nothing() {
+    resume_soon_after_the_return(Duration::ZERO);
+}
+
+#[test]
+fn a_resume_before_an_unowed_return_has_settled_applies_nothing() {
+    let dir = TempDir::new();
+    save_profile(&dir, &panel_only(), small_panel());
+    let display = panel_only();
+    in_virtual_time(async {
+        let mut daemon = paused_on_the_panel(&dir, &display).await;
+        display.connect(monitor_1());
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::Unknown { .. })), "{look:?}");
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        daemon.no_apply().await;
+        display.disconnect(&ConnectorName::new("DP-1"));
+        tokio::time::sleep(DEBOUNCE / 5).await;
+        let on_screen = display.applied();
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert_eq!(display.applied(), on_screen);
+    });
+}
+
 /// A pause state kept in `file`, with the events it publishes on.
 fn pause_in(file: &std::path::Path) -> (PauseState, Events) {
     let events = Events::default();
@@ -923,7 +1070,7 @@ async fn paused_with_own_layout_then_stopped(
     // The file keeps the setup the user settled on.
     let kept = std::fs::read_to_string(&file).unwrap();
     assert_eq!(
-        kept.lines().nth(1),
+        kept.lines().nth(2),
         Some(daemon.setup().fingerprint.as_str())
     );
     daemon.stop();

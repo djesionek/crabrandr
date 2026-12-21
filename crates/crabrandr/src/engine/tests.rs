@@ -2349,7 +2349,7 @@ mod matching {
             self.engine.apply_matching_gated(
                 &mut self.backend,
                 OPEN,
-                unchanged_from,
+                unchanged_from.map_or(&[], std::slice::from_ref),
                 || false,
                 || Some(()),
             )
@@ -2450,7 +2450,7 @@ mod matching {
         let (mut f, _) = fixture(false);
         let attempt =
             f.engine
-                .apply_matching_gated(&mut f.backend, OPEN, None, || false, || None::<()>);
+                .apply_matching_gated(&mut f.backend, OPEN, &[], || false, || None::<()>);
         assert!(
             matches!(attempt.result, Err(EngineError::NotStarted)),
             "{attempt:?}"
@@ -2467,7 +2467,7 @@ mod matching {
         let attempt = f.engine.apply_matching_gated(
             &mut f.backend,
             OPEN,
-            None,
+            &[],
             || true,
             || {
                 gate_asked.store(true, SeqCst);
@@ -2492,7 +2492,7 @@ mod matching {
         let attempt = f.engine.apply_matching_gated(
             &mut f.backend,
             OPEN,
-            None,
+            &[],
             || panic!("asked"),
             || Some(()),
         );
@@ -2793,13 +2793,9 @@ mod choice {
 
         tracing::subscriber::with_default(subscriber, || {
             for _ in 0..3 {
-                let attempt = f.engine.apply_matching_gated(
-                    &mut f.backend,
-                    OPEN,
-                    None,
-                    || false,
-                    || Some(()),
-                );
+                let attempt =
+                    f.engine
+                        .apply_matching_gated(&mut f.backend, OPEN, &[], || false, || Some(()));
                 assert_eq!(attempt.setup.unwrap().profile.as_deref(), Some("desk"));
             }
         });
