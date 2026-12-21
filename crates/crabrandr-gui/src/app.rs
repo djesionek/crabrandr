@@ -14,7 +14,7 @@ use iced::{
 
 use crate::{
     chooser::blocking,
-    editor::{self, Editor, Input, Monitor},
+    editor::{self, Edit, Editor, Input, Monitor},
     session::{Mode, Session},
 };
 
@@ -37,6 +37,8 @@ pub enum Message {
     Loaded(Result<Vec<Monitor>, String>),
     /// The pointer on the canvas.
     Canvas(Input),
+    /// A choice of output or of one of its settings.
+    Setting(Edit),
 }
 
 #[derive(Debug)]
@@ -72,6 +74,7 @@ impl App {
             Message::Loaded(Ok(monitors)) => self.editor.load(monitors),
             Message::Loaded(Err(error)) => self.unread = Some(error),
             Message::Canvas(input) => self.editor.update(input),
+            Message::Setting(edit) => self.editor.edit(edit),
         }
     }
 
@@ -115,6 +118,7 @@ impl App {
             text(self.status_line()),
             text("Drag an output to move it. Hold Shift to place it without snapping."),
             self.editor.view().map(Message::Canvas),
+            self.editor.panel().map(Message::Setting),
         ]
         .extend(notes)
         .spacing(8);
@@ -177,7 +181,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use crabrandr_core::model::{
-        ConnectorName, EdidHash, MonitorId, OutputConfig, OutputSettings, Position, RequestedMode,
+        ConnectorName, EdidHash, Mode as VideoMode, MonitorId, OutputConfig, OutputSettings,
+        Position, Reflection, RefreshRate, RequestedMode, Rotation, Scale,
     };
     use iced::{Rectangle, futures::StreamExt, mouse, window};
     use iced_core::{clipboard, layout::Limits, widget::Tree};
@@ -301,6 +306,14 @@ mod tests {
                 scale: Default::default(),
                 primary: false,
             }),
+            modes: vec![VideoMode {
+                width: 1920,
+                height: 1080,
+                refresh: None,
+                interlaced: false,
+            }],
+            preferred_mode: None,
+            capabilities: None,
         }
     }
 
@@ -364,6 +377,169 @@ mod tests {
         assert_eq!((app.status_line(), app.notes()), (status, notes));
     }
 
+    /// Where a part of the settings lies in the window: `path` leads down from the column
+    /// holding the status, the hint, the canvas and the settings.
+    fn bounds_of(app: &App, path: &[usize]) -> Rectangle {
+        let mut view = app.view();
+        let mut tree = Tree::new(view.as_widget());
+        let limits = Limits::new(iced::Size::ZERO, WINDOW);
+        let node = view.as_widget_mut().layout(&mut tree, &renderer(), &limits);
+        let mut node = &node.children()[0];
+        let mut origin = node.bounds().position() - iced::Point::ORIGIN;
+        for &child in path {
+            node = &node.children()[child];
+            origin += node.bounds().position() - iced::Point::ORIGIN;
+        }
+        Rectangle::new(iced::Point::ORIGIN + origin, node.bounds().size())
+    }
+
+    /// Hands events to the window as the runtime does, with the pointer at `at`, and the
+    /// messages they produce to the update function.
+    fn send(app: &mut App, events: &[iced::Event], at: iced::Point) {
+        let mut messages = Vec::new();
+        let mut renderer = renderer();
+        let mut cache = Cache::new();
+        for event in events {
+            let mut window = UserInterface::build(app.view(), WINDOW, cache, &mut renderer);
+            let _ = window.update(
+                std::slice::from_ref(event),
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            cache = window.into_cache();
+        }
+        for message in messages {
+            app.update(message);
+        }
+    }
+
+    fn click(app: &mut App, path: &[usize]) {
+        let at = bounds_of(app, path).center();
+        let button = mouse::Button::Left;
+        send(
+            app,
+            &[
+                iced::Event::Mouse(mouse::Event::ButtonPressed(button)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(button)),
+            ],
+            at,
+        );
+    }
+
+    fn configs(app: &App) -> Vec<OutputConfig> {
+        let layout = app.editor().layout();
+        layout.outputs.into_values().collect()
+    }
+
+    #[test]
+    fn an_output_that_is_off_is_selected_and_turned_on_in_the_window() {
+        let mut app = started();
+        let mut off = monitor("DP-1", 1920);
+        off.config = OutputConfig::Disabled;
+        app.update(Message::Loaded(Ok(vec![monitor("eDP-1", 0), off])));
+        // The panel's column: the outputs, then the settings; "Enabled" comes first there.
+        let (second, enabled) = ([3, 0, 1], [3, 1, 0]);
+
+        // The only one on: the box is there and does nothing.
+        click(&mut app, &enabled);
+        assert!(configs(&app)[0].is_enabled());
+
+        click(&mut app, &second);
+        click(&mut app, &enabled);
+        let on = configs(&app);
+        assert_eq!(
+            on[1].settings().unwrap().position,
+            Position { x: 1920, y: 0 }
+        );
+        click(&mut app, &enabled);
+        assert!(!configs(&app)[1].is_enabled());
+    }
+
+    #[test]
+    fn a_press_on_the_canvas_selects_that_output() {
+        let mut app = started();
+        app.update(Message::Loaded(Ok(vec![
+            monitor("eDP-1", 0),
+            monitor("DP-1", 1920),
+        ])));
+        let canvas = canvas_bounds(&app);
+        let size = (canvas.width.into(), canvas.height.into());
+        let right = app.editor().scene(size).boxes[1].area;
+        let button = mouse::Button::Left;
+        send(
+            &mut app,
+            &[
+                iced::Event::Mouse(mouse::Event::ButtonPressed(button)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(button)),
+            ],
+            canvas.position() + (right.center() - iced::Point::ORIGIN),
+        );
+        let scene = app.editor().scene(size);
+        assert!(!scene.boxes[0].selected && scene.boxes[1].selected);
+
+        // Its box in the panel turns it off, not the other one.
+        click(&mut app, &[3, 1, 0]);
+        assert_eq!(configs(&app)[0].settings().map(|s| s.position.x), Some(0));
+        assert!(!configs(&app)[1].is_enabled());
+    }
+
+    /// Each list and the primary box, through the window: a list takes Ctrl and the wheel
+    /// to step to the entry below.
+    #[test]
+    fn every_setting_in_the_window_reaches_the_selected_output() {
+        let mut app = started();
+        let mut only = monitor("eDP-1", 0);
+        let mode = |width, height, hz: f64| VideoMode {
+            width,
+            height,
+            refresh: Some(RefreshRate::from_hz(hz).unwrap()),
+            interlaced: false,
+        };
+        only.modes = vec![
+            mode(1920, 1080, 75.0),
+            mode(1920, 1080, 60.0),
+            mode(1280, 720, 60.0),
+        ];
+        let OutputConfig::Enabled(settings) = &mut only.config else {
+            panic!();
+        };
+        settings.mode = mode(1920, 1080, 75.0).into();
+        app.update(Message::Loaded(Ok(vec![only])));
+
+        let step = |app: &mut App, item: usize| {
+            // The named row: the name, then the list.
+            let at = bounds_of(app, &[3, 1, item, 1]).center();
+            send(
+                app,
+                &[
+                    iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                        iced::keyboard::Modifiers::COMMAND,
+                    )),
+                    iced::Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+                    }),
+                ],
+                at,
+            );
+        };
+        let settings = |app: &App| *configs(app)[0].settings().unwrap();
+
+        step(&mut app, 2);
+        assert_eq!(settings(&app).mode, mode(1920, 1080, 60.0).into());
+        step(&mut app, 1);
+        assert_eq!(settings(&app).mode, mode(1280, 720, 60.0).into());
+        step(&mut app, 3);
+        assert_eq!(settings(&app).rotation, Rotation::Left);
+        step(&mut app, 4);
+        assert_eq!(settings(&app).reflection, Reflection::X);
+        step(&mut app, 5);
+        assert_eq!(settings(&app).scale, Scale::uniform(1.25).unwrap());
+        click(&mut app, &[3, 1, 6]);
+        assert!(settings(&app).primary);
+    }
+
     #[test]
     fn the_canvas_gets_the_room_the_text_leaves() {
         let mut app = started();
@@ -374,12 +550,12 @@ mod tests {
         let limits = Limits::new(iced::Size::ZERO, WINDOW);
         let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
         let rows = node.children()[0].children();
-        // The status, the hint, the canvas and the note.
-        assert_eq!(rows.len(), 4);
+        // The status, the hint, the canvas, the settings and the note.
+        assert_eq!(rows.len(), 5);
         let canvas = rows[2].bounds();
         assert_eq!(canvas.width, 1024.0 - 32.0);
         assert!(canvas.height > 600.0, "{canvas:?}");
-        let note = rows[3].bounds();
+        let note = rows[4].bounds();
         assert!(note.y + note.height <= 768.0 - 32.0, "{note:?}");
     }
 

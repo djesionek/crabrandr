@@ -82,7 +82,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   current mode, position, rotation, reflection, scale, primary flag and raw EDID. A mode
   whose timings give no refresh rate (Xvfb and some virtual outputs report a pixel clock
   of 0) is still listed, without a rate. A query reports what the server knows and does not
-  make it re-probe its outputs.
+  make it re-probe its outputs. It can also be asked which rotations and reflections each
+  output can show, and in which of them it can be scaled.
 - **R-X11-2** Apply a layout natively through RandR, without calling the `xrandr` binary.
 - **R-X11-3** Apply is all-or-nothing from the user's point of view. A layout the display
   system cannot take (mode not offered, not enough CRTCs, screen larger than the maximum)
@@ -352,7 +353,10 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - **R-GUI-1** Canvas showing all outputs to scale; drag to position, with snapping to edges
   of other outputs.
 - **R-GUI-2** Per output: enable/disable, resolution, refresh rate, rotation, reflection,
-  scale, primary.
+  scale, primary. Only modes, rates, rotations, reflections and scaling the output offers
+  can be chosen, and the last enabled output cannot be disabled (R-X11-5). A scale is picked
+  from a list of common factors, the same in both directions; a different current scale is
+  kept and listed. An output being enabled gets its preferred mode, right of the others.
 - **R-GUI-3** Apply with a confirmation countdown: the new layout is reverted after 15 s
   unless the user confirms.
 - **R-GUI-4** Profile management: list, rename, delete, duplicate, apply; show which

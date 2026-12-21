@@ -20,8 +20,8 @@ use std::{
 
 use super::{ApplyError, ApplyStep, BackendError, BackendEvent, DisplayBackend, EventReceiver};
 use crate::model::{
-    Connection, ConnectorName, Edid, Output, OutputConfig, OutputSettings, RequestedMode,
-    ResolvedLayout, Rotation,
+    Capabilities, Connection, ConnectorName, Edid, Output, OutputConfig, OutputSettings,
+    RequestedMode, ResolvedLayout, Rotation,
 };
 
 /// The message of [`BackendError::ConnectionLost`] after [`FakeDisplay::drop_connection`].
@@ -77,6 +77,7 @@ struct State {
     /// Width and height the screen may not exceed; `None` for no limit.
     max_screen: Option<(u32, u32)>,
     applied: Vec<ResolvedLayout>,
+    capabilities: BTreeMap<ConnectorName, Capabilities>,
 }
 
 #[derive(Debug)]
@@ -112,6 +113,7 @@ impl FakeDisplay {
                 rollback_failure: None,
                 max_screen: None,
                 applied: Vec::new(),
+                capabilities: BTreeMap::new(),
             })),
         }
     }
@@ -238,6 +240,12 @@ impl FakeDisplay {
     /// not fit in a screen of `width` × `height` pixels.
     pub fn set_max_screen_size(&self, width: u32, height: u32) {
         self.lock().max_screen = Some((width, height));
+    }
+
+    /// What [`DisplayBackend::capabilities`] reports for `output` from now on. An apply does
+    /// not check it.
+    pub fn set_capabilities(&self, output: ConnectorName, capabilities: Capabilities) {
+        self.lock().capabilities.insert(output, capabilities);
     }
 
     /// Drops the connection: every subscription receives a
@@ -518,6 +526,10 @@ impl FakeBackend {
 impl DisplayBackend for FakeBackend {
     fn query(&self) -> Result<Vec<Output>, BackendError> {
         Ok(self.connected()?.view().into_values().collect())
+    }
+
+    fn capabilities(&self) -> Result<BTreeMap<ConnectorName, Capabilities>, BackendError> {
+        Ok(self.connected()?.capabilities.clone())
     }
 
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
