@@ -120,10 +120,11 @@ fn display_config() -> anyhow::Result<(
     let path = store_root.join("config.toml");
     let config =
         Config::load(&path).map_err(|source| daemon::StartError::Config { path, source })?;
+    let nudge = daemon::LidNudge::default();
     let matching = daemon::MatchConfig {
         debounce: std::time::Duration::from_millis(config.debounce_ms),
         // A source of its own: waiting for a change blocks it.
-        lid: daemon::watch_lid(config.lid_aware, LogindLidSource::connect),
+        lid: daemon::watch_lid(config.lid_aware, LogindLidSource::connect, nudge.clone()),
         chooser: Some(std::sync::Arc::new(SystemChooser::from_env())),
     };
     let wm = daemon::WmConfig {
@@ -145,7 +146,7 @@ fn display_config() -> anyhow::Result<(
             Ok(Box::new(backend) as Box<dyn crabrandr_core::backend::DisplayBackend>)
         }),
         // Without logind the lid state is unknown, which is not an error.
-        lid: daemon::lid_reader(LogindLidSource::connect),
+        lid: daemon::lid_reader(LogindLidSource::connect, nudge),
         notices: daemon::Notices::start(config.notifications),
     };
     Ok((display, matching, wm, config.tray))

@@ -53,7 +53,7 @@ mod wm;
 pub use applies::{
     Applies, AutoApplied, AutoApplyError, Automatic, Connect, DisplayConfig, REVERT_RETRY, ReadLid,
 };
-pub use lid::{LidChanges, lid_reader, watch_lid};
+pub use lid::{LidChanges, LidNudge, lid_reader, watch_lid};
 pub use matching::{MatchConfig, MatchLoop, RETRY_FIRST, RETRY_MAX};
 pub use notify::Notices;
 pub use pause::{ApplyPermit, LookEnd, PauseError, PauseState, Resumed};

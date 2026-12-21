@@ -6,7 +6,7 @@ use std::sync::mpsc as std_mpsc;
 use crabrandr_core::lid::{LidError, LidSource};
 
 use super::*;
-use crate::daemon::{LidChanges, RETRY_FIRST, watch_lid};
+use crate::daemon::{LidChanges, LidNudge, RETRY_FIRST, watch_lid};
 
 const CLOSED: LidReading = LidReading::Lid(LidState::Closed);
 const OPENED: LidReading = LidReading::Lid(LidState::Open);
@@ -50,8 +50,12 @@ impl Lid {
         let read = state.clone();
         config.lid = Box::new(move || Some(*read.lock().unwrap()));
         let mut source = Some(source);
-        let changes =
-            watch_lid(true, move || source.take().ok_or(LidError::Stopped)).expect("watched");
+        let changes = watch_lid(
+            true,
+            move || source.take().ok_or(LidError::Stopped),
+            LidNudge::default(),
+        )
+        .expect("watched");
         let lid = Self {
             state,
             script,
@@ -266,6 +270,10 @@ fn a_lid_source_that_fails_or_stops_does_not_stop_the_loop() {
 
 #[test]
 fn nothing_is_watched_without_lid_awareness() {
-    let unaware = watch_lid::<ScriptedLid>(false, || panic!("the lid source is not even opened"));
+    let unaware = watch_lid::<ScriptedLid>(
+        false,
+        || panic!("the lid source is not even opened"),
+        LidNudge::default(),
+    );
     assert!(unaware.is_none());
 }

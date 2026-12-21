@@ -150,7 +150,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   event is seen only at the next look at the setup. A logind that is missing or hangs when
   the daemon starts is tried again in the background (waits of 1 s doubling to 30 s for the
   watch, at most every 30 s at a read), and the daemon looks at the setup anew once it
-  answers. With `lid_aware = false` the lid is not
+  answers; that look reads the lid at once, not after the 30 s. Until it answers the lid is
+  unknown, never assumed open or closed. With `lid_aware = false` the lid is not
   watched.
 - **R-PROF-4** A profile stores its layout by monitor identity, not connector name, and is
   resolved to connector names when applied.
