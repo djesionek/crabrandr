@@ -484,7 +484,9 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
    (`apply_failed`), and the setup gets what an unknown setup gets (`on_unknown_setup`,
    R-DMN-2), with the chooser where one can be opened; case 7 follows if no output is lit.
    The profile is left as it is. The check runs after the `pre_apply` hooks, which may add
-   the mode. An apply the user asks for only fails.
+   the mode; they run once per look, so not again for the preset. An apply the user asks
+   for only fails. R-PROF-1's preferred mode for the internal panel is not implemented yet
+   (#157): until then a mode missing on the panel is treated like any other.
 6. Lid closed while docked → own fingerprint (R-PROF-3); internal panel disabled by profile.
 7. Last external monitor unplugged while internal is disabled → never zero outputs
    (R-X11-5): enable the internal panel with its preferred mode. With the lid closed, or
@@ -501,10 +503,12 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
    every look at the setup that did not find or put the wanted layout on screen: no usable
    profile and no preset, a failed apply, or an apply the pause held back. It runs while
    paused too (R-DMN-5), and not while a trial runs or its revert is pending; the look made
-   once the trial has ended runs it. After a look at a setup that has not changed since the
-   last one, what is on screen was put there on that setup, so an output is enabled only if
-   none is enabled at all, a panel behind a closed lid included. After such a look a check
-   that failed is not repeated until a look finds the setup changed.
+   once the trial has ended runs it. After a look at a setup whose fingerprint is that of
+   the last one (a monitor replugged, a resume and a reconnect included), or whose
+   fingerprint cannot be told, what is on screen may have been put there on that setup, so
+   an output is enabled only if none is enabled at all, a panel behind a closed lid
+   included. A check that failed is not repeated until a look finds the setup changed, the
+   wanted layout on screen or put there, or an output enabled.
 8. i3 restarts in place → container ids change; windows are matched by X11 window id
    (R-WM-4).
 9. User moved windows deliberately while another profile was active → they return to the

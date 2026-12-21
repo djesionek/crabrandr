@@ -103,7 +103,7 @@ use crate::{
     engine::{
         ActiveProfile, ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT,
         MatchAttempt, Matched, RecordOutcome, RecordProblem, RecoveryReport, SaveResult, SeenSetup,
-        Settings, TrialEnd,
+        Settings, TrialEnd, any_enabled,
     },
     hooks::ProcessRunner,
     protocol::{
@@ -274,28 +274,45 @@ impl Worker {
 
     /// Switches one output on if the look that just ended (`result`; `looked` is false for
     /// another automatic apply) left no output lit (SPEC §7 case 7). Pause does not hold
-    /// this back (R-DMN-5).
+    /// this back (R-DMN-5). `setup_unchanged` says the look saw the fingerprint the one
+    /// before it saw, or could not tell.
     fn rescue_after_look(
         &mut self,
         looked: bool,
+        setup_unchanged: bool,
         result: &Result<Matched, EngineError>,
         lid: Option<LidReading>,
     ) {
-        let setup_unchanged = match result {
-            // The layout wanted is on screen; or a trial runs, which ends by itself.
+        if !looked {
+            return;
+        }
+        if !setup_unchanged {
+            self.rescue_failed = false;
+        }
+        match result {
+            // The layout wanted is on screen.
             Ok(
                 Matched::Applied { .. }
                 | Matched::AlreadyShown { .. }
                 | Matched::PresetShown { .. },
-            )
-            | Err(EngineError::TrialInProgress) => return,
-            Ok(Matched::SameSetup) => true,
-            _ => false,
+            ) => {
+                self.rescue_failed = false;
+                return;
+            }
+            // A trial runs, which ends by itself.
+            Err(EngineError::TrialInProgress) => return,
+            _ => {}
+        }
+        // Without a connection, the recovery on reconnecting makes the check.
+        let Some(backend) = self.backend.as_deref() else {
+            return;
         };
         // A check that failed is not repeated for the changes its own rollback reports,
-        // which would go on for ever; the next look at a changed setup tries again.
-        // Without a connection, the recovery on reconnecting makes the check.
-        if !looked || self.backend.is_none() || (setup_unchanged && self.rescue_failed) {
+        // which would go on for ever. An output that is enabled again ends that.
+        if self.rescue_failed {
+            if backend.query().is_ok_and(|outputs| any_enabled(&outputs)) {
+                self.rescue_failed = false;
+            }
             return;
         }
         let (engine, backend) = self.parts();
@@ -927,7 +944,15 @@ impl Applies {
                     result,
                 } = attempt;
                 worker.check_connection(&result);
-                worker.rescue_after_look(looked, &result, lid);
+                // By the fingerprint, not by how the look came about: a monitor replugged
+                // or a reconnect may show the same setup. In doubt it is the same one.
+                let setup_unchanged = setup.as_ref().is_none_or(|setup| {
+                    kept.lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|kept| kept.fingerprint == setup.fingerprint.to_string())
+                });
+                worker.rescue_after_look(looked, setup_unchanged, &result, lid);
                 // Only an apply may have changed the screen.
                 if !matches!(&result, Ok(matched) if !matches!(matched, Matched::Applied { .. })) {
                     worker.forget_last_trial(&result);

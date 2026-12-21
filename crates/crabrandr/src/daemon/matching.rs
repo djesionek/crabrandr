@@ -30,8 +30,9 @@
 //! # A dark screen
 //!
 //! After every look that did not find or put the wanted layout on screen, one output is
-//! switched on if none is lit (SPEC §7 case 7), paused or not. After a look at an
-//! unchanged setup only if none is enabled at all.
+//! switched on if none is lit (SPEC §7 case 7), paused or not. After a look at a setup with
+//! the fingerprint of the one before, however the look came about, only if none is enabled
+//! at all.
 //!
 //! # Trials, pause and an unknown setup
 //!

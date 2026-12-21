@@ -275,6 +275,13 @@ pub enum Matched {
     SetupChangedBeforePreset { preset: Preset },
 }
 
+/// Whether a connected output is enabled, lid or no lid.
+pub(crate) fn any_enabled(outputs: &[Output]) -> bool {
+    outputs
+        .iter()
+        .any(|output| output.connection == Connection::Connected && output.current.is_enabled())
+}
+
 /// The refusal of the first output in `target` that asks for a mode `outputs` do not offer
 /// there.
 fn unavailable_mode(outputs: &[Output], target: &ResolvedLayout) -> Option<ApplyError> {
@@ -817,9 +824,11 @@ impl Engine {
                 return Err(EngineError::NotStarted);
             }
             let mut now_offered = outputs.clone();
-            if self
-                .hooks
-                .has_any(HookEvent::PreApply, prepared.profile_hooks.as_ref())
+            // Once a look: the preset that stands in for a profile runs none again.
+            if attempt.unavailable.is_none()
+                && self
+                    .hooks
+                    .has_any(HookEvent::PreApply, prepared.profile_hooks.as_ref())
             {
                 self.run_hooks(HookEvent::PreApply, &prepared);
                 now_offered = backend.query().map_err(EngineError::Query)?;
@@ -1264,9 +1273,7 @@ impl Engine {
     ) -> Result<Option<Rescue>, EngineError> {
         if setup_unchanged {
             let outputs = backend.query().map_err(EngineError::Query)?;
-            if outputs.iter().any(|output| {
-                output.connection == Connection::Connected && output.current.is_enabled()
-            }) {
+            if any_enabled(&outputs) {
                 return Ok(None);
             }
         }

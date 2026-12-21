@@ -159,6 +159,26 @@ impl FakeDisplay {
         state.emit(BackendEvent::Disconnected(connector.clone()));
     }
 
+    /// Switches every output off behind the daemon's back, as `xrandr --off` for each one
+    /// does (a [`DisplayBackend::apply`] refuses to). Reports [`BackendEvent::Changed`] for
+    /// each output that was enabled.
+    pub fn switch_off_all(&self) {
+        let mut state = self.lock();
+        let enabled: Vec<ConnectorName> = state
+            .outputs
+            .values()
+            .filter(|output| output.current.is_enabled())
+            .map(|output| output.connector.clone())
+            .collect();
+        for connector in enabled {
+            if let Some(output) = state.outputs.get_mut(&connector) {
+                output.current = OutputConfig::Disabled;
+            }
+            state.emit(BackendEvent::Changed(connector));
+        }
+        state.primary = None;
+    }
+
     /// Puts another monitor, with `edid`, on the connected output `connector`, keeping its
     /// modes and configuration, as a KVM switch or a dock port may. Reports only
     /// [`BackendEvent::Changed`], as X11 does for a new EDID on a connected output.

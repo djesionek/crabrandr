@@ -178,6 +178,120 @@ fn no_rescue_while_a_trial_runs() {
     });
 }
 
+/// The docked profile wants the external monitor alone; unplugging it leaves the screen
+/// dark and the one try to light the panel fails.
+async fn failed_rescue(dir: &TempDir, display: &FakeDisplay) -> Daemon {
+    let mut daemon = Daemon::start(display_config(dir.path(), display)).await;
+    daemon.no_apply_after_one().await;
+    let panel = ConnectorName::new("eDP-1");
+    display.fail_apply_at(Step::on(panel, ApplyStep::Primary), "boom");
+    display.disconnect(&dp1());
+    daemon.no_apply().await;
+    assert!(lit(display).is_empty());
+    daemon
+}
+
+#[test]
+fn a_screen_switched_off_after_the_profile_applied_again_is_rescued() {
+    let dir = TempDir::new();
+    let docked = save_profile(&dir, &laptop_only(), external_only());
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = failed_rescue(&dir, &display).await;
+        display.connect(monitor_1());
+        daemon.applied(&docked).await;
+        // Before the look at what the apply changed.
+        display.switch_off_all();
+        daemon.no_apply().await;
+        assert_eq!(lit(&display), ["eDP-1"]);
+    });
+}
+
+#[test]
+fn a_screen_switched_off_after_a_look_applied_on_the_same_setup_is_rescued() {
+    let dir = TempDir::new();
+    save_profile(&dir, &laptop_only(), external_only());
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = failed_rescue(&dir, &display).await;
+        let alone = save_profile(&dir, &panel_only(), small_panel());
+        // The panel reports itself again: a look, at the same setup.
+        let mut off = panel();
+        off.current = OutputConfig::Disabled;
+        display.connect(off);
+        daemon.applied(&alone).await;
+        display.switch_off_all();
+        daemon.no_apply().await;
+        assert_eq!(lit(&display), ["eDP-1"]);
+    });
+}
+
+#[test]
+fn a_screen_lit_by_hand_after_a_failed_rescue_is_rescued_when_dark_again() {
+    let dir = TempDir::new();
+    save_profile(&dir, &laptop_only(), external_only());
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = failed_rescue(&dir, &display).await;
+        display.backend().apply(&full_panel_resolved()).unwrap();
+        daemon.no_apply().await;
+        display.switch_off_all();
+        daemon.no_apply().await;
+        assert_eq!(lit(&display), ["eDP-1"]);
+    });
+}
+
+#[test]
+fn a_replug_of_the_same_setup_leaves_a_panel_lit_behind_a_closed_lid() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let mut config = config(&dir, &display, OnUnknownSetup::Nothing);
+    config.lid = Box::new(|| Some(LidReading::Lid(LidState::Closed)));
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(config).await;
+        daemon.no_apply().await;
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        display.backend().apply(&full_panel_resolved()).unwrap();
+        daemon.no_apply().await;
+        display.connect(monitor_1());
+        daemon.no_apply().await;
+        assert_eq!(lit(&display), ["eDP-1"]);
+    });
+}
+
+#[test]
+fn a_look_refused_by_a_trial_lights_nothing() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let config = config(&dir, &display, OnUnknownSetup::Nothing);
+        let mut daemon = Daemon::start(config).await;
+        daemon.no_apply().await;
+        let params = TrialApplyParams {
+            target: Target::Layout {
+                layout: external_only(),
+            },
+            timeout_secs: 60,
+        };
+        daemon.applies.trial_apply(1, params).await;
+        display.disconnect(&dp1());
+        // The loop makes no look during a trial; one that lost the race to it does.
+        let what = Automatic::Matching {
+            unchanged_from: None,
+        };
+        let attempt = daemon.applies.apply_automatic(what).await;
+        assert!(
+            matches!(
+                attempt.result,
+                Err(AutoApplyError::Engine(EngineError::TrialInProgress))
+            ),
+            "{:?}",
+            attempt.result
+        );
+        assert!(lit(&display).is_empty());
+    });
+}
+
 // --- A profile that asks for a mode that is gone ------------------------------------------
 
 /// The monitor on `DP-1`, offering less than the profile of the setup asks for.
@@ -211,7 +325,7 @@ fn a_profile_with_a_mode_that_is_gone_gives_way_to_the_preset() {
     let display = lesser_docked(&dir);
     let hooks = HookRecorder::default();
     let mut config = config(&dir, &display, OnUnknownSetup::Preset(Preset::ExtendLeft));
-    config.hooks.post_apply = vec!["post".to_owned()];
+    config.hooks.pre_apply = vec!["pre".to_owned()];
     config.runner = Box::new(hooks.clone());
     in_virtual_time(async {
         let mut daemon = Daemon::start(config).await;
@@ -226,6 +340,7 @@ fn a_profile_with_a_mode_that_is_gone_gives_way_to_the_preset() {
         assert_eq!(applied.len(), 1, "{applied:?}");
         let external = applied[0].outputs[&dp1()].settings().unwrap().mode;
         assert_eq!(external, mode(1280, 720).into());
+        // One round of hooks for the look, not one more for the preset.
         assert_eq!(hooks.calls().len(), 1);
         let events = daemon.events();
         assert_eq!(events.len(), 3, "{events:?}");
