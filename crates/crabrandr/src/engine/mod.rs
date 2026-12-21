@@ -410,6 +410,9 @@ const CHOOSE_FIRST: &str = "choose one with `crabrandr apply <name>`, then save 
 pub struct TrialStarted {
     pub fingerprint: Fingerprint,
     pub layout: ResolvedLayout,
+    /// The layout before the trial, as its record on disk has it: what a caller keeps for
+    /// [`Engine::recover_trial`].
+    pub previous: ResolvedLayout,
     /// When the trial is reverted unless confirmed before; call [`Engine::poll`] then.
     pub deadline: Instant,
 }
@@ -1095,6 +1098,7 @@ impl Engine {
         self.execute(backend, RecordKind::Trial, &prepared, request.lid)?;
         self.run_hooks(HookEvent::PostApply, &prepared);
         let timeout = timeout.max(MIN_CONFIRM_TIMEOUT);
+        let previous = prepared.previous.clone();
         let pending = PendingTrial {
             previous: prepared.previous,
             save: prepared.save,
@@ -1107,6 +1111,7 @@ impl Engine {
         Ok(TrialStarted {
             fingerprint,
             layout: prepared.target,
+            previous,
             deadline,
         })
     }
@@ -1198,11 +1203,48 @@ impl Engine {
         backend: &mut dyn DisplayBackend,
         lid: Option<LidReading>,
     ) -> Result<RecoveryReport, EngineError> {
+        self.recover_with(backend, lid, None)
+    }
+
+    /// [`recover`](Self::recover) to take back a trial whose record the caller has a copy
+    /// of (`kept`). The record on disk is what counts; `kept` stands in only when that is
+    /// lost: gone, not a record this program can use, not a file, or behind a path that
+    /// cannot hold one. It is then written back, if it can be, before anything is applied.
+    /// A record that cannot be read for another reason may say something newer and may be
+    /// read later, so it is not replaced.
+    pub fn recover_trial(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+        kept: &ApplyRecord,
+    ) -> Result<RecoveryReport, EngineError> {
+        self.recover_with(backend, lid, Some(kept))
+    }
+
+    fn recover_with(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+        kept: Option<&ApplyRecord>,
+    ) -> Result<RecoveryReport, EngineError> {
         self.trial = Trial::new();
         let outputs = backend.query().map_err(EngineError::Query)?;
         // Problems with the record never stop the rescue below: they are reported with it.
         let mut record_problem = None;
-        let record = match self.journal.read() {
+        let mut read = self.journal.read();
+        if let Some(kept) = kept
+            && self.record_lost(&read)
+        {
+            tracing::warn!(
+                ?read,
+                "the trial's record is lost; using the copy kept in memory"
+            );
+            if let Err(error) = self.journal.write(kept) {
+                tracing::warn!(%error, "cannot write the trial's record again");
+            }
+            read = Ok(Some(kept.clone()));
+        }
+        let record = match read {
             Ok(None) => None,
             Err(JournalError::Invalid(message)) => {
                 record_problem = self.try_forget();
@@ -1256,6 +1298,18 @@ impl Engine {
             rescue,
             record_problem,
         })
+    }
+
+    /// Whether what reading the record gave says it can never tell the layout before.
+    fn record_lost(&self, read: &Result<Option<ApplyRecord>, JournalError>) -> bool {
+        match read {
+            Ok(None) | Err(JournalError::Invalid(_)) => true,
+            Ok(Some(_)) => false,
+            Err(JournalError::Io { .. }) => match std::fs::metadata(self.journal.path()) {
+                Ok(metadata) => !metadata.is_file(),
+                Err(error) => error.kind() == std::io::ErrorKind::NotADirectory,
+            },
+        }
     }
 
     /// The check for a dark screen (SPEC §7 case 7) as the daemon makes it after a look.

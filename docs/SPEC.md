@@ -257,19 +257,23 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   with its layout on screen, the failure is reported as a revert that failed (never as a
   trial taken back), and the zero-outputs check of §7 case 7 runs; until something is
   applied, `status` and a later revert or confirmation say the trial layout is still shown
-  and why. A trial whose time is up while the display cannot be reached is reverted as soon
+  and why. The daemon keeps the layout before a trial in memory until the trial is over, and
+  takes the trial back from that copy when the record of §7 case 11 is lost: gone, not a
+  record crabrandr can use, not a file, or behind a path that runs through a file. The record
+  on disk counts whenever it can be read. A trial whose time is up while the display cannot be reached is reverted as soon
   as it can be reached again; until the layout before it is back, `status` reports the
   revert as pending and the daemon keeps trying, without a limit while the display cannot
   be reached. A try that shows no later try can succeed ends the trial as one whose revert
-  failed, as above, and the daemon accepts applies again: the record of §7 case 11 is gone,
-  not a file, behind a path that runs through a file, or not a record crabrandr can use, or
-  the layout before was applied again, failed, and the record was dropped. A record that
+  failed, as above, and the daemon accepts applies again: the layout before was applied
+  again, failed, and the record was dropped. A record that
   cannot be read for another reason (an I/O error, say no permission) may heal, so it is
   tried again, but a minute of tries (30) at most, then the trial ends the same way and the
-  record is left where it is. A revert asked
-  for after the trial was
-  already taken back because its time was up succeeds and says so, as long as nothing was
-  applied since; otherwise a revert without a trial is refused. Saving the layout on screen
+  record is left where it is. A trial whose revert was asked for before the deadline is
+  never reported as timed out, however late it is taken back or if it cannot be. A revert
+  asked for after the trial was already taken back, because its time was up or because the
+  daemon finished an earlier revert, succeeds and says which, as long as nothing was applied
+  since; otherwise a revert without a trial is refused. Where the record's path is a
+  directory, the error says to remove it. Saving the layout on screen
   (`crabrandr save`) changes no display, so it does not go through the daemon: it writes the
   profile store, which the daemon reads anew for every apply (it keeps no copy of the
   profiles), so the next apply or match sees the saved profile.

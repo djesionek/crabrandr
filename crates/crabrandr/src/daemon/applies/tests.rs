@@ -907,12 +907,9 @@ async fn assert_applies_again(daemon: &Daemon, display: &FakeDisplay) {
     assert_eq!(error_code(&answer), "invalid_state", "{answer}");
 }
 
-/// A pending revert whose record `spoil` makes useless for good before the display is
-/// back: the trial ends with its layout shown, and the daemon takes applies again.
-fn a_pending_revert_without_a_usable_record_ends_the_trial(
-    spoil: impl FnOnce(&std::path::Path),
-    why: &str,
-) {
+/// A pending revert whose record `spoil` loses before the display is back: the trial is
+/// taken back all the same, from the daemon's copy of the layout before.
+fn a_pending_revert_with_a_lost_record_is_taken_back(spoil: impl FnOnce(&std::path::Path)) {
     let dir = TempDir::new();
     let display = laptop_only();
     let reachable = Arc::new(AtomicBool::new(true));
@@ -923,33 +920,35 @@ fn a_pending_revert_without_a_usable_record_ends_the_trial(
         spoil(&journal);
         reachable.store(true, SeqCst);
 
-        assert_revert_failed(&mut daemon, &dir, why).await;
-        assert!(
-            shows(&display, &extended_resolved()),
-            "the trial is still shown"
-        );
-        assert_applies_again(&daemon, &display).await;
+        assert_taken_back(&mut daemon, &display).await;
+        assert_eq!(daemon.applies.revert_failed(), None);
+        assert!(!journal.is_file(), "no record is left behind");
+        assert!(profile_names(&dir).is_empty(), "the trial is not saved");
     });
 }
 
 #[test]
-fn a_pending_revert_whose_record_is_gone_ends_the_trial() {
-    a_pending_revert_without_a_usable_record_ends_the_trial(
-        |journal| std::fs::remove_file(journal).unwrap(),
-        "the layout before it is unknown: its record is gone",
-    );
+fn a_pending_revert_whose_record_is_gone_is_taken_back() {
+    a_pending_revert_with_a_lost_record_is_taken_back(|journal| {
+        std::fs::remove_file(journal).unwrap();
+    });
 }
 
 #[test]
-fn a_pending_revert_whose_record_is_not_parsable_ends_the_trial() {
-    a_pending_revert_without_a_usable_record_ends_the_trial(
-        |journal| std::fs::write(journal, "not a record").unwrap(),
-        "the layout before it is unknown: its record is unusable",
-    );
+fn a_pending_revert_whose_record_is_not_parsable_is_taken_back() {
+    a_pending_revert_with_a_lost_record_is_taken_back(|journal| {
+        std::fs::write(journal, "not a record").unwrap();
+    });
+}
+
+/// Puts a directory where the record was.
+fn make_record_a_directory(journal: &std::path::Path) {
+    std::fs::remove_file(journal).unwrap();
+    std::fs::create_dir(journal).unwrap();
 }
 
 #[test]
-fn a_pending_revert_whose_record_is_a_directory_ends_the_trial() {
+fn a_pending_revert_whose_record_is_a_directory_is_taken_back() {
     let dir = TempDir::new();
     let display = laptop_only();
     let reachable = Arc::new(AtomicBool::new(true));
@@ -957,43 +956,69 @@ fn a_pending_revert_whose_record_is_a_directory_ends_the_trial() {
     let journal = dir.path().join("state").join(JOURNAL_FILE);
     in_virtual_time(async {
         let mut daemon = pending_revert(config, &display, &reachable).await;
-        std::fs::remove_file(&journal).unwrap();
-        std::fs::create_dir(&journal).unwrap();
+        make_record_a_directory(&journal);
         reachable.store(true, SeqCst);
 
-        assert_revert_failed(&mut daemon, &dir, "is not a file").await;
-        assert!(
-            shows(&display, &extended_resolved()),
-            "the trial is still shown"
-        );
-        // The daemon takes the apply, but without a record nothing is applied (R-X11-3),
-        // and the answer names what is in the way.
-        let answer = daemon.apply(laptop()).await;
+        assert_taken_back(&mut daemon, &display).await;
+        // Without a record nothing more is applied (R-X11-3), and the answer says what
+        // to do about what is in the way.
+        let answer = daemon.apply(extended()).await;
         assert_eq!(error_code(&answer), "internal", "{answer}");
-        let message = answer["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains(&*journal.to_string_lossy()) && message.contains("directory"),
-            "{message}"
+        assert_eq!(
+            answer["error"]["message"],
+            format!(
+                "apply record: {}: it is a directory; remove it",
+                journal.display()
+            ),
+            "{answer}"
         );
-        assert!(shows(&display, &extended_resolved()));
+        assert!(shows(&display, &laptop_resolved()));
 
         std::fs::remove_dir(&journal).unwrap();
-        assert_applies_again(&daemon, &display).await;
+        assert_eq!(daemon.apply(extended()).await["result"]["saved"], true);
     });
 }
 
 #[test]
-fn a_pending_revert_whose_record_is_a_fifo_ends_the_trial() {
+fn a_trial_whose_layout_before_fails_and_whose_record_is_a_directory_says_to_remove_it() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    let journal = dir.path().join("state").join(JOURNAL_FILE);
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        make_record_a_directory(&journal);
+        fail_the_layout_before(&display);
+        reachable.store(true, SeqCst);
+
+        // The layout before cannot be had: the trial ends, though the path cannot be
+        // cleared, and the message says how to.
+        let message = assert_revert_failed(
+            &mut daemon,
+            &dir,
+            "the layout before it could not be applied again: ",
+        )
+        .await;
+        assert!(
+            message.contains(&format!(
+                "{}: it is a directory; remove it",
+                journal.display()
+            )),
+            "{message}"
+        );
+    });
+}
+
+#[test]
+fn a_pending_revert_whose_record_is_a_fifo_is_taken_back() {
     // In a thread of its own: a read that blocks fails the test instead of hanging it.
     let (sender, receiver) = std::sync::mpsc::channel();
     let test = std::thread::spawn(move || {
-        a_pending_revert_without_a_usable_record_ends_the_trial(
-            |journal| {
-                std::fs::remove_file(journal).unwrap();
-                rustix::fs::mkfifoat(rustix::fs::CWD, journal, rustix::fs::Mode::RWXU).unwrap();
-            },
-            "is not a file",
-        );
+        a_pending_revert_with_a_lost_record_is_taken_back(|journal| {
+            std::fs::remove_file(journal).unwrap();
+            rustix::fs::mkfifoat(rustix::fs::CWD, journal, rustix::fs::Mode::RWXU).unwrap();
+        });
         sender.send(()).unwrap();
     });
     // A panic in the test drops the sender: that is reported by the join, not as a block.
@@ -1007,17 +1032,100 @@ fn a_pending_revert_whose_record_is_a_fifo_ends_the_trial() {
 }
 
 #[test]
-fn a_trial_that_cannot_be_taken_back_still_gets_an_output_lit() {
+fn a_record_on_disk_counts_before_the_copy_in_memory() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    let state = dir.path().join("state");
+    // Not the layout before the trial: the external monitor alone.
+    let newer = ResolvedLayout {
+        outputs: [
+            (ConnectorName::new("eDP-1"), OutputConfig::Disabled),
+            (
+                ConnectorName::new("DP-1"),
+                crate::testutil::enabled(0, true),
+            ),
+        ]
+        .into(),
+    };
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        recovery::ApplyJournal::new(&state)
+            .write(&ApplyRecord {
+                kind: RecordKind::Trial,
+                previous: newer.clone(),
+                target: extended_resolved(),
+            })
+            .unwrap();
+        reachable.store(true, SeqCst);
+
+        assert_eq!(daemon.next_event().await["event"], "trial_ended");
+        assert!(shows(&display, &newer), "the record on disk was not used");
+    });
+}
+
+#[test]
+fn the_copy_in_memory_is_of_the_trial_that_is_running() {
     let dir = TempDir::new();
     let display = laptop_only();
     let reachable = Arc::new(AtomicBool::new(true));
     let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
     let journal = dir.path().join("state").join(JOURNAL_FILE);
     in_virtual_time(async {
-        let mut daemon = pending_revert(config, &display, &reachable).await;
+        // The first trial starts from the panel alone.
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(10).await;
+        daemon.applies.confirm(3).await;
+        // The second starts from both outputs, and tries the panel alone.
+        let params = TrialApplyParams {
+            target: Target::Layout { layout: laptop() },
+            timeout_secs: 10,
+        };
+        daemon.applies.trial_apply(4, params).await;
+        daemon.events();
+        reachable.store(false, SeqCst);
+        display.drop_connection();
+        assert_eq!(daemon.next_event().await["event"], "apply_failed");
         std::fs::remove_file(&journal).unwrap();
+        reachable.store(true, SeqCst);
+
+        assert_eq!(daemon.next_event().await["event"], "trial_ended");
+        assert!(shows(&display, &extended_resolved()));
+    });
+}
+
+#[test]
+fn the_copy_in_memory_is_not_applied_once_the_layout_before_came_back() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let fail_on = Arc::new(AtomicUsize::new(0));
+    let config = failing_query_config(&dir, &display, reachable.clone(), fail_on.clone());
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        fail_on.store(2, SeqCst);
+        reachable.store(true, SeqCst);
+        assert_still_pending(&mut daemon, "cannot check that an output is lit").await;
+        // Someone else changes the screen; the record went with the layout before.
+        display.backend().apply(&extended_resolved()).unwrap();
+        fail_on.store(0, SeqCst);
+
+        assert_eq!(daemon.next_event().await["event"], "trial_ended");
+        assert!(shows(&display, &extended_resolved()));
+    });
+}
+
+#[test]
+fn a_trial_that_cannot_be_taken_back_still_gets_an_output_lit() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
         // While the display is away, the panel goes off and the external monitor, then
-        // the only output lit, goes.
+        // the only output lit, goes: the layout before, which names it, cannot be had.
         let external_only = ResolvedLayout {
             outputs: [
                 (ConnectorName::new("eDP-1"), OutputConfig::Disabled),
@@ -1032,7 +1140,12 @@ fn a_trial_that_cannot_be_taken_back_still_gets_an_output_lit() {
         display.remove(&ConnectorName::new("DP-1"));
         reachable.store(true, SeqCst);
 
-        let message = assert_revert_failed(&mut daemon, &dir, "its record is gone").await;
+        let message = assert_revert_failed(
+            &mut daemon,
+            &dir,
+            "the layout before it could not be applied again: ",
+        )
+        .await;
         assert!(
             message.ends_with("; no output was lit; switched on eDP-1"),
             "{message}"
@@ -1180,34 +1293,18 @@ fn an_apply_of_the_daemon_ends_what_a_late_revert_may_take_back() {
 }
 
 #[test]
-fn a_pending_revert_whose_record_is_not_utf8_ends_the_trial() {
-    a_pending_revert_without_a_usable_record_ends_the_trial(
-        |journal| std::fs::write(journal, [0xff, 0xfe, 0x00, 0xff]).unwrap(),
-        "the layout before it is unknown: its record is unusable",
-    );
+fn a_pending_revert_whose_record_is_not_utf8_is_taken_back() {
+    a_pending_revert_with_a_lost_record_is_taken_back(|journal| {
+        std::fs::write(journal, [0xff, 0xfe, 0x00, 0xff]).unwrap();
+    });
 }
 
 #[test]
-fn a_pending_revert_whose_state_directory_is_a_file_ends_the_trial() {
-    let dir = TempDir::new();
-    let display = laptop_only();
-    let reachable = Arc::new(AtomicBool::new(true));
-    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
-    let state = dir.path().join("state");
-    in_virtual_time(async {
-        let mut daemon = pending_revert(config, &display, &reachable).await;
-        std::fs::remove_dir_all(&state).unwrap();
-        std::fs::write(&state, "not a directory").unwrap();
-        reachable.store(true, SeqCst);
-
-        assert_revert_failed(&mut daemon, &dir, "cannot exist").await;
-        assert!(
-            shows(&display, &extended_resolved()),
-            "the trial is still shown"
-        );
-        std::fs::remove_file(&state).unwrap();
-        std::fs::create_dir(&state).unwrap();
-        assert_applies_again(&daemon, &display).await;
+fn a_pending_revert_whose_state_directory_is_a_file_is_taken_back() {
+    a_pending_revert_with_a_lost_record_is_taken_back(|journal| {
+        let state = journal.parent().unwrap();
+        std::fs::remove_dir_all(state).unwrap();
+        std::fs::write(state, "not a directory").unwrap();
     });
 }
 
@@ -1429,8 +1526,7 @@ fn a_finished_revert_leaves_nothing_for_the_next_trial() {
         assert_eq!(daemon.next_event().await["event"], "apply_failed");
         std::fs::remove_file(&journal).unwrap();
         reachable.store(true, SeqCst);
-        assert_revert_failed(&mut daemon, &dir, "its record is gone").await;
-        assert!(shows(&display, &extended_resolved()));
+        assert_taken_back(&mut daemon, &display).await;
     });
 }
 
@@ -1674,7 +1770,7 @@ fn a_pending_revert_that_loses_the_connection_after_the_layout_before_is_back_en
 }
 
 #[test]
-fn a_revert_whose_rollback_failed_and_that_loses_the_connection_after_the_layout_before_is_back_ends_timed_out()
+fn a_revert_whose_rollback_failed_and_that_loses_the_connection_after_the_layout_before_is_back_ends_reverted()
  {
     let dir = TempDir::new();
     let display = laptop_only();
@@ -1702,11 +1798,129 @@ fn a_revert_whose_rollback_failed_and_that_loses_the_connection_after_the_layout
         assert!(!journal_exists(&dir));
 
         // The next try finds no record, but knows the layout before is back.
-        assert_taken_back(&mut daemon, &display).await;
+        assert_reverted_as_asked(&mut daemon, &display).await;
         assert_eq!(daemon.applies.revert_failed(), None);
         let events = daemon.events();
         assert!(events.is_empty(), "{events:?}");
     });
+}
+
+/// [`assert_taken_back`] for a revert the user asked for before the deadline: nothing
+/// says the time was up.
+async fn assert_reverted_as_asked(daemon: &mut Daemon, display: &FakeDisplay) {
+    assert_eq!(
+        daemon.next_event().await,
+        json!({"event": "trial_ended", "outcome": "reverted"})
+    );
+    assert!(!daemon.applies.revert_pending());
+    assert!(!daemon.applies.revert_asked());
+    assert!(shows(display, &laptop_resolved()));
+    let answer = json_of(daemon.applies.revert(8).await);
+    assert_eq!(
+        answer["result"]["warnings"],
+        json!(["the trial was already taken back, as asked"]),
+        "{answer}"
+    );
+}
+
+#[test]
+fn a_revert_asked_in_time_that_lost_the_connection_is_not_called_a_time_out() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(10).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        reachable.store(false, SeqCst);
+        display.drop_connection();
+        let answer = json_of(daemon.applies.revert(5).await);
+        assert_eq!(error_code(&answer), "apply_failed", "{answer}");
+        assert_eq!(daemon.next_event().await["event"], "apply_failed");
+        assert!(daemon.applies.revert_pending());
+        assert!(daemon.applies.revert_asked());
+        // The deadline passing while it is pending changes nothing about that.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(daemon.applies.revert_asked());
+        reachable.store(true, SeqCst);
+        assert_reverted_as_asked(&mut daemon, &display).await;
+
+        // The next trial starts with nothing asked.
+        daemon.trial(10).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        reachable.store(false, SeqCst);
+        display.drop_connection();
+        assert_eq!(daemon.next_event().await["event"], "apply_failed");
+        assert!(daemon.applies.revert_pending());
+        assert!(!daemon.applies.revert_asked());
+        reachable.store(true, SeqCst);
+        assert_taken_back(&mut daemon, &display).await;
+    });
+}
+
+#[test]
+fn a_revert_asked_in_time_with_the_display_away_is_not_called_a_time_out() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(10).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        reachable.store(false, SeqCst);
+        display.drop_connection();
+        // Something else finds the connection lost, so the revert has to connect.
+        assert!(daemon.applies.subscribe().await.is_err());
+        let answer = json_of(daemon.applies.revert(5).await);
+        assert_eq!(error_code(&answer), "internal", "{answer}");
+        assert!(!daemon.applies.revert_asked(), "nothing is pending yet");
+        // The timer finds the display away.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(daemon.applies.revert_pending());
+        assert!(daemon.applies.revert_asked());
+        reachable.store(true, SeqCst);
+        assert_reverted_as_asked(&mut daemon, &display).await;
+    });
+}
+
+#[test]
+fn a_revert_asked_after_the_deadline_leaves_a_time_out_a_time_out() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        let answer = json_of(daemon.applies.revert(5).await);
+        assert_eq!(error_code(&answer), "internal", "{answer}");
+        assert!(!daemon.applies.revert_asked());
+        reachable.store(true, SeqCst);
+        assert_taken_back(&mut daemon, &display).await;
+    });
+}
+
+#[test]
+fn a_requested_revert_that_fails_is_not_called_a_time_out_in_status() {
+    let runtime = TempDir::new();
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let daemon =
+        TestDaemon::start_with_display(&runtime.socket(), display_config(dir.path(), &display))
+            .unwrap();
+    let mut client = Client::connect(&runtime.socket()).unwrap().unwrap();
+    client.hello().unwrap();
+    client
+        .trial_apply(Target::Layout { layout: extended() }, 180)
+        .unwrap();
+    assert!(!client.status().unwrap().revert_asked);
+    fail_the_layout_before(&display);
+    client.revert().unwrap_err();
+    let status = client.status().unwrap();
+    assert!(status.revert_failed.is_some(), "{status:?}");
+    assert!(status.revert_asked, "{status:?}");
+    drop(daemon);
 }
 
 /// Makes the record a link to itself, which no one can read, and returns what it held.
@@ -1765,14 +1979,14 @@ fn the_bound_for_an_unread_record_starts_again_with_each_trial() {
     let config = flaky_config(&dir, &display, reachable.clone(), Arc::default());
     let journal = dir.path().join("state").join(JOURNAL_FILE);
     in_virtual_time(async {
-        // The first trial's record is unread for a while, then gone: the trial ends.
+        // The first trial's record is unread for a while, then gone: the trial is taken
+        // back from memory.
         let mut daemon = pending_revert(config, &display, &reachable).await;
         make_record_unreadable(&journal);
         reachable.store(true, SeqCst);
         assert_still_pending(&mut daemon, "the apply record could not be read").await;
         std::fs::remove_file(&journal).unwrap();
-        assert_revert_failed(&mut daemon, &dir, "its record is gone").await;
-        assert_applies_again(&daemon, &display).await;
+        assert_taken_back(&mut daemon, &display).await;
         tokio::time::sleep(UNREAD_LIMIT * 2).await;
         daemon.events();
 

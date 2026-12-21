@@ -123,7 +123,14 @@ impl ApplyJournal {
         }
     }
 
+    /// `source` with the record's path; for a directory there, what to do about it instead
+    /// of what the system call said.
     fn io_error(&self, source: io::Error) -> JournalError {
+        let source = if fs::metadata(&self.path).is_ok_and(|m| m.is_dir()) {
+            io::Error::new(source.kind(), "it is a directory; remove it")
+        } else {
+            source
+        };
         JournalError::Io {
             path: self.path.clone(),
             source,

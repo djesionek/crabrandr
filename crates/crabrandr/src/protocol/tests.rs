@@ -240,6 +240,7 @@ fn ok_response_shapes() {
                     trial: true,
                     revert_pending: true,
                     revert_failed: None,
+                    revert_asked: false,
                 },
             ),
             json!({"id": 2, "result": {
@@ -256,6 +257,7 @@ fn ok_response_shapes() {
                     trial: false,
                     revert_pending: false,
                     revert_failed: None,
+                    revert_asked: false,
                 },
             ),
             json!({"id": 3, "result": {"setup": null, "paused": true, "paused_since": 1_700_000_000, "trial": false}}),
@@ -270,6 +272,7 @@ fn ok_response_shapes() {
                     trial: false,
                     revert_pending: false,
                     revert_failed: Some("its record is gone".into()),
+                    revert_asked: false,
                 },
             ),
             json!({"id": 5, "result": {"setup": null, "paused": false, "trial": false,

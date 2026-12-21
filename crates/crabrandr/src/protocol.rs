@@ -167,14 +167,19 @@ pub struct StatusResult {
     /// A trial apply is waiting for `confirm` or `revert`, or, with `revert_pending`, for
     /// the display to be taken back.
     pub trial: bool,
-    /// The trial's time is up, but the display cannot be reached to take it back; that
-    /// happens as soon as it can. Sent only when true.
+    /// The trial is to be taken back (its time is up, or a `revert` asked), but the display
+    /// cannot be reached to do it; that happens as soon as it can. Sent only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revert_pending: bool,
-    /// The last trial could not be taken back and never will be (its record is gone or
-    /// unusable): its layout is still shown. Says why; sent until something is applied.
+    /// The last trial could not be taken back and never will be (the layout before it
+    /// cannot be applied, say): its layout is still shown. Says why; sent until something is applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert_failed: Option<String>,
+    /// What `revert_pending` or `revert_failed` is about was asked for by a `revert` before
+    /// the trial's deadline, so it is not put down to the time being up. Sent only when
+    /// true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revert_asked: bool,
 }
 
 /// The result of `apply`, and of a `confirm` that kept the trial's layout.

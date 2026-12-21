@@ -605,6 +605,7 @@ async fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
                 trial: shared.applies.as_ref().is_some_and(Applies::trial_running),
                 revert_pending: shared.applies.as_ref().is_some_and(Applies::revert_pending),
                 revert_failed: shared.applies.as_ref().and_then(Applies::revert_failed),
+                revert_asked: shared.applies.as_ref().is_some_and(Applies::revert_asked),
             },
         ),
         Call::Pause(_) => pause_answer(id, shared.pause.pause(PAUSE_WAIT).await),
