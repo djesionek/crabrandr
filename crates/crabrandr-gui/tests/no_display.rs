@@ -34,3 +34,23 @@ fn with_an_unreachable_display_it_says_why_and_fails() {
     // A socket path that cannot exist: nothing below /dev/null can be created.
     assert_refused(&run(Some("/dev/null/no-x-server:0")));
 }
+
+#[test]
+fn the_chooser_without_a_display_says_why_and_fails() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crabrandr-gui"));
+    command.env_clear().arg("chooser");
+    assert_refused(&command.output().unwrap());
+}
+
+#[test]
+fn unknown_arguments_are_refused() {
+    for args in [&["editr"][..], &["chooser", "extra"]] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_crabrandr-gui"));
+        let output = command.env_clear().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "usage: crabrandr-gui [chooser]\n"
+        );
+    }
+}

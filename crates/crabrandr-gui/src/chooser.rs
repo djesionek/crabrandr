@@ -1,0 +1,465 @@
+//! The chooser popup (R-CHO-2): the matching profiles, the presets and "open editor", picked
+//! with the arrow or number keys and Enter. Escape or closing the window changes nothing.
+//!
+//! [`Chooser::update`] decides what a message does and answers with an [`Effect`]; nothing
+//! else applies, saves or starts anything. A chosen layout is applied through the
+//! [`Session`] with saving asked for, as the CLI does (R-CHO-4, R-PROF-7).
+//!
+//! # Floating and centred under i3
+//!
+//! i3 floats a window whose size hints give the same minimum and maximum size, and centres a
+//! floating window that asks for no position. [`window_settings`] asks for exactly that, so
+//! no i3 configuration is needed.
+
+use std::{process::Stdio, sync::Arc};
+
+use anyhow::Context;
+use crabrandr::{cli::Current, client::ApplyOutcome, engine::LayoutSource};
+use crabrandr_core::{
+    preset::{Preset, generate, generate_all},
+    store::ProfileStore,
+};
+use iced::{
+    Application, Element, Length, Program, Size, Subscription, Task, Theme,
+    keyboard::{self, Key as Pressed, key::Named},
+    system,
+    theme::Mode as Appearance,
+    widget::{column, container, text},
+    window,
+};
+
+use crate::{app::theme_of, session::Session};
+
+/// The rows shown at once. The window cannot be resized, so a longer list scrolls with the
+/// selection.
+const ROWS: usize = 10;
+
+/// One entry of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    /// A saved profile for the setup connected now.
+    Profile(String),
+    Preset(Preset),
+    Editor,
+}
+
+impl Item {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Profile(name) => format!("Profile: {name}"),
+            Self::Preset(preset) => match preset {
+                Preset::ExtendRight => "Extend right",
+                Preset::ExtendLeft => "Extend left",
+                Preset::ExtendAbove => "Extend above",
+                Preset::Mirror => "Mirror",
+                Preset::ExternalOnly => "External only",
+                Preset::InternalOnly => "Internal only",
+            }
+            .to_owned(),
+            Self::Editor => "Open editor".to_owned(),
+        }
+    }
+}
+
+/// What there is to choose from, and what the user should know about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choices {
+    pub items: Vec<Item>,
+    pub notices: Vec<String>,
+}
+
+/// The connected setup, read now.
+fn current(session: &Session) -> anyhow::Result<Current> {
+    let backend = (session.connect)()?;
+    Current::read(
+        backend.as_ref(),
+        (session.lid)(),
+        session.settings.lid_aware,
+    )
+}
+
+/// The profiles of the connected setup by name, then the presets that apply to it, then the
+/// editor. Reads only.
+pub fn choices(session: &Session) -> anyhow::Result<Choices> {
+    let current = current(session)?;
+    let profiles = ProfileStore::new(&session.store_root)
+        .profiles()
+        .list()
+        .context("cannot read profiles")?;
+    let mut items: Vec<Item> = profiles
+        .items
+        .iter()
+        .filter(|stored| stored.value.fingerprint == current.fingerprint.fingerprint)
+        .map(|stored| Item::Profile(stored.value.name.clone()))
+        .collect();
+    items.extend(
+        generate_all(&current.preset_monitors(), (session.lid)())
+            .into_iter()
+            .filter(|(_, layout)| layout.is_ok())
+            .map(|(preset, _)| Item::Preset(preset)),
+    );
+    items.push(Item::Editor);
+    let notices = profiles
+        .problems
+        .iter()
+        .map(|(name, _)| format!("cannot read the profile file {name}.toml"))
+        .collect();
+    Ok(Choices { items, notices })
+}
+
+/// Applies a profile or a preset and saves it for the setup (R-CHO-4). A preset is made
+/// from the monitors connected at this moment, not at the time of the listing.
+pub fn apply(session: &Session, item: &Item) -> anyhow::Result<ApplyOutcome> {
+    let source = match item {
+        Item::Profile(name) => LayoutSource::Profile(name.clone()),
+        Item::Preset(preset) => {
+            let monitors = current(session)?.preset_monitors();
+            let layout = generate(*preset, &monitors, (session.lid)())
+                .with_context(|| format!("cannot apply the preset `{preset}`"))?;
+            LayoutSource::Layout(layout)
+        }
+        Item::Editor => anyhow::bail!("the editor is not a layout"),
+    };
+    session.apply(source, true)
+}
+
+/// A key the chooser acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    /// 1 to 9, the number in front of an entry.
+    Number(u8),
+    Enter,
+    Escape,
+}
+
+/// The chooser's key for a keyboard event. Keys held with Ctrl, Alt or the logo key belong
+/// to someone else, and a held Enter applies once.
+fn key_of(event: keyboard::Event) -> Option<Key> {
+    let keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        modifiers,
+        repeat,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    // Some layouts type the digits of the top row only with Shift: either form counts.
+    let digit = |key: &Pressed| match key.as_ref() {
+        Pressed::Character(c) => c.parse::<u8>().ok().filter(|n| (1..=9).contains(n)),
+        _ => None,
+    };
+    if let Some(number) = digit(&modified_key).or_else(|| digit(&key)) {
+        return Some(Key::Number(number));
+    }
+    match key {
+        Pressed::Named(Named::ArrowUp) => Some(Key::Up),
+        Pressed::Named(Named::ArrowDown) => Some(Key::Down),
+        Pressed::Named(Named::Enter) if !repeat => Some(Key::Enter),
+        Pressed::Named(Named::Escape) => Some(Key::Escape),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// The answer to the listing at the start.
+    Listed(Result<Choices, String>),
+    Key(Key),
+    /// The window manager asks the window to close.
+    CloseRequested,
+    Applied(Result<ApplyOutcome, String>),
+    EditorStarted(Result<(), String>),
+    AppearanceChanged(Appearance),
+}
+
+/// What [`Chooser::update`] asks to be done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Nothing,
+    /// Apply this profile or preset.
+    Apply(Item),
+    OpenEditor,
+    Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Phase {
+    Listing,
+    Choosing,
+    /// An apply or the start of the editor is under way; the window stays until it ends.
+    Busy,
+    /// Applied, with warnings to read before the window closes.
+    Done(Vec<String>),
+}
+
+#[derive(Debug)]
+pub struct Chooser {
+    phase: Phase,
+    items: Vec<Item>,
+    selected: usize,
+    notices: Vec<String>,
+    /// Why the last choice failed.
+    error: Option<String>,
+    appearance: Appearance,
+}
+
+impl Default for Chooser {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Listing,
+            items: Vec::new(),
+            selected: 0,
+            notices: Vec::new(),
+            error: None,
+            appearance: Appearance::None,
+        }
+    }
+}
+
+impl Chooser {
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// The entry Enter would take.
+    pub fn selected(&self) -> Option<&Item> {
+        self.items.get(self.selected)
+    }
+
+    pub fn update(&mut self, message: Message) -> Effect {
+        match message {
+            Message::Listed(listed) => {
+                self.phase = Phase::Choosing;
+                match listed {
+                    Ok(choices) => {
+                        self.items = choices.items;
+                        self.notices = choices.notices;
+                    }
+                    // Without a list the editor is still on offer.
+                    Err(error) => {
+                        self.items = vec![Item::Editor];
+                        self.error = Some(error);
+                    }
+                }
+                self.selected = 0;
+                Effect::Nothing
+            }
+            Message::Key(key) => self.press(key),
+            // Closing in the middle of an apply would cut it off.
+            Message::CloseRequested if self.phase == Phase::Busy => Effect::Nothing,
+            Message::CloseRequested => Effect::Close,
+            Message::Applied(Ok(outcome)) if outcome.warnings.is_empty() => Effect::Close,
+            Message::Applied(Ok(outcome)) => {
+                self.phase = Phase::Done(outcome.warnings);
+                Effect::Nothing
+            }
+            Message::EditorStarted(Ok(())) => Effect::Close,
+            Message::Applied(Err(error)) | Message::EditorStarted(Err(error)) => {
+                self.phase = Phase::Choosing;
+                self.error = Some(error);
+                Effect::Nothing
+            }
+            Message::AppearanceChanged(appearance) => {
+                self.appearance = appearance;
+                Effect::Nothing
+            }
+        }
+    }
+
+    fn press(&mut self, key: Key) -> Effect {
+        match (&self.phase, key) {
+            (Phase::Busy, _) => {}
+            (_, Key::Escape) | (Phase::Done(_), Key::Enter) => return Effect::Close,
+            (Phase::Choosing, Key::Up) => {
+                let last = self.items.len().saturating_sub(1);
+                self.selected = self.selected.checked_sub(1).unwrap_or(last);
+            }
+            (Phase::Choosing, Key::Down) => {
+                self.selected = (self.selected + 1) % self.items.len().max(1);
+            }
+            (Phase::Choosing, Key::Number(number)) => {
+                let index = usize::from(number).wrapping_sub(1);
+                if index < self.items.len() {
+                    self.selected = index;
+                }
+            }
+            (Phase::Choosing, Key::Enter) => {
+                if let Some(item) = self.selected().cloned() {
+                    self.phase = Phase::Busy;
+                    self.error = None;
+                    return match item {
+                        Item::Editor => Effect::OpenEditor,
+                        item => Effect::Apply(item),
+                    };
+                }
+            }
+            _ => {}
+        }
+        Effect::Nothing
+    }
+
+    pub fn theme(&self) -> Theme {
+        theme_of(self.appearance)
+    }
+
+    /// The text of the window, one line each.
+    pub fn lines(&self) -> Vec<String> {
+        match &self.phase {
+            Phase::Listing => vec!["Reading the display…".to_owned()],
+            Phase::Done(warnings) => {
+                let mut lines = vec!["Applied, with warnings:".to_owned()];
+                lines.extend(warnings.iter().cloned());
+                lines.push("Press Enter or Escape to close.".to_owned());
+                lines
+            }
+            Phase::Choosing | Phase::Busy => {
+                let mut lines: Vec<String> = self.error.iter().cloned().collect();
+                lines.extend(self.notices.iter().cloned());
+                if self.phase == Phase::Busy {
+                    lines.push("Applying…".to_owned());
+                }
+                let first = first_row(self.selected, self.items.len());
+                for (index, item) in self.items.iter().enumerate().skip(first).take(ROWS) {
+                    let mark = if index == self.selected { '▶' } else { ' ' };
+                    let number = match index {
+                        0..9 => (index + 1).to_string(),
+                        _ => " ".to_owned(),
+                    };
+                    lines.push(format!("{mark} {number}  {}", item.label()));
+                }
+                lines
+            }
+        }
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let lines = self.lines().into_iter().map(|line| text(line).into());
+        container(column(lines).spacing(6))
+            .padding(16)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            keyboard::listen().filter_map(|event| key_of(event).map(Message::Key)),
+            window::close_requests().map(|_| Message::CloseRequested),
+            system::theme_changes().map(Message::AppearanceChanged),
+        ])
+    }
+}
+
+/// The first of the [`ROWS`] rows shown, so that `selected` is among them.
+fn first_row(selected: usize, len: usize) -> usize {
+    selected
+        .saturating_sub(ROWS - 1)
+        .min(len.saturating_sub(ROWS))
+}
+
+/// Starts the editor, which is this program without arguments, as a process of its own:
+/// it gets an ordinary window, and the popup can close.
+pub type Editor = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+fn start_editor() -> Result<(), String> {
+    let start = || -> std::io::Result<()> {
+        std::process::Command::new(std::env::current_exe()?)
+            .stdin(Stdio::null())
+            .spawn()?;
+        Ok(())
+    };
+    start().map_err(|error| format!("cannot start the editor: {error}"))
+}
+
+/// Runs `work` on a thread of its own, so a slow display or daemon does not freeze the
+/// window.
+async fn blocking<T: Send + 'static>(
+    session: Arc<Session>,
+    work: impl FnOnce(&Session) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(move || work(&session).map_err(|error| format!("{error:#}")))
+        .await
+        .unwrap_or_else(|error| Err(format!("the task failed: {error}")))
+}
+
+/// Carries out what [`Chooser::update`] asked for.
+fn perform(
+    effect: Effect,
+    session: &Result<Arc<Session>, String>,
+    editor: &Editor,
+) -> Task<Message> {
+    match effect {
+        Effect::Nothing => Task::none(),
+        Effect::Apply(item) => match session {
+            Ok(session) => Task::perform(
+                blocking(Arc::clone(session), move |session| apply(session, &item)),
+                Message::Applied,
+            ),
+            Err(error) => Task::done(Message::Applied(Err(error.clone()))),
+        },
+        Effect::OpenEditor => Task::done(Message::EditorStarted(editor())),
+        Effect::Close => iced::exit(),
+    }
+}
+
+/// The state at the start, and what is asked for at once.
+fn boot(session: &Result<Arc<Session>, String>) -> (Chooser, Task<Message>) {
+    let appearance = system::theme().map(Message::AppearanceChanged);
+    let listed = match session {
+        Ok(session) => Task::perform(blocking(Arc::clone(session), choices), Message::Listed),
+        Err(error) => Task::done(Message::Listed(Err(error.clone()))),
+    };
+    (Chooser::default(), Task::batch([appearance, listed]))
+}
+
+/// The window of the popup: small, of a fixed size and with no position of its own, which
+/// makes i3 float and centre it (see the module documentation). A request to close arrives
+/// as a message, so that it can wait for an apply.
+pub fn window_settings() -> window::Settings {
+    let size = Size::new(420.0, 420.0);
+    window::Settings {
+        size,
+        min_size: Some(size),
+        max_size: Some(size),
+        resizable: false,
+        position: window::Position::Default,
+        exit_on_close_request: false,
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "crabrandr-chooser".to_owned(),
+            ..Default::default()
+        },
+        ..window::Settings::default()
+    }
+}
+
+/// Everything iced is told about the popup. Building it opens nothing.
+fn application(
+    session: Result<Arc<Session>, String>,
+    editor: Editor,
+) -> Application<impl Program<State = Chooser, Message = Message, Theme = Theme>> {
+    let booted = session.clone();
+    iced::application(
+        move || boot(&booted),
+        move |chooser: &mut Chooser, message| perform(chooser.update(message), &session, &editor),
+        Chooser::view,
+    )
+    .title("crabrandr chooser")
+    .window(window_settings())
+    .theme(Chooser::theme)
+    .subscription(Chooser::subscription)
+}
+
+/// Opens the popup and runs until it closes.
+pub fn run(session: Result<Arc<Session>, String>) -> iced::Result {
+    application(session, Arc::new(start_editor)).run()
+}
+
+#[cfg(test)]
+mod tests;
