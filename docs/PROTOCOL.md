@@ -233,6 +233,7 @@ The daemon answers every method above. The match-and-apply loop (M2-05) fills `s
 `status`, sends `setup_changed`, and applies the matching profile by itself (`applied` by
 `daemon`); a setup without a profile gets the preset of `on_unknown_setup = "preset:<name>"`
 (`applied` by `daemon` with `profile: null`) and nothing otherwise, as there is no chooser to
-open yet (R-DMN-2). Requests to apply send
+open yet (R-DMN-2). If no output is lit then, the daemon switches one on (SPEC §7 case 7,
+not while paused), with no event. Requests to apply send
 `applied`, `apply_failed`, `trial_started` and `trial_ended`; `pause` and `resume` send
 `paused` and `resumed`.

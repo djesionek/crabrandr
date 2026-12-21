@@ -171,9 +171,12 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   R-CHO-1; another name is rejected as an invalid configuration value. The preset is applied
   like a matching profile (pause, trial, global hooks) and is not saved, as the user did not
   choose it (R-PROF-7): the setup stays unknown. A preset that cannot be generated for the
-  setup changes nothing and is logged once per look at the setup. Where no chooser can be
-  opened, `chooser` is logged and behaves like `nothing`. A profile file that cannot be read
-  matches nothing: `on_unknown_setup` still applies, with a warning.
+  setup changes nothing. Where no chooser can be opened, `chooser` behaves like `nothing`.
+  While any profile file cannot be read, no preset is applied to a setup no profile matches:
+  that file might be the profile for this setup (as in R-PROF-7). When nothing is applied
+  the daemon says why, naming the unreadable files, once per setup: a later look at the same
+  setup says it again only if the reason changed or the setup got a layout in between. If no
+  output is then lit, §7 case 7 applies.
 - **R-DMN-3** The daemon does nothing if the current layout already equals the profile's, or
   the preset's for an unknown setup.
 - **R-DMN-4** Hooks: per profile and globally, `pre_apply` and `post_apply` commands. They
@@ -450,7 +453,10 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
    An unknown lid state (no logind) counts as open here, unlike in the fingerprint
    (R-PROF-3), so a laptop never stays dark for want of logind. The same check runs at
    every start whatever else case 11 found, and after every failed revert of a trial
-   (R-DMN-7) or failed re-apply of a previous layout (case 11).
+   (R-DMN-7) or failed re-apply of a previous layout (case 11). The daemon also runs it after
+   a look at a setup that no profile matches and no preset is applied to (R-DMN-2). That
+   check is an apply of the daemon's own: while paused it is held back and owed on resume
+   (R-DMN-5).
 8. i3 restarts in place → container ids change; windows are matched by X11 window id
    (R-WM-4).
 9. User moved windows deliberately while another profile was active → they return to the

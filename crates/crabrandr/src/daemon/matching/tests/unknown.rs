@@ -360,17 +360,226 @@ fn a_failed_preset_apply_is_not_tried_again_for_the_same_setup() {
     });
 }
 
-#[test]
-fn an_unreadable_profile_does_not_keep_the_preset_away() {
-    let dir = TempDir::new();
-    let profiles = dir.path().join("config").join("profiles");
+/// Writes a profile file that cannot be read.
+fn break_a_profile(store: &std::path::Path) {
+    let profiles = store.join("profiles");
     std::fs::create_dir_all(&profiles).unwrap();
     std::fs::write(profiles.join("broken.toml"), "not a profile").unwrap();
+}
+
+/// Unplugs `DP-1` and plugs it in again, switched off, in two bursts.
+async fn replug(daemon: &mut Daemon, display: &FakeDisplay) {
+    display.disconnect(&ConnectorName::new("DP-1"));
+    daemon.no_apply().await;
+    display.connect(monitor_1());
+    daemon.no_apply().await;
+}
+
+#[test]
+fn no_preset_while_a_profile_file_cannot_be_read() {
+    let dir = TempDir::new();
+    break_a_profile(&dir.path().join("config"));
+    // The setup may well be the broken profile's, with its layout on screen.
+    let display = laptop_only();
+    display.backend().apply(&extended_resolved()).unwrap();
+    let hooks = HookRecorder::default();
+    let mut config = config(&dir, &display, preset(Preset::ExtendLeft));
+    config.hooks.pre_apply = vec!["pre".to_owned()];
+    config.runner = Box::new(hooks.clone());
+    in_virtual_time(async {
+        let (logs, _guard) = Logs::capture();
+        let mut daemon = Daemon::start(config).await;
+        let look = daemon.look().await;
+        assert!(
+            matches!(
+                &look,
+                Ok(Matched::Unknown {
+                    fallback: NoLayout::UnreadableProfiles,
+                    ..
+                })
+            ),
+            "{look:?}"
+        );
+        daemon.no_apply().await;
+        assert_eq!(display.applied(), [extended_resolved()]);
+        assert!(hooks.calls().is_empty());
+        let lines = logs.unknown_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("WARN"), "{lines:?}");
+        assert!(lines[0].contains("broken.toml"), "{lines:?}");
+    });
+}
+
+#[test]
+fn a_profile_file_that_breaks_during_the_hooks_stops_the_preset() {
+    #[derive(Clone)]
+    struct Break(std::path::PathBuf);
+    impl ProcessRunner for Break {
+        fn run(&self, _: &CommandSpec, _: Duration) -> std::io::Result<ProcessResult> {
+            break_a_profile(&self.0);
+            Ok(exited())
+        }
+    }
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let mut config = config(&dir, &display, preset(Preset::ExtendLeft));
+    config.hooks.pre_apply = vec!["pre".to_owned()];
+    config.runner = Box::new(Break(dir.path().join("config")));
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(config).await;
+        let look = daemon.look().await;
+        assert!(
+            matches!(
+                &look,
+                Ok(Matched::Unknown {
+                    fallback: NoLayout::UnreadableProfiles,
+                    ..
+                })
+            ),
+            "{look:?}"
+        );
+        assert!(display.applied().is_empty());
+    });
+}
+
+#[test]
+fn nothing_applied_is_said_once_per_setup() {
+    let dir = TempDir::new();
     let display = laptop_only();
     in_virtual_time(async {
-        let config = config(&dir, &display, preset(Preset::ExtendLeft));
+        let (logs, _guard) = Logs::capture();
+        let config = config(&dir, &display, OnUnknownSetup::Nothing);
+        let mut daemon = Daemon::start(config).await;
+        daemon.no_apply().await;
+        for _ in 0..3 {
+            replug(&mut daemon, &display).await;
+        }
+        // One line for the panel with the monitor, one for the panel alone.
+        let lines = logs.unknown_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+
+        // Another reason is news.
+        break_a_profile(&dir.path().join("config"));
+        replug(&mut daemon, &display).await;
+        let lines = logs.unknown_lines();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+    });
+}
+
+#[test]
+fn a_setup_that_got_a_layout_is_said_again() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let (logs, _guard) = Logs::capture();
+        let config = config(&dir, &display, OnUnknownSetup::Nothing);
+        let mut daemon = Daemon::start(config).await;
+        daemon.no_apply().await;
+        assert_eq!(logs.unknown_lines().len(), 1);
+
+        // The setup gets a profile, then loses it.
+        let name = save_profile(&dir, &laptop_only(), extended());
+        display.disconnect(&ConnectorName::new("DP-1"));
+        daemon.no_apply().await;
+        display.connect(monitor_1());
+        daemon.applied(&name).await;
+        daemon.no_apply().await;
+        ProfileStore::new(dir.path().join("config"))
+            .profiles()
+            .delete(&name)
+            .unwrap();
+        replug(&mut daemon, &display).await;
+        let lines = logs.unknown_lines();
+        // Alone, with the monitor, and with it again after the profile.
+        assert_eq!(lines.len(), 3, "{lines:?}");
+    });
+}
+
+/// `external-only` on the laptop, then the monitor goes: the preset is refused for the
+/// panel alone, and the panel is off.
+async fn on_the_external_only(daemon: &mut Daemon, display: &FakeDisplay) {
+    applied_preset(daemon).await;
+    daemon.no_apply().await;
+    let outputs = display.backend().query().unwrap();
+    let panel = outputs.iter().find(|o| o.connector.is_internal()).unwrap();
+    assert!(!panel.current.is_enabled());
+}
+
+#[test]
+fn a_dark_screen_after_nothing_is_applied_gets_the_panel() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let config = config(&dir, &display, preset(Preset::ExternalOnly));
+        let mut daemon = Daemon::start(config).await;
+        on_the_external_only(&mut daemon, &display).await;
+        display.disconnect(&ConnectorName::new("DP-1"));
+        daemon.no_apply().await;
+        assert!(shows(&display, &full_panel_resolved()));
+        assert_eq!(display.applied().len(), 2, "the preset and the rescue");
+    });
+}
+
+#[test]
+fn while_paused_the_dark_screen_check_waits_for_resume() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let config = config(&dir, &display, preset(Preset::ExternalOnly));
+        let mut daemon = Daemon::start(config).await;
+        on_the_external_only(&mut daemon, &display).await;
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        display.disconnect(&ConnectorName::new("DP-1"));
+        daemon.no_apply().await;
+        assert_eq!(display.applied().len(), 1, "nothing while paused");
+
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert!(shows(&display, &full_panel_resolved()));
+    });
+}
+
+/// Leaves `DP-1` offering only 1280x720 during the first `pre_apply` hook.
+#[derive(Clone)]
+struct NewModes {
+    display: FakeDisplay,
+    done: Arc<AtomicBool>,
+}
+
+impl ProcessRunner for NewModes {
+    fn run(&self, _: &CommandSpec, _: Duration) -> std::io::Result<ProcessResult> {
+        if !self.done.swap(true, SeqCst) {
+            let mut monitor = monitor_1();
+            monitor.modes = vec![mode(1280, 720)];
+            monitor.preferred_mode = Some(mode(1280, 720));
+            self.display.disconnect(&monitor.connector);
+            self.display.connect(monitor);
+        }
+        Ok(exited())
+    }
+}
+
+#[test]
+fn the_preset_is_made_for_what_the_monitors_offer_after_the_hooks() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let mut config = config(&dir, &display, preset(Preset::ExtendLeft));
+    config.hooks.pre_apply = vec!["pre".to_owned()];
+    config.runner = Box::new(NewModes {
+        display: display.clone(),
+        done: Arc::default(),
+    });
+    in_virtual_time(async {
         let mut daemon = Daemon::start(config).await;
         applied_preset(&mut daemon).await;
-        assert!(shows(&display, &left_of_panel("DP-1")));
+        let applied = display.applied();
+        let outputs = &applied[0].outputs;
+        assert!(
+            matches!(
+                outputs[&ConnectorName::new("DP-1")],
+                OutputConfig::Enabled(settings) if settings.mode == mode(1280, 720).into()
+            ),
+            "{outputs:?}"
+        );
     });
 }

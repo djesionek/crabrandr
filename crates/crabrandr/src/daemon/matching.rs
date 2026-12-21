@@ -47,7 +47,9 @@
 //! when the setup differs. If nothing is owed, resuming applies nothing.
 //!
 //! A setup no profile matches gets the preset of `on_unknown_setup = "preset:<name>"`,
-//! through the same checks as a profile, and nothing otherwise (R-DMN-2). The preset is not
+//! through the same checks as a profile, and nothing otherwise (R-DMN-2); no preset while a
+//! profile file cannot be read. If no output is then lit, one is switched on (SPEC §7 case
+//! 7), unless paused. The preset is not
 //! saved, so the setup stays unknown; what keeps it from being applied over and over is
 //! what holds for a profile: nothing while the setup is unchanged or the layout is shown.
 //!
@@ -62,7 +64,7 @@
 //! then after [`RETRY_FIRST`], doubling up to [`RETRY_MAX`]. A subscription that lasts
 //! [`RETRY_MAX`] starts the waits from the beginning again.
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{collections::HashMap, sync::Arc, thread, time::Duration};
 
 use crabrandr_core::{
     backend::{BackendError, BackendEvent, EventReceiver},
@@ -232,6 +234,9 @@ pub struct MatchLoop {
     intake: Intake,
     /// The fingerprint of the setup last looked at.
     last: Option<Fingerprint>,
+    /// What was last logged about each setup that nothing is applied to, so each is said
+    /// once.
+    said: HashMap<Fingerprint, (Vec<String>, NoLayout)>,
     /// Where every look is reported, in tests.
     looks: Option<mpsc::UnboundedSender<Look>>,
 }
@@ -244,6 +249,7 @@ impl MatchLoop {
             config,
             intake: Intake::Thread,
             last: None,
+            said: HashMap::new(),
             looks: None,
         }
     }
@@ -366,6 +372,14 @@ impl MatchLoop {
         if let Some(setup) = attempt.setup {
             self.last = Some(setup);
         }
+        // A setup that got a layout is news again when it next gets none.
+        if let Ok(
+            Matched::Applied { .. } | Matched::AlreadyShown { .. } | Matched::PresetShown { .. },
+        ) = &attempt.result
+            && let Some(setup) = &self.last
+        {
+            self.said.remove(setup);
+        }
         let after = match &attempt.result {
             Ok(Matched::Applied { profile, .. }) => {
                 match profile {
@@ -386,7 +400,12 @@ impl MatchLoop {
                 unreadable,
                 fallback,
             }) => {
-                log_unknown(unreadable, fallback);
+                let said = (unreadable.clone(), fallback.clone());
+                if self.last.clone().is_none_or(|setup| {
+                    self.said.insert(setup, said.clone()).as_ref() != Some(&said)
+                }) {
+                    log_unknown(unreadable, fallback);
+                }
                 After::Done
             }
             Ok(Matched::SameSetup) => After::Done,
@@ -423,19 +442,23 @@ impl MatchLoop {
     }
 }
 
-/// The one line about a setup without a profile that nothing is applied to.
+/// The one line about a setup without a profile that no layout is applied to.
 fn log_unknown(unreadable: &[String], fallback: &NoLayout) {
     let why = match fallback {
-        NoLayout::Nothing => String::new(),
+        NoLayout::Nothing | NoLayout::UnreadableProfiles => String::new(),
         NoLayout::NoChooser => " (the daemon cannot open the chooser)".to_owned(),
         NoLayout::PresetRefused { preset, error } => {
             format!(" (the preset `{preset}` cannot be used: {error})")
         }
     };
     if !unreadable.is_empty() {
+        let files: Vec<String> = unreadable
+            .iter()
+            .map(|name| format!("{name}.toml"))
+            .collect();
         tracing::warn!(
-            ?unreadable,
-            "no profile for this setup, and some profiles cannot be read; nothing applied{why}"
+            ?files,
+            "no profile for this setup, and some profile files cannot be read; nothing applied{why}"
         );
     } else if matches!(fallback, NoLayout::PresetRefused { .. }) {
         tracing::warn!("no profile for this setup; nothing applied{why}");

@@ -256,7 +256,7 @@ pub enum Matched {
     },
     /// The profile's layout is on screen already (R-DMN-3); no hook ran.
     AlreadyShown { profile: String },
-    /// No profile matches the setup and nothing is applied; `fallback` says why.
+    /// No profile matches the setup and no layout is applied for it; `fallback` says why.
     /// `unreadable` names the profile files that could not be read: one of them may be
     /// this setup's.
     Unknown {
@@ -282,6 +282,9 @@ pub enum NoLayout {
     Nothing,
     /// `on_unknown_setup = "chooser"`, and there is no chooser the engine could open.
     NoChooser,
+    /// A preset is configured, but a profile file cannot be read and might be this
+    /// setup's (see [`Matched::Unknown`]).
+    UnreadableProfiles,
     /// The preset cannot be generated for this setup.
     PresetRefused { preset: Preset, error: PresetError },
 }
@@ -289,10 +292,7 @@ pub enum NoLayout {
 /// What [`Engine::apply_matching_gated`] sets out to apply.
 enum Wanted {
     Profile(String),
-    Preset {
-        preset: Preset,
-        unreadable: Vec<String>,
-    },
+    Preset(Preset),
 }
 
 /// What [`Engine::apply_matching_gated`] found and did.
@@ -719,7 +719,7 @@ impl Engine {
                     OnUnknownSetup::Chooser => Err(NoLayout::NoChooser),
                 };
                 match fallback {
-                    Ok(preset) => Wanted::Preset { preset, unreadable },
+                    Ok(preset) => Wanted::Preset(preset),
                     Err(fallback) => {
                         return Ok(Matched::Unknown {
                             unreadable,
@@ -737,19 +737,11 @@ impl Engine {
         if recovery::shows(&outputs, &prepared.target) {
             return Ok(match wanted {
                 Wanted::Profile(profile) => Matched::AlreadyShown { profile },
-                Wanted::Preset { preset, .. } => Matched::PresetShown { preset },
+                Wanted::Preset(preset) => Matched::PresetShown { preset },
             });
         }
         if held_back() {
             return Err(EngineError::NotStarted);
-        }
-        if let Wanted::Preset { unreadable, .. } = &wanted
-            && !unreadable.is_empty()
-        {
-            tracing::warn!(
-                ?unreadable,
-                "some profiles cannot be read, so the setup counts as unknown"
-            );
         }
         if self
             .hooks
@@ -761,10 +753,11 @@ impl Engine {
             if now.fingerprint != fingerprint {
                 return Ok(match wanted {
                     Wanted::Profile(profile) => Matched::SetupChanged { profile },
-                    Wanted::Preset { preset, .. } => Matched::SetupChangedBeforePreset { preset },
+                    Wanted::Preset(preset) => Matched::SetupChangedBeforePreset { preset },
                 });
             }
-            // The hooks may have changed what the monitors offer: a preset is made anew.
+            // The hooks may have changed what the monitors offer, or the profile files: a
+            // preset is checked and made anew.
             request = match self.request_for(&wanted, &outputs, lid)? {
                 Ok(request) => request,
                 Err(unknown) => return Ok(unknown),
@@ -782,7 +775,7 @@ impl Engine {
         Ok(Matched::Applied {
             profile: match wanted {
                 Wanted::Profile(profile) => Some(profile),
-                Wanted::Preset { .. } => None,
+                Wanted::Preset(_) => None,
             },
             applied: applied?,
         })
@@ -824,7 +817,8 @@ impl Engine {
     }
 
     /// The apply of what is `wanted` for `outputs`, never saved. `Err` in the `Ok` is the
-    /// answer when there is nothing to apply: the preset is refused for these monitors.
+    /// answer when there is nothing to apply: the preset is refused for these monitors, or
+    /// a profile file cannot be read.
     fn request_for(
         &self,
         wanted: &Wanted,
@@ -833,7 +827,14 @@ impl Engine {
     ) -> Result<Result<ApplyRequest, Matched>, EngineError> {
         let source = match wanted {
             Wanted::Profile(name) => LayoutSource::Profile(name.clone()),
-            Wanted::Preset { preset, unreadable } => {
+            Wanted::Preset(preset) => {
+                let listing = self.store.profiles().list().map_err(EngineError::Source)?;
+                if !listing.problems.is_empty() {
+                    return Ok(Err(Matched::Unknown {
+                        unreadable: listing.problems.into_iter().map(|(name, _)| name).collect(),
+                        fallback: NoLayout::UnreadableProfiles,
+                    }));
+                }
                 let (setup, _) = fingerprint(outputs, lid, self.settings.lid_aware)?;
                 // In the order `crabrandr preset` uses: by connector.
                 let mut connected: Vec<&Output> = outputs
@@ -858,7 +859,7 @@ impl Engine {
                     Ok(layout) => LayoutSource::Layout(layout),
                     Err(error) => {
                         return Ok(Err(Matched::Unknown {
-                            unreadable: unreadable.clone(),
+                            unreadable: Vec::new(),
                             fallback: NoLayout::PresetRefused {
                                 preset: *preset,
                                 error,
@@ -1143,6 +1144,24 @@ impl Engine {
             rescue,
             record_problem,
         })
+    }
+
+    /// The check for a dark screen (SPEC §7 case 7) as the daemon makes it after a look
+    /// that applies nothing: when no connected output is lit, `gate` is asked for leave and
+    /// one output is switched on. A refusal is [`EngineError::NotStarted`]. `gate` is not
+    /// called while an output is lit.
+    pub fn rescue_gated<G>(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+        gate: impl FnOnce() -> Option<G>,
+    ) -> Result<Option<Rescue>, EngineError> {
+        let outputs = backend.query().map_err(EngineError::Query)?;
+        if recovery::rescue_layout(&outputs, lid).is_none() {
+            return Ok(None);
+        }
+        let _held = gate().ok_or(EngineError::NotStarted)?;
+        self.rescue(backend, lid)
     }
 
     /// Queries, and switches one output on if no connected output is (SPEC §7 case 7).
