@@ -262,7 +262,18 @@ impl Client {
     /// the daemon may still apply.
     fn apply_call<T: DeserializeOwned>(&mut self, call: Call) -> anyhow::Result<T> {
         if self.reported_bound.is_some() {
-            self.hello()?;
+            // Nothing is sent but the `hello`, so a failure here applies nothing.
+            self.hello().map_err(|error| {
+                if timed_out(&error) {
+                    anyhow::anyhow!(
+                        "the daemon did not answer within {} s; the request to apply was not \
+                         sent, so nothing was applied",
+                        whole_seconds(self.timeout)
+                    )
+                } else {
+                    error.context("the request to apply was not sent")
+                }
+            })?;
         }
         let wait = match self.reported_bound {
             Some(bound) => self.timeout.saturating_add(bound),
@@ -327,11 +338,11 @@ pub fn pause_timeout(timeout: Duration) -> Duration {
 }
 
 /// How long a client with the usual `timeout` waits for the answer to a request that may
-/// apply, when the daemon is too old to report it in `hello`: the apply itself and one queued before it, each its hooks (`hook_wait`, see
-/// [`hook_wait`]) plus `apply_bound` for the rest ([`PAUSE_WAIT`], as `pause` assumes).
-/// It assumes the daemon's hooks are those of the configuration file as it is now (the
-/// daemon reads it at its start) and at most one apply queued ahead. Saturates instead of
-/// overflowing for a huge `hook_timeout_s`.
+/// apply, when the daemon is too old to report it in `hello`: the apply itself and one
+/// queued before it, each its hooks (`hook_wait`, see [`hook_wait`]) plus `apply_bound` for
+/// the rest ([`PAUSE_WAIT`], as `pause` assumes). It assumes the daemon's hooks are those of
+/// the configuration file as it is now (the daemon reads it at its start) and at most one
+/// apply queued ahead. Saturates instead of overflowing for a huge `hook_timeout_s`.
 pub fn apply_timeout(timeout: Duration, hook_wait: Duration, apply_bound: Duration) -> Duration {
     timeout.saturating_add(hook_wait.saturating_add(apply_bound).saturating_mul(2))
 }

@@ -699,6 +699,42 @@ fn a_rename_that_cannot_succeed_leaves_the_file_where_it_is() {
 
 #[cfg(unix)]
 #[test]
+fn a_link_to_what_is_not_a_regular_file_is_a_problem_and_never_waited_for() {
+    let tmp = TempDir::new();
+    let store = tmp.store();
+    store.profiles().create(profile("good", "fp")).unwrap();
+    let fifo = tmp.0.join("fifo");
+    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RWXU).unwrap();
+    std::os::unix::fs::symlink(&fifo, tmp.0.join("profiles/pipe.toml")).unwrap();
+    std::os::unix::fs::symlink(&tmp.0, tmp.0.join("profiles/dir.toml")).unwrap();
+
+    // In a thread of its own: a read that blocks fails the test instead of hanging it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = store.clone();
+    std::thread::spawn(move || {
+        let listing = reader.profiles().list();
+        let load = reader.profiles().load("pipe");
+        let save = reader.profiles().create(profile("pipe", "fp"));
+        let _ = sender.send((listing, load, save));
+    });
+    let (listing, load, save) = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("reading a link to a FIFO blocked");
+    let listing = listing.unwrap();
+    assert_eq!(names(&listing), ["good"]);
+    let [(first, _), (second, _)] = listing.problems.as_slice() else {
+        panic!("{:?}", listing.problems);
+    };
+    assert_eq!((first.as_str(), second.as_str()), ("dir", "pipe"));
+    assert!(
+        matches!(&load, Err(StoreError::Io { source, .. }) if source.to_string() == "not a file"),
+        "{load:?}"
+    );
+    assert!(matches!(save, Err(StoreError::Io { .. })), "{save:?}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_symlink_to_a_missing_file_is_reported_and_its_name_is_taken() {
     use std::os::unix::fs::symlink;
 

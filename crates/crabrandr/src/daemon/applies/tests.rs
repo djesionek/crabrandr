@@ -2540,6 +2540,28 @@ fn the_client_waits_as_long_as_the_daemon_says_its_longer_hooks_take() {
     daemon.stop();
 }
 
+/// A profile file that is a link to a FIFO would wait for a writer when read: `hello` must
+/// not wait with it, nor `status` and `pause`, which a client asks for after it.
+#[test]
+fn a_profile_file_that_links_to_a_fifo_does_not_hold_up_hello() {
+    let runtime = TempDir::new();
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let profiles = dir.path().join("config").join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    let fifo = dir.path().join("fifo");
+    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RWXU).unwrap();
+    std::os::unix::fs::symlink(&fifo, profiles.join("pipe.toml")).unwrap();
+    let (daemon, _) = slow_daemon(&runtime, &dir, &display, Duration::from_millis(300));
+
+    let mut client = Client::connect(&runtime.socket()).unwrap().unwrap();
+    client.set_timeout(Duration::from_secs(3)).unwrap();
+    // The bound counts the profile as one without hooks.
+    assert_eq!(reported_bound(&mut client), 2 * WITH_TWO_HOOKS);
+    client.status().unwrap();
+    daemon.stop();
+}
+
 #[test]
 fn the_client_waits_for_two_applies_queued_ahead() {
     let runtime = TempDir::new();
@@ -2690,6 +2712,40 @@ fn the_bound_is_asked_again_right_before_the_apply() {
 
     drop(client);
     assert_eq!(asked.join().unwrap(), ["hello", "hello", "apply"]);
+}
+
+#[test]
+fn an_unanswered_second_hello_says_that_the_request_was_not_sent() {
+    use std::io::{BufRead, Write};
+    let runtime = TempDir::new();
+    let listener = std::os::unix::net::UnixListener::bind(runtime.socket()).unwrap();
+    let asked = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut methods = Vec::new();
+        for line in std::io::BufReader::new(stream.try_clone().unwrap()).lines() {
+            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            methods.push(request["method"].as_str().unwrap().to_owned());
+            // The first `hello` is answered with a bound, the second one never.
+            if methods.len() == 1 {
+                let result = json!({"version": 1, "daemon": "0.0.0", "apply_bound_ms": 1});
+                let _ = writeln!(stream, "{}", json!({"id": request["id"], "result": result}));
+            }
+        }
+        methods
+    });
+    let mut client = impatient_client(&runtime.socket());
+
+    let error = client
+        .apply(Target::Layout { layout: extended() }, false)
+        .unwrap_err();
+
+    assert_eq!(
+        format!("{error:#}"),
+        "the daemon did not answer within 1 s; the request to apply was not sent, \
+         so nothing was applied"
+    );
+    drop(client);
+    assert_eq!(asked.join().unwrap(), ["hello", "hello"]);
 }
 
 #[test]

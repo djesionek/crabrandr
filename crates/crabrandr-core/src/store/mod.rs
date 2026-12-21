@@ -221,7 +221,7 @@ impl<T: Record> Collection<T> {
 
     fn read(&self, name: &str, path: &Path) -> Result<Stored<T>, StoreError> {
         name::validate(name)?;
-        let text = match fs::read_to_string(path) {
+        let text = match read_text(path) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(if exists(path).unwrap_or(false) {
@@ -275,7 +275,7 @@ impl<T: Record> Collection<T> {
         let name = stored.value.name().to_owned();
         let path = self.path_of(&name)?;
         let text = self.render(stored)?;
-        let current = match fs::read_to_string(&path) {
+        let current = match read_text(&path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(io_error(&path, e)),
@@ -437,6 +437,31 @@ fn io_error(path: &Path, source: io::Error) -> StoreError {
         path: path.to_owned(),
         source,
     }
+}
+
+/// The text of the regular file at `path`, a link to one followed. Anything else, a FIFO
+/// or a link to one included, is an error and not waited for: the daemon reads every
+/// profile to bound its answers, and opening a FIFO without `NONBLOCK` would wait for a
+/// writer. The type is asked of what was opened, so nothing can swap the path in between.
+fn read_text(path: &Path) -> io::Result<String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read;
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let mut file = match rustix::io::retry_on_intr(|| rustix::fs::open(path, flags, Mode::empty()))
+    {
+        Ok(fd) => fs::File::from(fd),
+        // A socket, say, cannot be opened at all.
+        Err(_) if fs::metadata(path).is_ok_and(|m| !m.is_file()) => {
+            return Err(io::Error::other("not a file"));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// Whether something, a dangling symbolic link included, is at `path`.
