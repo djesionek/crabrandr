@@ -3153,3 +3153,33 @@ fn a_take_back_that_lost_the_connection_before_the_deadline_is_not_called_a_time
         assert_reverted_early(&mut daemon, &display).await;
     });
 }
+
+#[test]
+fn a_revert_that_itself_takes_back_an_early_pending_trial_succeeds() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let fail_on = Arc::new(AtomicUsize::new(0));
+    let config = failing_query_config(&dir, &display, reachable, fail_on.clone());
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(180).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        display.drop_connection();
+        assert!(daemon.applies.subscribe().await.is_err());
+        fail_on.store(1, SeqCst);
+        assert!(daemon.applies.subscribe().await.is_err());
+        tokio::time::sleep(Duration::from_secs(201)).await;
+        assert!(daemon.applies.revert_pending());
+        fail_on.store(0, SeqCst);
+
+        let answer = json_of(daemon.applies.revert(7).await);
+        assert!(answer.get("error").is_none(), "{answer}");
+        assert!(
+            answer["result"]
+                .get("warnings")
+                .is_none_or(|w| w == &json!([]))
+        );
+        assert_reverted_early(&mut daemon, &display).await;
+    });
+}

@@ -50,7 +50,8 @@
 //! ([`MatchLoop`](super::MatchLoop)), through [`Applies::subscribe`].
 //!
 //! One case does not wait for that loop: a trial whose time is up while the display cannot
-//! be reached (or whose revert lost the connection) is *revert pending*. The daemon tries to
+//! be reached (or whose revert lost the connection), or which the daemon began to take back
+//! after a lost connection and could not yet, is *revert pending*. The daemon tries to
 //! connect every [`REVERT_RETRY`] until it can, and the recovery then takes the trial back
 //! (`trial_ended` with `timed_out`, or `reverted` if a `revert` asked before the deadline or
 //! taking the trial back began before it).
@@ -188,8 +189,8 @@ struct Worker {
     clock: RuntimeClock,
     /// The fingerprint of the setup the running trial was applied to, for `confirm`.
     trial_fingerprint: Option<String>,
-    /// A trial's time is up (or its revert lost the connection) and taking it back waits
-    /// for the display; see the module docs.
+    /// Taking a trial back waits for the display: its time is up, its revert lost the
+    /// connection, or a try after a lost connection did not work. See the module docs.
     revert_pending: bool,
     /// Taking back the trial not yet over began before its deadline (a lost connection,
     /// say): however long it takes, it is not put down to its time being up.
@@ -1514,6 +1515,7 @@ impl Applies {
             if worker.kept.as_ref().is_some_and(|kept| now < kept.deadline) {
                 worker.asked_back = true;
             }
+            let was_pending = worker.revert_pending;
             if let Err(error) = worker.ensure_backend() {
                 return Outcome::answer(no_display(id, error));
             }
@@ -1543,6 +1545,11 @@ impl Applies {
                 // The trial ended without its revert: its layout is still shown.
                 Err(EngineError::NoTrial) if worker.revert_failed.is_some() => {
                     revert_failed(id, worker.revert_failed.as_deref())
+                }
+                // Reaching the display for this `revert` took back the pending trial.
+                Err(EngineError::NoTrial) if was_pending && !worker.revert_pending => {
+                    let warnings = Vec::new();
+                    Outcome::answer(Response::ok(id, &RevertResult { warnings }))
                 }
                 Err(error @ EngineError::Apply { .. }) => {
                     let ended = worker.take_back_failed(&error, TrialOutcome::Reverted);

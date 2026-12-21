@@ -227,17 +227,9 @@ pub(super) fn daemon_line(daemon: &DaemonReport) -> String {
                 None => "active".to_owned(),
             },
             match &d.status.revert_failed {
-                _ if d.status.revert_pending && d.status.revert_asked => {
-                    ", trial revert pending".to_owned()
-                }
-                _ if d.status.revert_pending => {
-                    ", trial apply timed out, revert pending".to_owned()
-                }
+                _ if d.status.revert_pending => ", trial revert pending".to_owned(),
                 _ if d.status.trial => ", trial apply pending".to_owned(),
-                Some(why) if d.status.revert_asked => {
-                    format!(", trial not taken back ({why})")
-                }
-                Some(why) => format!(", trial apply timed out, not taken back ({why})"),
+                Some(why) => format!(", trial not taken back ({why})"),
                 None => String::new(),
             },
         ),
