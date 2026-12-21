@@ -327,6 +327,23 @@ fn a_window_closing_while_keeping_hears_whether_the_layout_was_saved() {
 }
 
 #[test]
+fn a_keep_that_fails_on_a_layout_taken_back_leaves_the_edits() {
+    for ended in [Ended::TimedOut(Vec::new()), Ended::Reverted(Vec::new())] {
+        let mut app = loaded();
+        running(&mut app, Instant::now() + Duration::from_secs(15));
+        app.update(Message::Ask(Ask::Keep));
+        app.update(Message::CloseRequested);
+        app.update(Message::Trial(Update::Ended(ended)));
+
+        let late = Err(Failure::plain("too late: the time was up"));
+        let effect = app.update(Message::Answered(Ask::Keep, late));
+
+        assert!(matches!(effect, Effect::Nothing), "{effect:?}");
+        assert_eq!(app.dialog().unwrap().title, "Not kept");
+    }
+}
+
+#[test]
 fn a_keep_that_fails_after_the_wait_keeps_the_window_open_on_a_running_trial() {
     let mut app = loaded();
     running(&mut app, Instant::now() + Duration::from_secs(15));

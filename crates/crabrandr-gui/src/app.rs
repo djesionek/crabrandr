@@ -192,7 +192,7 @@ pub struct App {
     overdue: bool,
     /// The trial ended while the window waited to close and Keep was not yet answered: the
     /// answer is waited for, as it may say that the layout was not saved.
-    keep_unanswered: bool,
+    keep_unanswered: Option<bool>,
     /// The list of profiles is shown in place of the editor.
     listing: bool,
     profiles: profiles::Panel,
@@ -222,7 +222,7 @@ impl App {
             closing: false,
             close_asked: None,
             overdue: false,
-            keep_unanswered: false,
+            keep_unanswered: None,
             listing: false,
             profiles: profiles::Panel::default(),
             scripts: scripts::Panel::new(
@@ -440,7 +440,7 @@ impl App {
                 }
                 let reload = self.ended(ended);
                 if self.closing && keeping {
-                    self.keep_unanswered = true;
+                    self.keep_unanswered = Some(reload);
                     return Effect::Nothing;
                 }
                 if !self.closing && reload {
@@ -595,10 +595,14 @@ impl App {
         if let Trial::Running { asked, .. } = &mut self.trial {
             *asked = None;
         }
-        if !std::mem::take(&mut self.keep_unanswered) {
-            Effect::Nothing
-        } else if self.closing {
+        // Set when the trial ended first: whether its end has the monitors read again.
+        let Some(reload) = self.keep_unanswered.take() else {
+            return Effect::Nothing;
+        };
+        if self.closing {
             Effect::Exit
+        } else if !reload {
+            Effect::Nothing
         } else if self.listing {
             Effect::ReloadAll
         } else {

@@ -454,8 +454,9 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   once it has ended. It stays open if the trial ends other than kept or taken back, so
   that this can be read; so it does if the apply is refused or fails, the monitors turn
   out changed, or a Keep or take-back fails. A Keep not yet answered when the trial ends
-  is waited for, as the answer may say that the layout was not saved. A daemon or display
-  that hangs may never end a trial: after 10 s the window says so, and what then happens
+  is waited for, as the answer may say that the layout was not saved. A Keep that fails
+  on a layout already taken back leaves the edits in the editor. A daemon or display that
+  hangs may never end a trial: after 10 s the window says so, and what then happens
   to the trial (R-GUI-6), and the next close request quits; a trial that only starts after
   that gets 10 s of its own. The same holds for an import or export that does not finish.
   The window never quits on its own.
