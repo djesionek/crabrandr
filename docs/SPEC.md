@@ -277,14 +277,24 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   until the apply under way has finished, so neither a second daemon nor a CLI apply runs
   recovery (§7 case 11) beside it. This covers every apply: asked for, automatic, the
   revert of a trial whose time is up and the recovery at start. From then on the daemon
-  starts no apply, those already queued included, and serves no client: open connections
-  are closed, so the client of the running apply gets no answer, and a client that
-  connects during the wait is not served (it times out, or sees the connection close; it
-  does not apply by itself). The wait is at most 30 s, hooks included; a second SIGINT or
-  SIGTERM ends it at once. An apply that has not finished when the wait ends, a hanging
-  display or hook say, is abandoned: the daemon logs it
+  starts no apply, those already queued included, except the revert described next, and
+  serves no client: open connections are closed, so the client of the running apply gets no
+  answer, and a client that connects during the wait is not served (it times out, or sees
+  the connection close; it does not apply by itself).
+  A trial that is not confirmed does not outlive the daemon that times it: once no apply is
+  under way, the daemon takes back a running trial, one started by the apply it waited for
+  included, and one whose revert is pending (R-DMN-7), before it exits. A confirmed trial,
+  and one that already ended, is left alone. Like any revert it runs no hooks and saves
+  nothing. A connection found lost is replaced once, at once. If the display still cannot
+  be reached, the record of §7 case 11 stays, the daemon logs one line saying so, and the
+  next start or CLI apply takes the trial back. A revert that fails with the display
+  reachable ends as in R-DMN-7.
+  The wait and this revert together take at most 30 s, hooks included; a second SIGINT or
+  SIGTERM ends it at once. An apply or a revert that has not finished when the wait ends, a
+  hanging display or hook say, is abandoned: the daemon logs it
   and exits. What is left behind: the record of §7 case 11, if the apply had got as far as
-  changing the screen, which the next start or CLI apply takes back; the screen as the
+  changing the screen, or a trial was not yet taken back, which the next start or CLI apply
+  takes back; the screen as the
   apply left it, possibly partly applied; a layout applied but not yet saved stays unsaved;
   the socket file, which the next daemon replaces; a running hook process, unless the
   service manager ends it. The lock is let go only by the end of the process.

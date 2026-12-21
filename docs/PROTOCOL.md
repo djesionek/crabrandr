@@ -12,8 +12,9 @@ inaccessible to group and others (mode 700). The daemon and every client check t
 refuse otherwise, with an error that names the directory. The daemon takes an exclusive lock
 on `crabrandr.lock` next to the socket for its whole life (so only one daemon runs), replaces
 a stale socket, and removes the socket on exit only while it is still the file it created.
-Told to stop, the daemon closes its connections and waits for a running apply, at most 30
-seconds, before it removes the socket and lets the lock go; an apply it has to abandon
+Told to stop, the daemon closes its connections, waits for a running apply and takes back an
+unconfirmed trial, together at most 30 seconds, before it removes the socket and lets the
+lock go; an apply or revert it has to abandon
 leaves both to the end of the process. A second SIGINT or SIGTERM ends the wait at once (SPEC
 R-DMN-8).
 
@@ -97,8 +98,10 @@ answer is `invalid_state`. One trial runs at a time, and no other apply runs bes
 `invalid_state`. One exception: a `revert` after the trial was taken back because its time was
 up (also once a pending revert went through), with nothing applied since, succeeds, with the
 warning `the trial was already taken back: its time was up`; it applies nothing and sends no
-event. The trial is kept in the apply record (SPEC §7 case 11), so a daemon that
-goes down during a trial takes it back at its next start, before it serves anyone. Applies
+event. A daemon told to stop during a trial takes it back before it exits, with no event, as
+its connections are closed by then (SPEC R-DMN-8). The trial is also kept in the apply record
+(SPEC §7 case 11): a daemon that crashes during a trial, or cannot reach the display when it
+stops, takes it back at its next start, before it serves anyone. Applies
 run one at a time in the order they arrive. A client waits for the answer to a request that
 may apply for its usual timeout plus twice what one apply may take: the 30 seconds of `pause`
 below, plus every hook the apply may run, each for `hook_timeout_s` (at least 1) and 0.5

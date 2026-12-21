@@ -30,8 +30,11 @@
 //!
 //! # Shutdown
 //!
-//! [`Applies::stop`] waits, for a bounded time, for the engine call under way, and lets no
-//! further one start: whatever queued for the engine never gets it.
+//! [`Applies::stop`] waits for the engine call under way and lets no further one start:
+//! whatever queued for the engine never gets it. It then takes back a trial that nobody has
+//! confirmed, or whose revert is pending, as a daemon that is gone cannot time it (R-DMN-8).
+//! A display that cannot be reached leaves the trial's record for the next start. Waiting
+//! and reverting share one bounded time.
 //!
 //! # The connection to the display
 //!
@@ -395,6 +398,41 @@ impl Worker {
         )))
     }
 
+    /// Takes back the unconfirmed trial of a daemon that is stopping: a running one, or one
+    /// whose revert is pending. There is no later try, so a connection found lost is
+    /// replaced once, at once; the recovery on the new one takes the trial back from its
+    /// record. The error says why the trial's layout may still be shown.
+    fn take_back_at_exit(&mut self) -> Result<(), String> {
+        if self.backend.is_some() && self.engine.trial_deadline().is_some() {
+            let lid = (self.lid)();
+            let (engine, backend) = self.parts();
+            let result = engine.revert(backend, lid);
+            self.check_connection(&result);
+            match result {
+                Ok(end) => {
+                    if let TrialEnd::Reverted {
+                        record_problem: Some(problem),
+                        ..
+                    } = end
+                    {
+                        tracing::warn!(%problem, "after taking back the trial");
+                    }
+                    return Ok(());
+                }
+                Err(error) => match self.take_back_failed(&error, TrialOutcome::Reverted) {
+                    // The connection is gone, or the recovery has to be run again.
+                    None => {}
+                    Some(_) => return self.revert_failed.clone().map_or(Ok(()), Err),
+                },
+            }
+        }
+        // The engine forgot a trial whose revert it tried: this tells the recovery that a
+        // trial is still to be taken back.
+        self.revert_pending |= self.engine.trial_deadline().is_none();
+        self.ensure_backend()?;
+        self.revert_failed.clone().map_or(Ok(()), Err)
+    }
+
     /// Whether a recovery run to take back a trial brought the layout before it back: the
     /// record said so (now or in an earlier try, which then removed the record), and no
     /// output is left dark. The error says what is in the way, and whether a later try can
@@ -750,21 +788,50 @@ impl Applies {
         }
     }
 
-    /// Starts no further engine call and waits up to `wait` for the one under way, what
-    /// follows it on the runtime included. `false` when it has not finished by then: it
-    /// still runs on the blocking pool, and only the end of the process stops it.
+    /// Starts no further engine call, waits for the one under way, what follows it on the
+    /// runtime included, and then takes back a trial that is still unconfirmed (R-DMN-8),
+    /// all within `wait`. `false` when that was not enough: the call under way, or the
+    /// revert, still runs on the blocking pool, and only the end of the process stops it.
+    /// The engine keeps the trial's record until the layout before it is back, so a revert
+    /// cut short that way is finished by the next start.
     pub(super) async fn stop(&self, wait: Duration) -> bool {
         self.stopping.store(true, Ordering::SeqCst);
-        if self.worker.try_lock().is_ok() {
-            return true;
+        if self.worker.try_lock().is_err() {
+            tracing::info!(
+                ?wait,
+                "waiting for the running apply to finish before exiting"
+            );
         }
-        tracing::info!(
-            ?wait,
-            "waiting for the running apply to finish before exiting"
-        );
-        // The mutex is fair: those queued before this get the engine first, and give it up
-        // at once ([`run`](Self::run)).
-        tokio::time::timeout(wait, self.worker.lock()).await.is_ok()
+        let stopped = async {
+            // The mutex is fair: those queued before this get the engine first, and give
+            // it up at once ([`run`](Self::run)).
+            let mut worker = self.worker.clone().lock_owned().await;
+            // A trial that was confirmed or has ended leaves neither.
+            if worker.engine.trial_deadline().is_none() && !worker.revert_pending {
+                return;
+            }
+            tracing::info!("taking back the unconfirmed trial before exiting");
+            worker.clock.stamp();
+            let (worker, taken_back) = tokio::task::spawn_blocking(move || {
+                let taken_back = worker.take_back_at_exit();
+                (worker, taken_back)
+            })
+            .await
+            .expect("the engine panicked");
+            // No event: every client is gone by now.
+            if let Err(why) = taken_back {
+                if worker.engine.record_path().exists() {
+                    tracing::warn!(
+                        %why,
+                        "the trial could not be taken back; its record is kept and the next \
+                         start takes it back"
+                    );
+                } else {
+                    tracing::warn!(%why, "the trial could not be taken back; its layout stays");
+                }
+            }
+        };
+        tokio::time::timeout(wait, stopped).await.is_ok()
     }
 
     /// Connects to the display if there is no connection, running the recovery first.

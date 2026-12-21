@@ -8,10 +8,10 @@
 //! permits from [`PauseState`]. Around those applies the window manager task ([`WmLoop`])
 //! keeps and restores workspaces and windows (SPEC §4.4).
 //!
-//! On shutdown the daemon starts no further apply, waits up to [`SHUTDOWN_WAIT`] for the
-//! one under way, and only then removes the socket and lets the lock go ([`Stopped`]), so
-//! neither a second daemon nor a CLI apply runs recovery beside it. A second signal ends the
-//! wait at once.
+//! On shutdown the daemon starts no further apply, waits for the one under way, takes back
+//! a trial nobody confirmed, both within [`SHUTDOWN_WAIT`], and only then removes the socket
+//! and lets the lock go ([`Stopped`]), so neither a second daemon nor a CLI apply runs
+//! recovery beside it. A second signal ends the wait at once.
 //!
 //! No client can stall the loop: every connection has its own task and a bounded queue of
 //! outgoing lines, and a connection whose queue is full is disconnected.
@@ -68,8 +68,8 @@ use crate::{
 /// descriptors) before it tries again.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
-/// How long a stopping daemon waits for the apply under way (R-DMN-8). Below systemd's
-/// default stop timeout of 90 s.
+/// How long a stopping daemon waits for the apply under way and the revert of a running
+/// trial together (R-DMN-8). Below systemd's default stop timeout of 90 s.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
 
 /// Exit status of `crabrandr daemon` when another daemon already holds the socket. Service
@@ -453,13 +453,15 @@ impl Server {
         self.stop().await
     }
 
-    /// Stops without serving: no further apply starts, and the one under way gets
-    /// [`SHUTDOWN_WAIT`] to finish, less when told to abandon it. The socket and the lock go to the [`Stopped`] returned.
+    /// Stops without serving: no further apply starts, the one under way finishes and an
+    /// unconfirmed trial is taken back ([`Applies::stop`]), within [`SHUTDOWN_WAIT`], less
+    /// when told to abandon it. The socket and the lock go to the [`Stopped`] returned.
     async fn stop(self) -> io::Result<Stopped> {
         tracing::info!("shutting down");
         let finished = match &self.applies {
             Some(applies) => tokio::select! {
-                // An engine that is free needs no abandoning, whatever was signalled.
+                // With the engine free and no trial there is nothing to abandon, whatever
+                // was signalled.
                 biased;
                 finished = applies.stop(self.shutdown_wait) => finished,
                 () = self.abandon.notified() => false,

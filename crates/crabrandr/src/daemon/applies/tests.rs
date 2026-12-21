@@ -2280,3 +2280,203 @@ impl crate::hooks::ProcessRunner for HeldHook {
         self.recorder.run(spec, timeout)
     }
 }
+
+/// What the daemon logs, warnings and above.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Warnings {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Warnings {
+    /// Captures what this thread logs while the guard lives.
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn lines_with(&self, part: &str) -> usize {
+        let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        log.lines().filter(|line| line.contains(part)).count()
+    }
+}
+
+const KEPT: &str = "its record is kept and the next start takes it back";
+
+#[test]
+fn stopping_takes_a_running_trial_back() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let (log, _guard) = Warnings::capture();
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(60).await;
+        assert!(daemon.applies.stop(VIRTUAL_LIMIT).await);
+        assert_eq!(display.applied(), [extended_resolved(), laptop_resolved()]);
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(!journal_exists(&dir));
+        assert!(profile_names(&dir).is_empty());
+    });
+    assert_eq!(log.lines_with("could not be taken back"), 0);
+}
+
+#[test]
+fn stopping_with_the_display_unreachable_keeps_the_record_for_the_next_start() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let config = flaky_config(&dir, &display, reachable.clone(), attempts.clone());
+    let (log, _guard) = Warnings::capture();
+    in_virtual_time(async {
+        let daemon = Daemon::start_with(config).await;
+        daemon.trial(60).await;
+        reachable.store(false, SeqCst);
+        display.drop_connection();
+        assert!(daemon.applies.stop(VIRTUAL_LIMIT).await);
+        assert_eq!(attempts.load(SeqCst), 2, "one try to connect again");
+    });
+    assert_eq!(log.lines_with(KEPT), 1);
+    assert!(shows(&display, &extended_resolved()));
+    assert!(journal_exists(&dir));
+    in_virtual_time(async {
+        Daemon::start(&dir, &display).await;
+        assert!(shows(&display, &laptop_resolved()));
+    });
+    assert!(!journal_exists(&dir));
+    assert!(profile_names(&dir).is_empty());
+}
+
+#[test]
+fn stopping_replaces_a_lost_connection_to_take_the_trial_back() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let (log, _guard) = Warnings::capture();
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(60).await;
+        display.drop_connection();
+        assert!(daemon.applies.stop(VIRTUAL_LIMIT).await);
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(!journal_exists(&dir));
+    });
+    assert_eq!(log.lines_with("could not be taken back"), 0);
+}
+
+#[test]
+fn stopping_tries_a_pending_revert_once_more() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let config = flaky_config(&dir, &display, reachable.clone(), attempts);
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(10).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        reachable.store(false, SeqCst);
+        display.drop_connection();
+        assert_eq!(daemon.next_event().await["event"], "apply_failed");
+        assert!(daemon.applies.revert_pending());
+        // Back, and the daemon is stopped before its next try.
+        reachable.store(true, SeqCst);
+        assert!(daemon.applies.stop(VIRTUAL_LIMIT).await);
+        assert!(shows(&display, &laptop_resolved()));
+        assert!(!journal_exists(&dir));
+    });
+}
+
+#[test]
+fn stopping_reports_a_revert_that_fails_with_the_display_there() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let (log, _guard) = Warnings::capture();
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(60).await;
+        fail_the_layout_before(&display);
+        let applied = display.applied().len();
+        assert!(daemon.applies.stop(VIRTUAL_LIMIT).await);
+        assert_eq!(display.applied().len(), applied);
+        assert!(!journal_exists(&dir));
+    });
+    assert_eq!(
+        log.lines_with("could not be taken back; its layout stays"),
+        1
+    );
+    assert_eq!(log.lines_with(KEPT), 0);
+}
+
+#[test]
+fn stopping_leaves_a_confirmed_or_ended_trial_alone() {
+    for end in ["confirm", "revert", "timeout"] {
+        let dir = TempDir::new();
+        let display = laptop_only();
+        in_virtual_time(async {
+            let mut daemon = Daemon::start(&dir, &display).await;
+            daemon.trial(10).await;
+            match end {
+                "confirm" => drop(daemon.applies.confirm(3).await),
+                "revert" => drop(daemon.applies.revert(3).await),
+                _ => while daemon.next_event().await["event"] != "trial_ended" {},
+            }
+            assert!(!daemon.applies.trial_running(), "{end}");
+            let applied = display.applied();
+            assert!(daemon.applies.stop(VIRTUAL_LIMIT).await);
+            assert_eq!(display.applied(), applied, "{end}");
+        });
+    }
+}
+
+#[test]
+fn stopping_takes_back_the_trial_of_the_apply_it_waited_for() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let entered = Arc::new(AtomicBool::new(false));
+    let (open, release) = std::sync::mpsc::channel::<()>();
+    let mut config = display_config(dir.path(), &display);
+    config.hooks.pre_apply = vec!["wait".into()];
+    config.runner = Box::new(HeldHook {
+        entered: entered.clone(),
+        release: Mutex::new(Some(release)),
+        recorder: HookRecorder::default(),
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let daemon = Daemon::start_with(config).await;
+        let applies = daemon.applies.clone();
+        let params = TrialApplyParams {
+            target: Target::Layout { layout: extended() },
+            timeout_secs: 60,
+        };
+        let running = tokio::spawn(async move { applies.trial_apply(1, params).await });
+        while !entered.load(SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let applies = daemon.applies.clone();
+        let stop = tokio::spawn(async move { applies.stop(VIRTUAL_LIMIT).await });
+        tokio::task::yield_now().await;
+        open.send(()).unwrap();
+        assert!(stop.await.unwrap());
+        assert!(json_of(running.await.unwrap())["result"].is_object());
+        assert_eq!(display.applied(), [extended_resolved(), laptop_resolved()]);
+        assert!(!journal_exists(&dir));
+    });
+}
