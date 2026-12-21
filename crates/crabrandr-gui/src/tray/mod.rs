@@ -127,8 +127,18 @@ impl Programs {
         }
     }
 
-    /// Starts `what`, unless the one started before still runs.
+    /// Starts `what`, unless the one started before still runs. A program that has ended
+    /// is reaped here, whichever of the two is asked for, so that none stays a zombie
+    /// until its own next start.
     pub fn open(&mut self, what: Program) -> Result<(), String> {
+        for child in [&mut self.editor, &mut self.chooser] {
+            if child
+                .as_mut()
+                .is_some_and(|running| !matches!(running.try_wait(), Ok(None)))
+            {
+                *child = None;
+            }
+        }
         let (child, args, name) = match what {
             Program::Editor => (&mut self.editor, &[][..], "editor"),
             Program::Chooser => (&mut self.chooser, &["chooser"][..], "chooser"),

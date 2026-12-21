@@ -1,9 +1,9 @@
 //! The settings of the selected output (R-GUI-2).
 
-use crabrandr_core::model::{Capabilities, Orientation, Reflection, RefreshRate};
+use crabrandr_core::model::{Capabilities, Orientation, Reflection, RefreshRate, ScaleFactor};
 
 use super::*;
-use crate::editor::settings::{Edit, ROTATIONS, Resolution, SCALES, scale_label};
+use crate::editor::settings::{Edit, ROTATIONS, Resolution, SCALES, rate_label, scale_label};
 
 fn hz(hz: f64) -> Option<RefreshRate> {
     Some(RefreshRate::from_hz(hz).unwrap())
@@ -406,4 +406,105 @@ fn what_the_output_offers_and_can_do_is_read_from_the_display() {
     assert_eq!(read.modes.len(), 2);
     assert_eq!(read.preferred_mode, Some(mode(1280, 720, 60.0)));
     assert_eq!(read.capabilities, Some(able));
+}
+
+#[test]
+fn an_output_turned_on_starts_level_with_the_rightmost_one() {
+    let off = Monitor {
+        config: OutputConfig::Disabled,
+        ..rich("DP-3", 0)
+    };
+    let mut editor = editor([on("eDP-1", 0, 0), on("DP-2", 1920, 300), off]);
+    editor.edit(Edit::Select(2));
+    editor.edit(Edit::Enabled(true));
+    assert_eq!(current(&editor, 2).position, Position { x: 3840, y: 300 });
+    assert!(editor.notes().is_empty());
+}
+
+/// `0.8` as RandR may hand it back, one step of 1/65536 off.
+fn nearly(factor: f64, step: i64) -> Scale {
+    let fixed = Scale::uniform(factor).unwrap().x.to_fixed();
+    let off = ScaleFactor::from_fixed(u32::try_from(i64::from(fixed) + step).unwrap()).unwrap();
+    Scale { x: off, y: off }
+}
+
+#[test]
+fn a_scale_within_a_step_of_an_offered_one_is_that_one() {
+    for step in [-1, 1] {
+        let mut output = rich("DP-1", 0);
+        let OutputConfig::Enabled(settings) = &mut output.config else {
+            panic!();
+        };
+        settings.scale = nearly(0.8, step);
+        let settings = *settings;
+        let eight = Scale::uniform(0.8).unwrap();
+        assert_ne!(settings.scale, eight);
+        assert_eq!(output.shown_scale(&settings), eight);
+        let offered = output.scales(&settings);
+        assert_eq!(offered.len(), SCALES.len());
+        let labels: Vec<String> = offered.into_iter().map(scale_label).collect();
+        let mut unique = labels.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), labels.len(), "{labels:?}");
+    }
+    // Two steps off is another scale, kept apart.
+    let mut output = rich("DP-1", 0);
+    let OutputConfig::Enabled(settings) = &mut output.config else {
+        panic!();
+    };
+    settings.scale = nearly(0.8, 2);
+    let settings = *settings;
+    assert_eq!(output.shown_scale(&settings), settings.scale);
+    assert_eq!(output.scales(&settings).len(), SCALES.len() + 1);
+}
+
+#[test]
+fn rates_that_read_alike_are_told_apart() {
+    let rates = [hz(60.0), hz(59.999), hz(50.0), None];
+    assert_eq!(rate_label(hz(60.0), &rates), "60.000 Hz");
+    assert_eq!(rate_label(hz(59.999), &rates), "59.999 Hz");
+    assert_eq!(rate_label(hz(50.0), &rates), "50.00 Hz");
+    assert_eq!(rate_label(None, &rates), "Automatic");
+    assert_eq!(rate_label(hz(60.0), &[hz(60.0), hz(59.94)]), "60.00 Hz");
+}
+
+#[test]
+fn a_greyed_out_enabled_box_says_why() {
+    let off = |output: Monitor| Monitor {
+        config: OutputConfig::Disabled,
+        ..output
+    };
+    let reason = |monitor: Monitor| {
+        let mut editor = editor([on("eDP-1", 0, 0), monitor]);
+        editor.edit(Edit::Select(1));
+        editor.toggle_blocked()
+    };
+    assert_eq!(reason(off(rich("DP-1", 0))), None);
+    let no_mode = Monitor {
+        modes: Vec::new(),
+        preferred_mode: None,
+        ..off(rich("DP-1", 0))
+    };
+    assert!(reason(no_mode).unwrap().contains("no mode"));
+    let no_crtc = Monitor {
+        capabilities: Some(Capabilities::default()),
+        ..off(rich("DP-1", 0))
+    };
+    assert!(reason(no_crtc).unwrap().contains("CRTC"));
+    let only = editor([on("eDP-1", 0, 0)]);
+    assert!(only.toggle_blocked().unwrap().contains("last enabled"));
+}
+
+#[test]
+fn an_edit_during_a_drag_ends_the_drag_first() {
+    let mut editor = two();
+    hold(&mut editor, RIGHT, (-3800.0, 30.0), true);
+    assert_eq!(positions(&editor), [(0, 0), (-1920, 0)]);
+    editor.edit(Edit::Primary(true));
+    // The release came before the edit: the layout starts at 0,0 again, and the edit
+    // went to the output that was selected by the press.
+    assert_eq!(positions(&editor), [(1920, 0), (0, 0)]);
+    assert!(editor.drag.is_none());
+    assert!(current(&editor, 1).primary);
 }

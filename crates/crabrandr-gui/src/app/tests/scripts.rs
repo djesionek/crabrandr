@@ -23,6 +23,9 @@ const SCRIPT: &str = "#!/bin/sh\n\
     xrandr --output DP-1 --mode 1920x1080 --pos 100x0 --rotate normal\n\
     notify-send done\n";
 
+/// A script the parser has nothing to say about.
+const PLAIN: &str = "xrandr --output DP-1 --mode 1920x1080 --pos 0x0 --primary\n";
+
 // Where the parts of the dialog lie in the window.
 const ACCEPT: [usize; 3] = [0, 7, 0];
 const EXPORT_ACCEPT: [usize; 3] = [0, 5, 0];
@@ -338,7 +341,7 @@ async fn the_dialog_lists_folders_and_scripts_and_takes_typed_paths() {
 #[tokio::test]
 async fn an_import_under_way_is_finished_before_the_window_closes() {
     let mut w = Window::new();
-    w.write("desk.sh", SCRIPT);
+    w.write("desk.sh", PLAIN);
     w.open(Kind::Import).await;
     w.script(Script::Script("desk.sh".to_owned())).await;
     let import = w.app.update(Message::Scripts(Script::Accept));
@@ -353,6 +356,43 @@ async fn an_import_under_way_is_finished_before_the_window_closes() {
 
     assert!(w.exited);
     assert_eq!(w.profiles().len(), 1);
+}
+
+#[tokio::test]
+async fn an_import_with_warnings_keeps_a_window_asked_to_close() {
+    let mut w = Window::new();
+    w.write("desk.sh", SCRIPT);
+    w.open(Kind::Import).await;
+    w.script(Script::Script("desk.sh".to_owned())).await;
+    let import = w.app.update(Message::Scripts(Script::Accept));
+    assert!(matches!(
+        w.app.update(Message::CloseRequested),
+        Effect::Nothing
+    ));
+    w.run(import).await;
+
+    assert!(!w.exited, "the warnings were not seen");
+    assert!(w.app.scripts().has_warnings());
+    assert!(w.notes().iter().any(|n| n.starts_with("Warning: ")));
+    assert_eq!(w.profiles().len(), 1);
+    // Asked anew, the window closes.
+    assert!(matches!(
+        w.app.update(Message::CloseRequested),
+        Effect::Exit
+    ));
+}
+
+#[tokio::test]
+async fn an_import_without_warnings_closes_a_window_asked_to_close() {
+    let mut w = Window::new();
+    w.write("plain.sh", PLAIN);
+    w.open(Kind::Import).await;
+    w.script(Script::Script("plain.sh".to_owned())).await;
+    let import = w.app.update(Message::Scripts(Script::Accept));
+    w.app.update(Message::CloseRequested);
+    w.run(import).await;
+    assert!(!w.app.scripts().has_warnings(), "{:?}", w.notes());
+    assert!(w.exited);
 }
 
 #[tokio::test]
@@ -416,6 +456,10 @@ async fn an_export_needs_a_file_name() {
         ".sh",
         "old/.sh",
         "..sh",
+        " ",
+        "   .sh",
+        "old/  ",
+        "old/ .sh",
     ] {
         w.script(Script::Path(typed.to_owned())).await;
         w.script(Script::Accept).await;

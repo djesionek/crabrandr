@@ -538,3 +538,64 @@ fn tray_false_puts_nothing_on_the_display() {
     assert_eq!(session.owner("_CRABRANDR_TRAY_S0"), 0);
     assert!(session.windows("crabrandr-tray").is_empty());
 }
+
+#[test]
+#[ignore = "needs Xvfb, i3, i3bar and xrandr"]
+fn a_tray_killed_with_its_menu_open_lets_go_of_the_grabs() {
+    let session = Session::start("grab");
+    session.config("");
+    let _i3 = session.i3("screen");
+    let mut tray = session.tray("tray.log");
+    session.open_menu();
+
+    // The menu holds the pointer and the keyboard: nobody else gets them.
+    let grab = || {
+        let pointer = session
+            .x
+            .grab_pointer(
+                true,
+                session.root,
+                xproto::EventMask::BUTTON_PRESS,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status;
+        let keyboard = session
+            .x
+            .grab_keyboard(
+                true,
+                session.root,
+                x11rb::CURRENT_TIME,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status;
+        (pointer, keyboard)
+    };
+    let held = (
+        xproto::GrabStatus::ALREADY_GRABBED,
+        xproto::GrabStatus::ALREADY_GRABBED,
+    );
+    assert_eq!(grab(), held, "the menu does not hold the grabs");
+
+    // Killed outright, it cannot let go itself: the server does.
+    tray.child.kill().unwrap();
+    tray.exit();
+    session.menu_closes();
+    wait_until("the grabs to be let go", || {
+        let got = grab();
+        session.x.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+        session.x.ungrab_keyboard(x11rb::CURRENT_TIME).unwrap();
+        session.x.flush().unwrap();
+        (got == (xproto::GrabStatus::SUCCESS, xproto::GrabStatus::SUCCESS)).then_some(())
+    });
+}

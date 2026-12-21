@@ -1205,6 +1205,16 @@ mod tests {
             );
             add_small_mode(&backend);
 
+            // What the output can do is read from the server: a backend that reports
+            // nothing leaves the editor offering what no CRTC can do.
+            let able = backend.capabilities().unwrap();
+            let screen = ConnectorName::new("screen");
+            assert!(
+                able.get(&screen)
+                    .is_some_and(|able| !able.orientations.is_empty()),
+                "{able:?}"
+            );
+
             backend.apply(&full()).unwrap();
             let settings = shown(&backend);
             assert_eq!(

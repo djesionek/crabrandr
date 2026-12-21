@@ -70,8 +70,13 @@ pub fn note(text: &str) -> Vec<Entry> {
     rows.into_iter().map(|row| Entry::text(row, None)).collect()
 }
 
-/// The menu of R-TRAY-1: the current profile's name, the presets, the saved profiles for
-/// this setup, pause or resume, and the editor. `busy` says that an apply of this tray is
+/// How many saved profiles the menu lists. Each row is 24 px high, and a menu taller than
+/// the monitor is cut off at its bottom, where pause and the editor are; the chooser lists
+/// them all.
+const MAX_PROFILES: usize = 12;
+
+/// The menu of R-TRAY-1: the name of the setup's profile, the presets, the saved profiles
+/// for this setup, pause or resume, and the editor. `busy` says that an apply of this tray is
 /// still running: nothing else is applied then.
 pub fn entries(choices: &Result<Choices, String>, daemon: &Daemon, busy: bool) -> Vec<Entry> {
     let items = choices.as_ref().map_or(&[][..], |c| &c.items[..]);
@@ -81,7 +86,8 @@ pub fn entries(choices: &Result<Choices, String>, daemon: &Daemon, busy: bool) -
         _ => None,
     });
     let header = match current {
-        Some(name) => format!("Profile: {name}"),
+        // The one the setup prefers, which is not always the layout on screen.
+        Some(name) => format!("Profile of this setup: {name}"),
         None => "No profile for this setup".to_owned(),
     };
     let mut entries = match choices {
@@ -104,15 +110,22 @@ pub fn entries(choices: &Result<Choices, String>, daemon: &Daemon, busy: bool) -
             .map(|item| Entry::text(item.label(), apply(item)))
             .collect(),
     );
-    group(
-        items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Profile(name) => Some(Entry::text(name.clone(), apply(item))),
-                _ => None,
-            })
-            .collect(),
-    );
+    let profiles: Vec<Entry> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Profile(name) => Some(Entry::text(name.clone(), apply(item))),
+            _ => None,
+        })
+        .collect();
+    let hidden = profiles.len().saturating_sub(MAX_PROFILES);
+    let mut shown: Vec<Entry> = profiles.into_iter().take(MAX_PROFILES).collect();
+    if hidden > 0 {
+        shown.push(Entry::text(
+            format!("… and {hidden} more: the chooser lists all"),
+            None,
+        ));
+    }
+    group(shown);
     let (label, action) = match daemon {
         Daemon::Running { paused: true } => ("Resume daemon", Some(Action::SetPaused(false))),
         Daemon::Running { paused: false } => ("Pause daemon", Some(Action::SetPaused(true))),

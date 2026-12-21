@@ -478,7 +478,10 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   scale, primary. Only modes, rates, rotations, reflections and scaling the output offers
   can be chosen, and the last enabled output cannot be disabled (R-X11-5). A scale is picked
   from a list of common factors, the same in both directions; a different current scale is
-  kept and listed. An output being enabled gets its preferred mode, right of the others.
+  kept and listed, but one within 1/65536 of a common factor is shown as that factor. An
+output being enabled gets its preferred mode, right of the others and level with the
+rightmost one. Rates that read alike at two decimals (60.00 Hz) are written with three. An
+output that cannot be switched on or off says why next to its Enabled box.
 - **R-GUI-3** Apply with a confirmation countdown: the new layout is reverted after 15 s
   unless the user confirms. A window asked to close takes a running trial back and closes
   once it has ended. It stays open if the trial ends other than kept or taken back, so
@@ -572,15 +575,20 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
 ### 4.7 Tray
 
-- **R-TRAY-1** Tray icon with menu: current profile name, presets, saved profiles for this
+- **R-TRAY-1** Tray icon with menu: the name of the setup's profile (the one the setup
+  prefers, which is not always the layout on screen), presets, saved profiles for this
   setup, pause/resume daemon, open editor.
 - **R-TRAY-2** The tray is optional and can be disabled in the config.
 
 The icon is a process of its own, `crabrandr-gui tray`, which the daemon starts unless
 `tray = false`; it can also be started by hand, one per screen, and works without the daemon
 (pause/resume is then greyed out). A right click opens the menu and a left click the chooser
-(R-CHO-3). Picking a preset or profile does what picking it in the chooser does. A failure or
-warning is shown as a popup at the icon. Without a tray the icon waits for one.
+(R-CHO-3). The menu lists at most 12 saved profiles and says how many more there are, so
+that it stays shorter than a monitor; the chooser lists them all. Picking a preset or profile
+does what picking it in the chooser does. A failure or warning is shown as a popup at the
+icon. Without a tray the icon waits for one. Under the systemd unit the icon ends with the
+daemon's service; started any other way it is not tied to the daemon, so it outlives it, and
+`tray = false` with a restart of the daemon does not remove one that runs: end it by hand.
 
 ### 4.8 CLI
 

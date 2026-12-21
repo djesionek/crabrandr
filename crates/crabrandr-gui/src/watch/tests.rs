@@ -345,3 +345,21 @@ fn a_helper_that_cannot_run_or_never_gets_ready_is_an_error() {
     let error = Watcher::start(quits, HANG).err().unwrap();
     assert!(error.to_string().contains("before it was ready"), "{error}");
 }
+
+#[test]
+fn a_helper_that_ended_early_is_told_by_how() {
+    let mut exits = Command::new("sh");
+    exits.args(["-c", "exit 3"]);
+    let error = Watcher::start(exits, HANG).err().unwrap().to_string();
+    assert!(error.contains("before it was ready"), "{error}");
+    assert!(error.contains("exit status: 3"), "{error}");
+}
+
+#[test]
+fn only_a_signal_that_could_have_reached_the_editor_is_reported() {
+    use rustix::io::Errno;
+    assert_eq!(kill_failure(Ok(())), None);
+    assert_eq!(kill_failure(Err(Errno::SRCH)), None);
+    let said = kill_failure(Err(Errno::PERM)).unwrap();
+    assert!(said.contains("cannot kill the editor"), "{said}");
+}

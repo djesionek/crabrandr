@@ -51,7 +51,7 @@ fn the_menu_has_the_entries_of_r_tray_1() {
     assert_eq!(
         labels(&menu),
         [
-            "Profile: work",
+            "Profile of this setup: work",
             "Mirror",
             "work",
             "desk",
@@ -458,7 +458,60 @@ fn one_editor_and_one_chooser_at_a_time() {
     programs.open(Program::Editor).unwrap();
     assert_eq!(started(dir.path(), 3).len(), 3);
     programs.editor.as_mut().unwrap().wait().unwrap();
-    programs.chooser.as_mut().unwrap().wait().unwrap();
+    // The chooser may have been reaped by the start of the editor.
+    if let Some(chooser) = programs.chooser.as_mut() {
+        chooser.wait().unwrap();
+    }
+}
+
+/// Whether the process `pid` is a zombie, `None` once nothing of it is left.
+fn zombie(pid: u32) -> Option<bool> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let state = stat.rsplit_once(')')?.1.trim_start().chars().next()?;
+    Some(state == 'Z')
+}
+
+#[test]
+fn a_program_that_ended_is_reaped_by_the_next_start_of_either() {
+    let dir = TempDir::new();
+    let script = fake_gui(dir.path());
+    let mut programs = Programs::new(script, vec!["sh".into()]);
+    programs.open(Program::Editor).unwrap();
+    started(dir.path(), 1);
+    let pid = programs.editor.as_ref().unwrap().id();
+    std::fs::write(dir.path().join("quit"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while zombie(pid) != Some(true) {
+        assert!(Instant::now() < deadline, "the editor did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    programs.open(Program::Chooser).unwrap();
+
+    assert_eq!(zombie(pid), None, "left as a zombie");
+    assert!(programs.editor.is_none());
+    if let Some(chooser) = programs.chooser.as_mut() {
+        chooser.wait().unwrap();
+    }
+}
+
+#[test]
+fn a_long_list_of_profiles_is_cut_and_says_by_how_much() {
+    let names: Vec<String> = (0..20).map(|n| format!("p{n:02}")).collect();
+    let items = names.iter().map(|name| profile(name)).collect();
+    let menu = entries(&choices(items), &Daemon::Running { paused: false }, false);
+    let shown: Vec<&str> = labels(&menu)
+        .into_iter()
+        .filter(|label| label.starts_with('p'))
+        .collect();
+    assert_eq!(shown.len(), 12, "{shown:?}");
+    let more = menu.iter().find(|e| e.label.contains("8 more")).unwrap();
+    assert_eq!(more.action, None);
+    // Pause and the editor are still there, last.
+    assert_eq!(menu.last().unwrap().action, Some(Action::OpenEditor));
+    // A list that fits has no such row.
+    let few = entries(&choices(vec![profile("a")]), &Daemon::Absent, false);
+    assert!(!few.iter().any(|e| e.label.contains("more")));
 }
 
 #[test]

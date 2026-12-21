@@ -36,6 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crabrandr::protocol::Rollback;
 use iced::{
     Application, Element, Length, Program, Subscription, Task, Theme,
     keyboard::{self, Key as Pressed, key::Named},
@@ -346,7 +347,12 @@ impl App {
             self.show(Dialog::new(title, vec![why]));
         }
         if finishes && !self.scripts.working() && self.closing {
-            return Effect::Exit;
+            if !self.scripts.has_warnings() {
+                return Effect::Exit;
+            }
+            // The import went through, but its warnings are to be read: the window stays,
+            // and closes when asked anew.
+            self.keep_open();
         }
         match effect {
             scripts::Effect::Nothing => Effect::Nothing,
@@ -391,6 +397,18 @@ impl App {
                 // Even a layout refused unchanged is to be read before the window goes.
                 self.keep_open();
                 self.dialog = Some(Dialog::new("Apply failed", failure.lines()));
+                // After a rollback that failed or a connection lost, the screen may show
+                // anything: the editor is to show what it shows.
+                let unsure = failure.detail.as_ref().is_some_and(|detail| {
+                    matches!(detail.rollback, Rollback::Failed | Rollback::Unknown)
+                });
+                if unsure {
+                    return if self.listing {
+                        Effect::ReloadAll
+                    } else {
+                        Effect::Reload
+                    };
+                }
             }
             Update::Started {
                 control,
@@ -441,6 +459,11 @@ impl App {
                 let reload = self.ended(ended);
                 if self.closing && keeping {
                     self.keep_unanswered = Some(reload);
+                    // What was said of waiting for the trial no longer holds; the wait
+                    // for the answer begins anew, with its own notice.
+                    self.drop_waiting();
+                    self.overdue = false;
+                    self.close_asked = Some(Instant::now());
                     return Effect::Nothing;
                 }
                 if !self.closing && reload {
@@ -581,6 +604,11 @@ impl App {
     fn answered(&mut self, ask: Ask, answer: Answer) -> Effect {
         match answer {
             Ok(warnings) => self.outcome.extend(warnings),
+            // The trial ended before the request arrived: how it ended is said by its end.
+            Err(failure)
+                if ask == Ask::TakeBack
+                    && failure.detail.is_none()
+                    && failure.message == trial::ALREADY_ENDED => {}
             Err(failure) => {
                 let title = match ask {
                     Ask::Keep => "Not kept",
@@ -620,7 +648,13 @@ impl App {
         self.closing = true;
         self.close_asked.get_or_insert_with(Instant::now);
         match &self.trial {
-            Trial::None if self.profiles.working() || self.scripts.working() => Effect::Nothing,
+            Trial::None
+                if self.profiles.working()
+                    || self.scripts.working()
+                    || self.keep_unanswered.is_some() =>
+            {
+                Effect::Nothing
+            }
             Trial::None => Effect::Exit,
             Trial::Starting => Effect::Nothing,
             Trial::Running { .. } => self.ask(Ask::TakeBack),
@@ -630,7 +664,7 @@ impl App {
     /// Whether closing waits for something a hung daemon or display can hold up. A change
     /// of profile files is not such a thing, and is waited for.
     fn waits_on_others(&self) -> bool {
-        self.busy() || self.scripts.working()
+        self.busy() || self.keep_unanswered.is_some() || self.scripts.working()
     }
 
     /// Gives up closing, and with it what was said about waiting for it.
@@ -649,7 +683,9 @@ impl App {
         if let Some(dialog) = &mut self.dialog {
             dialog.lines.retain(|line| {
                 let line = line.as_str();
-                !STILL_TRIAL.contains(&line) && !STILL_SCRIPT.contains(&line)
+                !STILL_TRIAL.contains(&line)
+                    && !STILL_SCRIPT.contains(&line)
+                    && !STILL_KEEP.contains(&line)
             });
             if dialog.lines.is_empty() {
                 self.dialog = None;
@@ -668,6 +704,8 @@ impl App {
         self.overdue = true;
         let lines: &[&str] = if self.busy() {
             &STILL_TRIAL
+        } else if self.keep_unanswered.is_some() {
+            &STILL_KEEP
         } else {
             &STILL_SCRIPT
         };
@@ -857,6 +895,12 @@ const STILL_TRIAL: [&str; 4] = [
      only once it runs again or at its next start.",
     "Without a daemon, a helper takes such a trial back once this window has quit; if it \
      cannot reach the display, the next apply or daemon start does.",
+];
+
+/// The same for a Keep whose answer does not come after the trial has ended.
+const STILL_KEEP: [&str; 2] = [
+    "The answer to Keep has not come: whether the layout was saved is not known.",
+    "Close the window again to quit now.",
 ];
 
 /// The same for an import or export.

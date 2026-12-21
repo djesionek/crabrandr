@@ -88,6 +88,30 @@ pub const GRACE: Duration = Duration::from_secs(5);
 /// How often the helper tries to take the lock.
 const POLL: Duration = Duration::from_millis(20);
 
+/// How a helper that closed its output ended, as ` (exit status: 3)`, if it has within a
+/// moment; its own error output went to the editor's.
+fn how_it_ended(child: &mut Child) -> String {
+    for _ in 0..50 {
+        match child.try_wait() {
+            Ok(Some(status)) => return format!(" ({status})"),
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    " (it closed its output but still runs)".to_owned()
+}
+
+/// What to say of a failed `pidfd_send_signal`, if anything: an editor that is gone by now
+/// is no failure.
+fn kill_failure(result: rustix::io::Result<()>) -> Option<String> {
+    match result {
+        Err(error) if error != rustix::io::Errno::SRCH => Some(format!(
+            "crabrandr-gui {COMMAND}: cannot kill the editor: {error}"
+        )),
+        _ => None,
+    }
+}
+
 /// The editor's side: a helper that got ready. Dropped without [`finish`](Self::finish),
 /// as unwinding after a panic does, it is left to take the trial back.
 pub struct Watcher {
@@ -121,7 +145,10 @@ impl Watcher {
         });
         let ready = match heard.recv_timeout(READY_WAIT) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(anyhow::anyhow!("it ended before it was ready")),
+            Ok(false) => Err(anyhow::anyhow!(
+                "it ended before it was ready{}",
+                how_it_ended(&mut child)
+            )),
             Err(_) => Err(anyhow::anyhow!("it was not ready within {READY_WAIT:?}")),
         };
         let watcher = Self {
@@ -247,8 +274,9 @@ pub fn editor_killer(editor: Pid) -> io::Result<impl Fn()> {
             "crabrandr-gui {COMMAND}: the editor did not end its trial in time (stopped or \
              stuck); killing it to take the trial back"
         );
-        // Fails only for an editor that is gone by now.
-        let _ = pidfd_send_signal(&pidfd, Signal::KILL);
+        if let Some(failure) = kill_failure(pidfd_send_signal(&pidfd, Signal::KILL)) {
+            let _ = writeln!(io::stderr(), "{failure}");
+        }
     })
 }
 
