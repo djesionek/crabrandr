@@ -256,9 +256,11 @@ descriptors while accepting, it logs the failure, waits 100 ms and keeps serving
 The daemon answers every method above. The match-and-apply loop (M2-05) fills `setup` in
 `status`, sends `setup_changed`, and applies the matching profile by itself (`applied` by
 `daemon`); a setup without a profile gets the preset of `on_unknown_setup = "preset:<name>"`
-(`applied` by `daemon` with `profile: null`) and nothing otherwise, as there is no chooser to
-open yet (R-DMN-2). A setup whose profile asks for a mode that is not offered gets the same,
-after `apply_failed` (SPEC §7 case 5). If no output is lit after a look, the daemon switches
+(`applied` by `daemon` with `profile: null`) and nothing otherwise; with
+`on_unknown_setup = "chooser"` it opens the chooser, a program of its own, with no event
+(R-DMN-2). A setup whose profile asks for a mode that is not offered gets the same, after
+`apply_failed` (SPEC §7 case 5), and the chooser also follows any other failed apply of a
+profile. If no output is lit after a look, the daemon switches
 one on (SPEC §7 case 7, while paused too), with no event. Requests to apply send
 `applied`, `apply_failed`, `trial_started` and `trial_ended`; `pause` and `resume` send
 `paused` and `resumed`.

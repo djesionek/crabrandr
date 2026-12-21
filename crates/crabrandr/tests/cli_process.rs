@@ -29,6 +29,53 @@ impl Drop for TempDir {
     }
 }
 
+/// `crabrandr` alone in a directory of the build, as installed. A hard link: copying it
+/// would hold a descriptor another test's child inherits, and running it could then fail.
+fn installed(name: &str) -> (TempDir, PathBuf) {
+    let dir = TempDir(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let binary = dir.0.join("crabrandr");
+    std::fs::hard_link(env!("CARGO_BIN_EXE_crabrandr"), &binary).unwrap();
+    (dir, binary)
+}
+
+#[test]
+fn chooser_becomes_the_graphical_program_beside_it() {
+    let (dir, binary) = installed("chooser-beside");
+    // In the place of `crabrandr-gui` a shell: it runs the file named `chooser`.
+    std::os::unix::fs::symlink("/bin/sh", dir.0.join("crabrandr-gui")).unwrap();
+    std::fs::write(dir.0.join("chooser"), "echo opened; exit 7\n").unwrap();
+    let output = Command::new(binary)
+        .arg("chooser")
+        .current_dir(&dir.0)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(output.stdout, b"opened\n");
+    assert_eq!(output.stderr, b"");
+}
+
+#[test]
+fn chooser_without_the_graphical_program_says_so() {
+    let (dir, binary) = installed("chooser-missing");
+    let output = Command::new(binary)
+        .arg("chooser")
+        .env_clear()
+        .env("PATH", &dir.0)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("crabrandr: cannot start crabrandr-gui: ")
+            && stderr.lines().count() == 1,
+        "{stderr}"
+    );
+}
+
 #[test]
 fn without_a_display_the_cli_says_why_once() {
     let tmp = TempDir::new();

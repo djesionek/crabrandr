@@ -56,6 +56,9 @@
 //! not yet settled at `resume` that ends on a setup the user keeps leads to no apply. If
 //! nothing is owed, resuming applies nothing.
 //!
+//! With `on_unknown_setup = "chooser"` the loop opens the chooser instead: see the `chooser`
+//! submodule.
+//!
 //! A setup no profile matches gets the preset of `on_unknown_setup = "preset:<name>"`,
 //! through the same checks as a profile, and nothing otherwise (R-DMN-2); no preset while a
 //! profile file cannot be read. So does a setup whose profile asks for a mode that is not
@@ -74,7 +77,12 @@
 //! then after [`RETRY_FIRST`], doubling up to [`RETRY_MAX`]. A subscription that lasts
 //! [`RETRY_MAX`] starts the waits from the beginning again.
 
-use std::{collections::HashMap, sync::Arc, thread, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 use crabrandr_core::{
     backend::{BackendError, BackendEvent, EventReceiver},
@@ -87,7 +95,13 @@ use tokio::{
 };
 
 use super::{Applies, AutoApplyError, Automatic, Events, LidChanges, lid};
-use crate::engine::{EngineError, Matched, NoLayout};
+use crate::{
+    chooser::OpenChooser,
+    engine::{EngineError, Matched, NoLayout},
+};
+
+mod chooser;
+use chooser::Offer;
 
 /// The loop's name on the event hub.
 const LISTENER: &str = "match-and-apply";
@@ -108,6 +122,8 @@ pub struct MatchConfig {
     pub debounce: Duration,
     /// The lid's changes ([`watch_lid`](super::watch_lid)); `None` when it is not watched.
     pub lid: Option<LidChanges>,
+    /// What opens the chooser; `None` when nothing can.
+    pub chooser: Option<Arc<dyn OpenChooser>>,
 }
 
 /// One item of the display's changes: an event, or the error that ends them.
@@ -252,6 +268,10 @@ pub struct MatchLoop {
     /// What was last logged about each setup that nothing is applied to, so each is said
     /// once.
     said: HashMap<Fingerprint, (Vec<String>, NoLayout)>,
+    /// Setups that had their chooser.
+    offered: HashSet<Fingerprint>,
+    /// The chooser a pause or a trial holds back.
+    held: Option<chooser::Held>,
     /// Where every look is reported, in tests.
     looks: Option<mpsc::UnboundedSender<Look>>,
 }
@@ -266,6 +286,8 @@ impl MatchLoop {
             last: None,
             spared: Vec::new(),
             said: HashMap::new(),
+            offered: HashSet::new(),
+            held: None,
             looks: None,
         }
     }
@@ -329,6 +351,7 @@ impl MatchLoop {
                     self.spared = resumed.kept.into_iter().map(Fingerprint::new).collect();
                 }
             }
+            self.forget_laid_out();
             if let Some(look) = due
                 && debouncer.deadline().is_none()
                 && !self.applies.trial_running()
@@ -338,6 +361,13 @@ impl MatchLoop {
                     After::StillDue => {}
                     After::Reconnect => break,
                 }
+            }
+            if self.held.is_some()
+                && due.is_none()
+                && debouncer.deadline().is_none()
+                && !self.applies.paused()
+            {
+                self.offer_held().await;
             }
             let deadline = debouncer.deadline().map(Instant::from_std);
             tokio::select! {
@@ -392,6 +422,21 @@ impl MatchLoop {
         self.events.unsubscribe(subscription);
     }
 
+    /// The setup got a layout: it is news again when it next gets none, and a chooser held
+    /// back for it is not wanted any more.
+    fn had_layout(&mut self, setup: &Fingerprint) {
+        self.said.remove(setup);
+        self.offered.remove(setup);
+        self.held.take_if(|held| held.setup == *setup);
+    }
+
+    /// [`had_layout`](Self::had_layout) for what the user applied: no look tells of it.
+    fn forget_laid_out(&mut self) {
+        for setup in self.applies.take_laid_out() {
+            self.had_layout(&setup);
+        }
+    }
+
     /// Looks at the setup and applies its profile if needed.
     async fn look(&mut self, due: Due) -> After {
         let mut unchanged_from = self.spared.clone();
@@ -406,12 +451,13 @@ impl MatchLoop {
             self.last = Some(setup);
         }
         // A setup that got a layout is news again when it next gets none.
+        self.forget_laid_out();
         if let Ok(
             Matched::Applied { .. } | Matched::AlreadyShown { .. } | Matched::PresetShown { .. },
         ) = &attempt.result
-            && let Some(setup) = &self.last
+            && let Some(setup) = self.last.clone()
         {
-            self.said.remove(setup);
+            self.had_layout(&setup);
         }
         let after = match &attempt.result {
             Ok(Matched::Applied { profile, .. }) => {
@@ -433,11 +479,15 @@ impl MatchLoop {
                 unreadable,
                 fallback,
             }) => {
+                let offer = match fallback {
+                    NoLayout::NoChooser => self.offer_chooser(false),
+                    _ => Offer::None,
+                };
                 let said = (unreadable.clone(), fallback.clone());
                 if self.last.clone().is_none_or(|setup| {
                     self.said.insert(setup, said.clone()).as_ref() != Some(&said)
                 }) {
-                    log_unknown(attempt.unavailable, unreadable, fallback);
+                    log_unknown(attempt.unavailable, unreadable, fallback, offer);
                 }
                 After::Done
             }
@@ -464,6 +514,16 @@ impl MatchLoop {
                 if super::applies::connection_lost(error) {
                     After::Reconnect
                 } else {
+                    // The profile of the setup failed to apply (no preset is applied
+                    // where a chooser is wanted).
+                    if matches!(
+                        error,
+                        EngineError::Apply { .. }
+                            | EngineError::Resolve(_)
+                            | EngineError::Journal(_)
+                    ) {
+                        self.offer_chooser(true);
+                    }
                     After::Done
                 }
             }
@@ -483,7 +543,7 @@ impl MatchLoop {
 
 /// The one line about a setup that no layout is applied to: it has no profile, or, with
 /// `unavailable`, one that asks for a mode that is not offered.
-fn log_unknown(unavailable: bool, unreadable: &[String], fallback: &NoLayout) {
+fn log_unknown(unavailable: bool, unreadable: &[String], fallback: &NoLayout, offer: Offer) {
     let subject = if unavailable {
         "the profile of this setup cannot be used"
     } else {
@@ -491,7 +551,13 @@ fn log_unknown(unavailable: bool, unreadable: &[String], fallback: &NoLayout) {
     };
     let why = match fallback {
         NoLayout::Nothing | NoLayout::UnreadableProfiles => String::new(),
-        NoLayout::NoChooser => " (the daemon cannot open the chooser)".to_owned(),
+        NoLayout::NoChooser => match offer {
+            Offer::Opened => " (opened the chooser)",
+            Offer::Held => " (the chooser waits for `resume`)",
+            Offer::Trial => " (the chooser waits for the trial to end)",
+            _ => " (the daemon cannot open the chooser)",
+        }
+        .to_owned(),
         NoLayout::PresetRefused { preset, error } => {
             format!(" (the preset `{preset}` cannot be used: {error})")
         }

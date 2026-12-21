@@ -1554,6 +1554,7 @@ fn status_and_setup_changed_follow_the_setup_the_loop_sees() {
     let matching = MatchConfig {
         debounce: Duration::from_millis(20),
         lid: None,
+        chooser: None,
     };
     let daemon = TestDaemon::start_matching(&runtime.socket(), config, matching).unwrap();
     let mut raw = Raw::connect(&runtime.socket());

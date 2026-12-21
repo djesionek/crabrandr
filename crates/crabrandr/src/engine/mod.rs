@@ -311,7 +311,8 @@ fn unavailable_mode(outputs: &[Output], target: &ResolvedLayout) -> Option<Apply
 pub enum NoLayout {
     /// `on_unknown_setup = "nothing"`.
     Nothing,
-    /// `on_unknown_setup = "chooser"`, and there is no chooser the engine could open.
+    /// `on_unknown_setup = "chooser"`: the engine applies nothing; opening the chooser is
+    /// the daemon's part.
     NoChooser,
     /// A preset is configured, but a profile file cannot be read and might be this
     /// setup's (see [`Matched::Unknown`]).

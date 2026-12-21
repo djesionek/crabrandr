@@ -180,6 +180,19 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   like a matching profile (pause, trial, global hooks) and is not saved, as the user did not
   choose it (R-PROF-7): the setup stays unknown. A preset that cannot be generated for the
   setup changes nothing. Where no chooser can be opened, `chooser` behaves like `nothing`.
+  The daemon opens the chooser once for each setup while it runs, and again only after that
+  setup got a layout in between, the user's own (an `apply` through the daemon, saved or not,
+  or a confirmed trial) included; a failed apply of the setup's profile counts towards the
+  same once (§7 case 5). It opens none while paused (at `resume` it does, for the setup
+  then on screen, if that has no profile) or during a trial (it does once the trial ended,
+  likewise, or for the setup whose profile had failed). A layout the user gives a setup
+  cancels the chooser held back for it. One
+  chooser of the daemon's is open at a time: opening the next closes the earlier one, which
+  lists another setup. It can be opened when the daemon has a `DISPLAY` and finds
+  `crabrandr-gui` beside itself or on `PATH`; the daemon neither waits for it nor closes it
+  when exiting. A daemon that is a systemd user service starts it through
+  `systemd-run --user --scope`, so that stopping or restarting the service does not close
+  it, or the editor opened from it, with unsaved changes; without `systemd-run` it does.
   While any profile file cannot be read, no preset is applied to a setup no profile matches:
   that file might be the profile for this setup (as in R-PROF-7). When nothing is applied
   the daemon says why, naming the unreadable files, once per setup: a later look at the same

@@ -44,6 +44,7 @@ const POLL: Duration = Duration::from_millis(10);
 const QUIET: Duration = Duration::from_secs(10);
 const OPEN: Option<LidReading> = Some(LidReading::Lid(LidState::Open));
 
+mod chooser;
 mod lid;
 mod rescue;
 mod unknown;
@@ -252,12 +253,13 @@ impl Daemon {
     }
 
     async fn start_with(config: DisplayConfig, pause: PauseState, events: Events) -> Self {
-        Self::launch(config, pause, events, None).await
+        Self::launch(config, pause, events, None, None).await
     }
 
     async fn start_watching(config: DisplayConfig, lid: Option<crate::daemon::LidChanges>) -> Self {
         let events = Events::default();
-        Self::launch(config, PauseState::in_memory(events.clone()), events, lid).await
+        let pause = PauseState::in_memory(events.clone());
+        Self::launch(config, pause, events, lid, None).await
     }
 
     async fn launch(
@@ -265,6 +267,7 @@ impl Daemon {
         pause: PauseState,
         events: Events,
         lid: Option<crate::daemon::LidChanges>,
+        chooser: Option<Arc<dyn crate::chooser::OpenChooser>>,
     ) -> Self {
         let (queue, heard) = mpsc::channel(256);
         events.subscribe(queue, Arc::new(Notify::new()));
@@ -273,6 +276,7 @@ impl Daemon {
         let config = MatchConfig {
             debounce: DEBOUNCE,
             lid,
+            chooser,
         };
         let matching =
             MatchLoop::new(applies.clone(), events, config).observed(Intake::Poll(POLL), sender);

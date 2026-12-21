@@ -367,6 +367,16 @@ daemon runs at a time: it holds an exclusive lock on `crabrandr.lock` next to th
 its whole life. A stale socket is replaced; the socket is removed on exit, and only if it is
 still the one this daemon created. The daemon serves at most 64 clients at once.
 
+## `chooser`
+
+`crabrandr chooser` opens the chooser popup (R-CHO-3): it becomes `crabrandr-gui chooser`,
+taking the `crabrandr-gui` installed beside it, else the one on `PATH`. Exit status and
+messages are the popup's; if it cannot be started, the command exits with 1 and one line.
+It prints nothing of its own, so `--json` changes nothing.
+
+With `on_unknown_setup = "chooser"` the daemon opens the same popup by itself (SPEC
+R-DMN-2).
+
 ## `pause` and `resume`
 
 `crabrandr pause` stops the daemon applying layouts by itself, so manual experiments are not
