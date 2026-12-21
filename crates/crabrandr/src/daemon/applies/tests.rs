@@ -1886,6 +1886,56 @@ fn a_revert_asked_in_time_with_the_display_away_is_not_called_a_time_out() {
 }
 
 #[test]
+fn a_trial_taken_back_early_with_nobody_asking_leaves_a_revert_refused() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(180).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        display.drop_connection();
+        assert!(daemon.applies.subscribe().await.is_err());
+        assert!(daemon.applies.reconnect().await);
+        assert_eq!(
+            daemon.next_event().await,
+            json!({"event": "trial_ended", "outcome": "reverted"})
+        );
+        assert!(shows(&display, &laptop_resolved()));
+        let answer = json_of(daemon.applies.revert(5).await);
+        assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+    });
+}
+
+#[test]
+fn a_dropped_record_is_not_replaced_by_the_copy_when_the_check_after_it_failed() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let fail_on = Arc::new(AtomicUsize::new(0));
+    let config = failing_query_config(&dir, &display, reachable.clone(), fail_on.clone());
+    in_virtual_time(async {
+        let mut daemon = pending_revert(config, &display, &reachable).await;
+        // Fails once: applying the layout before again would succeed.
+        fail_the_layout_before(&display);
+        fail_on.store(2, SeqCst);
+        reachable.store(true, SeqCst);
+        assert_still_pending(&mut daemon, "cannot check that an output is lit").await;
+        assert!(!journal_exists(&dir));
+        fail_on.store(0, SeqCst);
+
+        let message = assert_revert_failed(
+            &mut daemon,
+            &dir,
+            "the layout before it could not be applied again: ",
+        )
+        .await;
+        assert!(message.contains("the monitor says no"), "{message}");
+        assert!(shows(&display, &extended_resolved()));
+        assert_applies_again(&daemon, &display).await;
+    });
+}
+
+#[test]
 fn a_revert_asked_after_the_deadline_leaves_a_time_out_a_time_out() {
     let dir = TempDir::new();
     let display = laptop_only();

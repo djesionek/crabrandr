@@ -265,14 +265,16 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   revert as pending and the daemon keeps trying, without a limit while the display cannot
   be reached. A try that shows no later try can succeed ends the trial as one whose revert
   failed, as above, and the daemon accepts applies again: the layout before was applied
-  again, failed, and the record was dropped. A record that
+  again, failed, and the record was dropped. The copy in memory does not apply that layout
+  again, also when that try could not finish (say the outputs could not be queried after it). A record that
   cannot be read for another reason (an I/O error, say no permission) may heal, so it is
   tried again, but a minute of tries (30) at most, then the trial ends the same way and the
   record is left where it is. A trial whose revert was asked for before the deadline is
   never reported as timed out, however late it is taken back or if it cannot be. A revert
   asked for after the trial was already taken back, because its time was up or because the
   daemon finished an earlier revert, succeeds and says which, as long as nothing was applied
-  since; otherwise a revert without a trial is refused. Where the record's path is a
+  since; otherwise a revert without a trial is refused, also after the daemon took a trial
+  back before its deadline with no revert asking (after a lost connection, say). Where the record's path is a
   directory, the error says to remove it. Saving the layout on screen
   (`crabrandr save`) changes no display, so it does not go through the daemon: it writes the
   profile store, which the daemon reads anew for every apply (it keeps no copy of the

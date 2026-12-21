@@ -705,6 +705,7 @@ fn status_shows_a_trial_the_daemon_could_not_take_back() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["daemon"]["revert_failed"], why.as_str(), "{v}");
     assert_eq!(v["daemon"]["trial"], false, "{v}");
+    assert_eq!(v["daemon"]["revert_asked"], true, "{v}");
     assert_documented_subset(&v["daemon"], "## `status`", 3);
     daemon.stop();
 }

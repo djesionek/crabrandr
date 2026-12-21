@@ -186,6 +186,10 @@ struct Worker {
     late_revert: Option<&'static str>,
     /// The trial not yet over, as the daemon remembers it should its record be lost.
     kept: Option<KeptTrial>,
+    /// While a revert is pending: the engine applied the layout before again, which failed,
+    /// and dropped the record (why). The trial is over once a try gets to the end; `kept`
+    /// must not apply that layout again.
+    dropped: Option<String>,
     /// A `revert` came before the deadline of the last trial: however it ends, it is not
     /// put down to its time being up.
     asked_back: bool,
@@ -226,10 +230,10 @@ impl Worker {
         // Taking back the user's trial is their apply; anything else the recovery puts on
         // screen is the daemon's own (R-DMN-5).
         let automatic = (!taking_back).then(|| self.link.automatically());
-        // The copy stands in for a lost record, but not once the layout before came back:
-        // that removed the record.
+        // The copy stands in for a lost record, but not once the engine removed it: the
+        // layout before came back, or failed for good.
         let recovered = match &self.kept {
-            Some(kept) if taking_back && !self.previous_back => {
+            Some(kept) if taking_back && !self.previous_back && self.dropped.is_none() => {
                 self.engine.recover_trial(&mut *backend, lid, &kept.record)
             }
             _ => self.engine.recover(&mut *backend, lid),
@@ -357,8 +361,12 @@ impl Worker {
         };
         self.late_revert = match outcome {
             TrialOutcome::TimedOut => Some(LATE_REVERT),
-            _ => Some(LATE_REVERT_ASKED),
+            _ if self.asked_back => Some(LATE_REVERT_ASKED),
+            // Taken back before its time was up with nobody asking: a later `revert`
+            // has nothing to be told.
+            _ => None,
         };
+        self.dropped = None;
         self.kept = None;
         self.revert_failed = None;
         self.revert_pending = false;
@@ -374,6 +382,7 @@ impl Worker {
         tracing::error!(%why, "the trial cannot be taken back; its layout stays");
         self.revert_failed = Some(why.clone());
         self.late_revert = None;
+        self.dropped = None;
         self.kept = None;
         self.revert_pending = false;
         self.previous_back = false;
@@ -481,6 +490,18 @@ impl Worker {
         ) {
             self.previous_back = true;
         }
+        // The layout before was applied again and failed in a known state, so the engine
+        // dropped the record (or could not, as what is there is no file). Noted before
+        // anything else can cut this try short.
+        if let (Some(RecordOutcome::Reapplied(Err(error))), problem) =
+            (&report.record, &report.record_problem)
+            && !crabrandr_core::recovery::keeps_record(error)
+            && (problem.is_none() || !self.engine.record_path().is_file())
+        {
+            self.dropped = Some(format!(
+                "the layout before it could not be applied again: {error}"
+            ));
+        }
         let (notes, failed) = crate::client::recovery_notes(report);
         if let Some(error) = error {
             return Err(NotBack::Transient(format!(
@@ -512,29 +533,19 @@ impl Worker {
             }
             Err(NotBack::Permanent(message))
         };
-        match (&report.record, &report.record_problem) {
-            // The layout before was applied again and failed in a known state, so the
-            // engine dropped the record (or could not, as what is there is no file).
-            (Some(RecordOutcome::Reapplied(Err(error))), problem)
-                if !crabrandr_core::recovery::keeps_record(error)
-                    && (problem.is_none() || !self.engine.record_path().is_file()) =>
-            {
+        if let Some(why) = &self.dropped {
+            return permanent(why.clone());
+        }
+        if let (None, Some(RecordProblem::NotRead(why))) = (&report.record, &report.record_problem)
+        {
+            let now = self.clock.now();
+            let since = *self.unread_since.get_or_insert(now);
+            if now.duration_since(since) >= UNREAD_LIMIT {
                 return permanent(format!(
-                    "the layout before it could not be applied again: {error}"
+                    "the layout before it is unknown: its record could not be read for {} s: {why}",
+                    UNREAD_LIMIT.as_secs()
                 ));
             }
-            (None, Some(RecordProblem::NotRead(why))) => {
-                let now = self.clock.now();
-                let since = *self.unread_since.get_or_insert(now);
-                if now.duration_since(since) >= UNREAD_LIMIT {
-                    return permanent(format!(
-                        "the layout before it is unknown: its record could not be read for \
-                         {} s: {why}",
-                        UNREAD_LIMIT.as_secs()
-                    ));
-                }
-            }
-            _ => {}
         }
         Err(NotBack::Transient(if notes.is_empty() {
             "the layout before it is not on screen".to_owned()
@@ -777,6 +788,7 @@ impl Applies {
             revert_pending: false,
             late_revert: None,
             kept: None,
+            dropped: None,
             asked_back: false,
             previous_back: false,
             revert_failed: None,
@@ -1202,6 +1214,7 @@ impl Applies {
                 Ok(started) => {
                     worker.trial_fingerprint = Some(started.fingerprint.to_string());
                     worker.asked_back = false;
+                    worker.dropped = None;
                     worker.kept = Some(KeptTrial {
                         record: ApplyRecord {
                             kind: RecordKind::Trial,

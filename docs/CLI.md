@@ -66,10 +66,12 @@ example because it does not answer within 5 seconds, it speaks another protocol 
 the runtime directory is owned by someone else or open to others (it must be mode 700),
 `running` is false and `error` says why. The text output ends with a `Daemon:` line:
 `not running`, `running (version …), active|paused since <time>`, or `unknown (<reason>)`;
-`, trial apply pending` follows while a trial waits for `confirm` or `revert`, and
-`, trial apply timed out, revert pending` while a revert is pending, and
+`, trial apply pending` follows while a trial waits for `confirm` or `revert`;
+`, trial apply timed out, revert pending` while a revert is pending, or `, trial revert pending`
+when a `revert` asked for it before the deadline; and
 `, trial apply timed out, not taken back (<why>)` after a trial whose layout could not be
-taken back, until something is applied. The exit code
+taken back, or `, trial not taken back (<why>)` when a `revert` asked in time, until something
+is applied. The exit code
 stays 0 unless the display part fails.
 
 | Field | Type | Meaning |
@@ -80,8 +82,9 @@ stays 0 unless the display part fails.
 | `paused` | bool | The daemon is paused (R-DMN-5). |
 | `paused_since` | number | Only while paused: Unix time in seconds when it was paused. The text output shows it in UTC. |
 | `trial` | bool | A trial apply waits for `confirm` or `revert`, or for its revert (`revert_pending`). |
-| `revert_pending` | bool | Only when true: the trial's time is up and it is not taken back yet, because the daemon cannot reach the display or taking it back failed; the daemon tries again every 2 seconds. |
-| `revert_failed` | string | Only after a trial that was to be taken back but could not be and never will be (taking it back failed, or its record is gone, unusable or unreadable for a minute), until something is applied: why. Its layout is still shown, unsaved. |
+| `revert_pending` | bool | Only when true: the trial is to be taken back (its time is up, or its revert lost the connection) and is not yet, because the daemon cannot reach the display or taking it back failed; the daemon tries again every 2 seconds. |
+| `revert_failed` | string | Only after a trial that was to be taken back but could not be and never will be (applying the layout before it failed, or its record could not be read for a minute), until something is applied: why. Its layout is still shown, unsaved. |
+| `revert_asked` | bool | Only when true, with `revert_pending` or `revert_failed`: a `revert` asked for it before the trial's deadline, so it did not time out. |
 
 ## `apply`
 

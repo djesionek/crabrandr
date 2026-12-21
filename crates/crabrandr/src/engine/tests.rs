@@ -572,6 +572,31 @@ fn a_connection_lost_during_an_apply_is_recovered_with_a_new_backend() {
 }
 
 #[test]
+fn the_copy_of_a_lost_record_is_written_back_before_it_is_applied() {
+    let mut f = Fixture::new(laptop_only());
+    let started = f.trial(LayoutSource::Layout(extended())).unwrap();
+    let kept = ApplyRecord {
+        kind: RecordKind::Trial,
+        previous: started.previous,
+        target: started.layout,
+    };
+    f.engine.journal.remove().unwrap();
+    // Lost while the copy is applied: the next start has only what is on disk.
+    let step = f.display.steps(&laptop_resolved())[0].clone();
+    f.display.drop_connection_at(step);
+    let error = apply_error(
+        f.engine
+            .recover_trial(&mut f.backend, OPEN, &kept)
+            .map(drop),
+    );
+    assert!(matches!(
+        error,
+        ApplyError::Backend(BackendError::ConnectionLost(_))
+    ));
+    assert_eq!(f.engine.journal.read().unwrap(), Some(kept));
+}
+
+#[test]
 fn a_query_failure_changes_nothing() {
     let mut f = Fixture::new(laptop_only());
     f.display.drop_connection();
