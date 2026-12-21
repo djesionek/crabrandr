@@ -3,12 +3,14 @@
 //! An [`ApplyJournal`] works inside a state directory that the caller picks
 //! (`$XDG_STATE_HOME/crabrandr` is the binary's decision). It holds at most one record, in
 //! [`JOURNAL_FILE`]: a TOML file that starts with `version`, then `kind`, and the tables
-//! `previous` and `target`, each a resolved layout. Writes are atomic, by the same helper
-//! the profile store uses, so a reader finds the old record or the new one, never half.
+//! `previous` and `target`, each a resolved layout. Writes are atomic, so a reader finds the
+//! old record or the new one, never half. Unlike a profile write, a record write does not
+//! follow a link at the record path: it replaces the link.
 
 use std::{
     fs,
     io::{self, Read},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
 };
 
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ApplyRecord, RecordKind};
 use crate::model::ResolvedLayout;
-use crate::store::write_atomic;
+use crate::store::write_atomic_no_follow;
 
 /// Name of the record file inside the state directory.
 pub const JOURNAL_FILE: &str = "apply-journal.toml";
@@ -80,7 +82,7 @@ impl ApplyJournal {
         };
         let text =
             toml_edit::ser::to_string(&file).map_err(|e| JournalError::Invalid(e.to_string()))?;
-        write_atomic(&self.path, &text).map_err(|e| self.io_error(e))
+        write_atomic_no_follow(&self.path, &text).map_err(|e| self.io_error(e))
     }
 
     /// The record, or `None` if there is none. [`JournalError::Invalid`] means a file is
@@ -131,11 +133,21 @@ impl ApplyJournal {
 
 /// The text of the regular file at `path`.
 fn read_text(path: &Path) -> io::Result<String> {
+    read_text_with(path, |path, flags| {
+        rustix::fs::open(path, flags, Mode::empty())
+    })
+}
+
+/// [`read_text`] with the `open` call passed in, so a test can interrupt it.
+pub(super) fn read_text_with(
+    path: &Path,
+    mut open: impl FnMut(&Path, OFlags) -> rustix::io::Result<OwnedFd>,
+) -> io::Result<String> {
     let not_a_file = || io::Error::other("not a file");
     // Without `NONBLOCK`, opening a FIFO waits for a writer. The type is asked of what was
     // opened, so nothing can swap the path in between.
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let mut file = match rustix::fs::open(path, flags, Mode::empty()) {
+    let mut file = match rustix::io::retry_on_intr(|| open(path, flags)) {
         Ok(fd) => fs::File::from(fd),
         // A socket, say, cannot be opened at all.
         Err(_) if fs::metadata(path).is_ok_and(|m| !m.is_file()) => return Err(not_a_file()),

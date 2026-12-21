@@ -1,9 +1,11 @@
 use std::{
     fs,
-    path::PathBuf,
+    os::unix::fs::{FileTypeExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use super::journal::read_text_with;
 use super::*;
 use crate::backend::{ApplyStep, BackendError};
 use crate::lid::{LidReading, LidState};
@@ -479,4 +481,121 @@ fn journal_does_not_block_on_what_is_not_a_file() {
     fs::remove_dir(journal.path()).unwrap();
     let _socket = std::os::unix::net::UnixListener::bind(journal.path()).unwrap();
     check("a socket");
+}
+
+/// Writes a record in a thread of its own: a write that blocks fails the test.
+fn write_in_time(journal: &ApplyJournal) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let writer = journal.clone();
+    std::thread::spawn(move || sender.send(writer.write(&record(RecordKind::Apply))));
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("writing the record blocked")
+        .unwrap();
+}
+
+/// The journal of a state directory, and a directory outside it.
+fn state_and_outside() -> (TempDir, PathBuf, ApplyJournal) {
+    let dir = TempDir::new();
+    let outside = dir.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(dir.0.join("state")).unwrap();
+    let journal = ApplyJournal::new(dir.0.join("state"));
+    (dir, outside, journal)
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// The record at the journal's path is a regular file, readable, with the mode a new file
+/// gets here.
+fn assert_fresh_record(journal: &ApplyJournal, outside: &Path) {
+    let meta = fs::symlink_metadata(journal.path()).unwrap();
+    assert!(meta.is_file(), "{:?}", meta.file_type());
+    let plain = outside.join("plain");
+    fs::write(&plain, "").unwrap();
+    assert_eq!(mode_of(journal.path()), mode_of(&plain));
+    assert_eq!(journal.read().unwrap(), Some(record(RecordKind::Apply)));
+}
+
+#[test]
+fn journal_replaces_a_link_to_a_file_outside_and_leaves_that_file() {
+    let (_dir, outside, journal) = state_and_outside();
+    let victim = outside.join("victim");
+    fs::write(&victim, "keep me").unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o400)).unwrap();
+    symlink(&victim, journal.path()).unwrap();
+
+    write_in_time(&journal);
+
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    assert_eq!(mode_of(&victim), 0o400);
+    assert_fresh_record(&journal, &outside);
+}
+
+#[test]
+fn journal_replaces_a_link_that_leads_nowhere() {
+    let (_dir, outside, journal) = state_and_outside();
+    // To a file that is not there, and to itself.
+    for target in [outside.join("missing"), journal.path().to_owned()] {
+        let _ = fs::remove_file(journal.path());
+        symlink(&target, journal.path()).unwrap();
+        write_in_time(&journal);
+        assert!(!outside.join("missing").exists());
+        assert_fresh_record(&journal, &outside);
+    }
+}
+
+#[test]
+fn journal_replaces_a_fifo_and_a_link_to_one_without_taking_the_mode() {
+    let (_dir, outside, journal) = state_and_outside();
+    let fifo = |path: &Path| {
+        rustix::fs::mkfifoat(rustix::fs::CWD, path, rustix::fs::Mode::WUSR).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o200)).unwrap();
+    };
+
+    fifo(journal.path());
+    write_in_time(&journal);
+    assert_fresh_record(&journal, &outside);
+
+    let elsewhere = outside.join("fifo");
+    fifo(&elsewhere);
+    fs::remove_file(journal.path()).unwrap();
+    symlink(&elsewhere, journal.path()).unwrap();
+    write_in_time(&journal);
+    assert_fresh_record(&journal, &outside);
+    let kept = fs::symlink_metadata(&elsewhere).unwrap();
+    assert!(kept.file_type().is_fifo());
+    assert_eq!(mode_of(&elsewhere), 0o200);
+}
+
+#[test]
+fn journal_keeps_the_mode_of_a_record_but_not_one_the_owner_cannot_use() {
+    let (_dir, _outside, journal) = state_and_outside();
+    journal.write(&record(RecordKind::Apply)).unwrap();
+    for (before, after) in [(0o640, 0o640), (0o000, 0o600), (0o200, 0o600)] {
+        fs::set_permissions(journal.path(), fs::Permissions::from_mode(before)).unwrap();
+        journal.write(&record(RecordKind::Trial)).unwrap();
+        assert_eq!(mode_of(journal.path()), after, "from {before:o}");
+        assert_eq!(journal.read().unwrap(), Some(record(RecordKind::Trial)));
+    }
+}
+
+#[test]
+fn opening_the_record_is_retried_when_interrupted() {
+    let dir = TempDir::new();
+    let journal = ApplyJournal::new(&dir.0);
+    journal.write(&record(RecordKind::Apply)).unwrap();
+    let mut calls = 0;
+    let text = read_text_with(journal.path(), |path, flags| {
+        calls += 1;
+        if calls < 3 {
+            return Err(rustix::io::Errno::INTR);
+        }
+        rustix::fs::open(path, flags, rustix::fs::Mode::empty())
+    })
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert_eq!(text, fs::read_to_string(journal.path()).unwrap());
 }
