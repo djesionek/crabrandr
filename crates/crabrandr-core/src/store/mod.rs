@@ -24,6 +24,7 @@ mod name;
 use std::{
     fs, io,
     marker::PhantomData,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -442,14 +443,35 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// file or the new one, never half of it. A symlink is followed and its target replaced;
 /// the mode of an existing file is kept.
 pub(crate) fn write_atomic(target: &Path, text: &str) -> io::Result<()> {
-    use io::Write;
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     let target = match fs::canonicalize(target) {
         Ok(real) => real,
         Err(e) if e.kind() == io::ErrorKind::NotFound => target.to_owned(),
         Err(e) => return Err(e),
     };
+    let permissions = fs::metadata(&target).ok().map(|meta| meta.permissions());
+    replace_file(&target, text, permissions)
+}
+
+/// [`write_atomic`] for a file that is this program's own: whatever is at `target` is
+/// replaced, a symlink included, and nothing it points to is touched. Only a regular file
+/// hands its permission bits on, with read and write for the owner added.
+pub(crate) fn write_atomic_no_follow(target: &Path, text: &str) -> io::Result<()> {
+    let permissions = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_file() => Some(fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o777 | 0o600,
+        )),
+        Ok(_) => None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    replace_file(target, text, permissions)
+}
+
+/// Renames a new file holding `text` over `target`, giving it `permissions` if any.
+fn replace_file(target: &Path, text: &str, permissions: Option<fs::Permissions>) -> io::Result<()> {
+    use io::Write;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let dir = target.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(
@@ -463,11 +485,11 @@ pub(crate) fn write_atomic(target: &Path, text: &str) -> io::Result<()> {
             .create_new(true)
             .open(&tmp)?;
         file.write_all(text.as_bytes())?;
-        if let Ok(meta) = fs::metadata(&target) {
-            file.set_permissions(meta.permissions())?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
         }
         file.sync_all()?;
-        fs::rename(&tmp, &target)
+        fs::rename(&tmp, target)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
