@@ -1,7 +1,12 @@
 //! ARandR import and export in the window (R-GUI-5): through the view, the update function
 //! and the tasks it asks for, on a fake display and a private directory.
 
-use std::{fs, os::unix::fs::symlink, path::PathBuf};
+use std::{
+    ffi::OsStr,
+    fs,
+    os::unix::{ffi::OsStrExt, fs::symlink},
+    path::PathBuf,
+};
 
 use crabrandr_core::{
     arandr::parse_script, backend::DisplayBackend, recovery::current_layout, store::ProfileStore,
@@ -302,7 +307,7 @@ async fn the_dialog_lists_folders_and_scripts_and_takes_typed_paths() {
     w.write("notes.txt", "");
     fs::create_dir(w.folder().join("old")).unwrap();
     fs::create_dir(w.folder().join(".hidden")).unwrap();
-    let items = |w: &Window| w.app.scripts().items().unwrap().clone().unwrap();
+    let items = |w: &Window| w.app.scripts().listing().unwrap().clone().unwrap().items;
     let script = |name: &str| Item::Script(name.to_owned());
 
     w.open(Kind::Import).await;
@@ -371,5 +376,164 @@ async fn without_a_session_the_dialog_says_why() {
         panic!("no answer");
     };
     app.update(message);
-    assert_eq!(app.scripts().items(), Some(&Err("no session".to_owned())));
+    assert_eq!(app.scripts().listing(), Some(&Err("no session".to_owned())));
+}
+
+#[tokio::test]
+async fn an_import_of_a_pipe_is_refused_instead_of_waiting_for_it() {
+    let mut w = Window::new();
+    fs::create_dir_all(w.folder()).unwrap();
+    let pipe = w.folder().join("pipe.sh");
+    rustix::fs::mkfifoat(rustix::fs::CWD, &pipe, rustix::fs::Mode::RWXU).unwrap();
+    // Feeds whoever opens the pipe, so that reading it fails the test rather than hanging it.
+    let fed = pipe.clone();
+    std::thread::spawn(move || fs::write(fed, SCRIPT));
+
+    w.open(Kind::Import).await;
+    w.script(Script::Path("pipe.sh".to_owned())).await;
+    w.script(Script::Accept).await;
+
+    let dialog = w.app.dialog().unwrap();
+    assert!(dialog.lines[0].contains("is not a file"), "{dialog:?}");
+    assert!(!w.app.scripts().working());
+    assert!(w.profiles().is_empty() && w.layouts().is_empty());
+}
+
+#[tokio::test]
+async fn an_export_needs_a_file_name() {
+    let mut w = Window::new();
+    fs::create_dir_all(w.folder().join("old")).unwrap();
+    w.open(Kind::Export).await;
+    for typed in [
+        "old/",
+        "~/.screenlayout/",
+        "~",
+        ".",
+        "..",
+        "old/.",
+        "old/..",
+        ".sh",
+        "old/.sh",
+        "..sh",
+    ] {
+        w.script(Script::Path(typed.to_owned())).await;
+        w.script(Script::Accept).await;
+        let dialog = w.app.dialog().unwrap_or_else(|| panic!("{typed}: written"));
+        assert_eq!(dialog.title, "Not exported");
+        assert!(dialog.lines[0].contains("type a file name"), "{dialog:?}");
+        w.send(Message::Dismiss).await;
+    }
+    let left: Vec<_> = fs::read_dir(w.folder()).unwrap().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(fs::read_dir(w.folder().join("old")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_import_keeps_a_window_asked_to_close_and_unticks_replace() {
+    let mut w = Window::new();
+    w.write("off.sh", "echo one\nxrandr --output DP-1 --off\n");
+    w.open(Kind::Import).await;
+    w.script(Script::Script("off.sh".to_owned())).await;
+    w.script(Script::Replace(true)).await;
+    let import = w.app.update(Message::Scripts(Script::Accept));
+    w.app.update(Message::CloseRequested);
+    w.run(import).await;
+
+    assert!(!w.exited);
+    assert_eq!(w.app.dialog().unwrap().title, "Not imported");
+    assert!(!w.notes().is_empty());
+    assert!(!w.app.scripts().replace());
+    // The window works again, and closes when asked anew.
+    w.send(Message::Dismiss).await;
+    let again = w.app.update(Message::Scripts(Script::Accept));
+    assert!(matches!(again, Effect::Scripts(_)));
+    w.run(again).await;
+    assert!(matches!(
+        w.app.update(Message::CloseRequested),
+        Effect::Exit
+    ));
+}
+
+#[tokio::test]
+async fn the_list_of_another_folder_is_ignored() {
+    let mut w = Window::new();
+    w.write("desk.sh", SCRIPT);
+    w.open(Kind::Import).await;
+    let shown = w.app.scripts().listing().cloned();
+    let stale = Script::Browsed(PathBuf::from("/left"), Err("stale".to_owned()));
+    w.script(stale).await;
+    assert_eq!(w.app.scripts().listing().cloned(), shown);
+}
+
+#[tokio::test]
+async fn nothing_is_typed_during_an_import_nor_started_in_a_closing_window() {
+    let mut w = Window::new();
+    w.open(Kind::Import).await;
+    w.script(Script::Path("first.sh".to_owned())).await;
+    let _import = w.app.update(Message::Scripts(Script::Accept));
+    w.app
+        .update(Message::Scripts(Script::Path("second.sh".to_owned())));
+    assert_eq!(w.app.scripts().path(), "first.sh");
+
+    let mut w = Window::new();
+    w.open(Kind::Import).await;
+    w.script(Script::Path("first.sh".to_owned())).await;
+    assert!(matches!(
+        w.app.update(Message::CloseRequested),
+        Effect::Exit
+    ));
+    let accept = w.app.update(Message::Scripts(Script::Accept));
+    assert!(matches!(accept, Effect::Nothing));
+}
+
+#[test]
+fn up_from_a_relative_folder_goes_to_the_folder_around_it() {
+    let mut panel = crate::scripts::Panel::new(None);
+    panel.open(Kind::Import);
+    let around = std::env::current_dir()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let effect = panel.update(Script::Up);
+    assert_eq!(effect, crate::scripts::Effect::Browse(around));
+}
+
+#[tokio::test]
+async fn entries_that_cannot_be_listed_are_mentioned() {
+    let mut w = Window::new();
+    fs::create_dir_all(w.folder()).unwrap();
+    symlink("gone", w.folder().join("dangling.sh")).unwrap();
+    fs::write(w.folder().join(OsStr::from_bytes(b"\xff.txt")), "").unwrap();
+    w.open(Kind::Import).await;
+    assert_eq!(
+        w.app.scripts().list_notes(),
+        ["No folders or scripts here."]
+    );
+
+    let unlisted = ["Some entries could not be listed."];
+    let odd = w.folder().join(OsStr::from_bytes(b"\xff.sh"));
+    fs::write(&odd, SCRIPT).unwrap();
+    w.open(Kind::Import).await;
+    assert_eq!(w.app.scripts().list_notes(), unlisted);
+
+    fs::remove_file(odd).unwrap();
+    symlink("loop.sh", w.folder().join("loop.sh")).unwrap();
+    w.open(Kind::Import).await;
+    assert_eq!(w.app.scripts().list_notes(), unlisted);
+}
+
+#[tokio::test]
+async fn a_long_list_is_cut_and_says_by_how_much() {
+    let mut w = Window::new();
+    for n in 0..502 {
+        w.write(&format!("{n:03}.sh"), "");
+    }
+    w.open(Kind::Import).await;
+    let notes = w.app.scripts().list_notes();
+    assert_eq!(notes, ["2 more not shown: type the path."]);
+    // After the 500th script comes the note, a line of text lower than a button.
+    let script = bounds_of(&w.app, &[0, 3, 0, 499]);
+    let after = bounds_of(&w.app, &[0, 3, 0, 500]);
+    assert!(after.height < script.height, "{after:?} {script:?}");
 }

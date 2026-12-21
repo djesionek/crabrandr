@@ -329,6 +329,8 @@ impl App {
         let effect = self.scripts.update(message);
         if let Some((title, why)) = self.scripts.take_failure() {
             self.show(Dialog::new(title, vec![why]));
+            // The window stays, for the failure and the warnings to be read.
+            self.closing = false;
         }
         if finishes && !self.scripts.working() && self.closing {
             return Effect::Exit;

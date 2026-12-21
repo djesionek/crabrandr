@@ -11,7 +11,7 @@
 
 use std::{
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -32,6 +32,9 @@ use crate::{chooser::blocking, session::Session};
 /// The folder in the home directory where ARandR keeps its scripts.
 const ARANDR_FOLDER: &str = ".screenlayout";
 
+/// How many entries of a folder the dialog shows: the view is rebuilt after every message.
+const MOST_SHOWN: usize = 500;
+
 /// Which of the two the dialog is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -44,6 +47,14 @@ pub enum Kind {
 pub enum Item {
     Folder(String),
     Script(String),
+}
+
+/// What the dialog can say is in a folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub items: Vec<Item>,
+    /// Something that may be a folder or a script is not among the items.
+    pub unlisted: bool,
 }
 
 /// Why nothing was imported or exported.
@@ -85,7 +96,7 @@ pub enum Message {
     /// The way back to the editor.
     Close,
     /// What is in the folder.
-    Browsed(PathBuf, Result<Vec<Item>, String>),
+    Browsed(PathBuf, Result<Listing, String>),
     /// The answer to an import or an export.
     Done(Outcome),
 }
@@ -130,7 +141,7 @@ pub struct Panel {
     /// The folder shown, kept from one opening to the next.
     folder: PathBuf,
     /// `None` until the folder has been read.
-    items: Option<Result<Vec<Item>, String>>,
+    items: Option<Result<Listing, String>>,
     path: String,
     name: String,
     replace: bool,
@@ -169,7 +180,7 @@ impl Panel {
         &self.folder
     }
 
-    pub fn items(&self) -> Option<&Result<Vec<Item>, String>> {
+    pub fn listing(&self) -> Option<&Result<Listing, String>> {
         self.items.as_ref()
     }
 
@@ -183,6 +194,24 @@ impl Panel {
 
     pub fn notes(&self) -> &[String] {
         &self.notes
+    }
+
+    /// What the list says under its entries, when they are not all there is.
+    pub fn list_notes(&self) -> Vec<String> {
+        let Some(Ok(listing)) = &self.items else {
+            return Vec::new();
+        };
+        let mut notes = Vec::new();
+        let left_out = listing.items.len().saturating_sub(MOST_SHOWN);
+        if left_out > 0 {
+            notes.push(format!("{left_out} more not shown: type the path."));
+        }
+        if listing.unlisted {
+            notes.push("Some entries could not be listed.".to_owned());
+        } else if listing.items.is_empty() {
+            notes.push("No folders or scripts here.".to_owned());
+        }
+        notes
     }
 
     /// The failure not shown yet, under its title.
@@ -272,6 +301,11 @@ impl Panel {
         if self.path.is_empty() {
             return Effect::Nothing;
         }
+        if kind == Kind::Export && !names_a_file(&self.path) {
+            let why = "type a file name: the path names a folder, or no file".to_owned();
+            self.failure = Some(("Not exported", why));
+            return Effect::Nothing;
+        }
         self.working = true;
         self.notes.clear();
         match kind {
@@ -297,12 +331,10 @@ impl Panel {
 
     fn done(&mut self, outcome: Outcome) {
         self.working = false;
+        // Replacing is asked for anew each time, after a failure too.
+        self.replace = false;
         match outcome {
-            Ok(lines) => {
-                self.notes = lines;
-                // Replacing is asked for anew each time.
-                self.replace = false;
-            }
+            Ok(lines) => self.notes = lines,
             Err(failed) => {
                 let title = match self.kind {
                     Some(Kind::Export) => "Not exported",
@@ -334,11 +366,8 @@ impl Panel {
         match &self.items {
             None => list = list.push(text("Reading the folder…")),
             Some(Err(error)) => list = list.push(text(error.as_str())),
-            Some(Ok(items)) => {
-                if items.is_empty() {
-                    list = list.push(text("No folders or scripts here."));
-                }
-                for item in items {
+            Some(Ok(listing)) => {
+                for item in listing.items.iter().take(MOST_SHOWN) {
                     list = list.push(match item {
                         Item::Folder(name) => button(text(format!("{name}/")))
                             .on_press_maybe(free.then(|| Message::Folder(name.clone()))),
@@ -348,6 +377,9 @@ impl Panel {
                                 .then(|| Message::Script(name.clone())),
                         ),
                     });
+                }
+                for note in self.list_notes() {
+                    list = list.push(text(note));
                 }
             }
         }
@@ -393,33 +425,50 @@ impl Panel {
     }
 }
 
+/// Whether `typed` can be the name of a new script: not a folder, and not only `.sh`.
+fn names_a_file(typed: &str) -> bool {
+    let last = typed.rsplit('/').next().unwrap_or(typed);
+    let stem = last.strip_suffix(".sh").unwrap_or(last);
+    typed != "~" && !matches!(stem, "" | "." | "..")
+}
+
 /// The folders, but for hidden ones, and the `*.sh` files of `folder`, folders first, each
-/// sorted by name. Names that are not UTF-8 are left out.
-pub fn browse(folder: &Path) -> anyhow::Result<Vec<Item>> {
+/// sorted by name. Names that are not UTF-8 and entries that cannot be looked at are left
+/// out, and the listing says so.
+pub fn browse(folder: &Path) -> anyhow::Result<Listing> {
     let cannot = || format!("cannot read the folder {}", folder.display());
     let (mut folders, mut scripts) = (Vec::new(), Vec::new());
+    let mut unlisted = false;
     for entry in fs::read_dir(folder).with_context(cannot)? {
         let entry = entry.with_context(cannot)?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
         // Follows links; a dangling one is neither.
-        let Ok(found) = fs::metadata(entry.path()) else {
-            continue;
+        let found = match fs::metadata(entry.path()) {
+            Ok(found) => found,
+            Err(error) => {
+                unlisted |= error.kind() != ErrorKind::NotFound;
+                continue;
+            }
         };
-        if found.is_dir() && !name.starts_with('.') {
-            folders.push(name);
-        } else if found.is_file() && name.ends_with(".sh") {
-            scripts.push(name);
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        let folder = found.is_dir() && !bytes.starts_with(b".");
+        if !folder && !(found.is_file() && bytes.ends_with(b".sh")) {
+            continue;
+        }
+        match name.into_string() {
+            Ok(name) if folder => folders.push(name),
+            Ok(name) => scripts.push(name),
+            Err(_) => unlisted = true,
         }
     }
     folders.sort();
     scripts.sort();
-    Ok(folders
+    let items = folders
         .into_iter()
         .map(Item::Folder)
         .chain(scripts.into_iter().map(Item::Script))
-        .collect())
+        .collect();
+    Ok(Listing { items, unlisted })
 }
 
 fn engine(session: &Session) -> Engine {
@@ -435,8 +484,15 @@ fn warning(warning: &ImportWarning) -> String {
     format!("Warning: line {}: {}", warning.line, warning.message)
 }
 
-/// `crabrandr import <script> [--name <name>] [--replace]`, saying what it did.
+/// `crabrandr import <script> [--name <name>] [--replace]`, saying what it did. Unlike the
+/// command, it reads regular files only: opening a pipe or a terminal can block for ever,
+/// and the window waits for the import.
 pub fn import(session: &Session, script: &Path, name: Option<&str>, replace: bool) -> Outcome {
+    let found =
+        fs::metadata(script).with_context(|| format!("cannot read {}", script.display()))?;
+    if !found.is_file() {
+        return Err(anyhow::anyhow!("{} is not a file", script.display()).into());
+    }
     let (text, stem) = read_script_file(script)?;
     let outputs = (session.connect)()?.query().map_err(anyhow::Error::from)?;
     let imported = engine(session)

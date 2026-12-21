@@ -422,7 +422,13 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   tick for each import; an existing file is never overwritten. The window has its own file
   dialog, which starts in `~/.screenlayout`, lists folders and `*.sh` files and takes a
   typed path. Export adds `.sh` to a name without it, and creates `~/.screenlayout` when
-  writing there. Parser warnings are listed after an import.
+  writing there. Parser warnings are listed after an import. The window imports regular
+  files only, not pipes or devices (the `import` command still reads them). It exports only
+  to a path that ends in a file name: one that is `~`, ends in `/`, or whose last part is
+  empty, `.` or `..` (with or without `.sh`) is refused. The box to replace is unticked
+  after every import, failed or not. A window asked to close during an import or export
+  stays open if that fails. The list shows at most 500 entries and says how many more
+  there are, and says when entries could not be listed.
 - **R-GUI-6** Works without the daemon running (direct apply through the backend).
   Without the daemon a trial (R-GUI-3) runs in the editor's own process, which keeps its
   deadline. If that process is killed before the trial ends, the trial's layout stays
