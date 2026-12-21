@@ -66,10 +66,29 @@ pub fn open(state_dir: &Path) -> io::Result<File> {
 /// Takes the lock on `file`, opened by [`open`], if nobody holds it: `true` when it is
 /// taken. It is held until `file` is closed.
 pub fn try_lock(file: &File) -> io::Result<bool> {
+    #[cfg(test)]
+    wait_out_forks(file);
     match file.try_lock() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
         Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Unit tests only. Other tests of the same binary start processes, and between fork and
+/// exec a child holds a copy of every descriptor, so a lock just released stays taken for
+/// that instant. Waits for it to come free, for a bounded time.
+#[cfg(test)]
+fn wait_out_forks(file: &File) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(1) {
+        match file.try_lock() {
+            // Taken here; taking it again with the same file succeeds.
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            _ => return,
+        }
     }
 }
 
@@ -93,6 +112,19 @@ mod tests {
         assert!(try_take(&state).unwrap().is_none());
         drop(held);
         assert!(try_take(&state).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_lock_let_go_an_instant_later_is_taken() {
+        let dir = TempDir::new();
+        // As a child another test forked holds it until its exec.
+        let held = try_take(dir.path()).unwrap().expect("nobody holds it");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+        });
+        assert!(try_take(dir.path()).unwrap().is_some());
+        release.join().unwrap();
     }
 
     #[test]

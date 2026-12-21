@@ -189,7 +189,17 @@ impl OpenChooser for SystemChooser {
                         tracing::warn!(%error, "cannot close the earlier chooser");
                     }
                 }
-                _ = child.wait() => return,
+                status = child.wait() => {
+                    // What it, or the wrapper before it, had to say is on stderr.
+                    match status {
+                        Ok(status) if !status.success() => {
+                            tracing::warn!(%status, "the chooser failed");
+                        }
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!(%error, "cannot wait for the chooser"),
+                    }
+                    return;
+                }
             }
             let _ = child.wait().await;
         });

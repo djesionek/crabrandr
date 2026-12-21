@@ -202,7 +202,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   likewise, or for the setup whose profile had failed). A layout the user gives a setup
   cancels the chooser held back for it. One
   chooser of the daemon's is open at a time: opening the next closes the earlier one, which
-  lists another setup. It can be opened when the daemon has a `DISPLAY` and finds
+  lists another setup. A restarted daemon does not know of a chooser opened before it, which
+  stays open beside the next one. A chooser that ends with a failure (also a `systemd-run`
+  that cannot start it) is logged. It can be opened when the daemon has a `DISPLAY` and finds
   `crabrandr-gui` beside itself or on `PATH`; the daemon neither waits for it nor closes it
   when exiting. A daemon that is a systemd user service starts it through
   `systemd-run --user --scope`, so that stopping or restarting the service does not close
@@ -433,7 +435,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   or behind a closed lid) is refused. `docs/CLI.md` has the details.
 - **R-CHO-2** The chooser is a small, keyboard-driven popup listing: matching saved
   profiles for this setup, the presets, and "open editor". Arrow keys/number keys select,
-  Enter applies, Escape closes without changes.
+  Enter applies, Escape closes without changes. A pick made once the setup is no longer the
+  one the list was read for applies nothing and says so; the window stays open.
 - **R-CHO-3** The chooser opens on `crabrandr chooser` (to be bound to a key in i3), from
   the tray icon, and automatically per R-DMN-2.
 - **R-CHO-4** A layout chosen in the chooser is saved as the profile for the setup

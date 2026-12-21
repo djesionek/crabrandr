@@ -1,8 +1,9 @@
 //! The daemon's chooser process, with a shell in the place of the graphical program.
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -121,6 +122,61 @@ async fn a_chooser_that_ends_is_reaped() {
     until("the start", || !lines(&started).is_empty()).await;
     let pid = lines(&started)[0].clone();
     until("the reaping", || gone(&pid)).await;
+}
+
+/// What the daemon logs, from every test of this file.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_chooser_that_fails_is_logged_and_one_that_ends_well_is_not() {
+    let log = Log::default();
+    let writer = log.clone();
+    // For the whole process: a subscriber of one thread can miss a warning whose first
+    // use is on another.
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    )
+    .unwrap();
+    let dir = TempDir::new("chooser-fails");
+    let started = dir.0.join("started");
+    for status in [0, 7] {
+        let chooser = shell(
+            format!("echo $$ > '{}'; exit {status}", started.display()),
+            ":0",
+        );
+        chooser.open().unwrap();
+        if status == 7 {
+            until("the warning", || log.text().contains("exit status: 7")).await;
+        } else {
+            until("the start", || !lines(&started).is_empty()).await;
+            let pid = lines(&started)[0].clone();
+            until("the reaping", || gone(&pid)).await;
+        }
+    }
+    let text = log.text();
+    assert!(text.contains("the chooser failed"), "{text}");
+    assert!(!text.contains("exit status: 0"), "{text}");
 }
 
 #[tokio::test]

@@ -223,6 +223,7 @@ fn listed(items: &[Item]) -> Chooser {
     chooser.update(Message::Listed(Ok(Choices {
         items: items.to_vec(),
         notices: Vec::new(),
+        setup: Fingerprint::new("listed"),
     })));
     chooser
 }
@@ -308,6 +309,7 @@ fn arrive(chooser: &mut Chooser) {
     chooser.update(Message::Listed(Ok(Choices {
         items,
         notices: Vec::new(),
+        setup: Fingerprint::new("listed"),
     })));
 }
 
@@ -417,6 +419,7 @@ fn long_messages_leave_the_rows_and_the_key_hint_in_the_window() {
     chooser.update(Message::Listed(Ok(Choices {
         items,
         notices: vec![long.clone(); 30],
+        setup: Fingerprint::new("listed"),
     })));
     press(&mut chooser, Key::Up);
     press(&mut chooser, Key::Enter);
@@ -743,6 +746,29 @@ async fn cancelling_applies_saves_and_starts_nothing() {
         assert!(display.applied().is_empty());
         assert_eq!(saved(&root), before);
         assert_eq!(starts.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_pick_after_the_monitors_changed_applies_and_saves_nothing() {
+    // A saved profile (entry 1) and a preset.
+    for number in [1, 2] {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let d = docked();
+        d.profile("desk", true);
+        let root = d.harness.session.store_root.clone();
+        let (program, display, _dir) = program(d, &starts);
+        let (mut chooser, boot) = Program::boot(&program);
+        drive(&program, &mut chooser, boot).await;
+
+        display.disconnect(&ConnectorName::new("DP-1"));
+        send(&program, &mut chooser, number_event(number)).await;
+        assert!(!send(&program, &mut chooser, key_event(Named::Enter)).await);
+
+        assert!(display.applied().is_empty(), "entry {number}");
+        assert_eq!(saved(&root).len(), 1);
+        let body = chooser.screen().body.join(" ");
+        assert!(body.contains("the monitors changed"), "{body}");
     }
 }
 
