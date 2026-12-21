@@ -148,8 +148,8 @@ fn apply_listed(
 ) -> anyhow::Result<ApplyOutcome> {
     anyhow::ensure!(
         current(session)?.fingerprint.fingerprint == *setup,
-        "the monitors changed since this list was made, so nothing was applied; close the \
-         chooser and open it again"
+        "the monitors or the lid changed since this list was made, so nothing was applied; \
+         close the chooser and open it again"
     );
     apply(session, item)
 }
