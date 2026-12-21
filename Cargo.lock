@@ -618,6 +618,7 @@ dependencies = [
  "crabrandr-core",
  "crabrandr-x11",
  "iced",
+ "iced_core",
  "iced_futures",
  "iced_runtime",
  "serde_json",

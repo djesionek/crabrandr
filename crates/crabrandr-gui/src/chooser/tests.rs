@@ -7,6 +7,7 @@ use std::{
 };
 
 use crabrandr::protocol::{Call, Target};
+use crabrandr_core::store::match_profile;
 use crabrandr_core::{
     backend::fake::FakeDisplay,
     model::{
@@ -14,7 +15,8 @@ use crabrandr_core::{
         Position, Profile,
     },
 };
-use iced::{futures::StreamExt, keyboard::Modifiers};
+use iced::{Font, Pixels, Rectangle, futures::StreamExt, keyboard::Modifiers};
+use iced_core::{layout::Limits, widget::Tree};
 use iced_futures::{boxed_stream, subscription};
 use iced_runtime::Action;
 
@@ -63,13 +65,17 @@ fn docked() -> Docked {
 impl Docked {
     /// Saves a profile called `name` for the connected setup, or for another one.
     fn profile(&self, name: &str, this_setup: bool) {
+        self.profile_of(name, this_setup, Preset::ExtendRight);
+    }
+
+    fn profile_of(&self, name: &str, this_setup: bool, preset: Preset) {
         let current = current(&self.harness.session).unwrap();
         let fingerprint = if this_setup {
             current.fingerprint.fingerprint.clone()
         } else {
             Fingerprint::new("0".repeat(64))
         };
-        let layout = generate(Preset::ExtendRight, &current.preset_monitors(), None).unwrap();
+        let layout = generate(preset, &current.preset_monitors(), None).unwrap();
         let profile = Profile {
             name: name.to_owned(),
             fingerprint,
@@ -257,6 +263,101 @@ fn escape_and_closing_close_before_and_after_the_list_arrives() {
     }
 }
 
+fn arrive(chooser: &mut Chooser) {
+    let items = three().items;
+    chooser.update(Message::Listed(Ok(Choices {
+        items,
+        notices: Vec::new(),
+    })));
+}
+
+#[test]
+fn a_number_typed_while_listing_is_selected_when_the_list_arrives() {
+    let mut chooser = Chooser::default();
+    for key in [Key::Number(3), Key::Number(2), Key::Enter] {
+        assert_eq!(press(&mut chooser, key), Effect::Nothing, "{key:?}");
+    }
+    arrive(&mut chooser);
+    assert_eq!(
+        press(&mut chooser, Key::Enter),
+        Effect::Apply(Item::Preset(Preset::Mirror))
+    );
+}
+
+#[test]
+fn a_number_typed_while_listing_without_an_entry_selects_nothing() {
+    for (key, index) in [(Key::Down, 0), (Key::Up, 2), (Key::Number(2), 1)] {
+        let mut chooser = Chooser::default();
+        press(&mut chooser, Key::Number(4));
+        arrive(&mut chooser);
+        assert_eq!(chooser.selected(), None);
+        assert!(!chooser.screen().lines().iter().any(|l| l.contains('▶')));
+        assert_eq!(press(&mut chooser, Key::Enter), Effect::Nothing);
+        // A number without an entry changes nothing here either.
+        press(&mut chooser, Key::Number(9));
+        assert_eq!(press(&mut chooser, Key::Enter), Effect::Nothing);
+
+        press(&mut chooser, key);
+        assert_eq!(chooser.selected(), Some(&chooser.items()[index]), "{key:?}");
+    }
+}
+
+/// Where the lines of head and foot end up, laid out as in the window but without one.
+fn fixed_lines(chooser: &Chooser) -> Vec<Rectangle> {
+    let window = window_settings().size;
+    let renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let mut view = chooser.view();
+    let mut tree = Tree::new(view.as_widget());
+    let limits = Limits::new(Size::ZERO, window);
+    let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let column = &node.children()[0];
+    let screen = chooser.screen();
+    let lines = column.children();
+    assert_eq!(lines.len(), screen.head.len() + 1 + screen.foot.len());
+    let offset = iced::Vector::new(column.bounds().x, column.bounds().y);
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != screen.head.len())
+        .map(|(_, line)| line.bounds() + offset)
+        .collect()
+}
+
+fn assert_in_view(chooser: &Chooser) {
+    let window = window_settings().size;
+    let lines = fixed_lines(chooser);
+    let height = lines[0].height;
+    for line in lines {
+        assert_eq!(line.height, height, "a line wraps or is squeezed");
+        assert!(line.y + line.height <= window.height, "{line:?}");
+    }
+}
+
+#[test]
+fn long_messages_leave_the_rows_and_the_key_hint_in_the_window() {
+    let long = "cannot apply the layout: ".repeat(200);
+    let items: Vec<Item> = (0..14)
+        .map(|n| Item::Profile(format!("{n} {}", "long name ".repeat(20))))
+        .collect();
+    let mut chooser = Chooser::default();
+    chooser.update(Message::Listed(Ok(Choices {
+        items,
+        notices: vec![long.clone(); 30],
+    })));
+    press(&mut chooser, Key::Up);
+    press(&mut chooser, Key::Enter);
+    assert_eq!(chooser.screen().head.len(), ROWS + 1);
+    assert_in_view(&chooser);
+    chooser.update(Message::Applied(Err(long.clone())));
+    assert_eq!(chooser.screen().head.len(), ROWS);
+    assert_in_view(&chooser);
+
+    press(&mut chooser, Key::Enter);
+    chooser.update(Message::Applied(Ok(outcome(&[long.as_str(); 30]))));
+    assert_eq!(chooser.screen().foot, ["Press Enter or Escape to close."]);
+    assert_in_view(&chooser);
+}
+
 fn outcome(warnings: &[&str]) -> ApplyOutcome {
     ApplyOutcome {
         fingerprint: String::new(),
@@ -279,7 +380,12 @@ fn an_apply_closes_the_popup_unless_there_is_something_to_read() {
         press(&mut chooser, Key::Enter);
         let message = Message::Applied(Ok(outcome(&["a hook failed"])));
         assert_eq!(chooser.update(message), Effect::Nothing);
-        assert!(chooser.lines().contains(&"a hook failed".to_owned()));
+        assert!(
+            chooser
+                .screen()
+                .lines()
+                .contains(&"a hook failed".to_owned())
+        );
         assert_eq!(press(&mut chooser, key), Effect::Close, "{key:?}");
     }
 }
@@ -293,13 +399,18 @@ fn a_failed_choice_is_shown_and_another_can_be_made() {
         let mut chooser = three();
         press(&mut chooser, Key::Enter);
         assert_eq!(chooser.update(failure), Effect::Nothing);
-        assert_eq!(chooser.lines()[0], "no such mode");
+        assert_eq!(chooser.screen().body, ["no such mode"]);
         press(&mut chooser, Key::Down);
         assert_eq!(
             press(&mut chooser, Key::Enter),
             Effect::Apply(Item::Preset(Preset::Mirror))
         );
-        assert!(!chooser.lines().contains(&"no such mode".to_owned()));
+        assert!(
+            !chooser
+                .screen()
+                .lines()
+                .contains(&"no such mode".to_owned())
+        );
     }
 }
 
@@ -307,11 +418,11 @@ fn a_failed_choice_is_shown_and_another_can_be_made() {
 fn a_long_list_scrolls_with_the_selection() {
     let items: Vec<Item> = (0..14).map(|n| Item::Profile(format!("p{n:02}"))).collect();
     let mut chooser = listed(&items);
-    assert_eq!(chooser.lines().len(), ROWS);
-    assert_eq!(chooser.lines()[0], "▶ 1  Profile: p00");
+    assert_eq!(chooser.screen().lines().len(), ROWS);
+    assert_eq!(chooser.screen().lines()[0], "▶ 1  Profile: p00");
 
     press(&mut chooser, Key::Up);
-    let lines = chooser.lines();
+    let lines = chooser.screen().lines();
     assert_eq!(lines.len(), ROWS);
     assert_eq!(lines[0], "  5  Profile: p04");
     assert_eq!(lines[ROWS - 1], "▶    Profile: p13");
@@ -536,6 +647,37 @@ async fn a_chosen_profile_is_applied_and_stays_the_setups_profile() {
     assert_eq!(saved(&root), before);
 }
 
+/// Pins today's behaviour, which is not settled: the engine does not remember a choice
+/// between several profiles of one setup. Change this test with that decision.
+#[tokio::test]
+async fn provisional_second_matching_profile_is_applied_but_the_first_stays_the_match() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let d = docked();
+    d.profile_of("desk", true, Preset::ExtendRight);
+    d.profile_of("work", true, Preset::ExtendLeft);
+    let root = d.harness.session.store_root.clone();
+    let before = saved(&root);
+    let fingerprint = current(&d.harness.session).unwrap().fingerprint.fingerprint;
+    let (program, display, _dir) = program(d, &starts);
+    let (mut chooser, boot) = Program::boot(&program);
+    drive(&program, &mut chooser, boot).await;
+
+    send(&program, &mut chooser, number_event(2)).await;
+    assert!(send(&program, &mut chooser, key_event(Named::Enter)).await);
+
+    let applied = display.applied();
+    assert_eq!(applied.len(), 1);
+    // The layout of "work", extend left, not "desk"'s: the panel is rightmost.
+    assert!(matches!(
+        applied[0].outputs[&ConnectorName::new("eDP-1")],
+        OutputConfig::Enabled(settings) if settings.position.x == 1920
+    ));
+    assert_eq!(saved(&root), before);
+    let profiles = ProfileStore::new(&root).profiles().list().unwrap().items;
+    let matched = match_profile(profiles.iter().map(|stored| &stored.value), &fingerprint);
+    assert_eq!(matched.map(|profile| profile.name.as_str()), Some("desk"));
+}
+
 #[tokio::test]
 async fn open_editor_starts_the_editor_and_applies_nothing() {
     let starts = Arc::new(AtomicUsize::new(0));
@@ -598,7 +740,7 @@ async fn without_a_session_the_reason_and_the_editor_are_shown() {
     let (mut chooser, boot) = Program::boot(&program);
     drive(&program, &mut chooser, boot).await;
     assert_eq!(chooser.items(), [Item::Editor]);
-    assert_eq!(chooser.lines()[0], "cannot load config.toml");
+    assert_eq!(chooser.screen().body, ["cannot load config.toml"]);
 }
 
 #[test]

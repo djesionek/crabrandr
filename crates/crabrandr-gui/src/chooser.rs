@@ -24,7 +24,7 @@ use iced::{
     keyboard::{self, Key as Pressed, key::Named},
     system,
     theme::Mode as Appearance,
-    widget::{column, container, text},
+    widget::{Column, column, container, text},
     window,
 };
 
@@ -199,11 +199,33 @@ enum Phase {
     Done(Vec<String>),
 }
 
+/// The text of the window, from top to bottom.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Screen {
+    /// The heading or the list, always in view.
+    pub head: Vec<String>,
+    /// Errors, notices and warnings, as long as they are: cut off where the window's room
+    /// for them ends.
+    pub body: Vec<String>,
+    /// The key hint, always in view.
+    pub foot: Vec<String>,
+}
+
+impl Screen {
+    /// All of it, one line each.
+    pub fn lines(self) -> Vec<String> {
+        [self.head, self.body, self.foot].concat()
+    }
+}
+
 #[derive(Debug)]
 pub struct Chooser {
     phase: Phase,
     items: Vec<Item>,
-    selected: usize,
+    /// None when the number typed during the listing has no entry: Enter takes nothing.
+    selected: Option<usize>,
+    /// The last number typed before the list was there.
+    typed: Option<u8>,
     notices: Vec<String>,
     /// Why the last choice failed.
     error: Option<String>,
@@ -215,7 +237,8 @@ impl Default for Chooser {
         Self {
             phase: Phase::Listing,
             items: Vec::new(),
-            selected: 0,
+            selected: Some(0),
+            typed: None,
             notices: Vec::new(),
             error: None,
             appearance: Appearance::None,
@@ -230,7 +253,7 @@ impl Chooser {
 
     /// The entry Enter would take.
     pub fn selected(&self) -> Option<&Item> {
-        self.items.get(self.selected)
+        self.items.get(self.selected?)
     }
 
     pub fn update(&mut self, message: Message) -> Effect {
@@ -248,7 +271,10 @@ impl Chooser {
                         self.error = Some(error);
                     }
                 }
-                self.selected = 0;
+                self.selected = match self.typed.take() {
+                    Some(number) => self.index_of(number),
+                    None => Some(0),
+                };
                 Effect::Nothing
             }
             Message::Key(key) => self.press(key),
@@ -273,22 +299,29 @@ impl Chooser {
         }
     }
 
+    /// Where the entry with this number in front of it is.
+    fn index_of(&self, number: u8) -> Option<usize> {
+        let index = usize::from(number).checked_sub(1)?;
+        (index < self.items.len()).then_some(index)
+    }
+
     fn press(&mut self, key: Key) -> Effect {
         match (&self.phase, key) {
             (Phase::Busy, _) => {}
             (_, Key::Escape) | (Phase::Done(_), Key::Enter) => return Effect::Close,
+            // Typed ahead of the list: kept for when it arrives.
+            (Phase::Listing, Key::Number(number)) => self.typed = Some(number),
             (Phase::Choosing, Key::Up) => {
                 let last = self.items.len().saturating_sub(1);
-                self.selected = self.selected.checked_sub(1).unwrap_or(last);
+                let above = self.selected.and_then(|index| index.checked_sub(1));
+                self.selected = Some(above.unwrap_or(last));
             }
             (Phase::Choosing, Key::Down) => {
-                self.selected = (self.selected + 1) % self.items.len().max(1);
+                let below = self.selected.map_or(0, |index| index + 1);
+                self.selected = Some(below % self.items.len().max(1));
             }
             (Phase::Choosing, Key::Number(number)) => {
-                let index = usize::from(number).wrapping_sub(1);
-                if index < self.items.len() {
-                    self.selected = index;
-                }
+                self.selected = self.index_of(number).or(self.selected);
             }
             (Phase::Choosing, Key::Enter) => {
                 if let Some(item) = self.selected().cloned() {
@@ -309,39 +342,59 @@ impl Chooser {
         theme_of(self.appearance)
     }
 
-    /// The text of the window, one line each.
-    pub fn lines(&self) -> Vec<String> {
+    /// What the window shows.
+    pub fn screen(&self) -> Screen {
+        let mut screen = Screen::default();
         match &self.phase {
-            Phase::Listing => vec!["Reading the display…".to_owned()],
+            Phase::Listing => screen.head.push("Reading the display…".to_owned()),
             Phase::Done(warnings) => {
-                let mut lines = vec!["Applied, with warnings:".to_owned()];
-                lines.extend(warnings.iter().cloned());
-                lines.push("Press Enter or Escape to close.".to_owned());
-                lines
+                screen.head.push("Applied, with warnings:".to_owned());
+                screen.body.clone_from(warnings);
+                screen
+                    .foot
+                    .push("Press Enter or Escape to close.".to_owned());
             }
             Phase::Choosing | Phase::Busy => {
-                let mut lines: Vec<String> = self.error.iter().cloned().collect();
-                lines.extend(self.notices.iter().cloned());
                 if self.phase == Phase::Busy {
-                    lines.push("Applying…".to_owned());
+                    screen.head.push("Applying…".to_owned());
                 }
-                let first = first_row(self.selected, self.items.len());
+                let first = first_row(self.selected.unwrap_or(0), self.items.len());
                 for (index, item) in self.items.iter().enumerate().skip(first).take(ROWS) {
-                    let mark = if index == self.selected { '▶' } else { ' ' };
+                    let mark = if Some(index) == self.selected {
+                        '▶'
+                    } else {
+                        ' '
+                    };
                     let number = match index {
                         0..9 => (index + 1).to_string(),
                         _ => " ".to_owned(),
                     };
-                    lines.push(format!("{mark} {number}  {}", item.label()));
+                    screen
+                        .head
+                        .push(format!("{mark} {number}  {}", item.label()));
                 }
-                lines
+                screen.body.extend(self.error.iter().cloned());
+                screen.body.extend(self.notices.iter().cloned());
             }
         }
+        screen
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let lines = self.lines().into_iter().map(|line| text(line).into());
-        container(column(lines).spacing(6))
+        let Screen { head, body, foot } = self.screen();
+        // One line each, however long, so that their height is known.
+        let fixed = |line: String| text(line).wrapping(text::Wrapping::None).into();
+        // The body takes what head and foot leave, and is cut off there.
+        let body =
+            container(Column::with_children(body.into_iter().map(|l| text(l).into())).spacing(6))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true);
+        let column = column(head.into_iter().map(fixed))
+            .push(body)
+            .extend(foot.into_iter().map(fixed))
+            .spacing(6);
+        container(column)
             .padding(16)
             .width(Length::Fill)
             .height(Length::Fill)
