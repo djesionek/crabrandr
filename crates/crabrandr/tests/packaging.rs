@@ -1,0 +1,167 @@
+//! Checks the packaging files (M6-05). `package()` of the PKGBUILD is run by bash on stand-in
+//! binaries in a scratch directory, so neither makepkg nor a build or an install is needed.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const WORKFLOW: &str = include_str!("../../../.github/workflows/release.yml");
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    // A run that stopped half way may have left files behind.
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn files(dir: &Path, base: &Path, into: &mut BTreeSet<String>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files(&path, base, into);
+        } else {
+            let relative = path.strip_prefix(base).unwrap();
+            into.insert(relative.to_str().unwrap().to_owned());
+        }
+    }
+}
+
+#[test]
+fn the_pkgbuild_installs_binaries_unit_desktop_entry_and_man_pages() {
+    let dir = scratch("pkgbuild");
+    let (src, pkg) = (dir.join("src"), dir.join("pkg"));
+    let tree = src.join(format!("crabrandr-{}", env!("CARGO_PKG_VERSION")));
+    fs::create_dir_all(tree.join("target/release")).unwrap();
+    for shared in ["dist", "docs", "README.md", "LICENSE-MIT", "LICENSE-APACHE"] {
+        symlink(
+            root().join(shared).canonicalize().unwrap(),
+            tree.join(shared),
+        )
+        .unwrap();
+    }
+    for binary in ["crabrandr", "crabrandr-gui"] {
+        fs::write(tree.join("target/release").join(binary), binary).unwrap();
+    }
+
+    let out = Command::new("bash")
+        .args(["-euc", r#". "$1"; cd "$srcdir"; package"#, "bash"])
+        .arg(root().join("dist/aur/PKGBUILD"))
+        .env("srcdir", &src)
+        .env("pkgdir", &pkg)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let mut installed = BTreeSet::new();
+    files(&pkg, &pkg, &mut installed);
+    let mut wanted: BTreeSet<String> = [
+        "usr/bin/crabrandr",
+        "usr/bin/crabrandr-gui",
+        "usr/lib/systemd/user/crabrandr.service",
+        "usr/share/applications/crabrandr.desktop",
+        "usr/share/doc/crabrandr/README.md",
+        "usr/share/doc/crabrandr/CLI.md",
+        "usr/share/licenses/crabrandr/LICENSE-MIT",
+        "usr/share/licenses/crabrandr/LICENSE-APACHE",
+    ]
+    .map(str::to_owned)
+    .into();
+    for page in fs::read_dir(root().join("dist/man")).unwrap() {
+        let name = page.unwrap().file_name().into_string().unwrap();
+        wanted.insert(format!("usr/share/man/man1/{name}"));
+    }
+    assert_eq!(installed, wanted);
+    for binary in ["usr/bin/crabrandr", "usr/bin/crabrandr-gui"] {
+        let mode = fs::metadata(pkg.join(binary)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "{binary}");
+    }
+
+    // The unit and the desktop entry start what the package installed.
+    let unit = fs::read_to_string(pkg.join("usr/lib/systemd/user/crabrandr.service")).unwrap();
+    assert!(
+        unit.lines()
+            .any(|l| l == "ExecStart=/usr/bin/crabrandr daemon")
+    );
+    let entry = fs::read_to_string(pkg.join("usr/share/applications/crabrandr.desktop")).unwrap();
+    for line in ["[Desktop Entry]", "Type=Application", "Exec=crabrandr-gui"] {
+        assert!(entry.lines().any(|l| l == line), "{line}");
+    }
+}
+
+#[test]
+fn the_pkgbuild_has_the_workspace_version() {
+    let pkgbuild = fs::read_to_string(root().join("dist/aur/PKGBUILD")).unwrap();
+    let line = format!("pkgver={}", env!("CARGO_PKG_VERSION"));
+    assert!(pkgbuild.lines().any(|l| l == line), "{line}");
+}
+
+/// Runs the script in a tree with these two versions.
+fn check_version(name: &str, version: &str, pkgver: &str, tag: &str) -> Output {
+    let dir = scratch(name);
+    fs::create_dir_all(dir.join("dist/release")).unwrap();
+    fs::create_dir_all(dir.join("dist/aur")).unwrap();
+    let script = dir.join("dist/release/check-version.sh");
+    fs::copy(root().join("dist/release/check-version.sh"), &script).unwrap();
+    let manifest =
+        format!("[workspace.package]\nversion = \"{version}\"\n\n[workspace.dependencies]\n");
+    fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    fs::write(dir.join("dist/aur/PKGBUILD"), format!("pkgver={pkgver}\n")).unwrap();
+    Command::new("bash").arg(script).arg(tag).output().unwrap()
+}
+
+#[test]
+fn only_a_tag_of_the_release_version_passes() {
+    let ok = check_version("tag-ok", "1.2.3", "1.2.3", "v1.2.3");
+    assert!(ok.status.success(), "{ok:?}");
+    for (name, version, pkgver, tag, reason) in [
+        ("tag-other", "1.2.3", "1.2.3", "v1.2.4", "does not match"),
+        ("tag-zero", "0.0.0", "0.0.0", "v0.0.0", "not a release"),
+        ("tag-pkgver", "1.2.3", "1.2.2", "v1.2.3", "PKGBUILD"),
+    ] {
+        let out = check_version(name, version, pkgver, tag);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}");
+        assert!(stderr.contains(reason), "{name}: {stderr}");
+    }
+}
+
+/// The lines of one job of the workflow.
+fn job(name: &str) -> Vec<&'static str> {
+    let lines: Vec<&str> = WORKFLOW
+        .lines()
+        .skip_while(|l| *l != format!("  {name}:"))
+        .skip(1)
+        .take_while(|l| l.is_empty() || l.starts_with("    "))
+        .map(str::trim)
+        .collect();
+    assert!(!lines.is_empty(), "no job {name}");
+    lines
+}
+
+#[test]
+fn a_tag_publishes_only_after_the_owner_turned_publishing_on() {
+    assert!(WORKFLOW.contains("tags: [\"v*\"]"));
+    let publish = job("publish");
+    assert!(publish.contains(&"if: ${{ vars.CRATES_IO_PUBLISH == 'true' }}"));
+    assert!(publish.contains(&"needs: verify"));
+    assert!(publish.contains(&"run: cargo publish --locked --workspace"));
+    let verify = job("verify");
+    assert!(verify.contains(&"run: dist/release/check-version.sh \"$GITHUB_REF_NAME\""));
+    assert!(verify.contains(&"run: cargo publish --locked --workspace --dry-run"));
+    // The token is given to the publishing job alone.
+    assert_eq!(WORKFLOW.matches("secrets.").count(), 1);
+    assert!(
+        publish
+            .iter()
+            .any(|l| l.contains("secrets.CARGO_REGISTRY_TOKEN"))
+    );
+}

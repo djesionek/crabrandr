@@ -4,14 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+description = "Editor and chooser of crabrandr, a display layout manager for X11"
 
 [lints]
 workspace = true
 
 [dependencies]
-crabrandr = { path = "../crabrandr" }
-crabrandr-core = { path = "../crabrandr-core" }
-crabrandr-x11 = { path = "../crabrandr-x11" }
+crabrandr.workspace = true
+crabrandr-core.workspace = true
+crabrandr-x11.workspace = true
 anyhow = "1"
 # Software renderer and X11 only: no GPU stack to build, and crabrandr is an X11 tool.
 # Pinned to the minor version (IMPLEMENTATION §7).
