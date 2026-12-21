@@ -1,0 +1,46 @@
+# Maintainer: the owner of https://github.com/djesionek/crabrandr
+# Publishing steps, including the checksum below: dist/RELEASING.md
+
+pkgname=crabrandr
+pkgver=0.0.0
+pkgrel=1
+pkgdesc='Display layout manager for X11: editor, per-monitor-setup profiles and i3 restore'
+arch=('x86_64' 'aarch64')
+url='https://github.com/djesionek/crabrandr'
+license=('MIT OR Apache-2.0')
+# The editor and the chooser load the X11 and xkbcommon libraries at run time, so namcap does
+# not see them in the binaries.
+depends=('gcc-libs' 'glibc' 'libx11' 'libxcb' 'libxcursor' 'libxi' 'libxkbcommon'
+         'libxkbcommon-x11' 'ttf-font')
+makedepends=('cargo')
+optdepends=('i3-wm: restore workspaces and windows')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# There is no tagged release yet. All zeros makes makepkg refuse the download until
+# `updpkgsums` has written the real sum.
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  CARGO_TARGET_DIR=target cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  # No test may reach the builder's X session.
+  env -u DISPLAY -u WAYLAND_DISPLAY CARGO_TARGET_DIR=target cargo test --frozen --workspace
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 -t "$pkgdir/usr/bin" target/release/crabrandr target/release/crabrandr-gui
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/user" dist/systemd/crabrandr.service
+  install -Dm644 -t "$pkgdir/usr/share/applications" dist/desktop/crabrandr.desktop
+  install -Dm644 -t "$pkgdir/usr/share/man/man1" dist/man/*.1
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md docs/CLI.md
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-MIT LICENSE-APACHE
+}

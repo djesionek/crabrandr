@@ -7,6 +7,16 @@ version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/djesionek/crabrandr"
+readme = "README.md"
+keywords = ["x11", "randr", "display", "monitor", "i3"]
+
+# The crates of this workspace, with the version crates.io needs beside each path. Keep the
+# versions equal to workspace.package.version.
+[workspace.dependencies]
+crabrandr = { path = "crates/crabrandr", version = "0.0.0" }
+crabrandr-core = { path = "crates/crabrandr-core", version = "0.0.0" }
+crabrandr-i3 = { path = "crates/crabrandr-i3", version = "0.0.0" }
+crabrandr-x11 = { path = "crates/crabrandr-x11", version = "0.0.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

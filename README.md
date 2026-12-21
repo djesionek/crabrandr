@@ -23,7 +23,9 @@ scripts around it.
 
 ## Installing
 
-There are no packages yet. With a Rust toolchain, from a clone of this repository:
+There are no published packages yet. An Arch package is prepared in
+[`dist/aur/PKGBUILD`](dist/aur/PKGBUILD); [releasing](dist/RELEASING.md) lists what is left.
+With a Rust toolchain, from a clone of this repository:
 
 ```sh
 cargo install --locked --path crates/crabrandr

@@ -4,14 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+description = "Display layout manager for X11: command line and daemon with per-monitor-setup profiles and i3 restore"
 
 [lints]
 workspace = true
 
 [dependencies]
-crabrandr-core = { path = "../crabrandr-core" }
-crabrandr-x11 = { path = "../crabrandr-x11" }
-crabrandr-i3 = { path = "../crabrandr-i3" }
+crabrandr-core.workspace = true
+crabrandr-x11.workspace = true
+crabrandr-i3.workspace = true
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 futures-lite = "2.7.0"
 anyhow = "1"
