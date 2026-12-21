@@ -2,7 +2,7 @@
 # Publishing steps, including the checksum below: dist/RELEASING.md
 
 pkgname=crabrandr
-pkgver=0.0.0
+pkgver=0.1.0
 pkgrel=1
 pkgdesc='Display layout manager for X11: editor, per-monitor-setup profiles and i3 restore'
 arch=('x86_64' 'aarch64')
