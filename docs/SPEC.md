@@ -755,12 +755,52 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
 
 ## 8. Open questions
 
-- **Q1 — Tray under i3bar.** i3bar only shows XEmbed tray icons; current Rust tray crates
-  speak StatusNotifierItem. Needs a spike: XEmbed directly, or require a bridge such as
-  `snixembed`. Blocks R-TRAY-1 only.
+None is open.
 
 Q2–Q6 were decided on 2026-12-19 and Q7 on 2026-12-21; they are recorded in §1 ("Decisions
 already made") and in the requirements they affect.
+
+### Q1 — Tray under i3bar (settled by spike M6-01)
+
+**Approach:** the tray icon speaks XEmbed (the freedesktop System Tray protocol) directly
+over `x11rb` and draws its own menu. No bridge is required. StatusNotifierItem is not
+implemented for 0.1, so a host that accepts only StatusNotifierItem shows no icon.
+
+**Findings.** Throwaway prototypes ran under Xvfb with i3 and i3bar 4.25.1, judged by
+screenshots and synthetic clicks.
+
+- *XEmbed:* the icon docks in i3bar, a click opens an override-redirect menu that holds a
+  pointer grab, a click on an entry activates it and a click elsewhere closes the menu.
+- *StatusNotifierItem* (with `ksni`): i3bar has no host for it. With `snixembed` (built
+  from source, commit 6339baf; not every distribution packages it) the icon
+  appears in i3bar, a right click opens the menu and an entry activates; a left click does
+  not open it. Without a watcher the item fails to register unless it is told to wait.
+
+A required bridge would be one more program for the user to install and keep running.
+
+**What M6-02 has to handle:**
+
+- There may be no tray yet: wait for the `MANAGER` client message of
+  `_NET_SYSTEM_TRAY_S0`.
+- The tray goes away and comes back, on an i3 restart for one. The icon window is then
+  handed back to the root window; drop it and dock again with the next manager.
+- With `tray_output primary` in the i3 bar block, i3bar has no tray while no output is
+  primary. The icon disappears and returns as crabrandr or anything else changes the
+  primary output, so this is a normal state, not an error.
+- The server's core fonts are bitmap fonts that do not scale. Render the menu text on the
+  client, with `cosmic-text` and `tiny-skia`, which `iced` already brings in (not tried in
+  the spike).
+- Not tried in the spike: closing the menu from the keyboard, a bar with transparency
+  (`_NET_SYSTEM_TRAY_VISUAL`), scaled or multi-monitor bars, and desktop trays other than
+  i3bar.
+
+**Dependencies:** `x11rb` (MIT OR Apache-2.0), and for the text `cosmic-text`
+(MIT OR Apache-2.0) and `tiny-skia` (BSD-3-Clause). All are in the lock file already.
+
+**If StatusNotifierItem is wanted later:** it can share the menu's entries. `ksni` is
+licensed under the Unlicense, which `deny.toml` does not allow yet, so ask before adding
+it; the alternative is to serve the two D-Bus interfaces with `zbus` (MIT), already a
+dependency.
 
 ## 9. Later (not v1)
 
