@@ -15,6 +15,13 @@
 //! the edits in the editor, to change and try again; after any other end the monitors are
 //! read again, so the editor shows what the screen shows.
 //!
+//! # Profiles (R-GUI-4)
+//!
+//! The Profiles button shows the saved profiles ([`profiles`]) in place of the editor.
+//! Applying one from there is a trial as above, for the monitors the editor shows. The
+//! list is read when it is opened, after each change to it and after a trial that may have
+//! changed it.
+//!
 //! [`App::update`] decides what a message does and answers with an [`Effect`]; nothing else
 //! applies anything.
 
@@ -28,13 +35,14 @@ use iced::{
     keyboard::{self, Key as Pressed, key::Named},
     system,
     theme::Mode as Appearance,
-    widget::{button, center, column, container, opaque, row, stack, text},
+    widget::{Column, button, center, column, container, opaque, row, stack, text},
     window,
 };
 
 use crate::{
     chooser::blocking,
     editor::{self, Edit, Editor, Input, Monitor},
+    profiles,
     session::{Mode, Session},
     trial::{self, Answer, Control, Ended, Failure, Update},
 };
@@ -81,6 +89,14 @@ pub enum Message {
     CloseRequested,
     /// The dialog's button.
     Dismiss,
+    /// The Profiles button and the list's Back button.
+    ShowProfiles(bool),
+    /// The answer to [`profiles::list`].
+    Listed(Result<profiles::Listing, String>),
+    /// A button or field of the list.
+    Profiles(profiles::Message),
+    /// The answer to [`profiles::change`].
+    Changed(Result<Vec<String>, String>),
 }
 
 /// What [`App::update`] wants done.
@@ -92,6 +108,17 @@ pub enum Effect {
         seen: Vec<Monitor>,
         layout: crabrandr_core::model::Layout,
     },
+    /// Start a trial of a saved profile or layout, with `seen` as the monitors.
+    StartSaved {
+        seen: Vec<Monitor>,
+        entry: profiles::Entry,
+    },
+    /// Read the profile list.
+    List,
+    /// Change the saved profiles.
+    Change(profiles::Change),
+    /// Read the monitors and the profile list again.
+    ReloadAll,
     /// Keep or take back the trial.
     Ask(Ask, Arc<Control>),
     /// Read the monitors again.
@@ -143,8 +170,13 @@ pub struct App {
     /// What the last apply led to, one line each.
     outcome: Vec<String>,
     dialog: Option<Dialog>,
-    /// The window is to close once no trial runs.
+    /// The window is to close once no trial runs and no profile is being changed.
     closing: bool,
+    /// The list of profiles is shown in place of the editor.
+    listing: bool,
+    profiles: profiles::Panel,
+    /// What the trial asked for last is of, if it was applied from the list.
+    keeping: Option<profiles::Entry>,
 }
 
 impl App {
@@ -165,6 +197,9 @@ impl App {
             outcome: Vec::new(),
             dialog: None,
             closing: false,
+            listing: false,
+            profiles: profiles::Panel::default(),
+            keeping: None,
         }
     }
 
@@ -186,11 +221,34 @@ impl App {
             Message::Trial(update) => return self.trial_update(update),
             Message::Ask(ask) => return self.ask(ask),
             Message::Escape if self.dialog.is_some() && !self.busy() => self.dialog = None,
+            // In the list, without a trial: out of the question, then out of the list.
+            Message::Escape if self.listing && !self.busy() => {
+                if !self.profiles.cancel() {
+                    self.listing = false;
+                }
+            }
             Message::Escape => return self.ask(Ask::TakeBack),
             Message::Answered(ask, answer) => self.answered(ask, answer),
             Message::Tick(now) => self.now = now,
             Message::CloseRequested => return self.close(),
             Message::Dismiss => self.dialog = None,
+            Message::ShowProfiles(show) => {
+                self.listing = show;
+                if show {
+                    self.profiles.open();
+                    return Effect::List;
+                }
+            }
+            Message::Listed(listing) => self.profiles.listed(listing),
+            Message::Profiles(message) => return self.profiles_update(message),
+            Message::Changed(result) => {
+                self.profiles.changed(result);
+                return if self.closing && !self.busy() {
+                    Effect::Exit
+                } else {
+                    Effect::List
+                };
+            }
         }
         Effect::Nothing
     }
@@ -200,13 +258,46 @@ impl App {
         !matches!(self.trial, Trial::None)
     }
 
-    fn apply(&mut self) -> Effect {
-        if self.busy() || self.closing || self.editor.monitors().is_empty() {
-            return Effect::Nothing;
-        }
+    /// Whether a trial can be asked for now.
+    fn can_apply(&self) -> bool {
+        !self.busy()
+            && !self.closing
+            && !self.profiles.working()
+            && !self.editor.monitors().is_empty()
+    }
+
+    fn begin_trial(&mut self) {
         self.trial = Trial::Starting;
+        self.keeping = None;
         self.outcome.clear();
         self.dialog = None;
+    }
+
+    fn profiles_update(&mut self, message: profiles::Message) -> Effect {
+        // Nothing is changed or applied beside a trial, and no apply without monitors.
+        let apply = matches!(message, profiles::Message::Apply(_));
+        if self.busy() || self.closing || (apply && !self.can_apply()) {
+            return Effect::Nothing;
+        }
+        match self.profiles.update(message) {
+            profiles::Effect::Nothing => Effect::Nothing,
+            profiles::Effect::Change(change) => Effect::Change(change),
+            profiles::Effect::Apply(entry) => {
+                self.begin_trial();
+                self.keeping = Some(entry.clone());
+                Effect::StartSaved {
+                    seen: self.editor.monitors().to_vec(),
+                    entry,
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self) -> Effect {
+        if !self.can_apply() {
+            return Effect::Nothing;
+        }
+        self.begin_trial();
         Effect::Start {
             seen: self.editor.monitors().to_vec(),
             layout: self.editor.layout(),
@@ -227,6 +318,10 @@ impl App {
                         "The editor shows them as they are now.".to_owned(),
                     ],
                 ));
+                // The marks were of the setup from before.
+                if self.listing && !self.closing {
+                    return Effect::List;
+                }
             }
             Update::Refused(failure) => {
                 self.trial = Trial::None;
@@ -250,13 +345,24 @@ impl App {
                 if let Some(ask) = asked {
                     return Effect::Ask(ask, control);
                 }
-                return Effect::Nothing;
+                // The lid may have changed since the list was read, and with it what
+                // keeping saves over.
+                return if self.keeping.is_some() {
+                    Effect::List
+                } else {
+                    Effect::Nothing
+                };
             }
             Update::Ended(ended) => {
                 self.trial = Trial::None;
                 let reload = self.ended(ended);
                 if !self.closing && reload {
-                    return Effect::Reload;
+                    // A kept trial may have saved a profile or changed which one is used.
+                    return if self.listing {
+                        Effect::ReloadAll
+                    } else {
+                        Effect::Reload
+                    };
                 }
             }
         }
@@ -402,6 +508,7 @@ impl App {
     fn close(&mut self) -> Effect {
         self.closing = true;
         match &self.trial {
+            Trial::None if self.profiles.working() => Effect::Nothing,
             Trial::None => Effect::Exit,
             Trial::Starting => Effect::Nothing,
             Trial::Running { .. } => self.ask(Ask::TakeBack),
@@ -418,6 +525,15 @@ impl App {
 
     pub fn trial(&self) -> &Trial {
         &self.trial
+    }
+
+    /// Whether the list of profiles is shown.
+    pub fn listing(&self) -> bool {
+        self.listing
+    }
+
+    pub fn profiles(&self) -> &profiles::Panel {
+        &self.profiles
     }
 
     pub fn dialog(&self) -> Option<&Dialog> {
@@ -466,6 +582,11 @@ impl App {
     /// The text under the canvas.
     pub fn notes(&self) -> Vec<String> {
         let mut notes: Vec<String> = self.unread.iter().cloned().collect();
+        if let (Trial::Running { .. }, Some(entry)) = (&self.trial, &self.keeping)
+            && let Some(note) = self.profiles.keep_note(entry)
+        {
+            notes.push(format!("Before you choose: {note}."));
+        }
         notes.extend(self.outcome.iter().cloned());
         notes.extend(self.editor.notes());
         notes
@@ -484,12 +605,12 @@ impl App {
             .into()
         };
         match &self.trial {
-            Trial::None => {
-                let can = !self.editor.monitors().is_empty() && !self.closing;
-                button("Apply")
-                    .on_press_maybe(can.then_some(Message::Apply))
-                    .into()
-            }
+            Trial::None => row![
+                button("Apply").on_press_maybe(self.can_apply().then_some(Message::Apply)),
+                button("Profiles…").on_press(Message::ShowProfiles(true)),
+            ]
+            .spacing(8)
+            .into(),
             Trial::Starting => text(self.trial_line()).into(),
             Trial::Running { asked, .. } => running(*asked),
         }
@@ -497,13 +618,17 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         let notes = self.notes().into_iter().map(|note| text(note).into());
-        let column = column![
-            text(self.status_line()),
-            text("Drag an output to move it. Hold Shift to place it without snapping."),
-            self.editor.view().map(Message::Canvas),
-            self.editor.panel().map(Message::Setting),
-            self.controls(),
-        ]
+        let column = if self.listing {
+            self.list_view()
+        } else {
+            column![
+                text(self.status_line()),
+                text("Drag an output to move it. Hold Shift to place it without snapping."),
+                self.editor.view().map(Message::Canvas),
+                self.editor.panel().map(Message::Setting),
+                self.controls(),
+            ]
+        }
         .extend(notes)
         .spacing(8);
         let base = container(column).padding(16).center(Length::Fill);
@@ -520,6 +645,17 @@ impl App {
                 stack![base, opaque(center(boxed))].into()
             }
         }
+    }
+
+    /// The list in place of the editor, under the way back and a running trial.
+    fn list_view(&self) -> Column<'_, Message> {
+        let back = button("Back to the editor").on_press(Message::ShowProfiles(false));
+        let mut column = column![back];
+        if self.busy() {
+            column = column.push(self.controls());
+        }
+        let free = !self.busy() && !self.closing;
+        column.push(self.profiles.view(free).map(Message::Profiles))
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -607,6 +743,33 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
             }
             Err(_) => Task::none(),
         },
+        Effect::StartSaved { seen, entry } => match session {
+            Ok(session) => Task::run(
+                trial::start_source(Arc::clone(session), seen, entry.source()),
+                Message::Trial,
+            ),
+            Err(error) => Task::done(Message::Trial(Update::Refused(Failure::plain(error)))),
+        },
+        Effect::List => match session {
+            Ok(session) => Task::perform(
+                blocking(Arc::clone(session), profiles::list),
+                Message::Listed,
+            ),
+            Err(error) => Task::done(Message::Listed(Err(error.clone()))),
+        },
+        Effect::Change(change) => match session {
+            Ok(session) => Task::perform(
+                blocking(Arc::clone(session), move |session| {
+                    profiles::change(session, &change)
+                }),
+                Message::Changed,
+            ),
+            Err(error) => Task::done(Message::Changed(Err(error.clone()))),
+        },
+        Effect::ReloadAll => Task::batch([
+            perform(Effect::Reload, session),
+            perform(Effect::List, session),
+        ]),
     }
 }
 
@@ -669,6 +832,7 @@ mod tests {
     use super::*;
     use crate::session::tests::{fake_daemon, harness};
 
+    mod managing;
     mod trial;
 
     fn started() -> App {

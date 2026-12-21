@@ -6,7 +6,7 @@ use std::{
 };
 
 use crabrandr::protocol::{
-    Call, ErrorBody, ErrorCode, HelloResult, PROTOCOL_VERSION, Request, Response,
+    Call, ErrorBody, ErrorCode, HelloResult, PROTOCOL_VERSION, Request, Response, Target,
 };
 use crabrandr_core::{
     backend::{ApplyStep, DisplayBackend, fake::Step},
@@ -758,6 +758,27 @@ async fn through_the_daemon_the_countdown_is_the_one_it_answered() {
         })]
     );
     assert!(h.display.applied().is_empty());
+}
+
+#[tokio::test]
+async fn through_the_daemon_a_saved_profile_is_tried_by_name() {
+    let h = quiet();
+    let daemon = trial_daemon(&h, 15, json!({}));
+    let seen = editor::read(&h.session).unwrap();
+    let source = LayoutSource::Profile("desk".to_owned());
+    let mut updates = Box::pin(start_source(Arc::new(session_of(&h)), seen, source));
+
+    started(next(&mut updates).await);
+
+    assert_eq!(
+        daemon.calls(),
+        [Call::TrialApply(crabrandr::protocol::TrialApplyParams {
+            target: Target::Profile {
+                name: "desk".to_owned()
+            },
+            timeout_secs: 15,
+        })]
+    );
 }
 
 #[tokio::test]
