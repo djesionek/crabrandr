@@ -21,6 +21,7 @@ use crabrandr_core::{
 };
 use iced::{
     Application, Element, Length, Program, Size, Subscription, Task, Theme,
+    futures::channel::oneshot,
     keyboard::{self, Key as Pressed, key::Named},
     system,
     theme::Mode as Appearance,
@@ -457,9 +458,23 @@ pub(crate) async fn blocking<T: Send + 'static>(
     session: Arc<Session>,
     work: impl FnOnce(&Session) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(move || work(&session).map_err(|error| format!("{error:#}")))
+    detached(move || work(&session).map_err(|error| format!("{error:#}")))
         .await
-        .unwrap_or_else(|error| Err(format!("the task failed: {error}")))
+        .unwrap_or_else(|| Err("the task failed".to_owned()))
+}
+
+/// What `work` returns, from a thread nothing waits for: the runtime, which waits for its
+/// own blocking threads when the window closes, would keep the process alive for one that
+/// hangs. `None` if `work` panicked.
+pub(crate) async fn detached<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (done, result) = oneshot::channel();
+    std::thread::spawn(move || {
+        // A window that has gone no longer listens.
+        let _ = done.send(work());
+    });
+    result.await.ok()
 }
 
 /// Carries out what [`Chooser::update`] asked for.

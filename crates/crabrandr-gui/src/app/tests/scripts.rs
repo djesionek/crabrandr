@@ -487,6 +487,27 @@ async fn nothing_is_typed_during_an_import_nor_started_in_a_closing_window() {
     assert!(matches!(accept, Effect::Nothing));
 }
 
+#[tokio::test]
+async fn an_import_that_hangs_does_not_keep_the_window_open() {
+    let mut w = Window::new();
+    w.open(Kind::Import).await;
+    w.script(Script::Path("first.sh".to_owned())).await;
+    // Never carried out, as one that waits for a display that does not answer.
+    let _import = w.app.update(Message::Scripts(Script::Accept));
+    assert!(matches!(
+        w.app.update(Message::CloseRequested),
+        Effect::Nothing
+    ));
+
+    w.app.update(Message::Tick(Instant::now() + CLOSE_WAIT));
+
+    assert_eq!(w.app.dialog().unwrap().lines, STILL_SCRIPT);
+    assert!(matches!(
+        w.app.update(Message::CloseRequested),
+        Effect::Abandon
+    ));
+}
+
 #[test]
 fn up_from_a_relative_folder_goes_to_the_folder_around_it() {
     let mut panel = crate::scripts::Panel::new(None);

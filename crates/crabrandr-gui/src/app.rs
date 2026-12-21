@@ -8,7 +8,8 @@
 //!
 //! Apply is a trial apply ([`trial`]): the layout is taken back unless the user keeps it
 //! before the countdown ends. Escape takes it back at once, and so does closing the window,
-//! which closes once the trial has ended. While a trial runs the editor takes no edits.
+//! which closes once the trial has been kept or taken back; if that hangs, a later close
+//! request quits after [`CLOSE_WAIT`]. While a trial runs the editor takes no edits.
 //! Failures are shown in a dialog naming the output and the step (R-X11-3, R-Q-6).
 //!
 //! What the editor holds after a trial: a layout taken back (on request or in time) leaves
@@ -45,7 +46,7 @@ use iced::{
 };
 
 use crate::{
-    chooser::blocking,
+    chooser::{blocking, detached},
     editor::{self, Edit, Editor, Input, Monitor},
     profiles, repaint, scripts,
     session::{Mode, Session},
@@ -136,6 +137,8 @@ pub enum Effect {
     Reload,
     /// Close the window.
     Exit,
+    /// Quit without waiting for what still runs.
+    Abandon,
 }
 
 /// Where the trial is.
@@ -183,6 +186,10 @@ pub struct App {
     dialog: Option<Dialog>,
     /// The window is to close once no trial runs and no profile is being changed.
     closing: bool,
+    /// When closing was first asked for and not done at once.
+    close_asked: Option<Instant>,
+    /// The window waited [`CLOSE_WAIT`] and said so: the next close request quits.
+    overdue: bool,
     /// The list of profiles is shown in place of the editor.
     listing: bool,
     profiles: profiles::Panel,
@@ -210,6 +217,8 @@ impl App {
             outcome: Vec::new(),
             dialog: None,
             closing: false,
+            close_asked: None,
+            overdue: false,
             listing: false,
             profiles: profiles::Panel::default(),
             scripts: scripts::Panel::new(
@@ -249,7 +258,7 @@ impl App {
             }
             Message::Escape => return self.ask(Ask::TakeBack),
             Message::Answered(ask, answer) => self.answered(ask, answer),
-            Message::Tick(now) => self.now = now,
+            Message::Tick(now) => self.tick(now),
             Message::CloseRequested => return self.close(),
             Message::Dismiss => self.dialog = None,
             Message::ShowProfiles(show) => {
@@ -330,7 +339,7 @@ impl App {
         if let Some((title, why)) = self.scripts.take_failure() {
             self.show(Dialog::new(title, vec![why]));
             // The window stays, for the failure and the warnings to be read.
-            self.closing = false;
+            self.keep_open();
         }
         if finishes && !self.scripts.working() && self.closing {
             return Effect::Exit;
@@ -403,6 +412,13 @@ impl App {
             }
             Update::Ended(ended) => {
                 self.trial = Trial::None;
+                // Anything but kept or taken back is to be read before the window goes.
+                if !matches!(
+                    ended,
+                    Ended::Confirmed | Ended::Reverted(_) | Ended::TimedOut(_)
+                ) {
+                    self.keep_open();
+                }
                 let reload = self.ended(ended);
                 if !self.closing && reload {
                     // A kept trial may have saved a profile or changed which one is used.
@@ -466,12 +482,17 @@ impl App {
                 );
                 (line.to_owned(), Some(dialog), true)
             }
-            Ended::RevertUnsure(why) => {
+            Ended::RevertUnsure(why, record) => {
                 let line = "The layout could not be taken back, and what the screen shows now \
                             is not known for sure.";
                 let dialog = Dialog::new(
                     "Not taken back",
-                    vec![line.to_owned(), why, status.to_owned()],
+                    vec![
+                        line.to_owned(),
+                        why,
+                        record_line(record).to_owned(),
+                        status.to_owned(),
+                    ],
                 );
                 (line.to_owned(), Some(dialog), true)
             }
@@ -552,15 +573,50 @@ impl App {
     }
 
     /// A request to close: at once without a trial, otherwise once it has ended, which
-    /// taking it back brings about.
+    /// taking it back brings about. A daemon or a display that hangs may never end it, so
+    /// once the window has waited [`CLOSE_WAIT`] and said so, the next request quits.
     fn close(&mut self) -> Effect {
+        if self.overdue && self.waits_on_others() {
+            return Effect::Abandon;
+        }
         self.closing = true;
+        self.close_asked.get_or_insert_with(Instant::now);
         match &self.trial {
             Trial::None if self.profiles.working() || self.scripts.working() => Effect::Nothing,
             Trial::None => Effect::Exit,
             Trial::Starting => Effect::Nothing,
             Trial::Running { .. } => self.ask(Ask::TakeBack),
         }
+    }
+
+    /// Whether closing waits for something a hung daemon or display can hold up. A change
+    /// of profile files is not such a thing, and is waited for.
+    fn waits_on_others(&self) -> bool {
+        self.busy() || self.scripts.working()
+    }
+
+    fn keep_open(&mut self) {
+        self.closing = false;
+        self.close_asked = None;
+        self.overdue = false;
+    }
+
+    fn tick(&mut self, now: Instant) {
+        self.now = now;
+        let waited = self
+            .close_asked
+            .is_some_and(|asked| now.saturating_duration_since(asked) >= CLOSE_WAIT);
+        if !waited || self.overdue || !self.waits_on_others() {
+            return;
+        }
+        self.overdue = true;
+        let lines: &[&str] = if self.busy() {
+            &STILL_TRIAL
+        } else {
+            &STILL_SCRIPT
+        };
+        let lines = lines.iter().map(|&line| line.to_owned()).collect();
+        self.show(Dialog::new("Still waiting", lines));
     }
 
     pub fn connection(&self) -> &Connection {
@@ -716,9 +772,11 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let ticks = match self.trial {
-            Trial::Running { .. } => iced::time::every(TICK).map(Message::Tick),
-            _ => Subscription::none(),
+        let waiting = self.closing && !self.overdue && self.waits_on_others();
+        let ticks = if waiting || matches!(self.trial, Trial::Running { .. }) {
+            iced::time::every(TICK).map(Message::Tick)
+        } else {
+            Subscription::none()
         };
         Subscription::batch([
             system::theme_changes().map(Message::AppearanceChanged),
@@ -731,6 +789,42 @@ impl App {
 
 /// How often the countdown is redrawn.
 const TICK: Duration = Duration::from_millis(250);
+
+/// How long a window asked to close waits before it offers to quit all the same.
+pub const CLOSE_WAIT: Duration = Duration::from_secs(10);
+
+/// Said when the trial has not ended [`CLOSE_WAIT`] after a close request.
+const STILL_TRIAL: [&str; 4] = [
+    "The trial has not ended: the daemon or the display is slow or does not answer.",
+    "Close the window again to quit now.",
+    "A daemon takes back a trial that was not kept when its time is up; one that hangs, \
+     only once it runs again or at its next start.",
+    "Without a daemon, a helper takes such a trial back once this window has quit; if it \
+     cannot reach the display, the next apply or daemon start does.",
+];
+
+/// The same for an import or export.
+const STILL_SCRIPT: [&str; 2] = [
+    "The import or export has not finished: the display may not answer.",
+    "Close the window again to quit now; the file may then not be written.",
+];
+
+/// What the dialog says about the record of a trial that leaves the screen unsure.
+fn record_line(record: trial::Record) -> &'static str {
+    match record {
+        trial::Record::Stays => {
+            "The record of the trial stays: the next apply or daemon start tries to restore \
+             the layout from before it."
+        }
+        trial::Record::Gone => {
+            "No usable record of the trial is left: nothing takes it back later."
+        }
+        trial::Record::Unknown => {
+            "The record of the trial cannot be read: whether a later run takes it back is not \
+             known."
+        }
+    }
+}
 
 /// Whole seconds from `now` to `deadline`, rounded up.
 fn left(deadline: Instant, now: Instant) -> u64 {
@@ -760,9 +854,9 @@ pub(crate) fn theme_of(appearance: Appearance) -> Theme {
 /// Asks where applies go, on a thread of its own: a daemon that does not answer must not
 /// freeze the window.
 pub async fn probe(session: Arc<Session>) -> Result<Mode, String> {
-    tokio::task::spawn_blocking(move || session.mode().map_err(|error| format!("{error:#}")))
+    detached(move || session.mode().map_err(|error| format!("{error:#}")))
         .await
-        .unwrap_or_else(|error| Err(format!("cannot look for the daemon: {error}")))
+        .unwrap_or_else(|| Err("cannot look for the daemon: the task failed".to_owned()))
 }
 
 /// The state at the start, and what is asked for at once: the system's light or dark
@@ -784,6 +878,15 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
     match effect {
         Effect::Nothing => Task::none(),
         Effect::Exit => iced::exit(),
+        // Not `iced::exit`: dropping a running trial waits for it, which is what hangs. The
+        // helper of an in-process trial sees this process gone and takes it back.
+        Effect::Abandon => {
+            eprintln!(
+                "crabrandr-gui: quit while still waiting; `crabrandr status` tells what \
+                 became of the trial"
+            );
+            std::process::exit(1)
+        }
         Effect::Ask(ask, control) => Task::perform(answer(ask, control), move |answer| {
             Message::Answered(ask, answer)
         }),
@@ -837,12 +940,12 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
 
 /// Keeps or takes back the trial on a thread of its own: the daemon may take a while.
 async fn answer(ask: Ask, control: Arc<Control>) -> Answer {
-    tokio::task::spawn_blocking(move || match ask {
+    detached(move || match ask {
         Ask::Keep => control.confirm(),
         Ask::TakeBack => control.revert(),
     })
     .await
-    .unwrap_or_else(|error| Err(Failure::plain(format!("the task failed: {error}"))))
+    .unwrap_or_else(|| Err(Failure::plain("the task failed")))
 }
 
 /// The main window: closing it is a message, so that a running trial is taken back first.
