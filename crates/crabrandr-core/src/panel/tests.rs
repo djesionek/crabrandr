@@ -248,3 +248,79 @@ fn a_mirror_that_would_no_longer_match_is_refused() {
     );
     assert!(fitted.is_err(), "{fitted:?}");
 }
+
+#[test]
+fn a_monitor_in_another_row_stays_beside_a_panel_under_the_left_one() {
+    for panel in [mode(2560, 1600), mode(1366, 768)] {
+        let fitted = fit(
+            panel,
+            &[
+                ("DP-1", at(0, 0, 1920, 1080)),
+                ("DP-2", at(1920, 0, 1920, 1080)),
+                ("eDP-1", at(0, 1080, 1920, 1080)),
+            ],
+        );
+        assert_eq!(
+            fitted,
+            Ok(positions(&[
+                ("DP-1", 0, 0),
+                ("DP-2", 1920, 0),
+                ("eDP-1", 0, 1080),
+            ]))
+        );
+    }
+}
+
+#[test]
+fn monitors_under_a_panel_above_the_left_one_move_down_or_up_together() {
+    for (panel, below) in [(mode(2560, 1600), 1600), (mode(1366, 768), 768)] {
+        let fitted = fit(
+            panel,
+            &[
+                ("eDP-1", at(0, 0, 1920, 1080)),
+                ("DP-1", at(0, 1080, 1920, 1080)),
+                ("DP-2", at(1920, 1080, 1920, 1080)),
+            ],
+        );
+        assert_eq!(
+            fitted,
+            Ok(positions(&[
+                ("DP-1", 0, below),
+                ("DP-2", 1920, below),
+                ("eDP-1", 0, 0),
+            ]))
+        );
+    }
+}
+
+#[test]
+fn monitors_stacked_right_of_the_panel_stay_stacked() {
+    for (panel, right) in [(mode(1920, 1200), 1920), (mode(2560, 1600), 2560)] {
+        let fitted = fit(
+            panel,
+            &[
+                ("eDP-1", at(0, 0, 1920, 1080)),
+                ("DP-1", at(1920, 0, 1920, 1080)),
+                ("DP-2", at(1920, 1080, 1920, 1080)),
+            ],
+        );
+        assert_eq!(
+            fitted,
+            Ok(positions(&[
+                ("DP-1", right, 0),
+                ("DP-2", right, 1080),
+                ("eDP-1", 0, 0),
+            ]))
+        );
+    }
+}
+
+#[test]
+fn a_preferred_mode_the_panel_does_not_offer_is_not_used() {
+    let stored = layout(&[("eDP-1", at(0, 0, 1920, 1080))]);
+    let mut target = stored.clone();
+    let mut panel = output("eDP-1", mode(1280, 720));
+    panel.preferred_mode = Some(mode(2560, 1440));
+    assert_eq!(use_preferred_modes(&[panel], &mut target), Ok(Vec::new()));
+    assert_eq!(target, stored);
+}

@@ -4,12 +4,14 @@
 //! This changes only the resolved layout, the one that is applied and compared with the
 //! screen. The stored layout keeps the mode it names.
 //!
-//! A panel in another size may no longer fit between its neighbours. The outputs that lie
+//! A panel in another size may no longer fit between its neighbours. Outputs that lie
 //! wholly right of the panel move across by the difference in width, and those wholly
-//! below it move down by the difference in height. The result has to keep the arrangement:
+//! below it move by the difference in height. The result has to keep the arrangement:
 //! no overlap the stored layout did not have, outputs that shared an edge still sharing
 //! one, mirrored outputs still covering the same area, and the same space between outputs
-//! that face each other across a gap. Where it cannot, nothing is replaced.
+//! that face each other across a gap. All outputs beyond the panel's edge move where that
+//! does it; otherwise only those level with the panel move, along one axis or both (see
+//! `SHIFTS`). Where no such movement does, nothing is replaced.
 
 use crate::model::{
     ConnectorName, Output, OutputConfig, OutputSettings, Position, RequestedMode, ResolvedLayout,
@@ -79,12 +81,46 @@ pub fn use_preferred_modes(
     Ok(replaced)
 }
 
-/// `layout` with `panel` in `mode` and its neighbours moved along; `None` if that does not
-/// keep the arrangement.
+/// Which of the outputs beyond one of the panel's edges move with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shift {
+    /// Every one.
+    All,
+    /// Only those whose rows (beyond the right edge) or columns (beyond the bottom edge)
+    /// overlap the panel's, so that a monitor in another row or column stays.
+    Facing,
+}
+
+/// The movements tried, as (across, down); the first that keeps the arrangement is taken.
+/// Both axes are narrowed last, so that monitors move together where they can.
+const SHIFTS: [(Shift, Shift); 4] = [
+    (Shift::All, Shift::All),
+    (Shift::Facing, Shift::All),
+    (Shift::All, Shift::Facing),
+    (Shift::Facing, Shift::Facing),
+];
+
+/// `layout` with `panel` in `mode` and its neighbours moved along; `None` if no movement
+/// in [`SHIFTS`] keeps the arrangement.
 fn resized(
     layout: &ResolvedLayout,
     panel: &ConnectorName,
     mode: RequestedMode,
+) -> Option<ResolvedLayout> {
+    let before = rects(layout);
+    SHIFTS.into_iter().find_map(|shift| {
+        shifted(layout, panel, mode, shift)
+            .filter(|result| keeps_arrangement(&before, &rects(result)))
+    })
+}
+
+/// `layout` with `panel` in `mode` and the outputs `shift` names moved by the difference in
+/// size; `None` if a position leaves the coordinate range.
+fn shifted(
+    layout: &ResolvedLayout,
+    panel: &ConnectorName,
+    mode: RequestedMode,
+    (across, down): (Shift, Shift),
 ) -> Option<ResolvedLayout> {
     let old = Rect::of(layout.outputs.get(panel)?.settings()?);
     let mut result = layout.clone();
@@ -100,15 +136,16 @@ fn resized(
         if connector == panel {
             continue;
         }
+        let rect = Rect::of(settings);
         let Position { x, y } = settings.position;
-        if i64::from(x) >= old.right() {
+        if i64::from(x) >= old.right() && (across == Shift::All || rect.shares_rows(old)) {
             settings.position.x = i32::try_from(i64::from(x) + new.w - old.w).ok()?;
         }
-        if i64::from(y) >= old.bottom() {
+        if i64::from(y) >= old.bottom() && (down == Shift::All || rect.shares_columns(old)) {
             settings.position.y = i32::try_from(i64::from(y) + new.h - old.h).ok()?;
         }
     }
-    keeps_arrangement(&rects(layout), &rects(&result)).then_some(result)
+    Some(result)
 }
 
 /// The rectangles of the enabled outputs, in connector order.
@@ -192,10 +229,15 @@ impl Rect {
     }
 
     fn overlaps(self, other: Self) -> bool {
-        self.x < other.right()
-            && other.x < self.right()
-            && self.y < other.bottom()
-            && other.y < self.bottom()
+        self.shares_columns(other) && self.shares_rows(other)
+    }
+
+    fn shares_columns(self, other: Self) -> bool {
+        self.x < other.right() && other.x < self.right()
+    }
+
+    fn shares_rows(self, other: Self) -> bool {
+        self.y < other.bottom() && other.y < self.bottom()
     }
 
     /// Whether the two share a piece of an edge without overlapping.

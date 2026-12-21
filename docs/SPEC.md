@@ -110,11 +110,14 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   profile is not changed, also where it is saved again, and the user is told: a warning of
   the apply or the confirmed trial, a line in the log, and for the daemon's own apply a
   desktop notification. In the preferred mode's size
-  (after rotation and scale) the outputs wholly right of the panel move by the difference in
-  width and those wholly below it by the difference in height. If that would add an overlap,
-  part outputs that shared an edge or mirrored each other, or change the space between
-  outputs facing each other across a gap, or if the panel names no preferred mode, the mode
-  counts as missing (§7 case 5). What is compared with the screen, recorded for a trial and
+  (after rotation and scale) outputs wholly right of the panel move by the difference in
+  width and outputs wholly below it by the difference in height. Which of them move is the
+  first of these that neither adds an overlap, nor parts outputs that shared an edge or
+  mirrored each other, nor changes the space between outputs facing each other across a
+  gap: (1) all of them; (2) rightwards only those whose rows overlap the panel's, downwards
+  all; (3) rightwards all, downwards only those whose columns overlap the panel's; (4) only
+  the overlapping ones on both axes. If none does, or the panel names no preferred mode it
+  offers, the mode counts as missing (§7 case 5). What is compared with the screen, recorded for a trial and
   restored is the layout with the replacement. A monitor without a usable EDID
   (missing, shorter than the base block, bad header) is identified by `fallback:<hash>`,
   the lowercase hex SHA-256 of `fallback`, a zero byte, the connector name, a zero byte and
@@ -211,7 +214,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 - **R-DMN-3** The daemon does nothing if the current layout already equals the profile's, or
   the preset's for an unknown setup. The profile's layout is the resolved one (R-PROF-1).
   Where it replaces a panel's mode and there is a `pre_apply` hook, which may add the stored
-  mode, the hooks run first, unless the daemon is paused.
+  mode, the hooks run first, unless the daemon is paused. If the preferred mode is then
+  still the answer and already on screen, nothing is applied and `post_apply` does not run,
+  so a `pre_apply`/`post_apply` pair must not rely on it there.
 - **R-DMN-4** Hooks: per profile and globally, `pre_apply` and `post_apply` commands. They
   receive the profile name and fingerprint in environment variables. A failing or hanging
   hook (timeout default 10 s) is logged and does not block the apply. Hooks run on every
