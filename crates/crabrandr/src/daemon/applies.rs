@@ -786,7 +786,15 @@ pub enum Automatic {
     /// The profile that matches the setup on screen, or the preset for an unknown setup
     /// (R-DMN-2), unless the setup's fingerprint is one of
     /// `unchanged_from`: see [`Engine::apply_matching_gated`]. Never saved.
-    Matching { unchanged_from: Vec<Fingerprint> },
+    ///
+    /// With `note_screen` the layout on screen after the look is taken as the one the
+    /// daemon knows whatever the setup, so it is never saved as made outside the daemon:
+    /// for a look after a monitor came or went (what the plug left on screen is not the
+    /// user's layout, SPEC §7 case 10), at start and on resume.
+    Matching {
+        unchanged_from: Vec<Fingerprint>,
+        note_screen: bool,
+    },
     /// A layout given by the caller.
     Layout { source: LayoutSource, save: bool },
 }
@@ -1212,8 +1220,15 @@ impl Applies {
                 let _automatic = worker.link.automatically();
                 let (engine, backend) = worker.parts();
                 let looked = matches!(what, Automatic::Matching { .. });
+                let note_screen = matches!(
+                    what,
+                    Automatic::Matching {
+                        note_screen: true,
+                        ..
+                    }
+                );
                 let attempt = match what {
-                    Automatic::Matching { unchanged_from } => engine.apply_matching_gated(
+                    Automatic::Matching { unchanged_from, .. } => engine.apply_matching_gated(
                         backend,
                         lid,
                         &unchanged_from,
@@ -1271,6 +1286,7 @@ impl Applies {
                 if looked {
                     worker.note_after_look(
                         setup.as_ref().map(|setup| &setup.fingerprint),
+                        note_screen,
                         pause.is_paused(),
                     );
                 }
@@ -1362,6 +1378,21 @@ impl Applies {
             })
             .await;
         candidate
+    }
+
+    /// On `resume`: takes the layout on screen as the one the daemon knows, unless
+    /// [`SAVE_WHILE_PAUSED`](autosave::SAVE_WHILE_PAUSED). A change made while paused may
+    /// be read only after the resume (the loop was busy, or had not polled yet); it came
+    /// while paused all the same, so it is never saved.
+    pub(crate) async fn note_resumed(&self) {
+        if autosave::SAVE_WHILE_PAUSED {
+            return;
+        }
+        self.run(|worker| {
+            worker.note_screen();
+            ((), Outcome::answer_none())
+        })
+        .await;
     }
 
     /// Saves `candidate`, a layout made outside the daemon, as the profile of its setup

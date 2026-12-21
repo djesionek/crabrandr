@@ -377,6 +377,7 @@ fn a_look_refused_by_a_trial_lights_nothing() {
         // The loop makes no look during a trial; one that lost the race to it does.
         let what = Automatic::Matching {
             unchanged_from: Vec::new(),
+            note_screen: true,
         };
         let attempt = daemon.applies.apply_automatic(what).await;
         assert!(

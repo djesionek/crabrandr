@@ -15,6 +15,11 @@
 //! have run without an apply following: the apply may be refused after the hooks (the
 //! pause gate says no, or a check fails once the hooks have run).
 //!
+//! A hook may change the layout (`xrandr` in a `pre_apply` hook). The daemon reads the
+//! screen again once the hook returned, so such a change is its own; a hook must finish
+//! its layout changes before it returns, as a change a background child makes later counts
+//! as made outside the daemon and may be saved (SPEC §7 case 10).
+//!
 //! # How a hook runs
 //!
 //! SPEC gives the hooks as commands, not shell lines, so no shell is involved: the string is

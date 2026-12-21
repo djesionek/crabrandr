@@ -27,7 +27,7 @@
 //! After a settled burst in which no monitor came or went, before the look, the loop asks
 //! whether the layout on screen is one the daemon did not make (SPEC §7 case 10,
 //! [`Applies::external_candidate`]). If it is, and no change is reported for another
-//! `debounce_ms`, the loop has it saved as the setup's profile ([`Applies::save_external`],
+//! `debounce_ms` (at least [`STAY_MIN`]), the loop has it saved as the setup's profile ([`Applies::save_external`],
 //! with `auto_save`, R-PROF-7). A change reported in between drops it; the burst that
 //! change starts is checked on its own. A burst with an event seen while paused is never
 //! saved (R-DMN-5). While a trial runs or its revert is pending the check waits, like a
@@ -125,6 +125,11 @@ const LISTENER: &str = "match-and-apply";
 pub const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait before connecting again.
 pub const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The least time a layout made outside the daemon must stay on screen before it is
+/// saved, whatever `debounce_ms`: with a debounce of 0 every step of an `xrandr` run would
+/// otherwise be saved.
+pub(crate) const STAY_MIN: Duration = Duration::from_millis(100);
 
 /// How often the thread that forwards the display's changes checks that the loop still
 /// listens, when no change comes.
@@ -373,6 +378,8 @@ impl MatchLoop {
         self.applies.wm().changes_missed();
         loop {
             if let Some(resumed) = self.applies.take_resumed() {
+                // What is on screen now was there while paused (R-DMN-5).
+                self.applies.note_resumed().await;
                 if resumed.owed {
                     // Look at what the pause held back, a debounce period from now: a
                     // change made just before the resume settles first.
@@ -389,11 +396,10 @@ impl MatchLoop {
                 && !self.applies.trial_running()
             {
                 check = None;
-                candidate = self
-                    .applies
-                    .external_candidate(paused)
-                    .await
-                    .map(|screen| (screen, Instant::now() + self.config.debounce));
+                candidate =
+                    self.applies.external_candidate(paused).await.map(|screen| {
+                        (screen, Instant::now() + self.config.debounce.max(STAY_MIN))
+                    });
             }
             if let Some(look) = due
                 && debouncer.deadline().is_none()
@@ -509,7 +515,10 @@ impl MatchLoop {
         }
         let attempt = self
             .applies
-            .apply_automatic(Automatic::Matching { unchanged_from })
+            .apply_automatic(Automatic::Matching {
+                unchanged_from,
+                note_screen: due == Due::Always,
+            })
             .await;
         if let Some(setup) = attempt.setup {
             self.last = Some(setup);

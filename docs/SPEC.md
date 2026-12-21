@@ -235,7 +235,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   following (the pause gate refused it, or a check failed after the hooks). A hook's output
   is logged at debug level only. After a hook ends or is killed its output pipes are read for
   at most 0.5 s more, so a hook takes at most its timeout plus 0.5 s even if a background
-  child keeps the pipes open; the output read so far is kept.
+  child keeps the pipes open; the output read so far is kept. A hook that changes the
+  layout must finish doing so before it returns: a change a background child makes after
+  the hook returned counts as made outside the daemon (§7 case 10).
   Details: the `hooks` module docs.
 - **R-DMN-5** The daemon can be paused and resumed (`crabrandr pause|resume`), so manual
   experiments are not overridden. Pause stops only what the daemon applies by itself (on a
@@ -288,7 +290,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   A layout made outside the daemon (§7 case 10) that was seen while paused is never saved,
   neither then nor on `resume`: it counts as seen while paused when an event of its change
   came, the change settled, or it would have been saved while paused. A look made while
-  paused takes the layout on screen as one the daemon knows. Whether such a change should
+  paused takes the layout on screen as one the daemon knows, and so does `resume` (a
+  change made while paused may be read only after it). Whether such a change should
   be saved after all is open (Q7).
   The paused state is kept in a small file in the runtime directory next to the
   socket: it survives a daemon restart or crash within the login session (a restart must not
@@ -702,14 +705,17 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
     and any hook, which may change the layout too); a layout that differs from it on the
     same setup was made outside. It is saved only once it stayed: after a burst of changes
     in which no monitor came or went has settled (`debounce_ms`), the same layout must still
-    be shown `debounce_ms` later with no change reported in between, so an `xrandr` run
-    output by output is saved when it is done. Saving is that of R-PROF-7: the setup's
+    be shown `debounce_ms` later (at least 100 ms, so also with `debounce_ms = 0`) with no
+    change reported in between, so an `xrandr` run output by output is saved when it is
+    done. Saving is that of R-PROF-7: the setup's
     preferred profile gets the layout (a new profile when it has none), and nothing is
     saved while a profile file cannot be read or when the preferred one of several cannot
-    be followed. Never saved: what a monitor plugged in or out leaves on screen, the layout
+    be followed. Never saved: what a monitor plugged in or out leaves on screen (also when
+    it came back on the same setup and nothing was applied), the layout
     found at start or after the display was reached again, anything while a trial runs or
     its revert is pending, a layout with no output lit (as in case 7) or with an output
-    showing a mode it does not offer, and a change seen while paused (R-DMN-5). A change
+    showing a mode it does not offer, and, for now, a change seen while paused (R-DMN-5,
+    open as Q7). A change
     seen during a trial is looked at once the trial is over. Any other layout made outside
     that is not saved (`auto_save = false` included) is not looked at again; the next
     change is.

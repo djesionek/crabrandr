@@ -226,6 +226,34 @@ fn an_xrandr_run_output_by_output_is_saved_once_it_is_finished() {
 }
 
 #[test]
+fn with_no_debounce_an_xrandr_run_output_by_output_is_still_saved_once() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let display = laptop_only();
+    in_virtual_time(async {
+        let events = Events::default();
+        let pause = PauseState::in_memory(events.clone());
+        let config = display_config(dir.path(), &display);
+        let mut daemon = Daemon::start_debounced(config, pause, events, Duration::ZERO).await;
+        daemon.applied(&profiles.docked).await;
+        daemon.no_apply().await;
+        daemon.nothing_saved().await;
+
+        // `debounce_ms = 0`: each step settles at once, but the first has not stayed.
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        tokio::time::sleep(STAY_MIN / 2).await;
+        display.backend().apply(&small_beside_resolved()).unwrap();
+        let external = daemon.external().await;
+        assert!(
+            saved(&external, &profiles.docked, SaveKind::Replaced),
+            "{external:?}"
+        );
+        assert_eq!(layout_of(&dir, &profiles.docked), small_beside());
+        daemon.nothing_saved().await;
+    });
+}
+
+#[test]
 fn with_several_profiles_the_preferred_one_is_replaced() {
     let dir = TempDir::new();
     let display = laptop_only();
@@ -356,11 +384,14 @@ fn the_rescue_of_a_dark_screen_is_not_saved_nor_the_dark_screen() {
 }
 
 /// A hook that changes the layout, as `xrandr` in a `pre_apply` hook does: to the next of
-/// `layouts` each time it runs, the last one again when none is left.
+/// `layouts` each time it runs, the last one again when none is left. From its second run on
+/// it also deletes the profile `deletes`, if one is given.
 #[derive(Clone)]
 struct LayoutHook {
     display: FakeDisplay,
     layouts: Arc<Mutex<Vec<ResolvedLayout>>>,
+    deletes: Option<(ProfileStore, String)>,
+    runs: Arc<Mutex<u32>>,
 }
 
 impl ProcessRunner for LayoutHook {
@@ -374,6 +405,16 @@ impl ProcessRunner for LayoutHook {
             }
         };
         self.display.backend().apply(&layout).unwrap();
+        let runs = {
+            let mut runs = self.runs.lock().unwrap();
+            *runs += 1;
+            *runs
+        };
+        if let Some((store, name)) = &self.deletes
+            && runs > 1
+        {
+            let _ = store.profiles().delete(name);
+        }
         Ok(ProcessResult {
             finish: Finish::Exited(Some(0)),
             stdout: Vec::new(),
@@ -387,13 +428,7 @@ impl ProcessRunner for LayoutHook {
 fn a_layout_a_hook_made_is_not_saved_though_nothing_was_applied() {
     let dir = TempDir::new();
     let display = laptop_only();
-    // A profile that asks for a mode the panel does not offer: after the hook nothing is
-    // applied (SPEC §7 case 5).
-    let mut wide = extended();
-    if let Some(OutputConfig::Enabled(settings)) = wide.outputs.get_mut(&MonitorId::Internal) {
-        settings.mode = RequestedMode::from(mode(2560, 1440));
-    }
-    put_profile(&dir, "wide", &fingerprint_of(&dir, &display), wide.clone());
+    put_profile(&dir, "docked", &fingerprint_of(&dir, &display), extended());
     let mut config = display_config(dir.path(), &display);
     config.hooks.pre_apply = vec!["xrandr-by-hook".to_owned()];
     config.runner = Box::new(LayoutHook {
@@ -402,30 +437,42 @@ fn a_layout_a_hook_made_is_not_saved_though_nothing_was_applied() {
             mirrored_resolved(),
             small_beside_resolved(),
         ])),
+        // So the client's apply below stops after its hook: the profile is gone.
+        deletes: Some((store(&dir), "docked".to_owned())),
+        runs: Arc::default(),
     });
     in_virtual_time(async {
         let mut daemon = Daemon::start(config).await;
-        let _ = daemon.look().await;
+        daemon.applied("docked").await;
         daemon.no_apply().await;
         daemon.nothing_saved().await;
+        assert!(shows(&display, &extended_resolved()));
+
+        // A client's apply, no look: the hook changes the layout and nothing is applied.
+        let params = ApplyParams {
+            target: Target::Profile {
+                name: "docked".to_owned(),
+            },
+            save: false,
+        };
+        let response = daemon.applies.apply(1, params).await;
         assert!(
-            shows(&display, &mirrored_resolved()),
-            "the hook's first layout"
+            !matches!(response, crate::protocol::Response::Ok { .. }),
+            "{response:?}"
         );
-        let before = store_files(&dir);
-        // The same monitor plugged out and in: a look whatever the setup, on the setup the
-        // daemon knows, with the hook.
-        display.disconnect(&ConnectorName::new("DP-1"));
-        display.connect(monitor_1());
-        let _ = daemon.look().await;
-        daemon.no_apply().await;
-        daemon.nothing_saved().await;
         assert!(
             shows(&display, &small_beside_resolved()),
             "the hook's second layout"
         );
-        assert_eq!(store_files(&dir), before);
-        assert_eq!(layout_of(&dir, "wide"), wide);
+        // A change event that changes nothing, on the same setup: the check runs.
+        display.swap_edid(&ConnectorName::new("DP-1"), edid(1));
+        daemon.no_apply().await;
+        daemon.nothing_saved().await;
+        assert!(
+            store_files(&dir).is_empty(),
+            "{:?}",
+            store_files(&dir).keys()
+        );
     });
 }
 
@@ -449,6 +496,30 @@ fn what_a_monitor_plugged_out_and_in_leaves_on_screen_is_not_saved() {
             .iter()
             .find(|output| output.connector.as_str() == "DP-1");
         assert!(monitor.is_some_and(|output| !output.current.is_enabled()));
+        assert!(store_files(&dir).is_empty());
+    });
+}
+
+#[test]
+fn what_a_replug_left_on_screen_is_not_saved_at_a_later_change_event() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    display.backend().apply(&extended_resolved()).unwrap();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        daemon.started().await;
+        // Out and in again: the same setup, no profile, nothing applied, and the monitor
+        // comes back off.
+        display.disconnect(&ConnectorName::new("DP-1"));
+        display.connect(monitor_1());
+        let _ = daemon.look().await;
+        daemon.no_apply().await;
+        daemon.nothing_saved().await;
+        // A change event that changes nothing (the EDID read again) is no reason to take
+        // what the replug left as the user's layout.
+        display.swap_edid(&ConnectorName::new("DP-1"), edid(1));
+        daemon.no_apply().await;
+        daemon.nothing_saved().await;
         assert!(store_files(&dir).is_empty());
     });
 }
@@ -558,6 +629,30 @@ fn a_change_seen_while_paused_is_never_saved_neither_then_nor_on_resume() {
             "{external:?}"
         );
         assert_eq!(layout_of(&dir, &profiles.docked), small_beside());
+    });
+}
+
+#[test]
+fn a_change_made_while_paused_but_read_after_the_resume_is_not_saved() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        daemon.applied(&profiles.docked).await;
+        daemon.no_apply().await;
+        daemon.nothing_saved().await;
+        let before = store_files(&dir);
+
+        // Paused, changed and resumed before the loop reads the change: it came while
+        // paused all the same.
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        daemon.nothing_saved().await;
+        assert_eq!(store_files(&dir), before);
+        assert!(shows(&display, &mirrored_resolved()));
     });
 }
 
@@ -705,7 +800,8 @@ fn by_monitor(layout: &ResolvedLayout) -> Layout {
 
 /// Random sequences of changes by hand (some stay, some are changed again or paused over
 /// before they stayed), applies a client asked for without saving, trials taken back or
-/// timed out, pause and resume. The invariant: the profile only ever holds its first
+/// timed out, pause and resume, the monitor plugged out and in, and change events that
+/// change nothing. The invariant: the profile only ever holds its first
 /// layout or a layout made by hand that stayed on screen, unpaused, for the debounce time
 /// twice over; no other profile is made.
 #[test]
@@ -725,7 +821,7 @@ fn a_profile_changes_only_after_a_layout_made_by_hand_stayed() {
     // was seen, and stayed `DEBOUNCE` more.
     let stayed_after = 2 * DEBOUNCE;
     let mut saves = 0;
-    for seed in 1..=16 {
+    for seed in 1..=32 {
         let dir = TempDir::new();
         let profiles = save_profiles(&dir);
         let display = laptop_only();
@@ -749,7 +845,7 @@ fn a_profile_changes_only_after_a_layout_made_by_hand_stayed() {
             let mut shown: Option<(ResolvedLayout, Instant)> = None;
             let mut steps = Vec::new();
             for _ in 0..30 {
-                let action = random.below(6);
+                let action = random.below(8);
                 steps.push(action);
                 match action {
                     0 | 1 => {
@@ -793,10 +889,16 @@ fn a_profile_changes_only_after_a_layout_made_by_hand_stayed() {
                         paused = true;
                         shown = None;
                     }
-                    _ if paused => {
+                    4 | 5 if paused => {
                         daemon.pause.resume().unwrap();
                         paused = false;
                     }
+                    6 => {
+                        display.disconnect(&ConnectorName::new("DP-1"));
+                        display.connect(monitor_1());
+                        shown = None;
+                    }
+                    7 => display.swap_edid(&ConnectorName::new("DP-1"), edid(1)),
                     _ => {}
                 }
                 tokio::time::sleep(random.wait()).await;

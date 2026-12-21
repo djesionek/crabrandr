@@ -13,9 +13,10 @@
 //! (an unconfirmed trial's layout included) ever differs from what it knows. A layout that
 //! differs, on the same setup, was made by someone else.
 //!
-//! A look at a setup other than the one known, or the first look after connecting, takes
-//! the layout on screen as the one known: what a monitor plugged in or out leaves on screen
-//! was not made by the user, nor is a layout found at start.
+//! A look at a setup other than the one known, a look after a monitor came or went (even
+//! one that came back on the same setup and got nothing applied), or the first look after
+//! connecting, takes the layout on screen as the one known: what a monitor plugged in or
+//! out leaves on screen was not made by the user, nor is a layout found at start.
 //!
 //! # When it is saved
 //!
@@ -29,7 +30,7 @@
 //!
 //! Nothing is saved, and the layout is taken as known so that it is not looked at again,
 //! when `auto_save` is off, when no output is lit or an enabled output shows a mode it does
-//! not offer, or while paused ([`SAVE_WHILE_PAUSED`]). Nothing is saved, and the layout is
+//! not offer, or while paused ([`SAVE_WHILE_PAUSED`]; for now, SPEC Q7). Nothing is saved, and the layout is
 //! left as it is, while a trial runs or its revert is pending. Saving goes through
 //! [`Engine::save_current`](crate::engine::Engine::save_current), as `crabrandr save`: it
 //! saves nothing while a record of an apply is in place, while a profile file cannot be
@@ -58,7 +59,9 @@ use crate::engine::SaveKind;
 /// now is the conservative one: no. A change seen while paused (an event of its burst came
 /// while paused, or the daemon was paused when it settled or when it would have been saved)
 /// is taken as known and never saved, neither then nor on `resume`. A look made while
-/// paused takes the layout on screen as known too.
+/// paused takes the layout on screen as known too, and so does `resume`
+/// ([`Applies::note_resumed`](super::Applies::note_resumed)): a change made while paused
+/// may be read only after it.
 pub(crate) const SAVE_WHILE_PAUSED: bool = false;
 
 /// A layout on screen: the setup's fingerprint and what each connected output shows.
@@ -130,14 +133,20 @@ impl Worker {
     }
 
     /// After a look at the setup: a setup other than the one known, or none known, makes
-    /// the layout on screen the one known; so does a look while paused, unless
-    /// [`SAVE_WHILE_PAUSED`].
-    pub(super) fn note_after_look(&mut self, setup: Option<&Fingerprint>, paused: bool) {
+    /// the layout on screen the one known; so does a look made whatever the setup
+    /// (`always`: after a monitor came or went, even when it came back on the same setup
+    /// and nothing was applied), and a look while paused, unless [`SAVE_WHILE_PAUSED`].
+    pub(super) fn note_after_look(
+        &mut self,
+        setup: Option<&Fingerprint>,
+        always: bool,
+        paused: bool,
+    ) {
         let other = match (&self.known, setup) {
             (Some(known), Some(setup)) => known.fingerprint != *setup,
             _ => true,
         };
-        if other || (paused && !SAVE_WHILE_PAUSED) {
+        if other || always || (paused && !SAVE_WHILE_PAUSED) {
             self.note_screen();
         }
     }
