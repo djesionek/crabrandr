@@ -16,10 +16,14 @@
 //! The file name is the name of the item. If a file's `name` key disagrees with its file
 //! name, as after renaming the file by hand, the file name wins when it is read.
 //!
-//! Matching a setup to a profile is [`match_profile`], a pure function (R-DMN-1).
+//! Matching a setup to a profile is [`ProfileStore::match_setup`] (R-DMN-1): among the
+//! profiles of the setup, the one the user chose last, else the first. The choices are kept
+//! in [`PREFERRED_FILE`], next to the two directories and apart from the profile files, so
+//! rewriting a profile cannot lose them.
 
 mod merge;
 mod name;
+mod preferred;
 
 use std::{
     fs, io,
@@ -36,6 +40,7 @@ use crate::model::{Fingerprint, Layout, Profile};
 
 pub(crate) use name::validate as validate_name;
 pub use name::{MAX_NAME_LEN, generated_name};
+pub use preferred::{Fallback, PREFERRED_FILE, SetupMatch};
 
 /// Directory of profile files inside the store directory.
 pub const PROFILES_DIR: &str = "profiles";
@@ -71,6 +76,10 @@ pub trait Record: Serialize + DeserializeOwned {
     fn set_name(&mut self, name: String);
     /// Whether the layout configures no output at all. Such a value is never written.
     fn has_no_outputs(&self) -> bool;
+    /// Called once the file of the item `from` in `dir` has become that of `to`.
+    fn renamed(_dir: &Path, _from: &str, _to: &str) {}
+    /// Called once the file of the item `name` in `dir` was deleted.
+    fn deleted(_dir: &Path, _name: &str) {}
 }
 
 impl Record for Profile {
@@ -82,6 +91,12 @@ impl Record for Profile {
     }
     fn has_no_outputs(&self) -> bool {
         self.layout.outputs.is_empty()
+    }
+    fn renamed(dir: &Path, from: &str, to: &str) {
+        preferred::follow(dir, from, Some(to));
+    }
+    fn deleted(dir: &Path, name: &str) {
+        preferred::follow(dir, name, None);
     }
 }
 
@@ -321,6 +336,7 @@ impl<T: Record> Collection<T> {
             io::ErrorKind::AlreadyExists => StoreError::AlreadyExists(to.to_owned()),
             _ => io_error(&from_path, e),
         })?;
+        T::renamed(&self.dir, from, to);
         self.write(&mut item, read_text.as_deref())
     }
 
@@ -338,7 +354,10 @@ impl<T: Record> Collection<T> {
     pub fn delete(&self, name: &str) -> Result<(), StoreError> {
         let path = self.path_of(name)?;
         match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                T::deleted(&self.dir, name);
+                Ok(())
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 Err(StoreError::NotFound(name.to_owned()))
             }
@@ -364,6 +383,7 @@ impl<T: Record> Collection<T> {
 /// Profiles and unbound layouts in one directory.
 #[derive(Debug, Clone)]
 pub struct ProfileStore {
+    root: PathBuf,
     profiles: Collection<Profile>,
     layouts: Collection<UnboundLayout>,
 }
@@ -374,6 +394,7 @@ impl ProfileStore {
     pub fn new(root: impl AsRef<Path>) -> Self {
         let root = root.as_ref();
         Self {
+            root: root.to_owned(),
             profiles: Collection::new(root.join(PROFILES_DIR)),
             layouts: Collection::new(root.join(LAYOUTS_DIR)),
         }
@@ -391,15 +412,24 @@ impl ProfileStore {
 
 /// The profile for `fingerprint`, or `None` (R-DMN-1). Fingerprints are compared whole.
 ///
-/// If several profiles carry the fingerprint, which can happen after a profile is
-/// duplicated, the first in iteration order wins; a listing is sorted by name.
+/// Several profiles may carry the fingerprint. The one called `preferred` wins if it is
+/// among them, else the first in iteration order; a listing is sorted by name.
 pub fn match_profile<'a>(
     profiles: impl IntoIterator<Item = &'a Profile>,
     fingerprint: &Fingerprint,
+    preferred: Option<&str>,
 ) -> Option<&'a Profile> {
-    profiles
-        .into_iter()
-        .find(|profile| &profile.fingerprint == fingerprint)
+    let mut first = None;
+    for profile in profiles {
+        if &profile.fingerprint != fingerprint {
+            continue;
+        }
+        if preferred == Some(profile.name.as_str()) {
+            return Some(profile);
+        }
+        first.get_or_insert(profile);
+    }
+    first
 }
 
 fn io_error(path: &Path, source: io::Error) -> StoreError {

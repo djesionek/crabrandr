@@ -11,7 +11,7 @@ use crabrandr_core::{
         ResolveError, ResolvedLayout,
     },
     recovery::current_layout,
-    store::{StoreError, UnboundLayout, match_profile},
+    store::{Fallback, StoreError, UnboundLayout},
 };
 
 use super::{Engine, EngineError, SaveKind, fingerprint};
@@ -86,6 +86,14 @@ pub enum ImportError {
         if .0.len() == 1 { "it" } else { "them" }
     )]
     Unreadable(Vec<String>),
+    /// `--replace` with several profiles for the setup and no telling which one is
+    /// preferred (R-PROF-9).
+    #[error(
+        "this setup has several profiles and {0}; choose one with `crabrandr apply <name>`, \
+         then import again (a preferred.toml that cannot be read has to be fixed or removed \
+         first)"
+    )]
+    Undecided(Fallback),
     #[error("--replace changes the profile of this setup and cannot be combined with --name")]
     ReplaceWithName,
     #[error("a {kind} called `{name}` exists already; choose another name")]
@@ -228,11 +236,20 @@ impl Engine {
                         .collect(),
                 ));
             }
-            let matched = match_profile(
-                found.items.iter().map(|stored| &stored.value),
-                &setup.fingerprint,
-            );
+            let matched = self
+                .store
+                .match_setup(
+                    found.items.iter().map(|stored| &stored.value),
+                    &setup.fingerprint,
+                )
+                .profile;
             let same_layout = matched.is_some_and(|profile| profile.layout == layout);
+            if replace
+                && !same_layout
+                && let Some(fallback) = self.undecided(&found, &setup.fingerprint)
+            {
+                return Err(ImportError::Undecided(fallback));
+            }
             if let (Some(profile), false, false) = (matched, replace, same_layout) {
                 existing_profile = Some(profile.name.clone());
             } else {
@@ -268,11 +285,14 @@ impl Engine {
         };
         let profiles = self.store.profiles();
         if let Some(name) = name
-            && match_profile(
-                listing.items.iter().map(|stored| &stored.value),
-                &setup.fingerprint,
-            )
-            .is_none()
+            && self
+                .store
+                .match_setup(
+                    listing.items.iter().map(|stored| &stored.value),
+                    &setup.fingerprint,
+                )
+                .profile
+                .is_none()
             && profiles.contains(name).map_err(ImportError::Store)?
         {
             return Err(ImportError::NameTaken {

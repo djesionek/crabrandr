@@ -30,7 +30,8 @@ error; for the fingerprint it counts as "no lid" (SPEC R-PROF-3).
 | `fingerprint` | string | Fingerprint of the connected setup, 64 lowercase hex digits. |
 | `lid` | string | `open`, `closed`, `none` (no lid) or `unknown` (could not be read). |
 | `connector_dependent` | bool | The fingerprint depends on connector names (identical or fallback-identified monitors). |
-| `profile` | string or null | Name of the saved profile with this fingerprint; null if none. |
+| `profile` | string or null | Name of the saved profile with this fingerprint, of several the one chosen last (R-PROF-9); null if none. |
+| `profile_warning` | string or null | Why the profile chosen last for this setup could not be followed; null otherwise. |
 | `unreadable_profiles` | number | Count of files in `profiles/` that could not be read. `list` names them. |
 | `monitors` | array | Connected monitors, sorted by connector. Disconnected outputs are not listed. |
 | `daemon` | object | Whether a daemon answers on its socket, and its state. |
@@ -96,6 +97,15 @@ the profile is created, named after the monitors' models, if the setup has none.
 the profile that already is the one for this setup writes nothing. If a profile file cannot
 be read, the layout is still applied but not saved, as that file might be the profile for
 this setup; the command says so in a warning that names the file. `save` refuses likewise.
+
+Several profiles may share the setup's fingerprint. Applying one of them by name, without
+`--no-save`, makes it the setup's profile until another is chosen (R-PROF-9); a layout that
+is no profile of the setup is saved into the chosen one. The choice is kept in
+`preferred.toml` in the configuration directory, not in the profile files. If the choice
+cannot be followed (the profile was renamed or removed by hand, or `preferred.toml` cannot
+be read) and the setup has several profiles, no layout is saved over any of them: an apply
+warns, `save` and `import --replace` fail. Apply the profile you want by name, after fixing
+or removing an unreadable `preferred.toml`.
 
 Before it applies, the command settles an apply that an earlier process did not finish
 (SPEC §7 case 11): it puts the previous layout back, and lights an output if none is lit. A
@@ -388,7 +398,7 @@ Each profile:
 |---|---|---|
 | `name` | string | Profile name. |
 | `fingerprint` | string | The setup fingerprint the profile is saved for. |
-| `current` | bool | True for the profile matching the connected setup. If several profiles share a fingerprint, the first by name matches, here and in `status`. |
+| `current` | bool | True for the profile matching the connected setup. If several profiles share a fingerprint, the one chosen last matches, else the first by name, here and in `status`. |
 | `monitors` | array | Monitor identities in the profile's layout. |
 
 Each layout:

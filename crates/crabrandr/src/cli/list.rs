@@ -60,7 +60,9 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
     let profiles = store.profiles().list().context("cannot read profiles")?;
     let layouts = store.layouts().list().context("cannot read layouts")?;
 
-    let matching = matching_profile(&profiles.items, now);
+    let matching = matching_profile(&store, &profiles.items, now)
+        .profile
+        .map(|profile| profile.name.as_str());
 
     let report = ListJson {
         current_fingerprint: now.to_string(),

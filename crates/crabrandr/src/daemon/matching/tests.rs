@@ -1212,3 +1212,94 @@ fn a_loop_dropped_from_the_event_hub_listens_again_and_looks() {
         daemon.applied(&profiles.docked).await;
     });
 }
+
+// --- Several profiles for one setup (R-PROF-9) -------------------------------------------
+
+#[test]
+fn the_chosen_profile_is_told_and_applied_at_the_next_plug_and_at_start() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    // A second profile for the docked setup, sorted after the generated name. It holds the
+    // layout on screen at first, so applying it changes no output and no look follows.
+    let store = crabrandr_core::store::ProfileStore::new(dir.path().join("config"));
+    store
+        .profiles()
+        .duplicate(&profiles.docked, "zulu")
+        .unwrap();
+    let display = laptop_only();
+    display.backend().apply(&extended_resolved()).unwrap();
+
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+
+        let params = ApplyParams {
+            target: Target::Profile {
+                name: "zulu".to_owned(),
+            },
+            save: true,
+        };
+        daemon.applies.apply(1, params).await;
+        assert_eq!(daemon.setup().profile.as_deref(), Some("zulu"));
+        daemon.no_apply().await;
+
+        // The next plug. The two layouts differ from here on, to tell which was applied.
+        let mut zulu = store.profiles().load("zulu").unwrap();
+        zulu.value.layout = mirrored();
+        store.profiles().save(&mut zulu).unwrap();
+        daemon.events();
+        display.disconnect(&ConnectorName::new("DP-1"));
+        daemon.applied(&profiles.alone).await;
+        daemon.no_apply().await;
+        daemon.events();
+        display.connect(monitor_1());
+        daemon.applied("zulu").await;
+        assert!(shows(&display, &mirrored_resolved()));
+        let setup = daemon.setup();
+        assert_eq!(setup.profile.as_deref(), Some("zulu"));
+        assert_eq!(
+            daemon.events(),
+            [setup_changed(&setup), applied_by_daemon("zulu")]
+        );
+        daemon.stop();
+
+        // Daemon start.
+        display.backend().apply(&extended_resolved()).unwrap();
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        daemon.applied("zulu").await;
+    });
+}
+
+#[test]
+fn a_confirmed_trial_of_a_profile_is_told_at_once() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let store = crabrandr_core::store::ProfileStore::new(dir.path().join("config"));
+    store
+        .profiles()
+        .duplicate(&profiles.docked, "zulu")
+        .unwrap();
+    let display = laptop_only();
+    display.backend().apply(&extended_resolved()).unwrap();
+
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        daemon.look().await.unwrap();
+        // The layout on screen already, so no output changes and no look follows.
+        let params = TrialApplyParams {
+            target: Target::Profile {
+                name: "zulu".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        daemon.applies.trial_apply(1, params).await;
+        assert_eq!(
+            daemon.setup().profile.as_deref(),
+            Some(profiles.docked.as_str())
+        );
+        daemon.applies.confirm(2).await;
+        assert_eq!(daemon.setup().profile.as_deref(), Some("zulu"));
+        daemon.stop();
+    });
+}
