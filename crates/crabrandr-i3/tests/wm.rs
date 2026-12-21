@@ -227,6 +227,18 @@ fn every_failure_message_of_a_command_is_reported() {
 }
 
 #[test]
+fn the_process_is_the_peer_of_the_socket() {
+    let dir = Dir::new("process");
+    let server = serve(&dir, fixtures_reply);
+    let mut wm = I3Wm::connect_to(dir.socket()).unwrap();
+    wm.outputs().unwrap();
+    // The fake i3 is a thread of this test.
+    assert_eq!(wm.process().unwrap(), Some(std::process::id()));
+    drop(wm);
+    join(server, "the fake i3");
+}
+
+#[test]
 fn outputs_report_activity() {
     let dir = Dir::new("outputs");
     let server = serve(&dir, fixtures_reply);

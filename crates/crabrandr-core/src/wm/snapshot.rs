@@ -141,6 +141,9 @@ pub struct SnapshotTracker {
     /// whether either happened after it was issued.
     generation: u64,
     tracking: bool,
+    /// The window manager announced a restart while tracking, and nothing but missed
+    /// events has suspended since.
+    restarted: bool,
 }
 
 /// Taken before the window manager's state is read; see [`SnapshotTracker::begin_read`].
@@ -164,11 +167,23 @@ impl SnapshotTracker {
         self.tracking
     }
 
+    /// Whether the tracker is suspended only because the window manager restarted in
+    /// place: it announced the restart while updates were on, and since then nothing has
+    /// suspended but the events missed over it. The restart alone is no reason to move
+    /// anything (R-WM-4), so the daemon then finishes the due restore without commands.
+    pub fn only_restarted(&self) -> bool {
+        !self.tracking && self.restarted
+    }
+
     /// Takes note of a window manager event. [`WmEvent::OutputsChanged`] and
-    /// [`WmEvent::Resync`] suspend; other events change nothing here.
+    /// [`WmEvent::Resync`] suspend, [`WmEvent::Restarting`] is remembered for
+    /// [`only_restarted`](Self::only_restarted); other events change nothing here.
     pub fn on_wm_event(&mut self, event: WmEvent) {
-        if matches!(event, WmEvent::OutputsChanged | WmEvent::Resync) {
-            self.suspend();
+        match event {
+            WmEvent::OutputsChanged => self.suspend_for_change(),
+            WmEvent::Resync => self.suspend(),
+            WmEvent::Restarting => self.restarted |= self.tracking,
+            _ => {}
         }
     }
 
@@ -176,12 +191,12 @@ impl SnapshotTracker {
     /// arrives, not only when the debounce settles, and also when the burst ends in the
     /// setup it started from.
     pub fn on_setup_change(&mut self) {
-        self.suspend();
+        self.suspend_for_change();
     }
 
     /// Suspends: a layout is about to be applied.
     pub fn on_apply(&mut self) {
-        self.suspend();
+        self.suspend_for_change();
     }
 
     /// Whether the active profile's snapshot should be restored now (R-WM-3), and if so the
@@ -253,6 +268,7 @@ impl SnapshotTracker {
         self.generation = self.generation.wrapping_add(1);
         if resumed {
             self.tracking = true;
+            self.restarted = false;
         }
         resumed
     }
@@ -307,6 +323,12 @@ impl SnapshotTracker {
         } else {
             update_snapshot(previous, outputs, state, setup, profile)
         }
+    }
+
+    /// Suspends for a change that may have rearranged the windows.
+    fn suspend_for_change(&mut self) {
+        self.restarted = false;
+        self.suspend();
     }
 
     fn suspend(&mut self) {
@@ -1707,5 +1729,63 @@ mod tests {
         ]);
         assert!(tracker.finish_restore(ticket, &executed));
         assert!(tracker.is_tracking());
+    }
+
+    /// A tracker that records, after one finished restore.
+    fn recording() -> SnapshotTracker {
+        let mut tracker = SnapshotTracker::new();
+        let ticket = tracker
+            .restore_due(
+                true,
+                &docked_setup(),
+                Some(&docked_profile()),
+                Some(&outputs(&[PANEL, DOCK], &[])),
+            )
+            .unwrap();
+        assert!(tracker.finish_restore(ticket, &Ok(Vec::new())));
+        tracker
+    }
+
+    #[test]
+    fn a_restart_announced_while_tracking_is_the_only_reason_to_suspend() {
+        let mut tracker = recording();
+        tracker.on_wm_event(WmEvent::Restarting);
+        assert!(tracker.is_tracking() && !tracker.only_restarted());
+        tracker.on_wm_event(WmEvent::Resync);
+        assert!(tracker.only_restarted());
+
+        let ticket = tracker
+            .restore_due(
+                true,
+                &docked_setup(),
+                Some(&docked_profile()),
+                Some(&outputs(&[PANEL, DOCK], &[])),
+            )
+            .unwrap();
+        assert!(tracker.finish_restore(ticket, &Ok(Vec::new())));
+        tracker.on_wm_event(WmEvent::Resync);
+        assert!(!tracker.only_restarted(), "the restart is over");
+    }
+
+    #[test]
+    fn a_change_around_a_restart_is_more_than_the_restart() {
+        let changes: [fn(&mut SnapshotTracker); 3] = [
+            |tracker| tracker.on_wm_event(WmEvent::OutputsChanged),
+            SnapshotTracker::on_setup_change,
+            SnapshotTracker::on_apply,
+        ];
+        for change in changes {
+            let mut tracker = recording();
+            tracker.on_wm_event(WmEvent::Restarting);
+            change(&mut tracker);
+            tracker.on_wm_event(WmEvent::Resync);
+            assert!(!tracker.only_restarted(), "change after the announcement");
+
+            let mut tracker = recording();
+            change(&mut tracker);
+            tracker.on_wm_event(WmEvent::Restarting);
+            tracker.on_wm_event(WmEvent::Resync);
+            assert!(!tracker.only_restarted(), "a restore was due already");
+        }
     }
 }

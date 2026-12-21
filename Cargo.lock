@@ -646,6 +646,7 @@ name = "crabrandr-i3"
 version = "0.0.0"
 dependencies = [
  "crabrandr-core",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

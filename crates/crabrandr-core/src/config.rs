@@ -278,6 +278,22 @@ mod tests {
     }
 
     #[test]
+    fn windows_are_restored_unless_switched_off() {
+        assert!(
+            Config::parse("[restore]\nfocus = false\n")
+                .unwrap()
+                .restore
+                .windows
+        );
+        assert!(
+            !Config::parse("[restore]\nwindows = false\n")
+                .unwrap()
+                .restore
+                .windows
+        );
+    }
+
+    #[test]
     fn missing_file_gives_defaults() {
         let dir = std::env::temp_dir().join("crabrandr-config-test-missing-dir");
         let c = Config::load(&dir.join("config.toml")).unwrap();

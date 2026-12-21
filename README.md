@@ -130,6 +130,26 @@ i3 passes its own `DISPLAY` and `XAUTHORITY` to the daemon, so no import is need
 drawbacks: nothing restarts the daemon if it crashes, and its stderr output has nowhere to go
 unless you redirect it yourself.
 
+## Workspaces and windows (i3)
+
+Each profile keeps its own arrangement of workspaces and windows. When a profile becomes
+active again, they go back to where they were when it was last active: a window you moved
+while another profile was active returns to the workspace remembered for this one, if that
+workspace still exists (i3 closes a workspace once it is empty). A paused daemon moves
+nothing by itself.
+
+This is on by default. Each part can be switched off in `config.toml`:
+
+```toml
+[restore]
+workspaces = true   # which monitor each workspace is on, and which one each monitor shows
+windows = true      # which workspace each window is on
+focus = true        # which workspace has the focus
+```
+
+With `windows = false` windows stay on the workspace they are on. Restarting i3 in place
+moves nothing.
+
 ## The chooser
 
 `crabrandr chooser` opens a small popup with the profiles of the connected setup, the

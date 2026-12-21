@@ -32,7 +32,10 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -64,7 +67,12 @@ struct TempDir(PathBuf);
 impl TempDir {
     /// A new directory only this user can enter. Its path is short: sockets go in it.
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("crabrandr-x-{}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crabrandr-x-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         Self(dir)
     }
@@ -298,6 +306,29 @@ impl Session {
         window
     }
 
+    /// The i3 container id of each window; empty while i3 does not answer.
+    fn containers(&mut self) -> BTreeMap<u32, i64> {
+        let Ok(tree) = self.i3.get_tree() else {
+            return BTreeMap::new();
+        };
+        tree.descendants()
+            .into_iter()
+            .filter_map(|node| Some((node.window?, node.id)))
+            .collect()
+    }
+
+    /// Runs `command`, which restarts i3 in place, and waits until i3 answers again, with
+    /// every window in a new container.
+    fn restart_i3(&mut self, command: &str) {
+        let before = self.containers();
+        // i3 may close the connection before it answers.
+        let _ = self.i3.run_command(command);
+        wait_for("i3 to restart", &true, || {
+            let now = self.containers();
+            now.keys().eq(before.keys()) && now.iter().all(|(window, id)| before[window] != *id)
+        });
+    }
+
     /// What i3 shows now.
     fn arrangement(&mut self) -> Arrangement {
         let mut arrangement = Arrangement::default();
@@ -424,6 +455,57 @@ fn an_output_change_is_followed_by_a_restore() {
     session.wait_for_outputs("screen");
     wait_for("the restore", &before, || session.arrangement());
     wait_for("the snapshot after the restore", &before, || {
+        session.snapshot()
+    });
+}
+
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn tracking_goes_on_after_an_i3_restart() {
+    let mut session = Session::start();
+    let first = session.open_window("1");
+    session.open_window("1");
+    let second = session.open_window("2");
+    session.open_window("3");
+    session.i3_command("workspace 2");
+    let before = session.arrangement();
+    session.start_daemon();
+    wait_for("the daemon to record the arrangement", &before, || {
+        session.snapshot()
+    });
+
+    session.restart_i3("restart");
+    thread::sleep(DEBOUNCE * 10);
+    assert_eq!(session.arrangement(), before, "moved by the restart");
+    assert_eq!(session.snapshot(), before, "snapshot lost by the restart");
+
+    // Recording goes on. A window moved in the same breath as the restart, which the
+    // daemon may not have recorded before it, stays where the user put it.
+    session.restart_i3(&format!(
+        "[id={first}] move container to workspace 3; restart"
+    ));
+    let moved = session.arrangement();
+    assert_eq!(moved.windows[&first], "3");
+    wait_for("the daemon to record after the restart", &moved, || {
+        session.snapshot()
+    });
+    thread::sleep(DEBOUNCE * 10);
+    assert_eq!(session.arrangement(), moved, "moved back after the restart");
+
+    // A restore that is due over a restart: the containers are new, the X11 ids are not.
+    session.run(
+        "xrandr",
+        &["--setmonitor", "away", "800/200x600/150+0+0", "screen"],
+    );
+    session.wait_for_outputs("away");
+    session.restart_i3("restart");
+    session.i3_command(&format!("[id={second}] move container to workspace 3"));
+    session.run("xrandr", &["--delmonitor", "away"]);
+    // i3 4.25 does not take up this removal by itself after a restart; a restart does.
+    session.restart_i3("restart");
+    session.wait_for_outputs("screen");
+    wait_for("the restore", &moved, || session.arrangement());
+    wait_for("the snapshot after the restore", &moved, || {
         session.snapshot()
     });
 }

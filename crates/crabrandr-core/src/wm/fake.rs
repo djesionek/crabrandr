@@ -58,6 +58,7 @@ pub struct FakeWm {
 
 #[derive(Debug, Default)]
 struct Inner {
+    process: Option<u32>,
     outputs: Vec<WmOutput>,
     state: WmState,
     failures: HashMap<Call, VecDeque<WmError>>,
@@ -110,6 +111,11 @@ impl FakeWm {
     /// Sets what [`WmIntegration::state`] reports from now on.
     pub fn set_state(&self, state: WmState) {
         self.lock().state = state;
+    }
+
+    /// Sets what [`WmIntegration::process`] reports from now on; `None` until then.
+    pub fn set_process(&self, process: Option<u32>) {
+        self.lock().process = process;
     }
 
     /// Makes the next call of `call` return `error`. Queued errors are returned one per
@@ -210,6 +216,10 @@ impl WmIntegration for FakeWm {
         };
         self.emit(Ok(WmEvent::Barrier(token)));
         Ok(token)
+    }
+
+    fn process(&mut self) -> Result<Option<u32>, WmError> {
+        Ok(self.lock().process)
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
