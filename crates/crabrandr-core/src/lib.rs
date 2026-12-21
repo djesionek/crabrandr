@@ -12,6 +12,7 @@ pub mod fingerprint;
 pub mod identity;
 pub mod internal;
 pub mod lid;
+pub mod manage;
 pub mod model;
 pub mod preset;
 pub mod recovery;

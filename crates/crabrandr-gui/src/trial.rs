@@ -44,7 +44,7 @@ use crabrandr::{
         ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport,
         RevertReason, SystemClock, TrialEnd,
     },
-    protocol::{ApplyFailure, Event, Rollback, Target, TrialOutcome},
+    protocol::{ApplyFailure, Event, Rollback, TrialOutcome},
 };
 use crabrandr_core::{
     backend::{ApplyError, BackendError},
@@ -370,10 +370,20 @@ pub fn start(
     seen: Vec<Monitor>,
     layout: Layout,
 ) -> impl Stream<Item = Update> + Send + 'static {
+    start_source(session, seen, LayoutSource::Layout(layout))
+}
+
+/// [`start`] for a layout from anywhere, such as a saved profile: confirming the trial of
+/// one remembers it as the setup's profile and does not rewrite it (R-PROF-9).
+pub fn start_source(
+    session: Arc<Session>,
+    seen: Vec<Monitor>,
+    source: LayoutSource,
+) -> impl Stream<Item = Update> + Send + 'static {
     let (out, updates) = stream::unbounded();
     thread::spawn(move || {
         // A panic here must still end the trial for the window, or it waits for ever.
-        let ran = panic::catch_unwind(AssertUnwindSafe(|| run(&session, &seen, layout, &out)));
+        let ran = panic::catch_unwind(AssertUnwindSafe(|| run(&session, &seen, source, &out)));
         if ran.is_err() {
             send(&out, Update::Ended(Ended::Lost(STOPPED.to_owned())));
         }
@@ -386,7 +396,7 @@ fn send(out: &Out, update: Update) {
     let _ = out.unbounded_send(update);
 }
 
-fn run(session: &Session, seen: &[Monitor], layout: Layout, out: &Out) {
+fn run(session: &Session, seen: &[Monitor], source: LayoutSource, out: &Out) {
     let refused = |failure| send(out, Update::Refused(failure));
     let now = match editor::read(session) {
         Ok(now) => now,
@@ -401,8 +411,8 @@ fn run(session: &Session, seen: &[Monitor], layout: Layout, out: &Out) {
     }
     let timeout_secs = requested_timeout(session);
     match client::route(session.socket.as_deref()) {
-        Ok(Route::Daemon(requests)) => through_daemon(session, requests, layout, timeout_secs, out),
-        Ok(Route::Direct) => in_process(session, layout, timeout_secs, out),
+        Ok(Route::Daemon(requests)) => through_daemon(session, requests, source, timeout_secs, out),
+        Ok(Route::Direct) => in_process(session, source, timeout_secs, out),
         Err(error) => refused(Failure::plain(format!("{error:#}"))),
     }
 }
@@ -421,10 +431,16 @@ fn follow(session: &Session) -> anyhow::Result<Client> {
 fn through_daemon(
     session: &Session,
     mut requests: Client,
-    layout: Layout,
+    source: LayoutSource,
     timeout_secs: u32,
     out: &Out,
 ) {
+    let target = match client::target_for(&session.store_root, &source) {
+        Ok(target) => target,
+        Err(error) => {
+            return send(out, Update::Refused(Failure::plain(format!("{error:#}"))));
+        }
+    };
     // Subscribed before the trial starts, so that its end cannot be missed.
     let mut watcher = match follow(session) {
         Ok(watcher) => watcher,
@@ -438,7 +454,7 @@ fn through_daemon(
         }
     };
     requests.set_hook_wait(client::hook_wait(&session.hooks, &session.store_root));
-    let answered = match requests.trial_apply(Target::Layout { layout }, timeout_secs) {
+    let answered = match requests.trial_apply(target, timeout_secs) {
         Ok(answer) => answer.timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
         Err(error) => return send(out, Update::Refused(Failure::of_client(&error))),
     };
@@ -480,7 +496,7 @@ fn wait_for_end(watcher: &mut Client) -> Ended {
     }
 }
 
-fn in_process(session: &Session, layout: Layout, timeout_secs: u32, out: &Out) {
+fn in_process(session: &Session, source: LayoutSource, timeout_secs: u32, out: &Out) {
     let refused = |failure| send(out, Update::Refused(failure));
     let mut backend = match (session.connect)() {
         Ok(backend) => backend,
@@ -510,7 +526,7 @@ fn in_process(session: &Session, layout: Layout, timeout_secs: u32, out: &Out) {
         return refused(Failure::plain(warnings.join("; ")));
     }
     let request = ApplyRequest {
-        source: LayoutSource::Layout(layout),
+        source,
         save: true,
         lid: (session.lid)(),
     };

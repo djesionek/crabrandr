@@ -396,7 +396,16 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - **R-GUI-3** Apply with a confirmation countdown: the new layout is reverted after 15 s
   unless the user confirms.
 - **R-GUI-4** Profile management: list, rename, delete, duplicate, apply; show which
-  profile matches the current setup.
+  profile matches the current setup. The profile marked is the one the setup uses
+  (R-PROF-9); other profiles of the setup are named as such. Rename, duplicate and delete
+  change files only, never the screen, and take the snapshot along (R-WM-7). A name that a
+  profile already has is refused. Renaming or duplicating never changes which profile a
+  setup uses: when no choice was recorded and the first by name would change, the profile
+  used before is recorded as the choice. Delete asks first and, for the profile a setup
+  uses, says which one it uses now. Apply is a trial (R-GUI-3) of the saved profile by
+  name, so a confirmed one is remembered and not rewritten (R-PROF-9). Unbound layouts
+  (R-MIG-3) are listed and can be applied the same way; a confirmed one is saved for the
+  setup (R-PROF-7).
 - **R-GUI-5** Import an ARandR script as layout; export the current layout as ARandR script.
 - **R-GUI-6** Works without the daemon running (direct apply through the backend).
   Without the daemon a trial (R-GUI-3) runs in the editor's own process, which keeps its
