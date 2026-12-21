@@ -1,7 +1,8 @@
 //! The daemon against a real X server and a real i3 (R-Q-4): windows on several
 //! workspaces, an output change, and the restore that follows (R-WM-2, R-WM-3).
 //!
-//! Needs `Xvfb`, `i3` and `xrandr`, so it is ignored by default. To run it:
+//! Needs `Xvfb`, `i3` and `xrandr`, so it is ignored by default. CI runs it in a job of its
+//! own; by hand:
 //!
 //! ```text
 //! cargo test -p crabrandr --test xvfb_i3 -- --ignored
@@ -375,7 +376,7 @@ impl Session {
 }
 
 #[test]
-#[ignore = "needs Xvfb, i3 and xrandr"]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
 fn an_output_change_is_followed_by_a_restore() {
     let mut session = Session::start();
     let first = session.open_window("1");
