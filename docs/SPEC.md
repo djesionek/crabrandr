@@ -417,6 +417,12 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   replacing the layout of the profile that setup uses; the list says which before Apply,
   and the window says it again beside Keep.
 - **R-GUI-5** Import an ARandR script as layout; export the current layout as ARandR script.
+  Both do what `import` and `export` do (R-MIG-1 to R-MIG-3): the current layout is the one
+  on screen, not edits that were not applied; replacing the profile's layout is a box to
+  tick for each import; an existing file is never overwritten. The window has its own file
+  dialog, which starts in `~/.screenlayout`, lists folders and `*.sh` files and takes a
+  typed path. Export adds `.sh` to a name without it, and creates `~/.screenlayout` when
+  writing there. Parser warnings are listed after an import.
 - **R-GUI-6** Works without the daemon running (direct apply through the backend).
   Without the daemon a trial (R-GUI-3) runs in the editor's own process, which keeps its
   deadline. If that process is killed before the trial ends, the trial's layout stays

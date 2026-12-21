@@ -1,0 +1,533 @@
+//! ARandR import and export (R-GUI-5): a file dialog in the window, and the conversion
+//! behind it, which is the CLI's (`crabrandr import` and `export`): the engine decides, and
+//! the files are read and written by the same functions.
+//!
+//! The dialog is part of the window, so it needs neither a desktop portal nor a second
+//! toolkit. It starts in `~/.screenlayout`, where ARandR keeps its scripts, lists folders
+//! and `*.sh` files, and takes a typed path too.
+//!
+//! [`Panel::update`] decides what a message does and answers with an [`Effect`], which
+//! [`perform`] carries out off the UI thread. Nothing here changes the screen.
+
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::Context;
+use crabrandr::{
+    cli::{read_script_file, write_new_file},
+    engine::{Engine, ImportError, ImportedAs, SaveKind, SystemClock},
+};
+use crabrandr_core::arandr::ImportWarning;
+use iced::{
+    Element, Length, Task,
+    widget::{Column, button, checkbox, column, row, scrollable, text, text_input},
+};
+
+use crate::{chooser::blocking, session::Session};
+
+/// The folder in the home directory where ARandR keeps its scripts.
+const ARANDR_FOLDER: &str = ".screenlayout";
+
+/// Which of the two the dialog is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Import,
+    Export,
+}
+
+/// One thing in a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Folder(String),
+    Script(String),
+}
+
+/// Why nothing was imported or exported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    pub why: String,
+    /// What the parser said about the script, when that is why.
+    pub warnings: Vec<String>,
+}
+
+impl From<anyhow::Error> for Failed {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            why: format!("{error:#}"),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// The lines saying what was done, or why it was not.
+pub type Outcome = Result<Vec<String>, Failed>;
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// The path as typed.
+    Path(String),
+    /// The name for the imported layout as typed.
+    Name(String),
+    /// The box to replace the layout of the setup's profile.
+    Replace(bool),
+    /// To the folder around this one.
+    Up,
+    /// A folder in the list.
+    Folder(String),
+    /// A script in the list.
+    Script(String),
+    /// The Import or the Export button.
+    Accept,
+    /// The way back to the editor.
+    Close,
+    /// What is in the folder.
+    Browsed(PathBuf, Result<Vec<Item>, String>),
+    /// The answer to an import or an export.
+    Done(Outcome),
+}
+
+/// What [`Panel::update`] wants done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Nothing,
+    /// Read what is in this folder.
+    Browse(PathBuf),
+    Import {
+        script: PathBuf,
+        name: Option<String>,
+        replace: bool,
+    },
+    Export {
+        file: PathBuf,
+        /// Create the folder first if it is missing: it is ARandR's own.
+        make_folder: bool,
+    },
+}
+
+impl Effect {
+    /// The answer when the effect cannot be carried out at all.
+    pub fn refused(self, why: String) -> Message {
+        match self {
+            Self::Browse(folder) => Message::Browsed(folder, Err(why)),
+            _ => Message::Done(Err(Failed {
+                why,
+                warnings: Vec::new(),
+            })),
+        }
+    }
+}
+
+/// The dialog's state.
+#[derive(Debug)]
+pub struct Panel {
+    /// `None` while the dialog is closed.
+    kind: Option<Kind>,
+    home: Option<PathBuf>,
+    /// The folder shown, kept from one opening to the next.
+    folder: PathBuf,
+    /// `None` until the folder has been read.
+    items: Option<Result<Vec<Item>, String>>,
+    path: String,
+    name: String,
+    replace: bool,
+    /// An import or export is under way.
+    working: bool,
+    notes: Vec<String>,
+    failure: Option<(&'static str, String)>,
+}
+
+impl Panel {
+    pub fn new(home: Option<&Path>) -> Self {
+        Self {
+            kind: None,
+            home: home.map(Path::to_owned),
+            folder: home.map_or_else(|| PathBuf::from("."), |home| home.join(ARANDR_FOLDER)),
+            items: None,
+            path: String::new(),
+            name: String::new(),
+            replace: false,
+            working: false,
+            notes: Vec::new(),
+            failure: None,
+        }
+    }
+
+    pub fn kind(&self) -> Option<Kind> {
+        self.kind
+    }
+
+    /// An import or export is under way: the window must not close in the middle of it.
+    pub fn working(&self) -> bool {
+        self.working
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub fn items(&self) -> Option<&Result<Vec<Item>, String>> {
+        self.items.as_ref()
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn replace(&self) -> bool {
+        self.replace
+    }
+
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// The failure not shown yet, under its title.
+    pub fn take_failure(&mut self) -> Option<(&'static str, String)> {
+        self.failure.take()
+    }
+
+    pub fn open(&mut self, kind: Kind) -> Effect {
+        self.kind = Some(kind);
+        self.path.clear();
+        self.name.clear();
+        self.replace = false;
+        self.notes.clear();
+        self.browse(self.folder.clone())
+    }
+
+    /// Closes the dialog, unless an import or export is under way.
+    pub fn close(&mut self) {
+        if !self.working {
+            self.kind = None;
+        }
+    }
+
+    pub fn update(&mut self, message: Message) -> Effect {
+        match message {
+            Message::Browsed(folder, items) => {
+                // Not of a folder left in the meantime.
+                if folder == self.folder {
+                    self.items = Some(items);
+                }
+            }
+            Message::Done(outcome) => self.done(outcome),
+            _ if self.working || self.kind.is_none() => {}
+            Message::Path(path) => self.path = path,
+            Message::Name(name) => self.name = name,
+            Message::Replace(replace) => {
+                self.replace = replace;
+                // A replaced profile keeps its name.
+                if replace {
+                    self.name.clear();
+                }
+            }
+            Message::Up => {
+                // `.` has no folder around it until it is made absolute.
+                let here =
+                    std::path::absolute(&self.folder).unwrap_or_else(|_| self.folder.clone());
+                if let Some(up) = here.parent() {
+                    return self.enter(up.to_owned());
+                }
+            }
+            Message::Folder(name) => return self.enter(self.folder.join(name)),
+            Message::Script(name) => self.path = name,
+            Message::Accept => return self.accept(),
+            Message::Close => self.close(),
+        }
+        Effect::Nothing
+    }
+
+    fn browse(&mut self, folder: PathBuf) -> Effect {
+        self.folder = folder.clone();
+        self.items = None;
+        Effect::Browse(folder)
+    }
+
+    fn enter(&mut self, folder: PathBuf) -> Effect {
+        // A script chosen to be imported is not the one of that name elsewhere. A name to
+        // export under stays.
+        if self.kind == Some(Kind::Import) && Path::new(&self.path).is_relative() {
+            self.path.clear();
+        }
+        self.browse(folder)
+    }
+
+    /// The file the typed path means: `~/` is the home directory, and a relative path is in
+    /// the folder shown.
+    fn file(&self) -> PathBuf {
+        match (self.path.strip_prefix("~/"), &self.home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => self.folder.join(&self.path),
+        }
+    }
+
+    fn accept(&mut self) -> Effect {
+        let Some(kind) = self.kind else {
+            return Effect::Nothing;
+        };
+        if self.path.is_empty() {
+            return Effect::Nothing;
+        }
+        self.working = true;
+        self.notes.clear();
+        match kind {
+            Kind::Import => Effect::Import {
+                script: self.file(),
+                name: Some(self.name.clone()).filter(|name| !name.is_empty()),
+                replace: self.replace,
+            },
+            Kind::Export => {
+                let mut file = self.file();
+                // ARandR lists only `*.sh` files when it opens a layout.
+                if !self.path.ends_with(".sh") {
+                    file.as_mut_os_string().push(".sh");
+                }
+                let make_folder = self
+                    .home
+                    .as_ref()
+                    .is_some_and(|home| file.parent() == Some(home.join(ARANDR_FOLDER).as_path()));
+                Effect::Export { file, make_folder }
+            }
+        }
+    }
+
+    fn done(&mut self, outcome: Outcome) {
+        self.working = false;
+        match outcome {
+            Ok(lines) => {
+                self.notes = lines;
+                // Replacing is asked for anew each time.
+                self.replace = false;
+            }
+            Err(failed) => {
+                let title = match self.kind {
+                    Some(Kind::Export) => "Not exported",
+                    _ => "Not imported",
+                };
+                self.failure = Some((title, failed.why));
+                self.notes = failed.warnings;
+            }
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let free = !self.working;
+        let press = |label, message: Message| button(label).on_press_maybe(free.then_some(message));
+        let (title, verb, hint) = match self.kind {
+            Some(Kind::Export) => (
+                "Export an ARandR script",
+                "Export",
+                "Writes the layout on screen, without edits not applied. An existing file is \
+                 never overwritten.",
+            ),
+            _ => (
+                "Import an ARandR script",
+                "Import",
+                "Stores the script's layout. The screen stays as it is.",
+            ),
+        };
+        let mut list = Column::new().spacing(4);
+        match &self.items {
+            None => list = list.push(text("Reading the folder…")),
+            Some(Err(error)) => list = list.push(text(error.as_str())),
+            Some(Ok(items)) => {
+                if items.is_empty() {
+                    list = list.push(text("No folders or scripts here."));
+                }
+                for item in items {
+                    list = list.push(match item {
+                        Item::Folder(name) => button(text(format!("{name}/")))
+                            .on_press_maybe(free.then(|| Message::Folder(name.clone()))),
+                        // To export, an existing file cannot be chosen.
+                        Item::Script(name) => button(text(name.clone())).on_press_maybe(
+                            (free && self.kind == Some(Kind::Import))
+                                .then(|| Message::Script(name.clone())),
+                        ),
+                    });
+                }
+            }
+        }
+        let mut body = column![
+            text(title).size(20),
+            text(hint),
+            row![
+                text(format!("Folder: {}", self.folder.display())).width(Length::Fill),
+                press("Up", Message::Up),
+            ]
+            .spacing(8),
+            scrollable(list).height(Length::Fill).width(Length::Fill),
+            text_input("file name or path", &self.path)
+                .on_input_maybe(free.then_some(Message::Path))
+                .on_submit_maybe(free.then_some(Message::Accept)),
+        ]
+        .spacing(8);
+        if self.kind == Some(Kind::Import) {
+            body = body
+                .push(
+                    text_input("name of the layout (default: the file's name)", &self.name)
+                        .on_input_maybe((free && !self.replace).then_some(Message::Name)),
+                )
+                .push(
+                    checkbox(self.replace)
+                        .label("Replace the layout of this setup's profile")
+                        .on_toggle_maybe(free.then_some(Message::Replace)),
+                );
+        }
+        let accept = (free && !self.path.is_empty()).then_some(Message::Accept);
+        body = body.push(
+            row![
+                button(verb).on_press_maybe(accept),
+                press("Back to the editor", Message::Close),
+            ]
+            .spacing(8),
+        );
+        if !self.notes.is_empty() {
+            let lines = self.notes.iter().map(|line| text(line.as_str()).into());
+            body = body.push(scrollable(Column::with_children(lines)).height(Length::Fill));
+        }
+        body.into()
+    }
+}
+
+/// The folders, but for hidden ones, and the `*.sh` files of `folder`, folders first, each
+/// sorted by name. Names that are not UTF-8 are left out.
+pub fn browse(folder: &Path) -> anyhow::Result<Vec<Item>> {
+    let cannot = || format!("cannot read the folder {}", folder.display());
+    let (mut folders, mut scripts) = (Vec::new(), Vec::new());
+    for entry in fs::read_dir(folder).with_context(cannot)? {
+        let entry = entry.with_context(cannot)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // Follows links; a dangling one is neither.
+        let Ok(found) = fs::metadata(entry.path()) else {
+            continue;
+        };
+        if found.is_dir() && !name.starts_with('.') {
+            folders.push(name);
+        } else if found.is_file() && name.ends_with(".sh") {
+            scripts.push(name);
+        }
+    }
+    folders.sort();
+    scripts.sort();
+    Ok(folders
+        .into_iter()
+        .map(Item::Folder)
+        .chain(scripts.into_iter().map(Item::Script))
+        .collect())
+}
+
+fn engine(session: &Session) -> Engine {
+    Engine::new(
+        &session.store_root,
+        &session.state_dir,
+        session.settings.clone(),
+        Box::new(SystemClock),
+    )
+}
+
+fn warning(warning: &ImportWarning) -> String {
+    format!("Warning: line {}: {}", warning.line, warning.message)
+}
+
+/// `crabrandr import <script> [--name <name>] [--replace]`, saying what it did.
+pub fn import(session: &Session, script: &Path, name: Option<&str>, replace: bool) -> Outcome {
+    let (text, stem) = read_script_file(script)?;
+    let outputs = (session.connect)()?.query().map_err(anyhow::Error::from)?;
+    let imported = engine(session)
+        .import_script(&outputs, (session.lid)(), &text, name, stem, replace)
+        .map_err(|error| Failed {
+            why: error.to_string(),
+            warnings: match &error {
+                ImportError::NothingOn(warnings) => warnings.iter().map(warning).collect(),
+                _ => Vec::new(),
+            },
+        })?;
+    let mut lines = vec![match imported.stored {
+        ImportedAs::Profile { result, name, .. } => match result {
+            SaveKind::Created => {
+                format!("Imported the script as the new profile `{name}` for the current setup.")
+            }
+            SaveKind::Replaced => {
+                format!("Replaced the layout of profile `{name}` with the script's.")
+            }
+            SaveKind::Unchanged => format!("Profile `{name}` holds the script's layout already."),
+        },
+        ImportedAs::Layout {
+            name,
+            existing_profile: Some(profile),
+            ..
+        } => format!(
+            "This setup has the profile `{profile}` already, so the script is stored as the \
+             unbound layout `{name}`. To replace the profile's layout, tick \"Replace\" and \
+             import again."
+        ),
+        ImportedAs::Layout {
+            name, unmatched, ..
+        } => {
+            let which: Vec<String> = unmatched
+                .iter()
+                .map(|(connector, reason)| format!("{connector} ({})", reason.text()))
+                .collect();
+            format!(
+                "The script does not match the connected monitors: {}. It is stored as the \
+                 unbound layout `{name}`.",
+                which.join(", ")
+            )
+        }
+    }];
+    lines.extend(imported.warnings.iter().map(warning));
+    Ok(lines)
+}
+
+/// `crabrandr export -o <file>`: the layout on screen, to a new file.
+pub fn export(session: &Session, file: &Path, make_folder: bool) -> Outcome {
+    let outputs = (session.connect)()?.query().map_err(anyhow::Error::from)?;
+    let script = engine(session)
+        .export_script(&outputs, (session.lid)(), None)
+        .map_err(anyhow::Error::from)?;
+    if make_folder && let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)
+            .with_context(|| format!("cannot create {}", folder.display()))?;
+    }
+    write_new_file(file, |new| new.write_all(script.as_bytes()))?;
+    Ok(vec![format!("Wrote the script to {}.", file.display())])
+}
+
+/// Carries out `effect` on a thread of its own.
+pub fn perform(effect: Effect, session: &Arc<Session>) -> Task<Message> {
+    let session = Arc::clone(session);
+    let done = |result: Result<Outcome, String>| {
+        Message::Done(result.unwrap_or_else(|why| Err(anyhow::anyhow!(why).into())))
+    };
+    match effect {
+        Effect::Nothing => Task::none(),
+        Effect::Browse(folder) => {
+            let read = folder.clone();
+            Task::perform(blocking(session, move |_| browse(&read)), move |items| {
+                Message::Browsed(folder.clone(), items)
+            })
+        }
+        Effect::Import {
+            script,
+            name,
+            replace,
+        } => Task::perform(
+            blocking(session, move |session| {
+                Ok(import(session, &script, name.as_deref(), replace))
+            }),
+            done,
+        ),
+        Effect::Export { file, make_folder } => Task::perform(
+            blocking(session, move |session| {
+                Ok(export(session, &file, make_folder))
+            }),
+            done,
+        ),
+    }
+}

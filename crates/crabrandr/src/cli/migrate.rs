@@ -63,6 +63,15 @@ struct ExportJson {
     file: Option<String>,
 }
 
+/// Reads the script at `path`: its text, and the name a layout made from it gets when none
+/// is given (the file name without its extension, R-MIG-3).
+pub fn read_script_file(path: &Path) -> anyhow::Result<(String, Option<&str>)> {
+    let cannot = || format!("cannot read {}", path.display());
+    let file = File::open(path).with_context(cannot)?;
+    let text = read_script(file).with_context(cannot)?;
+    Ok((text, path.file_stem().and_then(|s| s.to_str())))
+}
+
 /// Reads at most [`MAX_SCRIPT_BYTES`] as UTF-8 text.
 pub(super) fn read_script(reader: impl Read) -> anyhow::Result<String> {
     let mut bytes = Vec::new();
@@ -96,10 +105,7 @@ pub(super) fn run_import(
     let (text, stem) = if args.script == "-" {
         (read_script(io::stdin().lock())?, None)
     } else {
-        let path = Path::new(&args.script);
-        let file = fs::File::open(path).with_context(|| format!("cannot read {}", args.script))?;
-        let text = read_script(file).with_context(|| format!("cannot read {}", args.script))?;
-        (text, path.file_stem().and_then(|s| s.to_str()))
+        read_script_file(Path::new(&args.script))?
     };
     let outputs = env.backend.query()?;
     let imported = engine(env).import_script(
@@ -249,7 +255,7 @@ pub(super) fn run_export(
 ///
 /// If `write` fails, the partial file is removed: it is ours, as `create_new` succeeded. A
 /// file that existed before is refused and never removed.
-pub(super) fn write_new_file(
+pub fn write_new_file(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> anyhow::Result<()> {

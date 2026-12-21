@@ -27,6 +27,8 @@ use crabrandr_core::{backend::DisplayBackend, config::HooksConfig, lid::LidReadi
 use crate::hooks::ProcessRunner;
 
 pub use current::{Connected, Current};
+// The file side of `import` and `export`, which the GUI does the same way (R-GUI-5).
+pub use migrate::{read_script_file, write_new_file};
 
 /// Everything a command may touch.
 pub struct Env<'a> {
