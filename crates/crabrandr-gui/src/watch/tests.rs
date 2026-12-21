@@ -279,15 +279,15 @@ fn a_display_out_of_reach_leaves_the_record_for_the_next_start() {
     assert_eq!(shown_at(&h), 0);
 }
 
-/// A helper that writes the bound it was given (`bound N`) and what it reads to `heard`,
+/// A helper that writes the pid and bound it was given (`editor P bound N`) and what it reads to `heard`,
 /// then `end` once its input has ended.
 pub(crate) fn recording(heard: &std::path::Path) -> Command {
     let mut command = Command::new("sh");
     command.args([
         "-c",
-        // The bound, the last argument, is the script's `$0`.
+        // The pid and the bound, the last arguments, are the script's `$0` and `$1`.
         &format!(
-            "echo \"bound $0\" > '{0}' && echo '{READY}' && cat >> '{0}' && echo end >> '{0}'",
+            "echo \"editor $0 bound $1\" > '{0}' && echo '{READY}' && cat >> '{0}' && echo end >> '{0}'",
             heard.display()
         ),
     ]);
@@ -317,7 +317,11 @@ fn a_helper_told_done_reads_done() {
     let mut watcher = Watcher::start(recording(&heard), Duration::from_millis(1500)).unwrap();
     watcher.until(Duration::from_millis(700));
     watcher.finish();
-    assert_eq!(wait_for_end(&heard), "bound 1500\nuntil 700\ndone\nend\n");
+    let editor = std::process::id();
+    assert_eq!(
+        wait_for_end(&heard),
+        format!("editor {editor} bound 1500\nuntil 700\ndone\nend\n")
+    );
 }
 
 #[test]
@@ -325,7 +329,11 @@ fn a_helper_dropped_unfinished_reads_only_the_end_of_its_input() {
     let dir = TempDir::new();
     let heard = heard_file(&dir);
     drop(Watcher::start(recording(&heard), Duration::from_millis(1500)).unwrap());
-    assert_eq!(wait_for_end(&heard), "bound 1500\nend\n");
+    let editor = std::process::id();
+    assert_eq!(
+        wait_for_end(&heard),
+        format!("editor {editor} bound 1500\nend\n")
+    );
 }
 
 #[test]

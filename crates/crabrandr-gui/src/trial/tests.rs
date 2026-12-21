@@ -261,7 +261,11 @@ async fn in_process_the_lock_is_held_and_the_helper_told_once_the_trial_ends() {
     let lines: Vec<&str> = heard.lines().collect();
     let session = session_of(&h);
     let bound = helper_bound(&session, Duration::from_secs(15));
-    assert_eq!(lines[0], format!("bound {}", bound.as_millis()));
+    let editor = std::process::id();
+    assert_eq!(
+        lines[0],
+        format!("editor {editor} bound {}", bound.as_millis())
+    );
     let until: u128 = lines[1].strip_prefix("until ").unwrap().parse().unwrap();
     let longest = (Duration::from_secs(15) + longest_apply(&session)).as_millis();
     assert!(until <= longest && until > longest - 5_000, "{until}");

@@ -27,6 +27,13 @@
 //! input, the helper kills the editor (`SIGKILL`; one that is stopped dies all the same)
 //! and goes on as for an editor that is gone.
 //!
+//! The editor gives the helper its pid, and the helper kills no other process
+//! ([`editor_killer`]): before it says it is ready, it opens a pidfd for that pid and
+//! checks that it is the pid of its parent. Through the pidfd the signal cannot reach a
+//! process that got the pid after the editor. If either fails, as on a system without
+//! pidfds (Linux before 5.3) or for a helper started by hand with another pid, the helper
+//! does not get ready, so no trial starts.
+//!
 //! The lock decides who settles the record. If another process takes it first (a daemon
 //! that started meanwhile and waited for it, or an apply), that process runs the recovery
 //! before anything else, and the helper, which does not get the lock within [`GRACE`],
@@ -49,9 +56,11 @@ use crabrandr::{
     engine::{Engine, RecordOutcome, RecoveryReport, Settings, SystemClock},
 };
 use crabrandr_core::{backend::DisplayBackend, lid::LidReading, recovery::ApplyJournal};
+use rustix::process::{Pid, PidfdFlags, Signal, getppid, pidfd_open, pidfd_send_signal};
 
 /// The argument of `crabrandr-gui` that starts the helper, followed by the store root, the
-/// state directory and the first bound, in milliseconds ([`Watcher::start`]).
+/// state directory, the editor's pid and the first bound, in milliseconds
+/// ([`Watcher::start`]).
 pub const COMMAND: &str = "watch-trial";
 
 /// The helper's process name, so that killing the editor by its name (`pkill
@@ -87,12 +96,13 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Starts `command`, given `bound` in milliseconds as its last argument, as the helper
-    /// and waits until it is ready. The helper gets a pipe for its input and output, the
+    /// Starts `command`, given this process's pid and `bound` in milliseconds as its last
+    /// arguments, as the helper and waits until it is ready. The helper gets a pipe for its input and output, the
     /// editor's error output (for the line that says what it did) and `/` as its
     /// directory.
     pub fn start(mut command: Command, bound: Duration) -> anyhow::Result<Self> {
         let mut child = command
+            .arg(std::process::id().to_string())
             .arg(bound.as_millis().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -218,24 +228,28 @@ pub struct Reach<'a> {
     pub stop_editor: &'a dyn Fn(),
 }
 
-/// Kills the editor: the process that started the helper, as it is when this is called.
-/// The returned function does nothing once the helper has another parent, as when the
-/// editor is gone already.
-pub fn editor_killer() -> impl Fn() {
-    let editor = rustix::process::getppid();
-    move || {
-        let Some(editor) = editor.filter(|pid| !pid.is_init()) else {
-            return;
-        };
-        if rustix::process::getppid() == Some(editor) {
-            let _ = writeln!(
-                io::stderr(),
-                "crabrandr-gui {COMMAND}: the editor did not end its trial in time (stopped or \
-                 stuck); killing it to take the trial back"
-            );
-            let _ = rustix::process::kill_process(editor, rustix::process::Signal::KILL);
-        }
+/// Returns what kills the editor, the process `editor` that started the helper. The pidfd
+/// is opened here, so that the returned function cannot reach a process that got the pid
+/// later. An error when no pidfd can be had, or `editor` is not this process's parent.
+pub fn editor_killer(editor: Pid) -> io::Result<impl Fn()> {
+    let pidfd = pidfd_open(editor, PidfdFlags::empty())?;
+    // Looked at once the pidfd is open: a parent that has this pid now had it then, so
+    // the pidfd is the parent's.
+    if editor.is_init() || getppid() != Some(editor) {
+        return Err(io::Error::other(format!(
+            "process {} did not start this helper",
+            editor.as_raw_pid()
+        )));
     }
+    Ok(move || {
+        let _ = writeln!(
+            io::stderr(),
+            "crabrandr-gui {COMMAND}: the editor did not end its trial in time (stopped or \
+             stuck); killing it to take the trial back"
+        );
+        // Fails only for an editor that is gone by now.
+        let _ = pidfd_send_signal(&pidfd, Signal::KILL);
+    })
 }
 
 /// The helper: see the [module docs](self). Opens the lock file and writes [`READY`] on
@@ -315,30 +329,47 @@ pub fn run(
     })
 }
 
-/// `crabrandr-gui watch-trial STORE_ROOT STATE_DIR BOUND_MS`: takes its own process name
-/// and leaves the caller's session, then [`run`]s on standard input and output, and says
-/// what it did in a line on its error output. The exit code says whether the recovery, if
-/// one ran, failed; nobody reads it, as the editor may be gone.
-pub fn main(args: &[OsString], reach: &Reach<'_>) -> ExitCode {
-    let [store_root, state_dir, bound] = args else {
+/// `crabrandr-gui watch-trial STORE_ROOT STATE_DIR EDITOR_PID BOUND_MS`: takes its own
+/// process name and leaves the caller's session, then [`run`]s on standard input and
+/// output, with `connect` and `lid` as in [`Reach`], and says what it did in a line on its
+/// error output. The exit code says whether the helper could watch and the recovery, if one
+/// ran, succeeded; nobody reads it once the editor is gone.
+pub fn main(
+    args: &[OsString],
+    connect: &dyn Fn() -> anyhow::Result<Box<dyn DisplayBackend>>,
+    lid: &dyn Fn() -> Option<LidReading>,
+) -> ExitCode {
+    let [store_root, state_dir, editor, bound] = args else {
         return ExitCode::from(2);
     };
-    let Some(bound) = bound.to_str().and_then(|bound| bound.parse().ok()) else {
+    let editor = editor
+        .to_str()
+        .and_then(|pid| pid.parse().ok())
+        .filter(|pid| *pid > 0)
+        .and_then(Pid::from_raw);
+    let bound = bound.to_str().and_then(|bound| bound.parse().ok());
+    let (Some(editor), Some(bound)) = (editor, bound) else {
         return ExitCode::from(2);
     };
     let _ = rustix::thread::set_name(&std::ffi::CString::new(PROCESS_NAME).expect("no NUL"));
     // Not in the terminal's or the editor's process group any more: what ends them does
     // not end the helper. It is no group leader yet, as a fresh child.
     let _ = rustix::process::setsid();
-    let outcome = run(
-        Path::new(store_root),
-        Path::new(state_dir),
-        reach,
-        io::stdin(),
-        io::stdout().lock(),
-        Duration::from_millis(bound),
-        GRACE,
-    );
+    let outcome = editor_killer(editor).and_then(|stop_editor| {
+        run(
+            Path::new(store_root),
+            Path::new(state_dir),
+            &Reach {
+                connect,
+                lid,
+                stop_editor: &stop_editor,
+            },
+            io::stdin(),
+            io::stdout().lock(),
+            Duration::from_millis(bound),
+            GRACE,
+        )
+    });
     let said = match &outcome {
         Ok(outcome) => outcome.describe(),
         Err(error) => format!("could not watch the trial: {error}"),

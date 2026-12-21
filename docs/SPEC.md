@@ -487,7 +487,11 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   take-back), each as long as its hooks may run plus 30 seconds; once the trial is on, the
   time to its deadline plus one such apply. When that has passed and the editor has
   neither ended the trial nor gone, the helper kills the editor (`SIGKILL`) and takes the
-  trial back as for an editor killed outright. The helper says what it did in one line on
+  trial back as for an editor killed outright. It never kills another process: the editor
+  gives it its pid, and before the helper is ready it opens a pidfd for that pid, which
+  it checks to be its parent's, and kills only through that pidfd. Where it cannot (a
+  system without pidfds, before Linux 5.3, included) it does not get ready, so no trial
+  starts. The helper says what it did in one line on
   the editor's error output. The editor says while the countdown runs that a helper takes
   the layout back should the window be killed. A take-back that loses the connection to
   the display is reported as leaving the screen unknown, never as a layout still shown: the record stays

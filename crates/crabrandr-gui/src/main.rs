@@ -54,12 +54,5 @@ fn watch_trial(args: &[OsString]) -> ExitCode {
             .and_then(|source| source.current())
             .ok()
     };
-    watch::main(
-        args,
-        &watch::Reach {
-            connect: &connect,
-            lid: &lid,
-            stop_editor: &watch::editor_killer(),
-        },
-    )
+    watch::main(args, &connect, &lid)
 }
