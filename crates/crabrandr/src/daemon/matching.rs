@@ -439,8 +439,11 @@ impl MatchLoop {
                 }
             }
         };
-        // A profile may be active now, though nothing was applied.
-        self.applies.wm().poke();
+        // A profile may be active now, though nothing was applied. Until the first look
+        // that is done, the window manager task restores nothing.
+        if matches!(after, After::Done) {
+            self.applies.wm().looked(self.last.as_ref());
+        }
         if let Some(looks) = &self.looks {
             let _ = looks.send(attempt.result);
         }

@@ -616,6 +616,17 @@ impl Engine {
         self.trial.deadline()
     }
 
+    /// The fingerprint of the setup on screen; `None` if it cannot be told.
+    pub fn setup_fingerprint(
+        &self,
+        backend: &dyn DisplayBackend,
+        lid: Option<LidReading>,
+    ) -> Option<Fingerprint> {
+        let outputs = backend.query().ok()?;
+        let (setup, _) = fingerprint(&outputs, lid, self.settings.lid_aware).ok()?;
+        Some(setup.fingerprint)
+    }
+
     /// The profile that matches the setup on screen (R-WM-1); `None` when no profile does,
     /// and while a trial runs.
     pub fn active_profile(
@@ -629,10 +640,13 @@ impl Engine {
         let outputs = backend.query().map_err(EngineError::Query)?;
         let (setup, _) = fingerprint(&outputs, lid, self.settings.lid_aware)?;
         let listing = self.store.profiles().list().map_err(EngineError::Source)?;
-        let profile = match_profile(
-            listing.items.iter().map(|stored| &stored.value),
-            &setup.fingerprint,
-        );
+        let profile = self
+            .store
+            .match_setup(
+                listing.items.iter().map(|stored| &stored.value),
+                &setup.fingerprint,
+            )
+            .profile;
         Ok(profile.map(|profile| ActiveProfile {
             name: profile.name.clone(),
             fingerprint: setup.fingerprint.clone(),

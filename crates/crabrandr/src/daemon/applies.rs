@@ -467,6 +467,20 @@ impl Worker {
     }
 
     /// The engine and the connection, after [`ensure_backend`](Self::ensure_backend).
+    /// Notes the setup of an apply the user asked for, so that its restore runs even
+    /// while paused (R-DMN-5).
+    fn place_asked_apply(&mut self) {
+        if !self.link.unplaced() {
+            return;
+        }
+        let lid = (self.lid)();
+        let setup = self
+            .backend
+            .as_deref()
+            .and_then(|backend| self.engine.setup_fingerprint(backend, lid));
+        self.link.applied_on(setup);
+    }
+
     fn parts(&mut self) -> (&mut Engine, &mut dyn DisplayBackend) {
         let backend = self
             .backend
@@ -634,7 +648,7 @@ impl Applies {
     /// needs to [`stop`](Self::stop) while the first connection and recovery run.
     pub(super) fn new(config: DisplayConfig, events: Events, pause: PauseState) -> Self {
         let clock = RuntimeClock::new();
-        let link = WmLink::default();
+        let link = WmLink::new(pause.clone());
         let worker = Worker {
             engine: Engine::configured(
                 config.store_root,
@@ -816,6 +830,7 @@ impl Applies {
                     return (refused, Outcome::answer_none());
                 }
                 let lid = (worker.lid)();
+                let _automatic = worker.link.automatically();
                 let (engine, backend) = worker.parts();
                 let looked = matches!(what, Automatic::Matching { .. });
                 let attempt = match what {
@@ -1260,6 +1275,7 @@ impl Applies {
         let was_pending = worker.revert_pending;
         let (mut worker, (value, outcome)) = tokio::task::spawn_blocking(move || {
             let result = op(&mut worker);
+            worker.place_asked_apply();
             (worker, result)
         })
         .await

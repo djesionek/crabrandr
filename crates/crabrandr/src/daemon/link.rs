@@ -7,6 +7,9 @@
 //! before it touches the display: the daemon applies through a backend wrapped by
 //! [`Watched`], so no apply path (a client's, the daemon's own, a trial, its revert, the
 //! recovery) can leave it out.
+//!
+//! It also keeps who may still move windows: a paused daemon moves none (R-DMN-5), except
+//! in the restore that belongs to an apply the user asked for.
 
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -15,25 +18,74 @@ use std::{
 
 use crabrandr_core::{
     backend::{ApplyError, BackendError, DisplayBackend, EventReceiver},
-    model::{Output, ResolvedLayout},
-    wm::snapshot::SnapshotTracker,
+    model::{Fingerprint, Output, ResolvedLayout},
+    wm::{WmEvent, snapshot::SnapshotTracker},
 };
 use tokio::{sync::Notify, time::Instant};
 
+use super::PauseState;
+
 /// A handle to what the daemon and its window manager task share. Cloning gives another
 /// handle to the same one.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct WmLink(Arc<Shared>);
 
-#[derive(Default)]
 struct Shared {
     tracker: Mutex<SnapshotTracker>,
     /// When the display was last changed or reported a change.
     changed: Mutex<Option<Instant>>,
     wake: Notify,
+    pause: PauseState,
+    owed: Mutex<Owed>,
+}
+
+/// What decides whether the next restore may move windows.
+#[derive(Default)]
+struct Owed {
+    /// The apply under way is one the daemon starts by itself.
+    automatic: bool,
+    /// The restore of an apply the user asked for is still to run.
+    asked: Asked,
+    /// Tracking was last suspended while paused: that is never restored later.
+    hands_off: bool,
+    /// The match-and-apply loop has looked at the setup once.
+    looked: bool,
+}
+
+#[derive(Default)]
+enum Asked {
+    #[default]
+    None,
+    /// Applied; the setup it was applied to is not noted yet.
+    Unplaced,
+    /// Applied to the setup with this fingerprint.
+    On(Fingerprint),
+}
+
+/// While it lives, applies are the daemon's own.
+pub(super) struct Automatically(WmLink);
+
+impl Drop for Automatically {
+    fn drop(&mut self) {
+        self.0.owed().automatic = false;
+    }
 }
 
 impl WmLink {
+    pub(super) fn new(pause: PauseState) -> Self {
+        Self(Arc::new(Shared {
+            tracker: Mutex::default(),
+            changed: Mutex::default(),
+            wake: Notify::new(),
+            pause,
+            owed: Mutex::default(),
+        }))
+    }
+
+    fn owed(&self) -> MutexGuard<'_, Owed> {
+        self.0.owed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(super) fn tracker(&self) -> MutexGuard<'_, SnapshotTracker> {
         self.0
             .tracker
@@ -44,8 +96,70 @@ impl WmLink {
     /// The display reported a change, or changes may have been missed.
     pub(super) fn setup_changed(&self) {
         self.tracker().on_setup_change();
+        self.suspended();
         self.stamp();
         self.poke();
+    }
+
+    /// Takes in an event of the window manager.
+    pub(super) fn wm_event(&self, event: WmEvent) {
+        self.tracker().on_wm_event(event);
+        if matches!(event, WmEvent::OutputsChanged | WmEvent::Resync) {
+            self.suspended();
+        }
+    }
+
+    fn suspended(&self) {
+        let paused = self.0.pause.is_paused();
+        self.owed().hands_off = paused;
+    }
+
+    pub(super) fn automatically(&self) -> Automatically {
+        self.owed().automatic = true;
+        Automatically(self.clone())
+    }
+
+    /// Whether an apply the user asked for still needs [`applied_on`](Self::applied_on).
+    pub(super) fn unplaced(&self) -> bool {
+        matches!(self.owed().asked, Asked::Unplaced)
+    }
+
+    /// Notes the setup the user's apply was made on; `None` if it cannot be told.
+    pub(super) fn applied_on(&self, setup: Option<Fingerprint>) {
+        self.owed().asked = setup.map_or(Asked::None, Asked::On);
+    }
+
+    /// The match-and-apply loop finished a look and saw `setup`. The restore of a user's
+    /// apply on another setup is no longer owed.
+    pub(super) fn looked(&self, setup: Option<&Fingerprint>) {
+        {
+            let mut owed = self.owed();
+            owed.looked = true;
+            if matches!(&owed.asked, Asked::On(on) if setup.is_some_and(|seen| seen != on)) {
+                owed.asked = Asked::None;
+            }
+        }
+        self.poke();
+    }
+
+    pub(super) fn has_looked(&self) -> bool {
+        self.owed().looked
+    }
+
+    /// Whether a restore for the setup `setup` may move windows now (R-DMN-5): it belongs
+    /// to an apply the user asked for, or the daemon is active and was when tracking was
+    /// suspended.
+    pub(super) fn may_move(&self, setup: &Fingerprint) -> bool {
+        let paused = self.0.pause.is_paused();
+        let owed = self.owed();
+        matches!(&owed.asked, Asked::On(on) if on == setup) || !(paused || owed.hands_off)
+    }
+
+    /// A restore finished and tracking resumed: nothing is owed any more.
+    pub(super) fn restored(&self) {
+        let mut owed = self.owed();
+        owed.asked = Asked::None;
+        owed.hands_off = false;
     }
 
     /// Wakes the window manager task to look again: a restore may be due now.
@@ -89,6 +203,13 @@ impl DisplayBackend for Watched {
 
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
         self.link.tracker().on_apply();
+        {
+            let mut owed = self.link.owed();
+            owed.hands_off = false;
+            if !owed.automatic {
+                owed.asked = Asked::Unplaced;
+            }
+        }
         self.link.stamp();
         let result = self.backend.apply(layout);
         // The quiet period counts from the end of the apply.
@@ -99,5 +220,49 @@ impl DisplayBackend for Watched {
 
     fn subscribe(&self) -> Result<EventReceiver, BackendError> {
         self.backend.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+    use crate::{
+        daemon::Events,
+        testutil::{extended_resolved, laptop_only},
+    };
+
+    /// A display that takes a while to apply.
+    struct Slow(Box<dyn DisplayBackend>);
+
+    const APPLY: Duration = Duration::from_millis(200);
+
+    impl DisplayBackend for Slow {
+        fn query(&self) -> Result<Vec<Output>, BackendError> {
+            self.0.query()
+        }
+
+        fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+            thread::sleep(APPLY);
+            self.0.apply(layout)
+        }
+
+        fn subscribe(&self) -> Result<EventReceiver, BackendError> {
+            self.0.subscribe()
+        }
+    }
+
+    #[test]
+    fn the_quiet_period_counts_from_the_end_of_a_slow_apply() {
+        let link = WmLink::new(PauseState::in_memory(Events::default()));
+        let mut display = Watched {
+            backend: Box::new(Slow(Box::new(laptop_only().backend()))),
+            link: link.clone(),
+        };
+        let quiet = Duration::from_secs(1);
+        let started = Instant::now();
+        display.apply(&extended_resolved()).unwrap();
+        assert!(link.settled_at(quiet).unwrap() >= started + APPLY + quiet);
     }
 }

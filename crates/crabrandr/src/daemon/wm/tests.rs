@@ -15,6 +15,7 @@ use crabrandr_core::{
     lid::{LidReading, LidState},
     model::{ConnectorName, Layout, MonitorId, Output, ResolvedLayout},
     recovery,
+    store::ProfileStore,
     wm::{
         CommandOutcome, ContainerId, Window, WindowId, WmCommand, WmOutput, WmState,
         WmSubscription, WorkspaceState, X11WindowId,
@@ -74,6 +75,8 @@ struct Shared {
     held: Vec<WmEvent>,
     executed: Vec<(Instant, WmCommand)>,
     on_execute: Option<OnExecute>,
+    /// What changes right after the next state read, before its barrier.
+    after_state: Option<WmState>,
 }
 
 impl Wm {
@@ -118,7 +121,14 @@ impl WmIntegration for Wm {
     }
 
     fn state(&mut self) -> Result<WmState, WmError> {
-        self.fake.state()
+        let answer = self.fake.state();
+        let mut shared = self.shared.lock().unwrap();
+        if let Some(next) = shared.after_state.take() {
+            shared.state = next.clone();
+            self.fake.set_state(next);
+            self.fake.emit(Ok(WmEvent::WorkspacesChanged));
+        }
+        answer
     }
 
     fn execute(&mut self, commands: &[WmCommand]) -> Result<Vec<CommandOutcome>, WmError> {
@@ -265,6 +275,7 @@ struct Daemon {
     /// The profile of the docked setup with the lid closed; its layout is the docked one.
     closed: String,
     lid_closed: Arc<AtomicBool>,
+    pause: PauseState,
 }
 
 impl Daemon {
@@ -288,12 +299,8 @@ impl Daemon {
                 LidState::Open
             }))
         });
-        let applies = Applies::start(
-            config,
-            events.clone(),
-            PauseState::in_memory(events.clone()),
-        )
-        .await;
+        let pause = PauseState::in_memory(events.clone());
+        let applies = Applies::start(config, events.clone(), pause.clone()).await;
         let matching = MatchConfig { debounce: DEBOUNCE };
         let (looks, _) = mpsc::unbounded_channel();
         tokio::spawn(
@@ -323,6 +330,7 @@ impl Daemon {
             docked,
             closed,
             lid_closed,
+            pause,
         }
     }
 
@@ -330,10 +338,35 @@ impl Daemon {
         recovery::shows(&self.display.backend().query().unwrap(), layout)
     }
 
+    /// Makes a second profile of the docked setup, with the docked layout, the preferred
+    /// one, without any apply.
+    fn prefer_another(&self) -> String {
+        let store = ProfileStore::new(self.dir.path().join("config"));
+        let mut profile = store.profiles().load(&self.docked).unwrap().value;
+        profile.name = "zz-other".to_owned();
+        let fingerprint = profile.fingerprint.clone();
+        store.profiles().create(profile).unwrap();
+        store.choose(&fingerprint, "zz-other").unwrap();
+        "zz-other".to_owned()
+    }
+
+    async fn apply_extended(&self) {
+        let params = ApplyParams {
+            target: Target::Layout { layout: extended() },
+            save: false,
+        };
+        let response = self.applies.apply(1, params).await;
+        assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+    }
+
     /// The monitor the docked profile's snapshot has workspace `name` on.
     fn recorded(&self, name: &str) -> Option<MonitorId> {
+        self.recorded_for(&self.docked, name)
+    }
+
+    fn recorded_for(&self, profile: &str, name: &str) -> Option<MonitorId> {
         let stored = SnapshotStore::new(self.dir.path().join("state"))
-            .load(&self.docked)
+            .load(profile)
             .unwrap()?;
         stored
             .snapshot
@@ -672,5 +705,277 @@ fn without_a_window_manager_the_daemon_applies_and_says_so_once() {
         *running.lock().unwrap() = true;
         tokio::time::sleep(Duration::from_secs(40)).await;
         assert_eq!(daemon.recorded("2"), Some(external_monitor()));
+    });
+}
+
+#[test]
+fn a_change_right_after_a_read_is_read_again() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+
+        let mut next = docked_state();
+        next.workspaces.push(workspace("9", DOCK, false, false));
+        wm.shared.lock().unwrap().after_state = Some(next);
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        assert_eq!(daemon.recorded("9"), Some(external_monitor()));
+    });
+}
+
+#[test]
+fn the_preferred_profile_of_the_setup_is_the_active_one() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        let other = daemon.prefer_another();
+        quiet().await;
+        assert_eq!(daemon.recorded_for(&other, "2"), Some(external_monitor()));
+        assert_eq!(daemon.recorded("2"), None);
+    });
+}
+
+#[test]
+fn another_profile_preferred_without_an_apply_is_restored_not_overwritten() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+
+        // The other profile remembers `2` on the panel.
+        let store = SnapshotStore::new(daemon.dir.path().join("state"));
+        let mut snapshot = store.load(&daemon.docked).unwrap().unwrap().snapshot;
+        for workspace in &mut snapshot.workspaces {
+            workspace.monitor = MonitorId::Internal;
+        }
+        store
+            .save("zz-other", &mut StoredSnapshot::new(snapshot))
+            .unwrap();
+        let other = daemon.prefer_another();
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        let expected = WmCommand::MoveWorkspaceToOutput {
+            workspace: "2".to_owned(),
+            output: ConnectorName::new(PANEL),
+        };
+        assert!(wm.commands().contains(&expected), "{:?}", wm.commands());
+        assert_eq!(daemon.recorded_for(&other, "2"), Some(MonitorId::Internal));
+    });
+}
+
+#[test]
+fn nothing_is_restored_before_the_first_look_at_the_setup() {
+    in_virtual_time(async {
+        let dir = TempDir::new();
+        let display = laptop_only();
+        save_profile(&dir, &laptop_only(), extended());
+        let events = Events::default();
+        let applies = Applies::start(
+            display_config(dir.path(), &display),
+            events.clone(),
+            PauseState::in_memory(events.clone()),
+        )
+        .await;
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let config = WmConfig {
+            connect: wm.connector(),
+            state_dir: dir.path().join("state"),
+            restore: RestoreConfig {
+                workspaces: true,
+                windows: true,
+                focus: true,
+            },
+            settle: DEBOUNCE,
+        };
+        tokio::spawn(
+            WmLoop::new(applies.clone(), events, config)
+                .polling(POLL)
+                .run(),
+        );
+        quiet().await;
+        assert!(
+            !applies.wm().tracker().is_tracking(),
+            "restored before the match loop looked"
+        );
+    });
+}
+
+// --- Paused (R-DMN-5) ----------------------------------------------------------------------
+
+async fn pause(daemon: &Daemon) {
+    daemon.pause.pause(Duration::from_secs(1)).await.unwrap();
+}
+
+#[test]
+fn a_paused_daemon_moves_nothing_and_records_what_the_user_arranged() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        pause(&daemon).await;
+
+        wm.show(&DOCKED, flickered_state());
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        assert_eq!(wm.commands(), []);
+        assert_eq!(daemon.recorded("2"), Some(MonitorId::Internal));
+
+        daemon.pause.resume().unwrap();
+        quiet().await;
+        assert_eq!(wm.commands(), []);
+    });
+}
+
+#[test]
+fn resume_does_not_restore_for_a_change_seen_while_paused() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        pause(&daemon).await;
+
+        // i3 does not show the profile's outputs until after the resume.
+        wm.show(&UNDOCKED, evacuated_state());
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        daemon.pause.resume().unwrap();
+        quiet().await;
+        wm.show(&DOCKED, flickered_state());
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        assert_eq!(wm.commands(), []);
+        assert_eq!(daemon.recorded("2"), Some(MonitorId::Internal));
+    });
+}
+
+#[test]
+fn an_apply_made_by_resume_is_followed_by_a_restore() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        wm.show(&UNDOCKED, evacuated_state());
+        daemon.display.disconnect(&ConnectorName::new(DOCK));
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        pause(&daemon).await;
+        // Plugged in again, unlit: held back by the pause.
+        daemon.display.connect(monitor(false));
+        quiet().await;
+        assert!(!daemon.shows(&extended_resolved()));
+        wm.show(&DOCKED, evacuated_state());
+        daemon.pause.resume().unwrap();
+        quiet().await;
+        assert!(daemon.shows(&extended_resolved()));
+        assert!(
+            wm.commands().contains(&move_to_dock()),
+            "{:?}",
+            wm.commands()
+        );
+    });
+}
+
+#[test]
+fn a_client_apply_while_paused_is_followed_by_a_restore() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        pause(&daemon).await;
+
+        wm.show(&DOCKED, flickered_state());
+        daemon.apply_extended().await;
+        quiet().await;
+        assert!(
+            wm.commands().contains(&move_to_dock()),
+            "{:?}",
+            wm.commands()
+        );
+    });
+}
+
+#[test]
+fn a_confirmed_trial_while_paused_is_followed_by_a_restore() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        pause(&daemon).await;
+
+        wm.show(&DOCKED, flickered_state());
+        let params = TrialApplyParams {
+            target: Target::Layout { layout: extended() },
+            timeout_secs: 30,
+        };
+        let response = daemon.applies.trial_apply(1, params).await;
+        assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+        let response = daemon.applies.confirm(2).await;
+        assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+        quiet().await;
+        assert!(
+            wm.commands().contains(&move_to_dock()),
+            "{:?}",
+            wm.commands()
+        );
+    });
+}
+
+#[test]
+fn a_users_restore_that_could_not_run_is_dropped_when_the_setup_changes() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        pause(&daemon).await;
+
+        // i3 never shows the outputs of the apply.
+        wm.show(&UNDOCKED, evacuated_state());
+        daemon.apply_extended().await;
+        quiet().await;
+        daemon.display.disconnect(&ConnectorName::new(DOCK));
+        quiet().await;
+        daemon.display.connect(monitor(true));
+        quiet().await;
+        wm.show(&DOCKED, flickered_state());
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        assert_eq!(wm.commands(), []);
+    });
+}
+
+#[test]
+fn a_pause_stops_a_restore_that_is_running() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+
+        let pause = daemon.pause.clone();
+        wm.shared.lock().unwrap().on_execute = Some(Box::new(move |_| {
+            let pause = pause.clone();
+            // Nothing is running that the pause would wait for, so this is at once.
+            let mut paused = std::pin::pin!(pause.pause(Duration::ZERO));
+            let waker = std::task::Waker::noop();
+            let _ = paused
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(waker));
+        }));
+        wm.show(&DOCKED, flickered_state());
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        assert!(daemon.pause.is_paused());
+        assert_eq!(wm.commands().len(), 1, "{:?}", wm.commands());
     });
 }

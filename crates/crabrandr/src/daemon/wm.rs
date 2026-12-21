@@ -26,6 +26,12 @@
 //! reached the tracker. A restore is carried out one command at a time and stops as soon as
 //! the tracker is suspended anew, so it does not go on moving things during an apply.
 //!
+//! # Paused
+//!
+//! A paused daemon moves no windows (R-DMN-5): a restore that is due then, or that stems
+//! from a suspension during the pause, runs no commands, which resumes recording what is
+//! on screen. The restore of an apply the user asked for runs all the same.
+//!
 //! # Without a window manager
 //!
 //! It is connected to only while a profile is active. When it cannot be reached that is
@@ -63,6 +69,9 @@ const LISTENER: &str = "window-manager";
 /// How long the window manager may take to announce a barrier before events count as
 /// missed.
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What to say when the barrier fails: an older i3 does not know `SEND_TICK`.
+const NEEDS_TICK: &str = "crabrandr needs i3 4.15 or later";
 
 /// How often the forwarding thread checks that the task still listens.
 const FORWARD_CHECK: Duration = Duration::from_millis(250);
@@ -174,8 +183,8 @@ pub struct WmLoop {
     reported: bool,
     /// A snapshot that cannot be read or written has been logged.
     reported_store: bool,
-    /// The setup the last restore was for.
-    restored: Option<Fingerprint>,
+    /// The profile and setup the last restore was for.
+    restored: Option<(String, Fingerprint)>,
     /// Something happened since the last snapshot update.
     dirty: bool,
 }
@@ -246,13 +255,22 @@ impl WmLoop {
             }
         }
         if self.link.tracker().is_tracking() {
-            // A change the display has not reported yet, such as a lid that closed.
-            if self.restored.as_ref() != Some(&profile.fingerprint) {
+            // A change the display has not reported, such as a lid that closed, or another
+            // profile preferred for this setup.
+            if !self
+                .restored
+                .as_ref()
+                .is_some_and(|(name, setup)| *name == profile.name && *setup == profile.fingerprint)
+            {
                 self.link.setup_changed();
             } else {
                 self.dirty = false;
                 return self.record(&profile).await;
             }
+        }
+        // The match-and-apply loop may be about to apply; it wakes this task after.
+        if !self.link.has_looked() {
+            return None;
         }
         if let Some(at) = self
             .link
@@ -268,7 +286,7 @@ impl WmLoop {
     fn heard(&mut self, item: Option<Item>) {
         match item {
             Some(Ok(event)) => {
-                self.link.tracker().on_wm_event(event);
+                self.link.wm_event(event);
                 match event {
                     WmEvent::WorkspacesChanged | WmEvent::WindowsChanged => self.dirty = true,
                     WmEvent::Exiting => self.lose("it is exiting"),
@@ -308,7 +326,7 @@ impl WmLoop {
                 });
                 self.reported = false;
                 // Whatever happened before is unknown.
-                self.link.tracker().on_wm_event(WmEvent::Resync);
+                self.link.wm_event(WmEvent::Resync);
                 true
             }
             Err(error) => {
@@ -335,7 +353,7 @@ impl WmLoop {
         }
         tracing::warn!(why, "lost the window manager");
         self.reported = true;
-        self.link.tracker().on_wm_event(WmEvent::Resync);
+        self.link.wm_event(WmEvent::Resync);
         self.retry_at = Some(Instant::now() + self.backoff.next());
     }
 
@@ -347,7 +365,7 @@ impl WmLoop {
     ) -> Option<T> {
         let mut wm = self.session.as_mut()?.wm.take()?;
         let asked = tokio::task::spawn_blocking(move || {
-            let answer = call(&mut *wm).and_then(|answer| Ok((answer, wm.barrier()?)));
+            let answer = call(&mut *wm).map(|answer| (answer, wm.barrier()));
             (wm, answer)
         })
         .await;
@@ -357,7 +375,11 @@ impl WmLoop {
         };
         self.session.as_mut()?.wm = Some(wm);
         let (answer, token) = match answer {
-            Ok(answered) => answered,
+            Ok((answer, Ok(token))) => (answer, token),
+            Ok((_, Err(error))) => {
+                self.lose(&format!("{error}; {NEEDS_TICK}"));
+                return None;
+            }
             Err(error) => {
                 self.lose(&error.to_string());
                 return None;
@@ -370,7 +392,7 @@ impl WmLoop {
                 Ok(Some(Ok(WmEvent::Barrier(seen)))) if seen == token => return Some(answer),
                 Ok(item) => self.heard(item),
                 Err(_) => {
-                    self.lose("it did not answer the barrier");
+                    self.lose(&format!("it did not answer the barrier; {NEEDS_TICK}"));
                     return None;
                 }
             }
@@ -396,10 +418,16 @@ impl WmLoop {
             Some(&profile.layout),
             Some(&outputs),
         )?;
-        self.restored = Some(profile.fingerprint.clone());
-        let executed = self.carry_out(profile, outputs, read).await;
+        self.restored = Some((profile.name.clone(), profile.fingerprint.clone()));
+        let executed = if self.link.may_move(&profile.fingerprint) {
+            self.carry_out(profile, outputs, read).await
+        } else {
+            // Paused: what is on screen is kept and recorded from here on.
+            Ok(Vec::new())
+        };
         let resumed = self.link.tracker().finish_restore(ticket, &executed);
         if resumed {
+            self.link.restored();
             tracing::debug!(profile = %profile.name, "restore done; recording again");
             self.backoff.reset();
             self.dirty = true;
@@ -443,7 +471,7 @@ impl WmLoop {
         }
         let mut outcomes = Vec::with_capacity(commands.len());
         for command in commands {
-            if self.overtaken(read) {
+            if self.overtaken(read) || !self.link.may_move(&profile.fingerprint) {
                 return Err(cut_off());
             }
             let executed = self
@@ -505,8 +533,9 @@ impl WmLoop {
                 tracing::debug!(?reason, "not recording the workspaces");
             }
         }
-        // Suspended by what the barrier brought in: go on to the restore.
-        (!self.link.tracker().is_tracking()).then(Instant::now)
+        // Suspended by what the barrier brought in: go on to the restore. Changed by it:
+        // what was read may be old, so read again.
+        (self.dirty || !self.link.tracker().is_tracking()).then(Instant::now)
     }
 }
 

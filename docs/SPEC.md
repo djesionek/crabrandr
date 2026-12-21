@@ -220,6 +220,13 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   setup the user paused on, or the setup of the user's last apply while paused; a setup
   change after that is held back and owed as before. All applies, automatic or asked for,
   run one at a time.
+  Paused means hands off the windows too (R-WM): the daemon moves none for a change seen
+  while paused, neither after the debounce nor later on `resume`, while it goes on
+  recording where they are, so what the user arranged by hand is what is remembered. On
+  `resume` nothing is restored for what happened while paused, except together with an
+  automatic apply that `resume` itself makes. The restore that belongs to an apply the user
+  asked for (an apply, or a trial and its confirmation or revert) runs while paused, like
+  its apply; it is dropped if the setup changes before it could run.
   The paused state is kept in a small file in the runtime directory next to the
   socket: it survives a daemon restart or crash within the login session (a restart must not
   silently resume applying) and ends with the session, because the runtime directory is
@@ -278,8 +285,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 
 State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
-- **R-WM-1** While a profile is active (the saved profile that matches the setup on screen;
-  none while a trial runs or its revert is pending), the daemon follows i3 workspace and window events
+- **R-WM-1** While a profile is active (the saved profile that matches the setup on screen,
+  the preferred one where several do; none while a trial runs or its revert is pending), the
+  daemon follows i3 workspace and window events
   and keeps a snapshot: for each workspace its name, the monitor it is on, whether it is
   visible and whether it is focused; for each window its i3 container id, X11 window id,
   class, instance and the workspace it is on.
@@ -287,7 +295,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   keeps the snapshot from being overwritten in the moment i3 evacuates workspaces from an
   output that just disappeared. In addition, updates stop when i3 reports an output change
   or that events may have been missed, when the display reports a setup change and when a
-  layout is applied, and resume only after a restore (R-WM-3) that began after that has run
+  layout is applied, and when another profile becomes the active one, and resume only after
+  a restore (R-WM-3) that began after that has run
   to the end. A restore cut off because i3 could not be reached has not run, so a
   half-restored arrangement is never recorded. Updates start stopped. An output that
   disappears and comes back before the daemon looks leaves i3's outputs matching but its
@@ -295,7 +304,10 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - **R-WM-3** A restore is due whenever snapshot updates are stopped (R-WM-2), the display
   has settled, a profile is active, and i3 is reachable and reports that profile's outputs
   as active. Whether a layout had to be applied does not matter (R-DMN-3 skips only the
-  apply). Because updates start stopped, this includes the daemon's start. The restore
+  apply). Because updates start stopped, this includes the daemon's start, where it waits
+  for the daemon's first look at the setup. While the daemon is paused, and for updates
+  stopped while it was paused, the restore moves nothing and only resumes the updates
+  (R-DMN-5), except the restore of an apply the user asked for. The restore
   uses the active profile's snapshot, in this order: move each still-existing workspace
   to its monitor; move each still-existing window to its workspace; make the previously
   visible workspace visible on each monitor; focus the previously focused workspace. Of a
