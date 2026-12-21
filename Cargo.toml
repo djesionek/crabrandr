@@ -14,3 +14,8 @@ unsafe_code = "forbid"
 # The crate shells declare their planned dependencies before any code uses them.
 [workspace.lints.cargo]
 unused_dependencies = "allow"
+
+# Every frame is rasterised whole on the CPU, which takes most of a second without this in a
+# dev build (issue #178). Release builds do not read the dev profile.
+[profile.dev.package.tiny-skia]
+opt-level = 3
