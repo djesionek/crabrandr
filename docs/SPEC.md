@@ -450,7 +450,16 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   from a list of common factors, the same in both directions; a different current scale is
   kept and listed. An output being enabled gets its preferred mode, right of the others.
 - **R-GUI-3** Apply with a confirmation countdown: the new layout is reverted after 15 s
-  unless the user confirms.
+  unless the user confirms. A window asked to close takes a running trial back and closes
+  once it has ended. It stays open if the trial ends other than kept or taken back, so
+  that this can be read; so it does if the apply is refused or fails, the monitors turn
+  out changed, or a Keep or take-back fails. A Keep not yet answered when the trial ends
+  is waited for, as the answer may say that the layout was not saved. A Keep that fails
+  on a layout already taken back leaves the edits in the editor. A daemon or display that
+  hangs may never end a trial: after 10 s the window says so, and what then happens
+  to the trial (R-GUI-6), and the next close request quits; a trial that only starts after
+  that gets 10 s of its own. The same holds for an import or export that does not finish.
+  The window never quits on its own.
 - **R-GUI-4** Profile management: list, rename, delete, duplicate, apply; show which
   profile matches the current setup. The profile marked is the one the setup uses
   (R-PROF-9); other profiles of the setup are named as such. Rename, duplicate and delete
@@ -524,10 +533,12 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   for that recovery. A take-back that fails is judged as the daemon judges it: when the
   recovery run after a failed rollback brings the layout from before back with an output
   lit, the trial counts as taken back, with a warning; when that recovery loses the
-  connection before settling the record, the revert is pending as above; when it fails
-  otherwise, or a dark screen had to be lit, the editor says what the screen shows is not
-  known for sure. Only a take-back whose rollback restored the trial's layout reports that
-  layout as still shown.
+  connection before settling the record, the revert is pending as above. An output lit
+  includes one the recovery had to switch on itself, which the warning names. When the
+  rollback failed and the recovery did not do that, or when after another failure a dark
+  screen had to be lit, the editor says that what the screen shows is not known for sure,
+  and whether the record of the trial stays for the next recovery. Only a take-back whose
+  rollback restored the trial's layout reports that layout as still shown.
 
 ### 4.7 Tray
 

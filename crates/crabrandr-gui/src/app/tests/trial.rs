@@ -7,7 +7,7 @@ use iced_runtime::task::into_stream;
 use super::*;
 use crate::{
     session::tests::Harness,
-    trial::{Failure, MAX_TIMEOUT_SECS},
+    trial::{Failure, MAX_TIMEOUT_SECS, Record},
 };
 use crabrandr::protocol::{ApplyFailure, Rollback};
 
@@ -225,18 +225,284 @@ fn closing_while_a_trial_starts_takes_it_back_as_soon_as_it_runs() {
     }));
 
     assert!(is_ask(&effect, Ask::TakeBack));
-    // A trial that never started closes at once.
+}
+
+#[test]
+fn a_window_asked_to_close_stays_when_the_trial_never_started() {
+    for (update, title) in [
+        (Update::Refused(Failure::plain("no")), "Apply failed"),
+        (
+            Update::SetupChanged(vec![monitor("eDP-1", 0)]),
+            "Not applied",
+        ),
+    ] {
+        for late in [false, true] {
+            let mut app = loaded();
+            app.update(Message::Apply);
+            app.update(Message::CloseRequested);
+            if late {
+                waited(&mut app);
+            }
+
+            let effect = app.update(Message::Trial(update.clone()));
+
+            assert!(matches!(effect, Effect::Nothing), "{title}: {effect:?}");
+            let dialog = app.dialog().unwrap();
+            assert_eq!(dialog.title, title);
+            no_waiting_lines(dialog);
+            assert!(matches!(app.update(Message::CloseRequested), Effect::Exit));
+        }
+    }
+}
+
+fn no_waiting_lines(dialog: &Dialog) {
+    for line in STILL_TRIAL.iter().chain(&STILL_SCRIPT) {
+        assert!(!dialog.lines.iter().any(|said| said == line), "{dialog:?}");
+    }
+}
+
+#[test]
+fn a_trial_that_starts_after_the_wait_gets_a_wait_of_its_own() {
     let mut app = loaded();
     app.update(Message::Apply);
     app.update(Message::CloseRequested);
-    let refused = Update::Refused(Failure::plain("no"));
-    assert!(matches!(app.update(Message::Trial(refused)), Effect::Exit));
+    waited(&mut app);
+    // As long ago as the wait took.
+    app.close_asked = Instant::now().checked_sub(CLOSE_WAIT);
+
+    let effect = app.update(Message::Trial(Update::Started {
+        control: Control::ended(),
+        deadline: Instant::now() + Duration::from_secs(15),
+        timeout_secs: 15,
+        warnings: Vec::new(),
+    }));
+
+    assert!(is_ask(&effect, Ask::TakeBack));
+    assert_eq!(app.dialog(), None);
+    app.update(Message::Tick(Instant::now()));
+    assert_eq!(app.dialog(), None);
+    assert!(matches!(
+        app.update(Message::CloseRequested),
+        Effect::Nothing
+    ));
+    waited(&mut app);
+    assert!(matches!(
+        app.update(Message::CloseRequested),
+        Effect::Abandon
+    ));
+}
+
+#[test]
+fn a_window_closing_while_keeping_hears_whether_the_layout_was_saved() {
+    let failed = || Err(Failure::plain("the profile was not saved"));
+    for answer_first in [true, false] {
+        for answer in [failed(), Ok(Vec::new())] {
+            let kept = answer.is_ok();
+            let mut app = loaded();
+            running(&mut app, Instant::now() + Duration::from_secs(15));
+            app.update(Message::Ask(Ask::Keep));
+            app.update(Message::CloseRequested);
+            let answered = Message::Answered(Ask::Keep, answer);
+            let ended = Message::Trial(Update::Ended(Ended::Confirmed));
+            let (first, second) = if answer_first {
+                (answered, ended)
+            } else {
+                (ended, answered)
+            };
+
+            let early = app.update(first);
+            assert!(matches!(early, Effect::Nothing), "{early:?}");
+            let effect = app.update(second);
+
+            if kept {
+                assert!(matches!(effect, Effect::Exit), "{effect:?}");
+            } else {
+                assert!(matches!(effect, Effect::Reload), "{effect:?}");
+                let dialog = app.dialog().unwrap();
+                assert_eq!(dialog.title, "Not kept");
+                assert_eq!(dialog.lines, ["the profile was not saved"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_keep_that_fails_on_a_layout_taken_back_leaves_the_edits() {
+    for ended in [Ended::TimedOut(Vec::new()), Ended::Reverted(Vec::new())] {
+        let mut app = loaded();
+        running(&mut app, Instant::now() + Duration::from_secs(15));
+        app.update(Message::Ask(Ask::Keep));
+        app.update(Message::CloseRequested);
+        app.update(Message::Trial(Update::Ended(ended)));
+
+        let late = Err(Failure::plain("too late: the time was up"));
+        let effect = app.update(Message::Answered(Ask::Keep, late));
+
+        assert!(matches!(effect, Effect::Nothing), "{effect:?}");
+        assert_eq!(app.dialog().unwrap().title, "Not kept");
+    }
+}
+
+#[test]
+fn a_keep_that_fails_after_the_wait_keeps_the_window_open_on_a_running_trial() {
+    let mut app = loaded();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+    app.update(Message::Ask(Ask::Keep));
+    app.update(Message::CloseRequested);
+    waited(&mut app);
+
+    app.update(Message::Answered(Ask::Keep, Err(Failure::plain("no"))));
+
+    let dialog = app.dialog().unwrap();
+    assert_eq!(dialog.title, "Not kept");
+    assert_eq!(dialog.lines, ["no"]);
+    let ended = Update::Ended(Ended::TimedOut(Vec::new()));
+    assert!(!matches!(app.update(Message::Trial(ended)), Effect::Exit));
 }
 
 #[test]
 fn closing_without_a_trial_closes_at_once() {
     let mut app = loaded();
     assert!(matches!(app.update(Message::CloseRequested), Effect::Exit));
+}
+
+/// The window is past its wait for what a close request waits for.
+fn waited(app: &mut App) {
+    app.update(Message::Tick(Instant::now() + CLOSE_WAIT));
+}
+
+#[test]
+fn a_close_that_hangs_says_what_happens_and_the_next_one_quits() {
+    // Starting, taking back, and keeping: none of them answers.
+    for state in ["starting", "taking back", "keeping"] {
+        let mut app = loaded();
+        match state {
+            "starting" => {
+                app.update(Message::Apply);
+            }
+            _ => running(&mut app, Instant::now() + Duration::from_secs(15)),
+        }
+        if state == "keeping" {
+            app.update(Message::Ask(Ask::Keep));
+        }
+        app.update(Message::CloseRequested);
+        // Not before the wait is over, and never by itself.
+        app.update(Message::Tick(Instant::now() + CLOSE_WAIT / 2));
+        assert!(app.dialog().is_none(), "{state}");
+        assert!(matches!(
+            app.update(Message::CloseRequested),
+            Effect::Nothing
+        ));
+
+        waited(&mut app);
+
+        let lines = &app.dialog().expect(state).lines;
+        assert_eq!(*lines, STILL_TRIAL, "{state}");
+        assert!(matches!(
+            app.update(Message::CloseRequested),
+            Effect::Abandon
+        ));
+    }
+}
+
+#[test]
+fn a_trial_that_ends_after_the_wait_still_closes_the_window() {
+    let mut app = loaded();
+    running(&mut app, Instant::now() + Duration::from_secs(15));
+    app.update(Message::CloseRequested);
+    waited(&mut app);
+
+    let ended = Update::Ended(Ended::Reverted(Vec::new()));
+    assert!(matches!(app.update(Message::Trial(ended)), Effect::Exit));
+}
+
+#[test]
+fn a_window_asked_to_close_stays_when_the_trial_was_not_surely_kept_or_taken_back() {
+    let why = || "why".to_owned();
+    for ended in [
+        Ended::RevertFailed(why()),
+        Ended::RevertPending(why()),
+        Ended::RevertUnsure(why(), Record::Stays),
+        Ended::Unknown,
+        Ended::Lost(why()),
+    ] {
+        let mut app = loaded();
+        running(&mut app, Instant::now() + Duration::from_secs(15));
+        app.update(Message::CloseRequested);
+        waited(&mut app);
+
+        let effect = app.update(Message::Trial(Update::Ended(ended.clone())));
+
+        assert!(matches!(effect, Effect::Reload), "{ended:?}: {effect:?}");
+        let dialog = app.dialog().expect("a dialog");
+        let title = match ended {
+            Ended::Unknown => "Trial ended",
+            Ended::Lost(_) => "Trial lost",
+            _ => "Not taken back",
+        };
+        assert_eq!(dialog.title, title);
+        no_waiting_lines(dialog);
+        // Read, the window closes as usual.
+        assert!(matches!(app.update(Message::CloseRequested), Effect::Exit));
+    }
+}
+
+#[test]
+fn an_unsure_screen_says_whether_the_record_stays() {
+    for (record, said) in [
+        (Record::Stays, "The record of the trial stays"),
+        (Record::Gone, "No usable record of the trial is left"),
+        (Record::Unknown, "The record of the trial cannot be read"),
+    ] {
+        let (_, dialog, ..) = after(Ended::RevertUnsure("why".to_owned(), record));
+        let lines = dialog.unwrap().lines;
+        assert!(
+            lines.iter().any(|line| line.starts_with(said)),
+            "{record:?}: {lines:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_hung_close_is_woken_by_ticks_without_a_countdown() {
+    let program = application(Err("no session".to_owned()));
+    let mut app = loaded();
+    app.update(Message::Apply);
+    let ticks = |app: &App| subscription::into_recipes(Program::subscription(&program, app)).len();
+    let quiet = ticks(&app);
+
+    app.update(Message::CloseRequested);
+    assert_eq!(ticks(&app), quiet + 1);
+    waited(&mut app);
+    assert_eq!(ticks(&app), quiet);
+}
+
+#[test]
+fn closing_quits_without_waiting_for_a_call_that_hangs() {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (dropped, gone) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (began, begun) = std::sync::mpsc::channel();
+        runtime.block_on(async {
+            let call = detached(move || {
+                let _ = began.send(());
+                let _ = held.recv();
+            });
+            tokio::spawn(call);
+            tokio::task::yield_now().await;
+        });
+        begun.recv().unwrap();
+        drop(runtime);
+        let _ = dropped.send(());
+    });
+
+    let ended = gone.recv_timeout(Duration::from_secs(10));
+
+    drop(release);
+    assert!(ended.is_ok(), "the runtime waited for the hung call");
 }
 
 /// What the window shows after `ended`: the notes, the dialog and whether it reads the
@@ -320,7 +586,7 @@ fn an_end_other_than_taken_back_is_never_shown_as_one() {
             "The trial could not be followed to its end: the daemon closed the connection",
         ),
         (
-            Ended::RevertUnsure("recovery failed: DP-1 is gone".to_owned()),
+            Ended::RevertUnsure("recovery failed: DP-1 is gone".to_owned(), Record::Gone),
             "Not taken back",
             "recovery failed: DP-1 is gone",
         ),
@@ -345,7 +611,7 @@ fn an_end_other_than_taken_back_is_never_shown_as_one() {
             assert!(!said.contains(claim), "{ended:?} said {said:?}");
         }
         // Lost on the way back: nobody knows what the screen shows.
-        if matches!(ended, Ended::RevertPending(_) | Ended::RevertUnsure(_)) {
+        if matches!(ended, Ended::RevertPending(_) | Ended::RevertUnsure(..)) {
             assert!(!said.contains("still shown"), "{said:?}");
         }
         assert!(reload, "{ended:?}");

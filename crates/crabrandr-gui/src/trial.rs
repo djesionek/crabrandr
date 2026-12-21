@@ -32,14 +32,17 @@
 //! the trial stays and the next apply or daemon start takes it back (SPEC §7 case 11), as
 //! after a take-back that loses the connection to the display ([`Ended::RevertPending`]).
 //! A take-back that fails is judged as the daemon judges it: when the recovery the engine
-//! runs after a failed rollback brings the layout from before back, the trial was taken
-//! back; when the recovery fails, or a dark screen had to be lit, the screen is not known
-//! for sure ([`Ended::RevertUnsure`]); only otherwise is the trial's layout still shown
-//! ([`Ended::RevertFailed`]).
+//! runs after a failed rollback brings the layout from before back and leaves an output
+//! lit, the trial was taken back, with a warning, also when its rescue had to switch that
+//! output on. When the rollback failed and the recovery did not do that, or when after
+//! another failure a dark screen had to be lit, the screen is not known for sure, and it
+//! is said whether the trial's record stays ([`Ended::RevertUnsure`]). Otherwise the
+//! trial's layout is still shown ([`Ended::RevertFailed`]).
 //! A panic on the trial's thread ends the stream with [`Ended::Lost`].
 
 use std::{
     panic::{self, AssertUnwindSafe},
+    path::Path,
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -57,6 +60,7 @@ use crabrandr::{
 use crabrandr_core::{
     backend::{ApplyError, BackendError},
     model::Layout,
+    recovery::{ApplyJournal, JournalError},
 };
 use iced::futures::{Stream, channel::mpsc as stream};
 
@@ -203,13 +207,33 @@ pub enum Ended {
     /// back (SPEC §7 case 11).
     RevertPending(String),
     /// In this process: taking the layout back failed, and what came after it (a recovery
-    /// that failed, a dark screen lit) leaves the screen not known for sure; why.
-    RevertUnsure(String),
+    /// that failed, a dark screen lit) leaves the screen not known for sure; why, and
+    /// what is left of the trial's record.
+    RevertUnsure(String, Record),
     /// The daemon ended the trial with an outcome this build does not know.
     Unknown,
     /// The trial could not be followed to its end: the connection that followed it
     /// failed, or the thread that ran it stopped; why.
     Lost(String),
+}
+
+/// What is left of a trial's record, which the next recovery goes by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Record {
+    /// It is there: the next apply or daemon start tries to take the trial back.
+    Stays,
+    /// There is none, or none that can be used: nothing takes the trial back later.
+    Gone,
+    /// It cannot be read now.
+    Unknown,
+}
+
+fn record_left(state_dir: &Path) -> Record {
+    match ApplyJournal::new(state_dir).read() {
+        Ok(Some(_)) => Record::Stays,
+        Ok(None) | Err(JournalError::Invalid(_)) => Record::Gone,
+        Err(JournalError::Io { .. }) => Record::Unknown,
+    }
 }
 
 /// What [`start`] reports, in this order: [`Update::SetupChanged`] or [`Update::Refused`]
@@ -684,7 +708,10 @@ fn in_process_guarded(
                 Err(error) => (Err(error), None, true),
             },
         };
-        let (answer, ended) = settle(result, engine.trial_deadline().is_none(), expired);
+        // Read while the lock is held: nothing else writes it meanwhile.
+        let record = record_left(&session.state_dir);
+        let over = engine.trial_deadline().is_none();
+        let (answer, ended) = settle(result, over, expired, record);
         if let Some(reply) = reply {
             let _ = reply.send(answer);
         }
@@ -702,11 +729,13 @@ fn in_process_guarded(
 
 /// What the engine's answer means for the one who asked, and how the trial ended, if it
 /// did (`over`). `expired` says whether the trial was being taken back because its time
-/// was up (the timer, a late confirm) rather than on request.
+/// was up (the timer, a late confirm) rather than on request. `record` is what is left of
+/// the trial's record now.
 fn settle(
     result: Result<TrialEnd, EngineError>,
     over: bool,
     expired: bool,
+    record: Record,
 ) -> (Answer, Option<Ended>) {
     match result {
         Ok(TrialEnd::Confirmed(_, problems)) => (
@@ -726,7 +755,7 @@ fn settle(
             (Err(Failure::of_engine(&error)), Some(Ended::Confirmed))
         }
         Err(error) if over => {
-            let (answer, ended) = take_back_failed(&error, expired);
+            let (answer, ended) = take_back_failed(&error, expired, record);
             (answer, Some(ended))
         }
         Err(error) => (Err(Failure::of_engine(&error)), None),
@@ -753,12 +782,14 @@ fn back(expired: bool, warnings: Vec<String>) -> (Answer, Ended) {
 /// - The connection to the display was lost while the record stays: the screen is unknown
 ///   and the next recovery takes the trial back ([`Ended::RevertPending`]).
 /// - The rollback failed and the recovery the engine ran at once brought the layout from
-///   before back, leaving an output lit: taken back, with a warning.
-/// - The recovery failed otherwise, or a dark screen was lit: the screen is not known for
+///   before back, leaving an output lit (one its rescue switched on included): taken back,
+///   with a warning.
+/// - The rollback failed and the recovery did not do that, or after another failure a dark
+///   screen was lit: the screen is not known for
 ///   sure ([`Ended::RevertUnsure`]).
 /// - Otherwise the take-back failed in a known state, its rollback put the trial's layout
 ///   back and the record is gone: it is still shown ([`Ended::RevertFailed`]).
-fn take_back_failed(error: &EngineError, expired: bool) -> (Answer, Ended) {
+fn take_back_failed(error: &EngineError, expired: bool, record: Record) -> (Answer, Ended) {
     let why = error_message(error);
     let EngineError::Apply {
         error: apply,
@@ -766,10 +797,13 @@ fn take_back_failed(error: &EngineError, expired: bool) -> (Answer, Ended) {
         ..
     } = error
     else {
-        return failed_take_back(error, SCREEN_UNSURE, Ended::RevertUnsure(why));
+        return failed_take_back(error, SCREEN_UNSURE, Ended::RevertUnsure(why, record));
     };
     let pending = || failed_take_back(error, SCREEN_UNKNOWN, Ended::RevertPending(why.clone()));
-    let unsure = || failed_take_back(error, SCREEN_UNSURE, Ended::RevertUnsure(why.clone()));
+    let unsure = || {
+        let ended = Ended::RevertUnsure(why.clone(), record);
+        failed_take_back(error, SCREEN_UNSURE, ended)
+    };
     match (apply, recovery.as_deref()) {
         (ApplyError::Backend(BackendError::ConnectionLost(_)), _) => pending(),
         (ApplyError::RollbackFailed { .. }, Some(Ok(report))) if previous_back(report) => {

@@ -438,10 +438,16 @@ async fn a_failed_import_keeps_a_window_asked_to_close_and_unticks_replace() {
     w.script(Script::Replace(true)).await;
     let import = w.app.update(Message::Scripts(Script::Accept));
     w.app.update(Message::CloseRequested);
+    w.app.update(Message::Tick(Instant::now() + CLOSE_WAIT));
+    assert_eq!(w.app.dialog().unwrap().title, "Still waiting");
     w.run(import).await;
 
     assert!(!w.exited);
-    assert_eq!(w.app.dialog().unwrap().title, "Not imported");
+    let dialog = w.app.dialog().unwrap();
+    assert_eq!(dialog.title, "Not imported");
+    for line in STILL_SCRIPT {
+        assert!(!dialog.lines.iter().any(|said| said == line), "{dialog:?}");
+    }
     assert!(!w.notes().is_empty());
     assert!(!w.app.scripts().replace());
     // The window works again, and closes when asked anew.
@@ -485,6 +491,27 @@ async fn nothing_is_typed_during_an_import_nor_started_in_a_closing_window() {
     ));
     let accept = w.app.update(Message::Scripts(Script::Accept));
     assert!(matches!(accept, Effect::Nothing));
+}
+
+#[tokio::test]
+async fn an_import_that_hangs_does_not_keep_the_window_open() {
+    let mut w = Window::new();
+    w.open(Kind::Import).await;
+    w.script(Script::Path("first.sh".to_owned())).await;
+    // Never carried out, as one that waits for a display that does not answer.
+    let _import = w.app.update(Message::Scripts(Script::Accept));
+    assert!(matches!(
+        w.app.update(Message::CloseRequested),
+        Effect::Nothing
+    ));
+
+    w.app.update(Message::Tick(Instant::now() + CLOSE_WAIT));
+
+    assert_eq!(w.app.dialog().unwrap().lines, STILL_SCRIPT);
+    assert!(matches!(
+        w.app.update(Message::CloseRequested),
+        Effect::Abandon
+    ));
 }
 
 #[test]

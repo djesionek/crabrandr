@@ -412,6 +412,28 @@ impl DisplayBackend for AfterRollbackFailure {
     }
 }
 
+/// A backend that sets `then` after a successful apply.
+struct AfterApply<B> {
+    inner: B,
+    then: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<B: DisplayBackend> DisplayBackend for AfterApply<B> {
+    fn query(&self) -> Result<Vec<crabrandr_core::model::Output>, BackendError> {
+        self.inner.query()
+    }
+
+    fn apply(&mut self, layout: &crabrandr_core::model::ResolvedLayout) -> Result<(), ApplyError> {
+        self.inner.apply(layout)?;
+        self.then.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn subscribe(&self) -> Result<crabrandr_core::backend::EventReceiver, BackendError> {
+        self.inner.subscribe()
+    }
+}
+
 /// Starts a trial on `h`'s display whose take-back fails on DP-1 and whose rollback fails
 /// too; `then` runs on the display right after that, before the recovery.
 fn start_failing_back(
@@ -523,7 +545,10 @@ async fn in_process_a_recovery_that_fails_leaves_the_screen_unsure() {
         "{lines:?}"
     );
     match ended(next(&mut updates).await) {
-        Ended::RevertUnsure(why) => assert!(why.contains("still unplugged"), "{why}"),
+        Ended::RevertUnsure(why, record) => {
+            assert!(why.contains("still unplugged"), "{why}");
+            assert_eq!(record, Record::Gone);
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -543,7 +568,123 @@ async fn in_process_a_failed_take_back_that_lit_a_dark_screen_is_not_said_to_sho
 
     assert_eq!(lines.last().map(String::as_str), Some(SCREEN_UNSURE));
     match ended(next(&mut updates).await) {
-        Ended::RevertUnsure(why) => assert!(why.contains("switched on"), "{why}"),
+        Ended::RevertUnsure(why, record) => {
+            assert!(why.contains("switched on"), "{why}");
+            assert_eq!(record, Record::Gone);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn in_process_an_unsure_screen_whose_record_stays_says_so() {
+    let h = quiet();
+    let mut updates = start_failing_back(&h, |display| {
+        display.fail_apply_at(
+            Step::on(ConnectorName::new("DP-1"), ApplyStep::Configure),
+            "still unplugged",
+        );
+        display.fail_rollback("still no");
+    });
+    let (control, ..) = started(next(&mut updates).await);
+    arm_failing_back(&h);
+
+    control.revert().unwrap_err();
+
+    match ended(next(&mut updates).await) {
+        Ended::RevertUnsure(_, record) => assert_eq!(record, Record::Stays),
+        other => panic!("{other:?}"),
+    }
+    assert!(record_of(&h).exists());
+}
+
+#[test]
+fn a_record_is_gone_stays_or_is_unknown() {
+    let h = quiet();
+    let state = &h.session.state_dir;
+    assert_eq!(record_left(state), Record::Gone);
+    std::fs::create_dir_all(state).unwrap();
+    std::fs::write(record_of(&h), "not a record").unwrap();
+    assert_eq!(record_left(state), Record::Gone);
+    std::fs::remove_file(record_of(&h)).unwrap();
+    std::fs::create_dir(record_of(&h)).unwrap();
+    assert_eq!(record_left(state), Record::Unknown);
+}
+
+#[tokio::test]
+async fn in_process_a_late_confirm_whose_take_back_fails_says_the_trial_is_still_shown() {
+    let mut h = quiet();
+    h.session.settings.confirm_timeout = Duration::from_secs(1);
+    let mut session = session_of(&h);
+    // Once the trial is on, the trial's thread reads the lid before it waits for a
+    // request: held there past the deadline, it finds the confirmation before the timer.
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hold = Arc::clone(&on);
+    let lid = session.lid;
+    session.lid = Box::new(move || {
+        if hold.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            thread::sleep(Duration::from_secs(3));
+        }
+        lid()
+    });
+    let display = h.display.clone();
+    let arm = Arc::clone(&on);
+    session.connect = Box::new(move || {
+        Ok(Box::new(AfterApply {
+            inner: display.backend(),
+            then: Arc::clone(&arm),
+        }))
+    });
+    let (seen, layout) = edited(&session);
+    let mut updates = Box::pin(start(Arc::new(session), seen, layout));
+    let (control, deadline, ..) = started(next(&mut updates).await);
+    h.display.fail_apply_at(
+        Step::on(ConnectorName::new("DP-1"), ApplyStep::Configure),
+        "monitor unplugged",
+    );
+
+    let lines = control.confirm().unwrap_err().lines();
+
+    assert!(Instant::now() >= deadline);
+    assert_eq!(lines.last().map(String::as_str), Some(SCREEN_TRIAL_SHOWN));
+    assert!(
+        !lines.iter().any(|line| line.contains("too late")),
+        "{lines:?}"
+    );
+    match ended(next(&mut updates).await) {
+        Ended::RevertFailed(why) => assert!(why.contains("monitor unplugged"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(shown_at(&h), 100);
+    assert!(!record_of(&h).exists());
+}
+
+#[test]
+fn a_recovery_that_had_to_light_an_output_itself_still_took_the_trial_back() {
+    let error = EngineError::Apply {
+        error: ApplyError::RollbackFailed {
+            output: None,
+            step: ApplyStep::ScreenSize,
+            reason: "no".to_owned(),
+            rollback_reason: "no again".to_owned(),
+        },
+        recovery: Some(Box::new(Ok(RecoveryReport {
+            record: Some(RecordOutcome::PreviousShown),
+            rescue: Some(crabrandr::engine::Rescue {
+                output: ConnectorName::new("DP-1"),
+                result: Ok(()),
+            }),
+            record_problem: None,
+        }))),
+        record_problem: None,
+    };
+
+    let (_, ended) = take_back_failed(&error, false, Record::Gone);
+
+    match ended {
+        Ended::Reverted(warnings) => {
+            assert!(warnings[0].contains("switched on DP-1"), "{warnings:?}");
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -709,10 +850,20 @@ fn a_confirmation_too_late_is_a_trial_timed_out() {
         reason,
         record_problem: None,
     };
-    let (answer, ended) = settle(Ok(reverted(RevertReason::Expired)), true, true);
+    let (answer, ended) = settle(
+        Ok(reverted(RevertReason::Expired)),
+        true,
+        true,
+        Record::Gone,
+    );
     assert_eq!(ended, Some(Ended::TimedOut(Vec::new())));
     assert_eq!(answer, Err(Failure::plain("too late: the time was up")));
-    let (answer, ended) = settle(Ok(reverted(RevertReason::Requested)), true, false);
+    let (answer, ended) = settle(
+        Ok(reverted(RevertReason::Requested)),
+        true,
+        false,
+        Record::Gone,
+    );
     assert_eq!(
         (answer, ended),
         (Ok(Vec::new()), Some(Ended::Reverted(Vec::new())))
@@ -724,7 +875,7 @@ fn a_failure_that_leaves_the_trial_running_does_not_end_it() {
     let error = EngineError::Journal(crabrandr_core::recovery::JournalError::Invalid(
         "disk full".to_owned(),
     ));
-    let (answer, ended) = settle(Err(error), false, false);
+    let (answer, ended) = settle(Err(error), false, false, Record::Stays);
     assert!(answer.is_err());
     assert_eq!(ended, None);
 }
