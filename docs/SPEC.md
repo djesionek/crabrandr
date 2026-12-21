@@ -755,12 +755,69 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
 
 ## 8. Open questions
 
-- **Q1 — Tray under i3bar.** i3bar only shows XEmbed tray icons; current Rust tray crates
-  speak StatusNotifierItem. Needs a spike: XEmbed directly, or require a bridge such as
-  `snixembed`. Blocks R-TRAY-1 only.
+Q8 is open.
 
 Q2–Q6 were decided on 2026-12-19 and Q7 on 2026-12-21; they are recorded in §1 ("Decisions
 already made") and in the requirements they affect.
+
+### Q8 — StatusNotifier-only hosts
+
+**Open; the owner decides.** M6-01 (issue #64) aimed at an icon that shows in i3bar and in
+StatusNotifier hosts. The XEmbed approach of Q1 reaches i3bar, but not a host that accepts
+only StatusNotifierItem: such a host shows no icon. Does 0.1 have to reach those hosts too?
+
+**Recommendation:** none in 0.1. The tray is optional (R-TRAY-2), and i3bar, the bar of the
+window manager crabrandr integrates with, takes XEmbed. Until this is decided, no
+StatusNotifierItem support and no dependency for it are added.
+
+### Q1 — Tray under i3bar (settled by spike M6-01)
+
+**Approach:** the tray icon speaks XEmbed (the freedesktop System Tray protocol) directly
+over `x11rb` and draws its own menu. No bridge is required. Whether StatusNotifier-only
+hosts need support as well is Q8.
+
+The menu is not an `iced` window, although `iced` is the GUI toolkit (§1): it has to close on
+a click anywhere else, which takes a pointer grab. `iced` 0.14 offers override-redirect
+windows but no such grab, and the grab in `winit` confines the pointer to its window.
+
+**Findings.** Throwaway prototypes ran under Xvfb with i3 and i3bar 4.25.1, judged by
+screenshots and synthetic clicks.
+
+- *XEmbed:* the icon docks in i3bar, a click opens an override-redirect menu that holds a
+  pointer grab, a click on an entry activates it and a click elsewhere closes the menu.
+- *StatusNotifierItem* (with `ksni`): i3bar has no host for it. With `snixembed` (built
+  from source, commit 6339baf; not every distribution packages it) the icon
+  appears in i3bar, a right click opens the menu and an entry activates; a left click does
+  not open it. Without a watcher the item fails to register unless it is told to wait.
+
+A required bridge would be one more program for the user to install and keep running.
+
+**What M6-02 has to handle:**
+
+- Ask for the current owner of the `_NET_SYSTEM_TRAY_S0` selection first and dock with it.
+  Only when there is none, wait for the `MANAGER` client message that announces one.
+- Keep the menu inside the monitor that was clicked. The prototype opened it at the click
+  position, so a menu at the right end of the bar ran off the screen; with a bar at the
+  bottom or a tray at the right it has to open upwards or to the left.
+- The tray goes away and comes back, on an i3 restart for one. The icon window is then
+  handed back to the root window; drop it and dock again with the next manager.
+- With `tray_output primary` in the i3 bar block, i3bar has no tray while no output is
+  primary. The icon disappears and returns as crabrandr or anything else changes the
+  primary output, so this is a normal state, not an error.
+- The server's core fonts are bitmap fonts that do not scale. Render the menu text on the
+  client, with `cosmic-text` and `tiny-skia`, which `iced` already brings in (not tried in
+  the spike).
+- Not tried in the spike: closing the menu from the keyboard, a bar with transparency
+  (`_NET_SYSTEM_TRAY_VISUAL`), scaled or multi-monitor bars, and desktop trays other than
+  i3bar.
+
+**Dependencies:** `x11rb` (MIT OR Apache-2.0), and for the text `cosmic-text`
+(MIT OR Apache-2.0) and `tiny-skia` (BSD-3-Clause). All are in the lock file already.
+
+**If StatusNotifierItem is wanted later:** it can share the menu's entries. `ksni` is
+licensed under the Unlicense, which `deny.toml` does not allow yet, so ask before adding
+it; the alternative is to serve the two D-Bus interfaces with `zbus` (MIT), already a
+dependency.
 
 ## 9. Later (not v1)
 

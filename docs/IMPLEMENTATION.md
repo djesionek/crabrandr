@@ -24,7 +24,7 @@ Versions and licences were checked on crates.io on 2026-12-19. All are compatibl
 | Paths | Hand-written XDG lookup in the binary | `directories` pulls in `option-ext` (MPL-2.0), which `deny.toml` does not allow. The lookup is a few lines: `$XDG_CONFIG_HOME` or `~/.config`, relative values ignored. |
 | Notifications | `org.freedesktop.Notifications` with `zbus` | R-Q-6. The daemon already uses `zbus` for the lid, the call is one method, and tests serve it on a private peer-to-peer connection. |
 | GUI | `iced` 0.14 with the X11 backend and the software renderer (`tiny-skia`), no `wgpu`; its canvas widget (feature added with M5-01) | `iced` is decided in SPEC §1. Backend and renderer are an orchestrator ruling the owner can reverse: the tool must work without GPU drivers, and the spec has no Wayland in v1. |
-| Tray | open — spike M6-01 | i3bar shows XEmbed icons only; see SPEC §8 Q1. |
+| Tray | XEmbed over `x11rb`, own menu; StatusNotifier-only hosts are open (SPEC §8 Q8) | i3bar shows XEmbed icons only, and a bridge would be one more program to install. Findings of spike M6-01: SPEC §8 Q1. |
 | Daemon protocol | JSON lines over a Unix socket | Decided (SPEC §1): small, no extra dependency, scriptable and easy to test. |
 | Dependency policy | `cargo-deny` in CI | Enforces the licence rule and flags advisories. |
 
@@ -304,8 +304,8 @@ applies its layout:
 `M0-01 → M1-01 → M1-06 → M1-07 → M1-11 → M1-12 → M1-13 → M1-14 → M1-15 → M2-04 → M2-05`
 
 All five decision issues (M0-04, M0-06, M0-07, M3-01, M4-01) were answered on 2026-12-19, so
-nothing but M0-01 stands in front of the critical path. The one open question left is the
-tray (spike M6-01).
+nothing but M0-01 stands in front of the critical path. Spike M6-01 settled how the tray
+reaches i3bar; whether 0.1 also needs StatusNotifier-only hosts is open (SPEC §8 Q8).
 
 Off the critical path, these can proceed in parallel:
 
@@ -322,7 +322,7 @@ Off the critical path, these can proceed in parallel:
 | Race between RandR events and i3 moving workspaces | Snapshots get overwritten with the evacuated state | R-WM-2 guard as a pure function, tested with recorded event sequences (M3-04). |
 | Daemon and GUI both apply layouts | Trial layouts saved as profiles, reverts recorded as user choices | One apply path through the daemon (R-DMN-7, M2-04); M2-09 tests that daemon-initiated changes are never seen as external. |
 | Lid changes arrive without RandR events | Lid-aware profiles never switch | Separate lid source (M1-08) fed into the same debounce (M2-06). |
-| Tray does not work under i3bar | R-TRAY slips | Spike M6-01 can start any time; the tray is optional for 0.1 and Release 0.1 (M6-06) does not depend on it. |
+| Tray does not work under i3bar | R-TRAY slips | Spike M6-01 showed an XEmbed icon and menu working in i3bar; the tray is optional for 0.1 and Release 0.1 (M6-06) does not depend on it. |
 | iced API changes between releases | GUI rework | Pin the minor version; keep GUI code thin over the client and core; GUI comes last. |
 | A bad layout locks the user out during development | Lost time, lost trust | Rollback (M1-14) and the zero-outputs rule (M1-13) are in M1; AGENTS.md requires a way back when testing on real hardware. |
 | Hardware variety (docks, KVMs, EDID quirks) | Bugs only users can reproduce | `crabrandr debug dump` fixtures (M1-12) and the low-confidence identity path (M1-02). |
