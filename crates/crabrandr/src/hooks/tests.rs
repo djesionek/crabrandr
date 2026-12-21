@@ -594,52 +594,12 @@ fn a_non_utf8_environment_value_does_not_panic_the_real_hook_path() {
         eprintln!("skipped: no /bin/sh");
         return;
     }
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", HELPER_NAME, "--nocapture", "--test-threads=1"])
-        .env(HELPER_MARKER, "1")
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         // An allowed name with a value that is not UTF-8, and a name that is not UTF-8.
         .env("HOME", OsString::from_vec(vec![b'/', 0xff, 0xfe]))
-        .env(std::ffi::OsStr::from_bytes(&[b'X', 0xfd]), "v")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if start.elapsed() > HANG_GUARD {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the re-run test binary did not finish within {HANG_GUARD:?}");
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let mut out = String::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut out)
-        .unwrap();
-    let mut err = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut err)
-        .unwrap();
-    assert!(
-        status.success(),
-        "the helper failed ({status}):\n{out}\n{err}"
-    );
-    // The filter must have matched the helper, or this proves nothing.
-    assert!(
-        out.contains("1 passed"),
-        "the helper did not run:\n{out}\n{err}"
-    );
+        .env(std::ffi::OsStr::from_bytes(&[b'X', 0xfd]), "v");
+    run_helper(command, HELPER_NAME, HELPER_MARKER);
 }
 
 /// Set in the environment of the re-run test binary, see below.
@@ -738,6 +698,45 @@ fn hooks_report_correctly_when_sigchld_is_inherited_as_ignored() {
     run_helper(env, SIGCHLD_HELPER_NAME, SIGCHLD_MARKER);
 }
 
+/// Reads `pipe` to its end on a thread of its own.
+fn read_in_background(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut text = String::new();
+        pipe.read_to_string(&mut text).unwrap();
+        text
+    })
+}
+
+/// Set in the environment of the re-run test binary, see below.
+const LOUD_MARKER: &str = "CRABRANDR_HOOKS_TEST_LOUD";
+
+/// Child half of `a_helper_that_fails_with_a_long_message_is_not_taken_for_a_hang`.
+#[test]
+fn helper_fails_with_a_long_message() {
+    if std::env::var_os(LOUD_MARKER).is_none() {
+        return;
+    }
+    // Far more than a pipe holds, on both streams.
+    let long = "x".repeat(1 << 20);
+    println!("{long}");
+    panic!("{long}");
+}
+
+#[test]
+fn a_helper_that_fails_with_a_long_message_is_not_taken_for_a_hang() {
+    let failure = std::panic::catch_unwind(|| {
+        run_helper(
+            Command::new(std::env::current_exe().unwrap()),
+            "hooks::tests::helper_fails_with_a_long_message",
+            LOUD_MARKER,
+        );
+    })
+    .expect_err("a failing helper must fail the test");
+    let message = failure.downcast_ref::<String>().map_or("", String::as_str);
+    assert!(message.starts_with("the helper failed"), "{:.200}", message);
+    assert!(message.len() > 2 << 20, "the output is cut short");
+}
+
 /// Runs the helper test `name` of this test binary with `marker` set, through `command`,
 /// which ends with the path of the binary, and fails if the helper did not pass.
 fn run_helper(mut command: Command, name: &str, marker: &str) {
@@ -749,6 +748,10 @@ fn run_helper(mut command: Command, name: &str, marker: &str) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Read while the child runs: one with more to say than a pipe holds (a long panic
+    // message) would otherwise block on the full pipe and look like a hang.
+    let out = read_in_background(child.stdout.take().unwrap());
+    let err = read_in_background(child.stderr.take().unwrap());
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -761,20 +764,8 @@ fn run_helper(mut command: Command, name: &str, marker: &str) {
         }
         thread::sleep(Duration::from_millis(10));
     };
-    let mut out = String::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut out)
-        .unwrap();
-    let mut err = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut err)
-        .unwrap();
+    let out = out.join().unwrap();
+    let err = err.join().unwrap();
     assert!(
         status.code() != Some(125),
         "`env --ignore-signal` is missing (exit status 125): this test needs GNU coreutils \
@@ -864,6 +855,23 @@ fn helper_runs_a_hook_without_descriptors_then_with_them() {
 #[test]
 fn a_failed_sigchld_reset_is_tried_again_for_the_next_hook() {
     run_with_few_descriptors("hooks::tests::helper_runs_a_hook_without_descriptors_then_with_them");
+}
+
+/// Child half of `a_successful_sigchld_reset_is_not_done_again`. Without a free descriptor
+/// a reset cannot be done, so one that succeeds now was remembered.
+#[test]
+fn helper_asks_for_the_reset_again_without_descriptors() {
+    if std::env::var_os(FEW_FDS_MARKER).is_none() {
+        return;
+    }
+    assert_eq!(run_real_hook(), HookStatus::Succeeded);
+    let _files = use_up_descriptors();
+    ensure_sigchld_reset().expect("the successful reset was not remembered");
+}
+
+#[test]
+fn a_successful_sigchld_reset_is_not_done_again() {
+    run_with_few_descriptors("hooks::tests::helper_asks_for_the_reset_again_without_descriptors");
 }
 
 /// Child half of `a_panic_in_the_sigchld_reset_leaves_the_hook_not_started`. How many
