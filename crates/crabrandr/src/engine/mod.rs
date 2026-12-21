@@ -386,6 +386,10 @@ pub struct ActiveProfile {
     /// The names of all profiles that could be read, to tell a choice of another profile
     /// from one that is gone.
     pub saved: BTreeSet<String>,
+    /// The profile recorded as chosen for this setup, whether or not it is there.
+    pub chosen: Option<String>,
+    /// How often the user has chosen a profile for this setup.
+    pub times_chosen: i64,
 }
 
 /// A problem with the record of an apply under way (the [`ApplyJournal`]) that the engine
@@ -732,6 +736,8 @@ impl Engine {
             fingerprint: setup.fingerprint.clone(),
             setup: setup.setup.clone(),
             layout: profile.layout.clone(),
+            chosen: self.store.choice(&setup.fingerprint),
+            times_chosen: self.store.times_chosen(&setup.fingerprint),
             saved: listing
                 .items
                 .iter()

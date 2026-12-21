@@ -35,6 +35,26 @@ pub enum ManageError {
          be followed: choose another name"
     )]
     WouldChangeUsed(String),
+    /// It failed after a snapshot was set aside, which `notes` say.
+    #[error("{error}. {notes}")]
+    After {
+        error: Box<ManageError>,
+        notes: String,
+    },
+}
+
+/// `result`, its error saying what `notes` say was done before it failed.
+fn telling<T>(notes: &[String], result: Result<T, ManageError>) -> Result<T, ManageError> {
+    result.map_err(|error| {
+        if notes.is_empty() {
+            error
+        } else {
+            ManageError::After {
+                error: Box::new(error),
+                notes: notes.join(" "),
+            }
+        }
+    })
 }
 
 /// Gives the profile `from` the name `to`. The lines returned are what the user should
@@ -55,14 +75,17 @@ pub fn rename_profile(
     let before = chosen_or_first(store, &fingerprint)?;
     let mut notes = clear(snapshots, to)?;
     // The snapshot goes first: a daemon must not find the new name without it.
-    let moved = snapshots.rename(from, to)?;
+    let moved = telling(&notes, snapshots.rename(from, to).map_err(Into::into))?;
     if let Err(error) = profiles.rename(from, to) {
         // The file may have moved, with only its `name` key left to rewrite.
-        if profiles.contains(from)? || !profiles.contains(to)? {
+        let unmoved = profiles
+            .contains(from)
+            .and_then(|old| Ok(old || !profiles.contains(to)?));
+        if telling(&notes, unmoved.map_err(Into::into))? {
             if moved {
                 put_back(snapshots, from, to);
             }
-            return Err(error.into());
+            return telling(&notes, Err(error.into()));
         }
         notes.push(format!(
             "it was renamed, but the `name` key in its file was not rewritten: {error}"
@@ -87,12 +110,12 @@ pub fn duplicate_profile(
     let before = chosen_or_first(store, &fingerprint)?;
     let mut notes = clear(snapshots, to)?;
     // First, so that a snapshot that cannot be read leaves no copy without it (R-WM-7).
-    let copied = snapshots.duplicate(from, to)?;
+    let copied = telling(&notes, snapshots.duplicate(from, to).map_err(Into::into))?;
     if let Err(error) = profiles.duplicate(from, to) {
         if copied {
-            snapshots.delete(to)?;
+            telling(&notes, snapshots.delete(to).map_err(Into::into))?;
         }
-        return Err(error.into());
+        return telling(&notes, Err(error.into()));
     }
     notes.extend(keep_in_use(store, &fingerprint, before));
     Ok(notes)
@@ -112,6 +135,9 @@ pub fn delete_profile(
         Some(fingerprint) => in_use(store, fingerprint)?.0,
         None => None,
     };
+    // As the daemon compares them: no snapshot is an empty one.
+    let recorded = snapshots.load(name).ok().flatten().map(|s| s.snapshot);
+    let recorded = recorded.unwrap_or_default();
     profiles.delete(name)?;
     let mut notes = Vec::new();
     if let Err(error) = snapshots.delete(name) {
@@ -120,12 +146,28 @@ pub fn delete_profile(
     if let Some(fingerprint) = fingerprint
         && used.as_deref() == Some(name)
     {
-        notes.push(match in_use(store, &fingerprint)?.0 {
-            Some(next) => format!(
-                "`{name}` was the profile of its setup; `{next}` is used for that setup now."
-            ),
-            None => format!("`{name}` was the only profile of its setup; it has none now."),
-        });
+        let Some(next) = in_use(store, &fingerprint)?.0 else {
+            notes.push(format!(
+                "`{name}` was the only profile of its setup; it has none now."
+            ));
+            return Ok(notes);
+        };
+        notes.push(format!(
+            "`{name}` was the profile of its setup; `{next}` is used for that setup now."
+        ));
+        // A running daemon then holds recording (R-GUI-4).
+        let holds = match snapshots.load(&next) {
+            Ok(None) => false,
+            Ok(Some(stored)) => stored.snapshot != recorded,
+            Err(_) => true,
+        };
+        if holds {
+            notes.push(
+                "If that setup is connected now, later window arrangements are not recorded \
+                 until the display changes or a layout is applied."
+                    .to_owned(),
+            );
+        }
     }
     Ok(notes)
 }
@@ -245,7 +287,7 @@ fn keep_in_use(
         if now.as_deref() == Some(keep.as_str()) {
             Ok(())
         } else {
-            store.choose(fingerprint, &keep)
+            store.keep_choice(fingerprint, &keep)
         }
     });
     match kept {

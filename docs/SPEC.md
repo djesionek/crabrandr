@@ -173,7 +173,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   applied by name is remembered with `auto_save = false` too; `--no-save` remembers nothing,
   and neither do the daemon's own applies. The choices are kept in
   `$XDG_CONFIG_HOME/crabrandr/preferred.toml`, human-editable, as a `[setups]` table of
-  `"<fingerprint>" = "<profile name>"`. Renaming a profile through crabrandr moves the
+  `"<fingerprint>" = "<profile name>"`, beside a `[times_chosen]` count of the choices per
+  setup, which a running daemon reads (R-GUI-4). Renaming a profile through crabrandr moves the
   choice with it, deleting one drops it. If the preferred profile is gone, unreadable or no
   longer of this setup (also after renaming its file by hand), or the file cannot be read
   (a link to a missing file or an entry that is not a name count as that), the first
@@ -462,7 +463,15 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   setup uses, says which one it uses now. A running daemon restores nothing when the
   profile it restored last is deleted or renamed: it records the profile that takes its
   place at once if that has no snapshot or the same one, and otherwise records nothing
-  until the display changes or a layout is applied, which restores that snapshot. Apply is
+  until the display changes or a layout is applied, which restores that snapshot. This holds
+  across an i3 restart or reconnect too; the daemon logs it, and the notes of a delete say
+  it. It also ends when the user chooses or saves the profile that took the place: its
+  snapshot is then kept aside, what is on screen is recorded, and nothing moves. A rename or
+  duplicate is no such choice. A daemon that already holds recording and may move no windows
+  (paused, R-DMN-5) leaves the snapshot where it is; the choice takes effect once it may. A snapshot kept aside
+  is `snapshots/<profile>.toml.aside-<n>` in the state directory; renamed back to
+  `<profile>.toml` it is read again. A rename
+  or duplicate that fails after setting a snapshot aside says where it is. Apply is
   a trial (R-GUI-3) of the saved profile by name. A confirmed profile of the connected
   setup is remembered and not rewritten (R-PROF-9). A confirmed profile of another setup,
   and a confirmed unbound layout (R-MIG-3), is saved for the connected setup (R-PROF-7),

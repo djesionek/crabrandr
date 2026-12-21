@@ -13,10 +13,13 @@
 //! user's choice), or when no profile matches.
 //!
 //! When the profile restored last is gone, as after a delete or a rename, and the setup is
-//! the same, nothing is moved (R-GUI-4). The profile that takes its place is recorded at
-//! once if it has no snapshot or the same one, as after a rename. Otherwise its snapshot is
-//! left alone and nothing is recorded until the display changes or a layout is applied,
-//! which restores it.
+//! the same, nothing is moved (R-GUI-4), also not after the window manager is restarted or
+//! reconnected. The profile that takes its place is recorded at once if it has no snapshot
+//! or the same one, as after a rename. Otherwise its snapshot is left alone and nothing is
+//! recorded until the display changes or a layout is applied, which restores it, or the
+//! user chooses or saves that profile: then its snapshot is set aside and what is on screen
+//! is recorded. A daemon that already holds recording and may move no windows, as a
+//! paused one, takes that up once it may.
 //!
 //! # What it hears
 //!
@@ -99,6 +102,33 @@ pub struct WmConfig {
     pub restore: RestoreConfig,
     /// How long the display must be quiet before a restore (`debounce_ms`).
     pub settle: Duration,
+}
+
+/// The profile and setup a restore was for, and what tells a later change apart.
+struct Restored {
+    name: String,
+    setup: Fingerprint,
+    /// How often the user had chosen a profile for the setup, as last seen.
+    times_chosen: i64,
+    /// The time of the last display change or apply before the restore.
+    at: Option<Instant>,
+}
+
+impl Restored {
+    fn of(profile: &ActiveProfile, at: Option<Instant>) -> Self {
+        Self {
+            name: profile.name.clone(),
+            setup: profile.fingerprint.clone(),
+            times_chosen: profile.times_chosen,
+            at,
+        }
+    }
+
+    /// Whether the user has since chosen `profile`. What a rename or duplicate records is
+    /// not counted.
+    fn chosen_since(&self, profile: &ActiveProfile) -> bool {
+        profile.chosen.as_ref() == Some(&profile.name) && profile.times_chosen > self.times_chosen
+    }
 }
 
 type Item = Result<WmEvent, WmError>;
@@ -191,8 +221,8 @@ pub struct WmLoop {
     reported: bool,
     /// A snapshot that cannot be read or written has been logged.
     reported_store: bool,
-    /// The profile and setup the last restore was for.
-    restored: Option<(String, Fingerprint)>,
+    /// What the last restore was for.
+    restored: Option<Restored>,
     /// The snapshot of that profile as last read or recorded.
     last: Option<WmSnapshot>,
     /// The setup, and the time of the last display change, for which nothing is restored or
@@ -273,33 +303,48 @@ impl WmLoop {
             profile.fingerprint.clone(),
             self.link.settled_at(Duration::ZERO),
         );
-        if self.link.tracker().is_tracking() {
-            if let Some((name, setup)) = &self.restored
-                && *setup == profile.fingerprint
-                && *name != profile.name
-                && !profile.saved.contains(name)
-            {
-                if !self.may_take_over(&profile.name) {
+        let tracking = self.link.tracker().is_tracking();
+        let held = !tracking && self.held.as_ref() == Some(&shown);
+        // Gone with no display change or apply since its restore.
+        let gone = self.restored.as_ref().is_some_and(|last| {
+            last.setup == profile.fingerprint
+                && last.name != profile.name
+                && !profile.saved.contains(&last.name)
+                && last.at == shown.1
+        });
+        if held || gone {
+            if !self.may_take_over(&profile, held) {
+                if tracking {
                     self.link.tracker().on_setup_change();
-                    self.held = Some(shown);
-                    return None;
                 }
-                self.restored = Some((profile.name.clone(), profile.fingerprint.clone()));
+                if !held {
+                    tracing::info!(
+                        profile = %profile.name,
+                        "the profile on screen is gone; not recording the workspaces until \
+                         the display changes, a layout is applied or a profile is saved"
+                    );
+                    self.held = Some(shown);
+                }
+                return None;
             }
+            if tracking {
+                self.restored = Some(Restored::of(&profile, shown.1));
+            }
+        }
+        if tracking {
             // A change the display has not reported, such as a lid that closed, or another
             // profile preferred for this setup.
             if !self
                 .restored
                 .as_ref()
-                .is_some_and(|(name, setup)| *name == profile.name && *setup == profile.fingerprint)
+                .is_some_and(|last| last.name == profile.name && last.setup == profile.fingerprint)
             {
                 self.link.setup_changed();
             } else {
+                self.restored = Some(Restored::of(&profile, shown.1));
                 self.dirty = false;
                 return self.record(&profile).await;
             }
-        } else if self.held.as_ref() == Some(&shown) {
-            return None;
         }
         self.held = None;
         // The match-and-apply loop may be about to apply; it wakes this task after.
@@ -316,12 +361,46 @@ impl WmLoop {
         self.restore(&profile).await
     }
 
-    /// Whether `profile` may be recorded in place of one that is gone, without a restore:
-    /// its snapshot holds nothing, or what the other one's held.
-    fn may_take_over(&mut self, profile: &str) -> bool {
-        match self.store.load(profile) {
+    /// Whether `profile` may be recorded in place of one that is gone, without moving
+    /// anything: its snapshot holds nothing; or, before recording is `held`, what the other
+    /// one's held; or the user has chosen it since, and its snapshot could be set aside.
+    /// While recording is suspended that takes a restore, so it waits until windows may be
+    /// moved: a snapshot set aside before would leave the profile with none.
+    fn may_take_over(&mut self, profile: &ActiveProfile, held: bool) -> bool {
+        match self.store.load(&profile.name) {
             Ok(None) => true,
-            Ok(Some(stored)) => self.last.as_ref() == Some(&stored.snapshot),
+            Ok(Some(stored)) if !held && self.last.as_ref() == Some(&stored.snapshot) => true,
+            Ok(Some(_)) => {
+                let chosen = self
+                    .restored
+                    .as_ref()
+                    .is_some_and(|last| last.chosen_since(profile));
+                chosen
+                    && (self.link.tracker().is_tracking()
+                        || self.link.may_move(&profile.fingerprint))
+                    && self.set_aside(&profile.name)
+            }
+            Err(error) => {
+                self.report_store(&error);
+                false
+            }
+        }
+    }
+
+    /// Keeps the snapshot of `profile` under another name; whether that worked.
+    fn set_aside(&mut self, profile: &str) -> bool {
+        match self.store.set_aside(profile) {
+            Ok(aside) => {
+                if let Some(aside) = aside {
+                    tracing::info!(
+                        profile,
+                        kept = %aside.display(),
+                        "recording what is on screen; its earlier workspace snapshot is kept, \
+                         rename it back to restore it"
+                    );
+                }
+                true
+            }
             Err(error) => {
                 self.report_store(&error);
                 false
@@ -465,7 +544,8 @@ impl WmLoop {
             Some(&profile.layout),
             Some(&outputs),
         )?;
-        self.restored = Some((profile.name.clone(), profile.fingerprint.clone()));
+        let at = self.link.settled_at(Duration::ZERO);
+        self.restored = Some(Restored::of(profile, at));
         if !self.link.claim_move(&profile.fingerprint) {
             // Hands off. What is on screen may be what the window manager made of the
             // change, not what the user arranged: it is not recorded either.

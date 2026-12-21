@@ -5,7 +5,13 @@
 //! ```toml
 //! [setups]
 //! "<fingerprint>" = "<profile name>"
+//!
+//! [times_chosen]
+//! "<fingerprint>" = 3
 //! ```
+//!
+//! `times_chosen` counts the user's choices for a setup, so that a running daemon notices a
+//! choice that changes no name.
 
 use std::{fs, io, path::Path};
 
@@ -18,6 +24,7 @@ use crate::model::{Fingerprint, Profile};
 pub const PREFERRED_FILE: &str = "preferred.toml";
 
 const SETUPS: &str = "setups";
+const TIMES_CHOSEN: &str = "times_chosen";
 
 /// What [`ProfileStore::match_setup`] found.
 #[derive(Debug)]
@@ -66,19 +73,65 @@ impl ProfileStore {
         SetupMatch { profile, fallback }
     }
 
-    /// Remembers `name` as the profile the user chose for the setup with `fingerprint`.
-    /// Writes no profile. A file of choices that cannot be read is left as it is.
+    /// The name recorded as [chosen](Self::choose) for the setup with `fingerprint`;
+    /// `None` also when the file of choices cannot be read.
+    pub fn choice(&self, fingerprint: &Fingerprint) -> Option<String> {
+        chosen(&read(&self.root).ok()?, fingerprint).ok()?
+    }
+
+    /// How often the user has [chosen](Self::choose) a profile for the setup with
+    /// `fingerprint`; 0 also when the file of choices cannot be read.
+    pub fn times_chosen(&self, fingerprint: &Fingerprint) -> i64 {
+        read(&self.root).map_or(0, |doc| times_chosen(&doc, fingerprint))
+    }
+
+    /// Remembers `name` as the profile the user chose for the setup with `fingerprint`,
+    /// and counts the choice. Writes no profile. A file of choices that cannot be read is
+    /// left as it is.
     pub fn choose(&self, fingerprint: &Fingerprint, name: &str) -> Result<(), StoreError> {
+        let mut doc = read(&self.root)?;
+        chosen(&doc, fingerprint)?;
+        set(&mut doc, fingerprint, name);
+        // Something else under that name is the user's: left alone, and nothing counted.
+        if doc.get(TIMES_CHOSEN).is_none_or(Item::is_table_like) {
+            let times = times_chosen(&doc, fingerprint).saturating_add(1);
+            if doc.get(TIMES_CHOSEN).is_none() {
+                doc[TIMES_CHOSEN] = toml_edit::table();
+            }
+            doc[TIMES_CHOSEN][fingerprint.as_str()] = value(times);
+        }
+        write(&self.root, &doc)
+    }
+
+    /// Records `name` for the setup so that it stays the one in use, which is no choice of
+    /// the user's: nothing is counted.
+    pub(crate) fn keep_choice(
+        &self,
+        fingerprint: &Fingerprint,
+        name: &str,
+    ) -> Result<(), StoreError> {
         let mut doc = read(&self.root)?;
         if chosen(&doc, fingerprint)?.as_deref() == Some(name) {
             return Ok(());
         }
-        if doc.get(SETUPS).is_none() {
-            doc[SETUPS] = toml_edit::table();
-        }
-        doc[SETUPS][fingerprint.as_str()] = value(name);
+        set(&mut doc, fingerprint, name);
         write(&self.root, &doc)
     }
+}
+
+fn set(doc: &mut DocumentMut, fingerprint: &Fingerprint, name: &str) {
+    if doc.get(SETUPS).is_none() {
+        doc[SETUPS] = toml_edit::table();
+    }
+    doc[SETUPS][fingerprint.as_str()] = value(name);
+}
+
+fn times_chosen(doc: &DocumentMut, fingerprint: &Fingerprint) -> i64 {
+    doc.get(TIMES_CHOSEN)
+        .and_then(Item::as_table_like)
+        .and_then(|table| table.get(fingerprint.as_str()))
+        .and_then(Item::as_integer)
+        .unwrap_or(0)
 }
 
 /// Points the choices of the profile `from` in the profile directory `dir` at `to`, or
