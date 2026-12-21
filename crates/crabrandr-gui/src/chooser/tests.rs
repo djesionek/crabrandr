@@ -24,7 +24,10 @@ use iced_futures::{boxed_stream, subscription};
 use iced_runtime::Action;
 
 use super::*;
-use crate::session::tests::{Harness, TempDir, fake_daemon, harness};
+use crate::{
+    repaint::tests::Surface,
+    session::tests::{Harness, TempDir, fake_daemon, harness},
+};
 
 const HD: Mode = Mode {
     width: 1920,
@@ -380,7 +383,8 @@ fn fixed_lines(chooser: &Chooser) -> Vec<Rectangle> {
     let mut tree = Tree::new(view.as_widget());
     let limits = Limits::new(Size::ZERO, window);
     let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    let column = &node.children()[0];
+    // The column in the padded container, which lies above the canvas of `repaint::whole`.
+    let column = &node.children()[1].children()[0];
     let screen = chooser.screen();
     let lines = column.children();
     assert_eq!(lines.len(), screen.head.len() + 1 + screen.foot.len());
@@ -542,6 +546,30 @@ fn a_long_list_scrolls_with_the_selection() {
     assert_eq!(lines.len(), ROWS);
     assert_eq!(lines[0], "  5  Profile: p04");
     assert_eq!(lines[ROWS - 1], "▶    Profile: p13");
+}
+
+#[test]
+fn scrolling_and_selecting_leave_nothing_behind() {
+    // The ring of the Å reaches above its line box, where the renderer does not expect it.
+    let items: Vec<Item> = (0..ROWS + 4)
+        .map(|n| match n % 3 {
+            0 => Item::Profile("Åre".to_owned()),
+            _ => Item::Profile(format!("desk {n}")),
+        })
+        .collect();
+    let mut chooser = listed(&items);
+    let size = window_settings().size;
+    let mut surface = Surface::new(iced::Size::new(size.width as u32, size.height as u32));
+    surface.present(chooser.view());
+
+    // Down through the list and past its end to the top again, then back up.
+    let keys = [Key::Down; ROWS + 5].into_iter().chain([Key::Up; ROWS + 5]);
+    for (step, key) in keys.enumerate() {
+        press(&mut chooser, key);
+        surface.present(chooser.view());
+        let left = surface.leftovers(chooser.view());
+        assert_eq!(left, 0, "after step {step}, {key:?}");
+    }
 }
 
 fn pressed(

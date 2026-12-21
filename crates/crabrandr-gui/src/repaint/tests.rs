@@ -36,6 +36,10 @@ impl Surface {
 
     /// Draws the view and presents it as `iced_tiny_skia::window::compositor::present`
     /// does.
+    ///
+    /// This is a copy of that function with the buffer age fixed at 1, not a call to it: the
+    /// tests catch damage rules changed by an iced upgrade, but not a changed `present()`.
+    /// Compare the two when upgrading.
     pub(crate) fn present<M>(&mut self, view: Element<'_, M>) {
         let size = Size::new(self.size.width as f32, self.size.height as f32);
         let cache = std::mem::take(&mut self.cache);

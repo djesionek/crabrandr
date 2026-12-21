@@ -28,7 +28,7 @@ use iced::{
     window,
 };
 
-use crate::{app::theme_of, session::Session};
+use crate::{app::theme_of, repaint, session::Session};
 
 /// The rows shown at once. The window cannot be resized, so a longer list scrolls with the
 /// selection.
@@ -413,11 +413,12 @@ impl Chooser {
             .push(body)
             .extend(foot.into_iter().map(fixed))
             .spacing(6);
-        container(column)
+        let content = container(column)
             .padding(16)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        // An accent reaches above its line box, where the renderer would not erase it.
+        repaint::whole(content)
     }
 
     fn subscription(&self) -> Subscription<Message> {
