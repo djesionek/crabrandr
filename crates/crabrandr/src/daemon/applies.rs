@@ -813,6 +813,9 @@ impl Drop for Queued {
 /// The daemon's apply path. Cloning gives another handle to the same engine.
 #[derive(Clone)]
 pub struct Applies {
+    /// Setups an apply the user asked for put a layout on, for the match-and-apply loop
+    /// (R-DMN-2).
+    laid_out: Arc<Mutex<Vec<Fingerprint>>>,
     worker: Arc<AsyncMutex<Worker>>,
     trial: Arc<Mutex<TrialSlot>>,
     events: Events,
@@ -890,12 +893,19 @@ impl Applies {
             hooks,
             store_root,
             chooser_wanted,
+            laid_out: Arc::default(),
         }
     }
 
     /// Whether the configuration asks for the chooser (R-DMN-2).
     pub(super) fn chooser_wanted(&self) -> bool {
         self.chooser_wanted
+    }
+
+    /// The setups that got a layout through `apply` or a confirmed trial since the last
+    /// call.
+    pub(super) fn take_laid_out(&self) -> Vec<Fingerprint> {
+        std::mem::take(&mut self.laid_out.lock().unwrap())
     }
 
     /// Starts no further engine call, waits for the one under way, what follows it on the
@@ -1031,6 +1041,7 @@ impl Applies {
         let profile = profile_of(&source);
         let pause = self.pause.clone();
         let kept = self.setup.clone();
+        let laid_out = self.laid_out.clone();
         self.request(id, move |worker| {
             if let Err(error) = worker.ensure_backend() {
                 return Outcome::answer(no_display(id, error));
@@ -1055,6 +1066,16 @@ impl Applies {
                 Err(EngineError::Save(_)) => pause.chosen(None),
                 Err(_) => {}
             }
+            // Shown, saved or not: that setup got a layout (R-DMN-2).
+            let shown_on = match &result {
+                Ok(done) => Some(done.fingerprint.clone()),
+                Err(EngineError::Save(_)) => worker
+                    .backend
+                    .as_deref()
+                    .and_then(|backend| worker.engine.setup_fingerprint(backend, lid)),
+                Err(_) => None,
+            };
+            laid_out.lock().unwrap().extend(shown_on);
             if let Ok(done) = &result {
                 let (engine, _) = worker.parts();
                 follow_choice(&kept, engine, &done.fingerprint);
@@ -1352,6 +1373,7 @@ impl Applies {
     pub async fn confirm(&self, id: u64) -> Response {
         let pause = self.pause.clone();
         let kept = self.setup.clone();
+        let laid_out = self.laid_out.clone();
         self.request(id, move |worker| {
             if let Err(error) = worker.ensure_backend() {
                 return Outcome::answer(no_display(id, error));
@@ -1366,6 +1388,8 @@ impl Applies {
                 Ok(TrialEnd::Confirmed(..)) | Err(EngineError::Save(_))
             ) {
                 pause.chosen(worker.trial_fingerprint.as_deref());
+                let shown_on = worker.trial_fingerprint.as_deref().map(Fingerprint::new);
+                laid_out.lock().unwrap().extend(shown_on);
                 worker.kept = None;
             }
             match result {

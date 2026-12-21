@@ -88,6 +88,9 @@ With `on_unknown_setup = "chooser"` (the default) the daemon also opens it for a
 monitors it has no profile for, and when a profile fails to apply. That needs `crabrandr-gui`
 beside `crabrandr` or on the daemon's `PATH`.
 
+Under the systemd unit the daemon starts the popup with `systemd-run --user --scope`, so
+stopping or restarting the service leaves it, and an editor opened from it, running.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.

@@ -15,3 +15,42 @@ fn the_window_is_asked_for_on_x_not_on_wayland() {
     assert!(env.contains(&(OsStr::new("WAYLAND_DISPLAY"), None)));
     assert!(env.contains(&(OsStr::new("WAYLAND_SOCKET"), None)));
 }
+
+#[test]
+fn only_a_service_of_the_users_systemd_starts_it_in_a_scope() {
+    let service = "0::/user.slice/user-7.slice/user@7.service/app.slice/crabrandr.service\n";
+    assert!(in_user_service(service));
+    let hybrid = "4:cpu:/\n1:name=systemd:/user.slice/user@7.service/app.slice/x.service\n";
+    assert!(in_user_service(hybrid));
+    for other in [
+        // Started by i3 in the login session, or from a terminal.
+        "0::/user.slice/user-7.slice/session-2.scope",
+        "0::/user.slice/user-7.slice/user@7.service/app.slice/app-term.scope",
+        // A system service has no user systemd to ask.
+        "0::/system.slice/runner.service",
+        "",
+    ] {
+        assert!(!in_user_service(other), "{other}");
+    }
+
+    // `sh` stands for `systemd-run`: a file that is there and runs.
+    let path = OsStr::new("/bin");
+    assert!(find_program(Path::new("sh"), Some(path)).is_some());
+    assert!(find_program(Path::new("/bin/sh"), None).is_some());
+    assert!(find_program(Path::new("no-such-program"), Some(path)).is_none());
+    assert!(wrapper_for(service, Some(OsStr::new("/nonexistent"))).is_empty());
+    assert!(wrapper_for("0::/user.slice/session-2.scope", Some(path)).is_empty());
+
+    // What the daemon opens, with a `systemd-run` to be found: this test's own program.
+    let me = std::env::current_exe().unwrap();
+    let dir = me
+        .parent()
+        .unwrap()
+        .join(format!("scope-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let link = dir.join("systemd-run");
+    std::os::unix::fs::symlink(&me, &link).unwrap();
+    let chooser = SystemChooser::installed(service, Some(dir.as_os_str()), Some(":0".into()));
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(chooser.wrapper, SCOPE.map(OsString::from));
+}

@@ -270,8 +270,8 @@ pub struct MatchLoop {
     said: HashMap<Fingerprint, (Vec<String>, NoLayout)>,
     /// Setups that had their chooser.
     offered: HashSet<Fingerprint>,
-    /// A pause holds a chooser back.
-    held: bool,
+    /// The chooser a pause or a trial holds back.
+    held: Option<chooser::Held>,
     /// Where every look is reported, in tests.
     looks: Option<mpsc::UnboundedSender<Look>>,
 }
@@ -287,7 +287,7 @@ impl MatchLoop {
             spared: Vec::new(),
             said: HashMap::new(),
             offered: HashSet::new(),
-            held: false,
+            held: None,
             looks: None,
         }
     }
@@ -351,6 +351,7 @@ impl MatchLoop {
                     self.spared = resumed.kept.into_iter().map(Fingerprint::new).collect();
                 }
             }
+            self.forget_laid_out();
             if let Some(look) = due
                 && debouncer.deadline().is_none()
                 && !self.applies.trial_running()
@@ -361,7 +362,7 @@ impl MatchLoop {
                     After::Reconnect => break,
                 }
             }
-            if self.held
+            if self.held.is_some()
                 && due.is_none()
                 && debouncer.deadline().is_none()
                 && !self.applies.paused()
@@ -421,6 +422,21 @@ impl MatchLoop {
         self.events.unsubscribe(subscription);
     }
 
+    /// The setup got a layout: it is news again when it next gets none, and a chooser held
+    /// back for it is not wanted any more.
+    fn had_layout(&mut self, setup: &Fingerprint) {
+        self.said.remove(setup);
+        self.offered.remove(setup);
+        self.held.take_if(|held| held.setup == *setup);
+    }
+
+    /// [`had_layout`](Self::had_layout) for what the user applied: no look tells of it.
+    fn forget_laid_out(&mut self) {
+        for setup in self.applies.take_laid_out() {
+            self.had_layout(&setup);
+        }
+    }
+
     /// Looks at the setup and applies its profile if needed.
     async fn look(&mut self, due: Due) -> After {
         let mut unchanged_from = self.spared.clone();
@@ -435,13 +451,13 @@ impl MatchLoop {
             self.last = Some(setup);
         }
         // A setup that got a layout is news again when it next gets none.
+        self.forget_laid_out();
         if let Ok(
             Matched::Applied { .. } | Matched::AlreadyShown { .. } | Matched::PresetShown { .. },
         ) = &attempt.result
-            && let Some(setup) = &self.last
+            && let Some(setup) = self.last.clone()
         {
-            self.said.remove(setup);
-            self.offered.remove(setup);
+            self.had_layout(&setup);
         }
         let after = match &attempt.result {
             Ok(Matched::Applied { profile, .. }) => {
@@ -464,21 +480,16 @@ impl MatchLoop {
                 fallback,
             }) => {
                 let offer = match fallback {
-                    NoLayout::NoChooser => self.offer_chooser(),
+                    NoLayout::NoChooser => self.offer_chooser(false),
                     _ => Offer::None,
                 };
-                if offer == Offer::Trial {
-                    // Looked at again, and offered, once the trial has ended.
-                    After::StillDue
-                } else {
-                    let said = (unreadable.clone(), fallback.clone());
-                    if self.last.clone().is_none_or(|setup| {
-                        self.said.insert(setup, said.clone()).as_ref() != Some(&said)
-                    }) {
-                        log_unknown(attempt.unavailable, unreadable, fallback, offer);
-                    }
-                    After::Done
+                let said = (unreadable.clone(), fallback.clone());
+                if self.last.clone().is_none_or(|setup| {
+                    self.said.insert(setup, said.clone()).as_ref() != Some(&said)
+                }) {
+                    log_unknown(attempt.unavailable, unreadable, fallback, offer);
                 }
+                After::Done
             }
             Ok(Matched::SameSetup) => After::Done,
             Ok(Matched::SetupChanged { profile }) => {
@@ -504,14 +515,14 @@ impl MatchLoop {
                     After::Reconnect
                 } else {
                     // The profile of the setup failed to apply (no preset is applied
-                    // where a chooser is wanted). During a trial the user is at it.
+                    // where a chooser is wanted).
                     if matches!(
                         error,
                         EngineError::Apply { .. }
                             | EngineError::Resolve(_)
                             | EngineError::Journal(_)
                     ) {
-                        self.offer_chooser();
+                        self.offer_chooser(true);
                     }
                     After::Done
                 }
@@ -543,6 +554,7 @@ fn log_unknown(unavailable: bool, unreadable: &[String], fallback: &NoLayout, of
         NoLayout::NoChooser => match offer {
             Offer::Opened => " (opened the chooser)",
             Offer::Held => " (the chooser waits for `resume`)",
+            Offer::Trial => " (the chooser waits for the trial to end)",
             _ => " (the daemon cannot open the chooser)",
         }
         .to_owned(),

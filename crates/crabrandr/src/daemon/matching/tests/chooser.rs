@@ -286,7 +286,7 @@ fn a_pause_or_a_trial_that_came_after_the_look_holds_the_chooser_back() {
         matching.last = Some(Fingerprint::new("a".repeat(64)));
 
         pause.pause(PAUSE_WAIT).await.unwrap();
-        assert_eq!(matching.offer_chooser(), Offer::Held);
+        assert_eq!(matching.offer_chooser(false), Offer::Held);
         pause.resume().unwrap();
         let params = TrialApplyParams {
             target: Target::Layout {
@@ -295,12 +295,12 @@ fn a_pause_or_a_trial_that_came_after_the_look_holds_the_chooser_back() {
             timeout_secs: 60,
         };
         applies.trial_apply(1, params).await;
-        assert_eq!(matching.offer_chooser(), Offer::Trial);
+        assert_eq!(matching.offer_chooser(false), Offer::Trial);
         assert_eq!(chooser.asked(), 0);
 
         applies.revert(2).await;
-        assert_eq!(matching.offer_chooser(), Offer::Opened);
-        assert_eq!(matching.offer_chooser(), Offer::Had);
+        assert_eq!(matching.offer_chooser(false), Offer::Opened);
+        assert_eq!(matching.offer_chooser(false), Offer::Had);
         assert_eq!(chooser.asked(), 1);
     });
 }
@@ -323,5 +323,133 @@ fn a_chooser_that_cannot_be_opened_leaves_the_screen_alone_and_is_not_retried() 
         // Once for the docked setup, once for the panel alone.
         assert_eq!(chooser.asked(), 2);
         assert!(display.applied().is_empty());
+    });
+}
+
+/// How the user gets a layout, from the chooser or elsewhere.
+#[derive(Debug, Clone, Copy)]
+enum Pick {
+    Saved,
+    Unsaved,
+    ConfirmedTrial,
+}
+
+async fn pick(daemon: &Daemon, how: Pick) {
+    let target = Target::Layout { layout: extended() };
+    let ok = |response: crate::protocol::Response| {
+        assert!(
+            matches!(response, crate::protocol::Response::Ok { .. }),
+            "{response:?}"
+        );
+    };
+    match how {
+        Pick::Saved | Pick::Unsaved => {
+            let save = matches!(how, Pick::Saved);
+            ok(daemon.applies.apply(1, ApplyParams { target, save }).await);
+        }
+        Pick::ConfirmedTrial => {
+            let params = TrialApplyParams {
+                target,
+                timeout_secs: 60,
+            };
+            ok(daemon.applies.trial_apply(1, params).await);
+            ok(daemon.applies.confirm(2).await);
+        }
+    }
+}
+
+#[test]
+fn a_layout_the_user_picked_lets_the_chooser_open_again_for_that_setup() {
+    for how in [Pick::Saved, Pick::Unsaved, Pick::ConfirmedTrial] {
+        let dir = TempDir::new();
+        let display = laptop_only();
+        in_virtual_time(async {
+            let (mut daemon, chooser) = start(&dir, &display, OnUnknownSetup::Chooser, false).await;
+            settle(&mut daemon).await;
+            assert_eq!(chooser.asked(), 1);
+            pick(&daemon, how).await;
+            settle(&mut daemon).await;
+
+            // The panel alone has its own; then the dock again, where a saved profile
+            // fails to apply, or there is none.
+            display.disconnect(&dp1());
+            settle(&mut daemon).await;
+            assert_eq!(chooser.asked(), 2);
+            if matches!(how, Pick::Saved | Pick::ConfirmedTrial) {
+                display.fail_apply_at(Step::global(ApplyStep::ScreenSize), "boom");
+            }
+            display.connect(monitor_1());
+            settle(&mut daemon).await;
+            assert_eq!(chooser.asked(), 3, "{how:?}");
+        });
+    }
+}
+
+/// A loop that is not run, after its first look.
+async fn looked(dir: &TempDir, display: &FakeDisplay) -> (MatchLoop, Applies, Arc<FakeChooser>) {
+    let events = Events::default();
+    let pause = PauseState::in_memory(events.clone());
+    let config = config(dir, display, OnUnknownSetup::Chooser);
+    let applies = Applies::start(config, events.clone(), pause).await;
+    let chooser = Arc::new(FakeChooser::default());
+    let config = MatchConfig {
+        debounce: DEBOUNCE,
+        lid: None,
+        chooser: Some(chooser.clone()),
+    };
+    let mut matching = MatchLoop::new(applies.clone(), events, config);
+    matching.look(Due::Always).await;
+    (matching, applies, chooser)
+}
+
+async fn begin_trial(applies: &Applies) {
+    let params = TrialApplyParams {
+        target: Target::Layout {
+            layout: small_panel(),
+        },
+        timeout_secs: 60,
+    };
+    applies.trial_apply(1, params).await;
+}
+
+/// A trial that starts between a look and the opening does not lose the chooser.
+#[test]
+fn a_trial_that_came_first_only_postpones_the_chooser() {
+    // For a setup whose profile failed, and for an unknown one.
+    for failed in [true, false] {
+        let dir = TempDir::new();
+        if failed {
+            save_profile(&dir, &panel_only(), small_panel());
+        }
+        let display = panel_only();
+        in_virtual_time(async {
+            let (mut matching, applies, chooser) = looked(&dir, &display).await;
+            matching.offered.clear();
+            let before = chooser.asked();
+            begin_trial(&applies).await;
+            assert_eq!(matching.offer_chooser(failed), Offer::Trial);
+            matching.offer_held().await;
+            assert_eq!(chooser.asked(), before);
+            applies.revert(2).await;
+            matching.offer_held().await;
+            assert_eq!(chooser.asked(), before + 1, "failed: {failed}");
+        });
+    }
+}
+
+#[test]
+fn a_layout_the_user_gave_the_setup_meanwhile_cancels_the_held_chooser() {
+    let dir = TempDir::new();
+    let display = panel_only();
+    in_virtual_time(async {
+        let (mut matching, applies, chooser) = looked(&dir, &display).await;
+        matching.offered.clear();
+        let before = chooser.asked();
+        begin_trial(&applies).await;
+        assert_eq!(matching.offer_chooser(true), Offer::Trial);
+        applies.confirm(2).await;
+        matching.forget_laid_out();
+        matching.offer_held().await;
+        assert_eq!(chooser.asked(), before);
     });
 }

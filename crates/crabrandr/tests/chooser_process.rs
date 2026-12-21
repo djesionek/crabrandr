@@ -136,3 +136,66 @@ async fn without_a_display_or_a_program_nothing_is_started_and_it_says_why() {
     let why = chooser.open().unwrap_err();
     assert!(why.contains(&missing.display().to_string()), "{why}");
 }
+
+/// The process group of a process that runs.
+fn group(pid: &str) -> String {
+    let stat = fs::read_to_string(Path::new("/proc").join(pid).join("stat")).unwrap();
+    // After the name in parentheses: state, parent, group.
+    let after = stat.rsplit_once(')').unwrap().1;
+    after.split_whitespace().nth(2).unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn it_has_a_process_group_of_its_own() {
+    let dir = TempDir::new("chooser-group");
+    let started = dir.0.join("started");
+    let _kill = KillOnDrop(&started);
+    let chooser = shell(
+        format!(
+            "echo $$ > '{}'; exec sleep 30 >/dev/null 2>&1",
+            started.display()
+        ),
+        ":0",
+    );
+    chooser.open().unwrap();
+    until("the start", || !lines(&started).is_empty()).await;
+    let pid = lines(&started)[0].clone();
+    assert_eq!(group(&pid), pid);
+}
+
+/// What puts it in a scope outside the daemon's service is run first, and becomes it: it
+/// gets the program and its arguments, and closing the chooser ends that same process.
+#[tokio::test]
+async fn it_is_started_through_the_wrapper_and_closed_all_the_same() {
+    let dir = TempDir::new("chooser-wrapped");
+    let started = dir.0.join("started");
+    let wrapped = dir.0.join("wrapped");
+    let _kill = KillOnDrop(&started);
+    let script = format!(
+        "echo $$ >> '{}'; exec sleep 30 >/dev/null 2>&1",
+        started.display()
+    );
+    let wrapper = format!("echo \"$$ $1 $2\" >> '{}'; exec \"$@\"", wrapped.display());
+    let chooser = shell(script, ":0").through(
+        ["/bin/sh", "-c", &wrapper, "wrapper"]
+            .map(Into::into)
+            .to_vec(),
+    );
+    chooser.open().unwrap();
+    until("the first start", || lines(&started).len() == 1).await;
+    let first = lines(&started)[0].clone();
+    assert_eq!(lines(&wrapped), [format!("{first} /bin/sh -c")]);
+
+    chooser.open().unwrap();
+    until("the first chooser's end", || gone(&first)).await;
+}
+
+#[tokio::test]
+async fn a_missing_program_is_said_even_through_a_wrapper() {
+    let dir = TempDir::new("chooser-wrapped-missing");
+    let missing = dir.0.join("crabrandr-gui");
+    let chooser = SystemChooser::new(missing.clone(), Vec::new(), Some(":0".into()))
+        .through(vec!["/bin/true".into()]);
+    let why = chooser.open().unwrap_err();
+    assert!(why.contains(&missing.display().to_string()), "{why}");
+}
