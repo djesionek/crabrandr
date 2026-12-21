@@ -18,7 +18,8 @@
 //! or the same one, as after a rename. Otherwise its snapshot is left alone and nothing is
 //! recorded until the display changes or a layout is applied, which restores it, or the
 //! user chooses or saves that profile: then its snapshot is set aside and what is on screen
-//! is recorded.
+//! is recorded. A daemon that already holds recording and may move no windows, as a
+//! paused one, takes that up once it may.
 //!
 //! # What it hears
 //!
@@ -48,7 +49,7 @@
 //! logged once, and the connection is tried again with the same waits as the display's
 //! (R-WM-6). Every call to it runs on the blocking pool, so a slow one holds nothing else.
 
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
 use crabrandr_core::{
     config::RestoreConfig,
@@ -107,9 +108,8 @@ pub struct WmConfig {
 struct Restored {
     name: String,
     setup: Fingerprint,
-    /// The saved profiles and the recorded choice, as last seen.
-    saved: BTreeSet<String>,
-    chosen: Option<String>,
+    /// How often the user had chosen a profile for the setup, as last seen.
+    times_chosen: i64,
     /// The time of the last display change or apply before the restore.
     at: Option<Instant>,
 }
@@ -119,18 +119,15 @@ impl Restored {
         Self {
             name: profile.name.clone(),
             setup: profile.fingerprint.clone(),
-            saved: profile.saved.clone(),
-            chosen: profile.chosen.clone(),
+            times_chosen: profile.times_chosen,
             at,
         }
     }
 
-    /// Whether the user has since chosen `profile`, one that existed already. A rename or
-    /// duplicate also records a choice, but adds a name.
+    /// Whether the user has since chosen `profile`. What a rename or duplicate records is
+    /// not counted.
     fn chosen_since(&self, profile: &ActiveProfile) -> bool {
-        profile.chosen.as_ref() == Some(&profile.name)
-            && self.chosen != profile.chosen
-            && profile.saved.is_subset(&self.saved)
+        profile.chosen.as_ref() == Some(&profile.name) && profile.times_chosen > self.times_chosen
     }
 }
 
@@ -367,6 +364,8 @@ impl WmLoop {
     /// Whether `profile` may be recorded in place of one that is gone, without moving
     /// anything: its snapshot holds nothing; or, before recording is `held`, what the other
     /// one's held; or the user has chosen it since, and its snapshot could be set aside.
+    /// While recording is suspended that takes a restore, so it waits until windows may be
+    /// moved: a snapshot set aside before would leave the profile with none.
     fn may_take_over(&mut self, profile: &ActiveProfile, held: bool) -> bool {
         match self.store.load(&profile.name) {
             Ok(None) => true,
@@ -376,7 +375,10 @@ impl WmLoop {
                     .restored
                     .as_ref()
                     .is_some_and(|last| last.chosen_since(profile));
-                chosen && self.set_aside(&profile.name)
+                chosen
+                    && (self.link.tracker().is_tracking()
+                        || self.link.may_move(&profile.fingerprint))
+                    && self.set_aside(&profile.name)
             }
             Err(error) => {
                 self.report_store(&error);
@@ -393,7 +395,8 @@ impl WmLoop {
                     tracing::info!(
                         profile,
                         kept = %aside.display(),
-                        "recording what is on screen; its earlier workspace snapshot is kept"
+                        "recording what is on screen; its earlier workspace snapshot is kept, \
+                         rename it back to restore it"
                     );
                 }
                 true

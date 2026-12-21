@@ -993,9 +993,6 @@ fn a_duplicate_or_rename_after_a_delete_does_not_end_the_hold() {
                 ("zz-other", crabrandr_core::manage::duplicate_profile)
             };
             manage(&store, &snapshots, "zz-other", "aaa").unwrap();
-            if rename {
-                choose(&store, "aaa");
-            }
             arrange(&wm).await;
 
             assert_eq!(wm.commands(), [], "rename: {rename}");
@@ -1003,6 +1000,150 @@ fn a_duplicate_or_rename_after_a_delete_does_not_end_the_hold() {
             assert!(!set_aside(&daemon));
         });
     }
+}
+
+/// A third profile of the docked setup, a copy of `zz-other`.
+fn add_another(store: &ProfileStore) {
+    let mut profile = store.profiles().load("zz-other").unwrap().value;
+    profile.name = "zzz-more".to_owned();
+    store.profiles().create(profile).unwrap();
+}
+
+#[test]
+fn choosing_the_successor_ends_the_hold_also_after_another_profile_was_added() {
+    for added_while_held in [true, false] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let daemon = with_a_second_profile(&wm).await;
+            wm.emit(WmEvent::WorkspacesChanged);
+            quiet().await;
+            let store = ProfileStore::new(daemon.dir.path().join("config"));
+            let snapshots = SnapshotStore::new(daemon.dir.path().join("state"));
+            if !added_while_held {
+                add_another(&store);
+            }
+            crabrandr_core::manage::delete_profile(&store, &snapshots, &daemon.docked).unwrap();
+            arrange(&wm).await;
+            if added_while_held {
+                add_another(&store);
+                arrange(&wm).await;
+            }
+            assert_eq!(daemon.recorded_for("zz-other", "9"), None);
+
+            choose(&store, "zz-other");
+            arrange(&wm).await;
+
+            assert_eq!(wm.commands(), []);
+            assert_eq!(
+                daemon.recorded_for("zz-other", "9"),
+                Some(external_monitor()),
+                "added while held: {added_while_held}"
+            );
+            assert!(set_aside(&daemon));
+        });
+    }
+}
+
+#[test]
+fn a_profile_added_and_the_successor_chosen_before_the_delete_is_seen_end_no_hold() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let (daemon, store, _) = after_a_delete(&wm).await;
+        add_another(&store);
+        choose(&store, "zz-other");
+        arrange(&wm).await;
+
+        assert_eq!(wm.commands(), []);
+        assert_eq!(
+            daemon.recorded_for("zz-other", "9"),
+            Some(external_monitor())
+        );
+        assert!(set_aside(&daemon));
+    });
+}
+
+#[test]
+fn choosing_a_successor_that_a_duplicate_already_recorded_ends_the_hold() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let (daemon, store, snapshots) = after_a_delete(&wm).await;
+        arrange(&wm).await;
+        crabrandr_core::manage::duplicate_profile(&store, &snapshots, "zz-other", "aaa").unwrap();
+        arrange(&wm).await;
+
+        choose(&store, "zz-other");
+        arrange(&wm).await;
+
+        assert_eq!(wm.commands(), []);
+        assert_eq!(
+            daemon.recorded_for("zz-other", "9"),
+            Some(external_monitor())
+        );
+        assert!(set_aside(&daemon));
+    });
+}
+
+#[test]
+fn deleting_the_copy_made_during_a_hold_keeps_it_held() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let (daemon, store, snapshots) = after_a_delete(&wm).await;
+        arrange(&wm).await;
+        crabrandr_core::manage::duplicate_profile(&store, &snapshots, "zz-other", "aaa").unwrap();
+        arrange(&wm).await;
+
+        crabrandr_core::manage::delete_profile(&store, &snapshots, "aaa").unwrap();
+        arrange(&wm).await;
+
+        assert_eq!(wm.commands(), []);
+        assert_eq!(daemon.recorded_for("zz-other", "9"), None);
+        assert!(!set_aside(&daemon));
+    });
+}
+
+#[test]
+fn a_choice_made_during_a_hold_while_paused_takes_effect_after_resume() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let (daemon, store, _) = after_a_delete(&wm).await;
+        arrange(&wm).await;
+        pause(&daemon).await;
+        choose(&store, "zz-other");
+        arrange(&wm).await;
+        assert!(!set_aside(&daemon));
+        assert_eq!(
+            daemon.recorded_for("zz-other", "2"),
+            Some(MonitorId::Internal)
+        );
+
+        daemon.pause.resume().unwrap();
+        arrange(&wm).await;
+
+        assert_eq!(wm.commands(), []);
+        assert_eq!(
+            daemon.recorded_for("zz-other", "9"),
+            Some(external_monitor())
+        );
+        assert!(set_aside(&daemon));
+    });
+}
+
+#[test]
+fn a_paused_daemon_that_has_not_seen_the_delete_records_the_chosen_successor() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let (daemon, store, _) = after_a_delete(&wm).await;
+        pause(&daemon).await;
+        choose(&store, "zz-other");
+        arrange(&wm).await;
+
+        assert_eq!(wm.commands(), []);
+        assert_eq!(
+            daemon.recorded_for("zz-other", "9"),
+            Some(external_monitor())
+        );
+        assert!(set_aside(&daemon));
+    });
 }
 
 #[test]

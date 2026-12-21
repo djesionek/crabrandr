@@ -287,7 +287,7 @@ fn keep_in_use(
         if now.as_deref() == Some(keep.as_str()) {
             Ok(())
         } else {
-            store.choose(fingerprint, &keep)
+            store.keep_choice(fingerprint, &keep)
         }
     });
     match kept {

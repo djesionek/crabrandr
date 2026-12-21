@@ -821,7 +821,25 @@ fn the_chosen_profile_matches_and_no_profile_file_is_written() {
     assert_eq!(matched(&tmp), follows("work"));
     assert_eq!(files(&tmp), before);
     let text = fs::read_to_string(tmp.0.join(PREFERRED_FILE)).unwrap();
-    assert_eq!(text, "[setups]\nfp = \"work\"\n");
+    assert_eq!(text, "[setups]\nfp = \"work\"\n\n[times_chosen]\nfp = 1\n");
+}
+
+#[test]
+fn every_choice_is_counted_also_one_that_changes_no_name() {
+    let (tmp, store) = two_for_one_setup();
+    let setup = Fingerprint::new("fp");
+    assert_eq!(store.times_chosen(&setup), 0);
+    store.choose(&setup, "work").unwrap();
+    store.choose(&setup, "work").unwrap();
+    assert_eq!(store.times_chosen(&setup), 2);
+
+    // Not a table of counts: left as it is.
+    let other = "times_chosen = \"mine\"\n";
+    fs::write(tmp.0.join(PREFERRED_FILE), other).unwrap();
+    store.choose(&setup, "work").unwrap();
+    assert_eq!(matched(&tmp), follows("work"));
+    let text = fs::read_to_string(tmp.0.join(PREFERRED_FILE)).unwrap();
+    assert!(text.contains(other), "{text}");
 }
 
 #[test]
