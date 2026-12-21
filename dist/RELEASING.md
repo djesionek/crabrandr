@@ -48,7 +48,7 @@ Replace `0.1.0` with the version when you release another one.
    ```
 6. **owner** — If publishing stops half way, publish the rest by hand with
    `cargo publish --locked -p <crate>`: a crate that is out already cannot be published
-   again. The order is `crabrandr-core`, `crabrandr-x11`, `crabrandr-i3`, `crabrandr`,
+   again. The order is `crabrandr-core`, `crabrandr-i3`, `crabrandr-x11`, `crabrandr`,
    `crabrandr-gui`.
 7. **owner** — Create the GitHub release from the tag, with the changelog section as notes:
    `gh release create v0.1.0 --title 'crabrandr 0.1.0' --notes-file <file>`.
