@@ -2,13 +2,14 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use crabrandr::protocol::{Call, Target};
 use crabrandr_core::{
     backend::fake::FakeDisplay,
+    lid::{LidReading, LidState},
     model::{
         Connection, ConnectorName, Fingerprint, Layout, Mode, Output, OutputConfig, OutputSettings,
         Position, Profile,
@@ -223,6 +224,7 @@ fn listed(items: &[Item]) -> Chooser {
     chooser.update(Message::Listed(Ok(Choices {
         items: items.to_vec(),
         notices: Vec::new(),
+        setup: Fingerprint::new("listed"),
     })));
     chooser
 }
@@ -308,6 +310,7 @@ fn arrive(chooser: &mut Chooser) {
     chooser.update(Message::Listed(Ok(Choices {
         items,
         notices: Vec::new(),
+        setup: Fingerprint::new("listed"),
     })));
 }
 
@@ -417,6 +420,7 @@ fn long_messages_leave_the_rows_and_the_key_hint_in_the_window() {
     chooser.update(Message::Listed(Ok(Choices {
         items,
         notices: vec![long.clone(); 30],
+        setup: Fingerprint::new("listed"),
     })));
     press(&mut chooser, Key::Up);
     press(&mut chooser, Key::Enter);
@@ -743,6 +747,42 @@ async fn cancelling_applies_saves_and_starts_nothing() {
         assert!(display.applied().is_empty());
         assert_eq!(saved(&root), before);
         assert_eq!(starts.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_pick_after_the_setup_changed_applies_and_saves_nothing() {
+    // A saved profile (entry 1) and a preset, after a monitor went away or the lid was shut.
+    for (number, shut_lid) in [(1, false), (2, false), (1, true), (2, true)] {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let mut d = docked();
+        let shut = Arc::new(AtomicBool::new(false));
+        let lid = shut.clone();
+        d.harness.session.lid = Box::new(move || {
+            Some(match lid.load(Ordering::Relaxed) {
+                true => LidReading::Lid(LidState::Closed),
+                false => LidReading::Lid(LidState::Open),
+            })
+        });
+        d.profile("desk", true);
+        let root = d.harness.session.store_root.clone();
+        let (program, display, _dir) = program(d, &starts);
+        let (mut chooser, boot) = Program::boot(&program);
+        drive(&program, &mut chooser, boot).await;
+
+        if shut_lid {
+            shut.store(true, Ordering::Relaxed);
+        } else {
+            display.disconnect(&ConnectorName::new("DP-1"));
+        }
+        send(&program, &mut chooser, number_event(number)).await;
+        assert!(!send(&program, &mut chooser, key_event(Named::Enter)).await);
+
+        let case = format!("entry {number}, lid {shut_lid}");
+        assert!(display.applied().is_empty(), "{case}");
+        assert_eq!(saved(&root).len(), 1, "{case}");
+        let body = chooser.screen().body.join(" ");
+        assert!(body.contains("the monitors or the lid changed"), "{body}");
     }
 }
 

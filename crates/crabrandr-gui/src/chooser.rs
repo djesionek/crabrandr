@@ -16,6 +16,7 @@ use std::{process::Stdio, sync::Arc};
 use anyhow::Context;
 use crabrandr::{cli::Current, client::ApplyOutcome, engine::LayoutSource};
 use crabrandr_core::{
+    model::Fingerprint,
     preset::{Preset, generate, generate_all},
     store::ProfileStore,
 };
@@ -67,6 +68,8 @@ impl Item {
 pub struct Choices {
     pub items: Vec<Item>,
     pub notices: Vec<String>,
+    /// The setup the list was made for.
+    pub setup: Fingerprint,
 }
 
 /// The connected setup, read now.
@@ -113,11 +116,15 @@ pub fn choices(session: &Session) -> anyhow::Result<Choices> {
         .map(|(name, _)| format!("cannot read the profile file {name}.toml"))
         .chain(found.fallback.map(|fallback| fallback.to_string()))
         .collect();
-    Ok(Choices { items, notices })
+    Ok(Choices {
+        items,
+        notices,
+        setup: current.fingerprint.fingerprint,
+    })
 }
 
 /// Applies a profile or a preset and saves it for the setup (R-CHO-4). A preset is made
-/// from the monitors connected at this moment, not at the time of the listing.
+/// from the monitors connected at this moment.
 pub fn apply(session: &Session, item: &Item) -> anyhow::Result<ApplyOutcome> {
     let source = match item {
         Item::Profile(name) => LayoutSource::Profile(name.clone()),
@@ -130,6 +137,21 @@ pub fn apply(session: &Session, item: &Item) -> anyhow::Result<ApplyOutcome> {
         Item::Editor => anyhow::bail!("the editor is not a layout"),
     };
     session.apply(source, true)
+}
+
+/// [`apply`] for a pick from a list made for `setup`: nothing is applied once the setup is
+/// another one, as the choice was not made for it and would be saved as its profile.
+fn apply_listed(
+    session: &Session,
+    item: &Item,
+    setup: &Fingerprint,
+) -> anyhow::Result<ApplyOutcome> {
+    anyhow::ensure!(
+        current(session)?.fingerprint.fingerprint == *setup,
+        "the monitors or the lid changed since this list was made, so nothing was applied; \
+         close the chooser and open it again"
+    );
+    apply(session, item)
 }
 
 /// A key the chooser acts on.
@@ -231,6 +253,8 @@ impl Screen {
 pub struct Chooser {
     phase: Phase,
     items: Vec<Item>,
+    /// The setup the list was made for; none before it, or when it could not be read.
+    setup: Option<Fingerprint>,
     /// None when a number typed during the listing has no entry: Enter takes nothing.
     selected: Option<usize>,
     /// The arrows and numbers typed before the list was there, in order.
@@ -246,6 +270,7 @@ impl Default for Chooser {
         Self {
             phase: Phase::Listing,
             items: Vec::new(),
+            setup: None,
             selected: Some(0),
             queued: Vec::new(),
             notices: Vec::new(),
@@ -273,6 +298,7 @@ impl Chooser {
                     Ok(choices) => {
                         self.items = choices.items;
                         self.notices = choices.notices;
+                        self.setup = Some(choices.setup);
                     }
                     // Without a list the editor is still on offer.
                     Err(error) => {
@@ -480,17 +506,22 @@ pub(crate) async fn detached<T: Send + 'static>(
 /// Carries out what [`Chooser::update`] asked for.
 fn perform(
     effect: Effect,
+    setup: Option<Fingerprint>,
     session: &Result<Arc<Session>, String>,
     editor: &Editor,
 ) -> Task<Message> {
     match effect {
         Effect::Nothing => Task::none(),
-        Effect::Apply(item) => match session {
-            Ok(session) => Task::perform(
-                blocking(Arc::clone(session), move |session| apply(session, &item)),
+        Effect::Apply(item) => match (session, setup) {
+            (Ok(session), Some(setup)) => Task::perform(
+                blocking(Arc::clone(session), move |session| {
+                    apply_listed(session, &item, &setup)
+                }),
                 Message::Applied,
             ),
-            Err(error) => Task::done(Message::Applied(Err(error.clone()))),
+            (Err(error), _) => Task::done(Message::Applied(Err(error.clone()))),
+            // Without a list there is only the editor to pick.
+            (Ok(_), None) => Task::none(),
         },
         Effect::OpenEditor => Task::done(Message::EditorStarted(editor())),
         Effect::Close => iced::exit(),
@@ -535,7 +566,10 @@ fn application(
     let booted = session.clone();
     iced::application(
         move || boot(&booted),
-        move |chooser: &mut Chooser, message| perform(chooser.update(message), &session, &editor),
+        move |chooser: &mut Chooser, message| {
+            let effect = chooser.update(message);
+            perform(effect, chooser.setup.clone(), &session, &editor)
+        },
         Chooser::view,
     )
     .title("crabrandr chooser")
