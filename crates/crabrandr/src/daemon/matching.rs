@@ -1,0 +1,425 @@
+//! The match-and-apply loop (R-DMN-1, R-DMN-3, R-DMN-5): the daemon applies the profile
+//! of the setup on screen, at start and whenever the setup changes.
+//!
+//! The loop subscribes to the display's changes, then looks at the setup at once: a change
+//! before the subscription is in what it sees, one after is reported. Change events are
+//! debounced ([`Debouncer`], `debounce_ms`, R-X11-4), so a dock that reports its outputs one
+//! by one leads to one look, after the last of them. Every look and every apply goes through
+//! [`Applies::apply_automatic`] with [`Automatic::Matching`]: one at a time with every other
+//! apply, behind the pause permit, and nothing at all when the profile's layout is already
+//! on screen (R-DMN-3).
+//!
+//! # When it looks
+//!
+//! - At start, and after every new subscription (a lost connection was restored): whatever
+//!   the setup is, its profile is applied unless shown.
+//! - After a settled burst that holds a monitor plugged in or out: likewise, as the monitor
+//!   may be back on another connector, or off.
+//! - After a settled burst of other changes (a mode, a position, an EDID): only when the
+//!   setup's fingerprint differs from the one it last saw. A changed layout on the same
+//!   setup is not a setup change; the daemon's own applies cause such changes, and so does
+//!   `xrandr` run by hand (SPEC §7 case 10 is M2-09's).
+//!
+//! The fingerprint it last saw is kept whatever the look led to: applied, already shown,
+//! paused, no profile, or a failed apply. So the events a failed apply and its rollback
+//! cause do not lead to another try; the next setup change does. When the `pre_apply`
+//! hooks changed the setup, the fingerprint kept is the one before the hooks, so the next
+//! settled burst looks again even when the change was reported only as a changed output
+//! (a monitor swapped on the same connector).
+//!
+//! # Trials, pause and an unknown setup
+//!
+//! While a trial runs or its revert is pending no look is made: a change that settles then
+//! stays due, and the loop looks once the trial has ended (it hears `trial_ended`). A trial
+//! that starts between the check and the apply makes the engine refuse; the change stays
+//! due the same way.
+//!
+//! While paused the loop still looks, so `status` and `setup_changed` follow the setup, but
+//! runs no `pre_apply` hook and applies nothing (R-DMN-5): the engine checks the pause
+//! before the hooks, and the permit taken right before the apply stops one that a pause
+//! during the hooks would let through. A look the pause refused is not lost: on `resume`
+//! the loop looks once more, whatever the setup is then. What the user settled on while
+//! paused wins, though: an apply the user asked for (`apply`, a confirmed trial), or a later
+//! look that found the profile's layout shown or no profile, forgets the refused look, and
+//! so does a refused look at the setup the user had when pausing. A later setup change is
+//! owed again. The pause state ([`PauseState`](super::PauseState)) keeps this, and keeps the
+//! settled setup in its file, so a daemon restarted while paused owes its first look only
+//! when the setup differs. If nothing is owed, resuming applies nothing.
+//!
+//! A setup no profile matches gets nothing here (R-DMN-2 is M2-08's).
+//!
+//! The loop hears the daemon's events (`trial_ended`, `resumed`) through the event hub.
+//! When it falls behind there and is dropped, it subscribes again and looks once, as a
+//! setup change may have waited for an event it missed.
+//!
+//! # The connection
+//!
+//! When the display cannot be reached, at start or later, or the subscription ends, the
+//! loop keeps running and tries again: at once after a subscription that ran for a while,
+//! then after [`RETRY_FIRST`], doubling up to [`RETRY_MAX`]. A subscription that lasts
+//! [`RETRY_MAX`] starts the waits from the beginning again.
+
+use std::{sync::Arc, thread, time::Duration};
+
+use crabrandr_core::{
+    backend::{BackendError, BackendEvent, EventReceiver},
+    debounce::Debouncer,
+    model::Fingerprint,
+};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::Instant,
+};
+
+use super::{Applies, AutoApplyError, Automatic, Events};
+use crate::engine::{EngineError, Matched};
+
+/// The loop's name on the event hub.
+const LISTENER: &str = "match-and-apply";
+
+/// The first wait before connecting again.
+pub const RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait before connecting again.
+pub const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// How often the thread that forwards the display's changes checks that the loop still
+/// listens, when no change comes.
+const FORWARD_CHECK: Duration = Duration::from_millis(250);
+
+/// The loop's settings.
+#[derive(Debug, Clone)]
+pub struct MatchConfig {
+    /// The quiet period that ends a burst of changes (`debounce_ms`).
+    pub debounce: Duration,
+}
+
+/// One item of the display's changes: an event, or the error that ends them.
+type Change = Result<BackendEvent, BackendError>;
+
+/// What a look found: what [`Applies::apply_automatic`] answered. Reported to tests.
+pub(crate) type Look = Result<Matched, AutoApplyError>;
+
+/// The waits between tries to connect: [`RETRY_FIRST`], doubled up to [`RETRY_MAX`].
+#[derive(Debug, Clone, Default)]
+struct Backoff {
+    next: Option<Duration>,
+}
+
+impl Backoff {
+    fn next(&mut self) -> Duration {
+        let wait = self.next.unwrap_or(RETRY_FIRST);
+        self.next = Some((wait * 2).min(RETRY_MAX));
+        wait
+    }
+
+    fn reset(&mut self) {
+        self.next = None;
+    }
+}
+
+/// How the display's changes reach the loop.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Intake {
+    /// A thread waits for them and hands them over: no polling.
+    Thread,
+    /// Polled every so often, so a test in virtual time sees a change the fake display
+    /// reported before the next tick, never after.
+    #[cfg(test)]
+    Poll(Duration),
+}
+
+/// The changes of one subscription.
+enum Changes {
+    Forwarded(mpsc::UnboundedReceiver<Change>),
+    #[cfg(test)]
+    Polled(EventReceiver, Duration),
+}
+
+impl Changes {
+    fn new(receiver: EventReceiver, intake: Intake) -> Self {
+        match intake {
+            Intake::Thread => Self::Forwarded(forward(receiver)),
+            #[cfg(test)]
+            Intake::Poll(every) => Self::Polled(receiver, every),
+        }
+    }
+
+    /// The next change; `None` when delivery ended without saying why.
+    async fn next(&mut self) -> Option<Change> {
+        match self {
+            Self::Forwarded(receiver) => receiver.recv().await,
+            #[cfg(test)]
+            Self::Polled(receiver, every) => loop {
+                match receiver.try_recv() {
+                    Ok(change) => return Some(change),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => tokio::time::sleep(*every).await,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                }
+            },
+        }
+    }
+}
+
+/// Hands the changes of `receiver` to the runtime from a thread of its own. The thread
+/// ends, dropping the subscription, after the item that ends delivery or once the loop
+/// stopped listening.
+fn forward(receiver: EventReceiver) -> mpsc::UnboundedReceiver<Change> {
+    let (sender, changes) = mpsc::unbounded_channel();
+    let spawned = thread::Builder::new()
+        .name("crabrandr-changes".to_owned())
+        .spawn(move || {
+            loop {
+                match receiver.recv_timeout(FORWARD_CHECK) {
+                    Ok(change) => {
+                        let last = change.is_err();
+                        if sender.send(change).is_err() || last {
+                            return;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if sender.is_closed() {
+                            return;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        // The sender went with the closure: the loop sees delivery end and tries again.
+        tracing::error!(%error, "cannot start the thread that watches the display");
+    }
+    changes
+}
+
+/// A look that is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Due {
+    /// Whatever the setup: at start, after reconnecting, after a monitor came or went.
+    Always,
+    /// Only if the setup's fingerprint changed.
+    IfSetupChanged,
+}
+
+impl Due {
+    fn merge(self, other: Self) -> Self {
+        if self == Self::Always || other == Self::Always {
+            Self::Always
+        } else {
+            Self::IfSetupChanged
+        }
+    }
+}
+
+/// What a look leaves for the loop to do.
+enum After {
+    /// The look is done.
+    Done,
+    /// It could not be made now (a trial); it stays due.
+    StillDue,
+    /// The display cannot be reached: connect again.
+    Reconnect,
+}
+
+/// The match-and-apply loop. See the [module docs](self).
+pub struct MatchLoop {
+    applies: Applies,
+    events: Events,
+    config: MatchConfig,
+    intake: Intake,
+    /// The fingerprint of the setup last looked at.
+    last: Option<Fingerprint>,
+    /// Where every look is reported, in tests.
+    looks: Option<mpsc::UnboundedSender<Look>>,
+}
+
+impl MatchLoop {
+    pub fn new(applies: Applies, events: Events, config: MatchConfig) -> Self {
+        Self {
+            applies,
+            events,
+            config,
+            intake: Intake::Thread,
+            last: None,
+            looks: None,
+        }
+    }
+
+    /// Changes how the display's changes are taken in, and reports every look to `looks`.
+    #[cfg(test)]
+    pub(crate) fn observed(mut self, intake: Intake, looks: mpsc::UnboundedSender<Look>) -> Self {
+        self.intake = intake;
+        self.looks = Some(looks);
+        self
+    }
+
+    /// Runs until the runtime stops.
+    pub async fn run(mut self) {
+        let mut backoff = Backoff::default();
+        loop {
+            let receiver = match self.applies.subscribe().await {
+                Ok(receiver) => receiver,
+                Err(error) => {
+                    let wait = backoff.next();
+                    tracing::warn!(%error, ?wait, "cannot watch the display; trying again");
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+            };
+            tracing::info!("watching the display");
+            let started = Instant::now();
+            self.watch(Changes::new(receiver, self.intake)).await;
+            if started.elapsed() >= RETRY_MAX {
+                backoff.reset();
+            } else {
+                // A subscription that ends at once must not spin: wait before the next.
+                let wait = backoff.next();
+                tracing::debug!(?wait, "waiting before watching the display again");
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+
+    /// Follows one subscription until it ends or the display cannot be reached.
+    async fn watch(&mut self, mut changes: Changes) {
+        let (queue, mut heard) = mpsc::channel(super::OUTBOUND_QUEUE);
+        let kick = Arc::new(Notify::new());
+        let mut subscription =
+            self.events
+                .subscribe_internal(LISTENER, queue.clone(), kick.clone());
+        let mut debouncer = Debouncer::new(self.config.debounce);
+        let mut plugged = false;
+        let mut due = Some(Due::Always);
+        loop {
+            if self.applies.take_owed() {
+                // Resumed: what the pause held back is looked at now.
+                due = Some(due.map_or(Due::Always, |due| due.merge(Due::Always)));
+            }
+            if let Some(look) = due
+                && debouncer.deadline().is_none()
+                && !self.applies.trial_running()
+            {
+                match self.look(look).await {
+                    After::Done => due = None,
+                    After::StillDue => {}
+                    After::Reconnect => break,
+                }
+            }
+            let deadline = debouncer.deadline().map(Instant::from_std);
+            tokio::select! {
+                change = changes.next() => match change {
+                    Some(Ok(event)) => {
+                        tracing::debug!(?event, "the display changed");
+                        plugged |= matches!(
+                            event,
+                            BackendEvent::Connected(_) | BackendEvent::Disconnected(_)
+                        );
+                        debouncer.event(Instant::now().into_std());
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(%error, "the display's changes cannot be followed");
+                        break;
+                    }
+                    None => {
+                        tracing::warn!("the display's changes ended");
+                        break;
+                    }
+                },
+                () = sleep_until(deadline), if deadline.is_some() => {
+                    if debouncer.poll(Instant::now().into_std()) {
+                        let settled = if plugged { Due::Always } else { Due::IfSetupChanged };
+                        plugged = false;
+                        due = Some(due.map_or(settled, |due| due.merge(settled)));
+                    }
+                }
+                // A trial that ended or a resume lets a look go ahead; other events only
+                // wake it. `queue` is kept, so this never ends.
+                _ = heard.recv() => {}
+                () = kick.notified() => {
+                    // Fell behind on the daemon's events and was dropped: listen again, and
+                    // look, as what it missed may have been waited for.
+                    while heard.try_recv().is_ok() {}
+                    subscription =
+                        self.events.subscribe_internal(LISTENER, queue.clone(), kick.clone());
+                    due = Some(due.map_or(Due::IfSetupChanged, |due| {
+                        due.merge(Due::IfSetupChanged)
+                    }));
+                }
+            }
+        }
+        self.events.unsubscribe(subscription);
+    }
+
+    /// Looks at the setup and applies its profile if needed.
+    async fn look(&mut self, due: Due) -> After {
+        let unchanged_from = match due {
+            Due::Always => None,
+            Due::IfSetupChanged => self.last.clone(),
+        };
+        let attempt = self
+            .applies
+            .apply_automatic(Automatic::Matching { unchanged_from })
+            .await;
+        if let Some(setup) = attempt.setup {
+            self.last = Some(setup);
+        }
+        let after = match &attempt.result {
+            Ok(Matched::Applied { profile, .. }) => {
+                tracing::info!(?profile, "applied the profile of the setup");
+                After::Done
+            }
+            Ok(Matched::AlreadyShown { profile }) => {
+                tracing::info!(%profile, "the profile of the setup is on screen already");
+                After::Done
+            }
+            Ok(Matched::Unknown { unreadable }) => {
+                if unreadable.is_empty() {
+                    tracing::info!("no profile for this setup; nothing applied");
+                } else {
+                    tracing::warn!(
+                        ?unreadable,
+                        "no profile for this setup, and some profiles cannot be read; \
+                         nothing applied"
+                    );
+                }
+                After::Done
+            }
+            Ok(Matched::SameSetup) => After::Done,
+            Ok(Matched::SetupChanged { profile }) => {
+                // `last` is the setup before the change, so the change, once settled,
+                // leads to another look however the display reports it.
+                tracing::info!(%profile, "the setup changed before its profile was applied");
+                After::Done
+            }
+            Err(AutoApplyError::Engine(EngineError::TrialInProgress)) => After::StillDue,
+            Err(AutoApplyError::Engine(EngineError::NotStarted)) => {
+                // Paused: the pause state notes whether resuming owes this look.
+                After::Done
+            }
+            Err(AutoApplyError::NoDisplay(_)) => After::Reconnect,
+            Err(AutoApplyError::Engine(error)) => {
+                // Logged, and announced (`apply_failed`) if an apply was started, by the
+                // apply path. Tried again on the next setup change, not before.
+                if super::applies::connection_lost(error) {
+                    After::Reconnect
+                } else {
+                    After::Done
+                }
+            }
+        };
+        if let Some(looks) = &self.looks {
+            let _ = looks.send(attempt.result);
+        }
+        after
+    }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests;

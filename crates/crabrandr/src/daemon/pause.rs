@@ -26,6 +26,18 @@
 //!
 //! The state is kept in a small file next to the socket, so a restarted daemon is still
 //! paused. That file lives in the runtime directory, which the system clears at logout.
+//!
+//! # What resume owes
+//!
+//! While paused the state also tracks whether a look of the loop that the pause refused
+//! is owed once the daemon is resumed (R-DMN-5). It keeps the fingerprint of the setup
+//! whose layout on screen the user has settled on (`settled`): the setup last looked at
+//! when the daemon was paused, then the setup of every apply the user made while paused
+//! ([`PauseState::chosen`]), and of every look that found the profile's layout already
+//! shown or no profile at all ([`PauseState::looked`]). A refused look is owed only when
+//! its setup is not that one; whatever settles a setup forgets what was owed. The file
+//! keeps the settled fingerprint next to the time, unless a look is owed then, so a
+//! daemon restarted while paused owes its first look only if the setup differs from it.
 
 use std::{
     fs, io,
@@ -54,6 +66,32 @@ pub enum PauseError {
 struct Inner {
     /// Unix seconds since when the daemon is paused, or `None` while active.
     since: Option<u64>,
+    /// While paused, the fingerprint of the setup whose layout on screen the user has
+    /// settled on; `None` when unknown. See the module docs.
+    settled: Option<String>,
+    /// A look the pause refused is to be made once the daemon is resumed.
+    owed: bool,
+    /// The fingerprint of the setup the loop last looked at, paused or not.
+    seen: Option<String>,
+}
+
+impl Inner {
+    /// What the file keeps for `settled`: nothing while a look is owed, so a restarted
+    /// daemon owes its first look.
+    fn kept(&self) -> Option<&str> {
+        self.settled.as_deref().filter(|_| !self.owed)
+    }
+}
+
+/// What a look of the loop found, for [`PauseState::looked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookEnd {
+    /// The pause refused its apply.
+    Refused,
+    /// The profile's layout is shown already, or no profile matches: nothing to apply.
+    Settled,
+    /// Anything else.
+    Other,
 }
 
 struct Shared {
@@ -90,22 +128,37 @@ impl PauseState {
     /// that cannot be read still means paused (a crash must not silently resume applying),
     /// with the time it was last written, or now.
     pub fn new(events: Events, file: Option<PathBuf>) -> Self {
-        let since = file.as_deref().and_then(|path| match fs::read_to_string(path) {
-            Ok(text) => Some(text.trim().parse().unwrap_or_else(|_| {
-                tracing::warn!(path = %path.display(), "unreadable pause file; staying paused");
-                now()
-            })),
+        let read = file.as_deref().and_then(|path| match fs::read_to_string(path) {
+            Ok(text) => {
+                let mut lines = text.lines();
+                let since = lines.next().unwrap_or("").trim().parse().unwrap_or_else(|_| {
+                    tracing::warn!(path = %path.display(), "unreadable pause file; staying paused");
+                    now()
+                });
+                let settled = lines
+                    .next()
+                    .map(str::trim)
+                    .filter(|line| is_fingerprint(line))
+                    .map(str::to_owned);
+                Some((since, settled))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "cannot read the pause file; staying paused");
-                Some(now())
+                Some((now(), None))
             }
         });
-        if since.is_some() {
+        if read.is_some() {
             tracing::info!("starting paused, as before the restart");
         }
+        let (since, settled) = read.map_or((None, None), |(since, settled)| (Some(since), settled));
         Self(Arc::new(Shared {
-            inner: Mutex::new(Inner { since }),
+            inner: Mutex::new(Inner {
+                since,
+                settled,
+                owed: false,
+                seen: None,
+            }),
             running: watch::channel(0).0,
             events,
             file,
@@ -144,13 +197,17 @@ impl PauseState {
             let mut inner = self.0.inner.lock().unwrap();
             if inner.since.is_none() {
                 let since = now();
+                // The layout on screen now is the one the user keeps while paused.
+                let settled = inner.seen.clone();
                 if let Some(path) = &self.0.file {
-                    write_file(path, since).map_err(|source| PauseError::Persist {
+                    let kept = settled.as_deref().filter(|_| !inner.owed);
+                    write_file(path, since, kept).map_err(|source| PauseError::Persist {
                         path: path.clone(),
                         source,
                     })?;
                 }
                 inner.since = Some(since);
+                inner.settled = settled;
                 tracing::info!("paused");
                 self.0.events.publish(&Event::Paused);
             }
@@ -178,17 +235,88 @@ impl PauseState {
                 })?;
             }
             inner.since = None;
+            inner.settled = None;
             tracing::info!("resumed");
             self.0.events.publish(&Event::Resumed);
         }
         Ok(())
     }
+
+    /// Notes a look of the loop at the setup with fingerprint `setup`, and what it found.
+    /// While paused, a refused look is owed unless its setup is the settled one, and a
+    /// look that found nothing to apply settles its setup.
+    pub fn looked(&self, setup: &str, end: LookEnd) {
+        let mut inner = self.0.inner.lock().unwrap();
+        inner.seen = Some(setup.to_owned());
+        if inner.since.is_none() {
+            // Resumed between the refusal and now: the look is made again at once.
+            inner.owed |= end == LookEnd::Refused;
+            return;
+        }
+        let before = inner.kept().map(str::to_owned);
+        match end {
+            LookEnd::Refused => inner.owed = inner.settled.as_deref() != Some(setup),
+            LookEnd::Settled => {
+                inner.settled = Some(setup.to_owned());
+                inner.owed = false;
+            }
+            LookEnd::Other => {}
+        }
+        self.keep(&inner, before);
+    }
+
+    /// Notes an apply the user asked for (an `apply`, a confirmed trial) on the setup with
+    /// fingerprint `setup`, or on the setup last looked at when `None`. While paused it
+    /// settles that setup: resuming applies nothing over it.
+    pub fn chosen(&self, setup: Option<&str>) {
+        let mut inner = self.0.inner.lock().unwrap();
+        if inner.since.is_none() {
+            return;
+        }
+        let before = inner.kept().map(str::to_owned);
+        inner.settled = setup.map(str::to_owned).or_else(|| inner.seen.clone());
+        inner.owed = false;
+        self.keep(&inner, before);
+    }
+
+    /// Whether a look is owed now that the daemon is active; it is owed only once.
+    pub fn take_owed(&self) -> bool {
+        let mut inner = self.0.inner.lock().unwrap();
+        inner.since.is_none() && std::mem::take(&mut inner.owed)
+    }
+
+    /// Writes the file again if what it keeps changed from `before`. A failure is logged:
+    /// the daemon stays paused, and at worst a restart looks once more on resume.
+    fn keep(&self, inner: &Inner, before: Option<String>) {
+        let (Some(path), Some(since)) = (&self.0.file, inner.since) else {
+            return;
+        };
+        if inner.kept() == before.as_deref() {
+            return;
+        }
+        if let Err(error) = write_file(path, since, inner.kept()) {
+            tracing::warn!(path = %path.display(), %error, "cannot update the pause file");
+        }
+    }
 }
 
-/// Writes the file whole or not at all.
-fn write_file(path: &std::path::Path, since: u64) -> io::Result<()> {
+/// Whether `text` reads as a fingerprint: 64 lowercase hex digits.
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Writes the file whole or not at all: the time, then the settled fingerprint if known.
+fn write_file(path: &std::path::Path, since: u64, settled: Option<&str>) -> io::Result<()> {
     let temp = path.with_extension("paused.tmp");
-    let result = fs::write(&temp, format!("{since}\n")).and_then(|()| fs::rename(&temp, path));
+    let mut text = format!("{since}\n");
+    if let Some(settled) = settled {
+        text.push_str(settled);
+        text.push('\n');
+    }
+    let result = fs::write(&temp, text).and_then(|()| fs::rename(&temp, path));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }

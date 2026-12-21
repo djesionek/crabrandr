@@ -147,11 +147,19 @@ anything changed does not count), `status` carries the message as `revert_failed
 shown and why. A record left in place (one that could not be read) that a later connection's
 recovery uses ends this state too: the screen no longer shows the trial.
 
-Pause (R-DMN-5) stops only what the daemon applies by itself. `apply`, `trial_apply`,
-`confirm` and `revert` are what a user asked for: they are carried out while the daemon is
-paused, and `pause` does not wait for them, nor for a running trial, which is still taken
-back when its time is up. All applies, the daemon's own and the requested ones, run one at
-a time.
+Pause (R-DMN-5) stops only what the daemon applies by itself, and the `pre_apply` hooks of
+those applies. `apply`, `trial_apply`, `confirm` and `revert` are what a user asked for: they
+are carried out while the daemon is paused, hooks included, and `pause` does not wait for
+them, nor for a running trial, which is still taken back when its time is up. All applies,
+the daemon's own and the requested ones, run one at a time. A setup change the pause held
+back is not lost: after `resume` the daemon looks once more and applies the profile of the
+setup shown then; if nothing was held back, `resume` applies nothing. What the user did while
+paused wins: a successful `apply` or `confirm` while paused forgets what was held back, and so
+does a later look that finds the profile's layout already shown, or no profile for the setup.
+Nothing is held back for the setup the daemon was paused on, or the setup of the user's last
+`apply` or `confirm` while paused. A setup change after that is held back again. The pause
+file keeps that setup's fingerprint (none while something is held back), so a daemon
+restarted while paused owes a look on `resume` only if the setup changed.
 
 `pause` answers once the paused state is in force: the daemon starts no apply of its own
 from then on, and one already running has finished, or after 30 seconds with an `internal`
@@ -163,8 +171,12 @@ If a `resume` arrives while a `pause` waits, the `pause` is answered with `inval
 the daemon is active. A client waits for the answer to `pause` for its usual timeout plus
 those 30 seconds.
 
-`setup` in `status` is the setup the daemon last read; it is `null` while the daemon has not
-read the display. `profile` is null when no saved profile matches.
+`setup` in `status` is the setup the match-and-apply loop last looked at; it is `null` until
+the loop has first read the display, and stays as it was while the display cannot be reached.
+`profile` is the saved profile for that setup as of that look, null when none matches (or the
+profiles could not be read). Paused, the loop still looks, so `setup` follows the setup.
+A profile saved later (an `apply` with `save`, a `confirm`) shows in `setup` only after the
+next look, and sends no `setup_changed`, which is sent only when the fingerprint changes.
 
 ## Subscriptions
 
@@ -177,9 +189,9 @@ Events, `{"event": "<name>", ...}`:
 
 | Event | Fields | Sent when |
 |---|---|---|
-| `setup_changed` | `setup` (as in `status`) | A debounced setup change was detected |
-| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request) | A layout was applied (`daemon`: by the daemon itself, never while paused) |
-| `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed |
+| `setup_changed` | `setup` (as in `status`) | The loop looked at the setup after a debounced change (or for the first time) and its fingerprint is not the one `status` showed. One per settled change, sent before the daemon's own `applied` for it; never for a layout change on the same setup, such as the daemon's own applies. During a trial it waits until the trial has ended |
+| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request; for `daemon`, the profile of the setup it applied) | A layout was applied (`daemon`: by the daemon itself, never while paused) |
+| `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed. Not sent when the daemon's own look failed before any apply started (the display or the profiles could not be read, or the profile's layout does not fit the setup): that is only logged |
 | `trial_started` | `timeout_secs` | A trial began |
 | `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`, `revert_failed`), `message` (only with `revert_failed`: why the trial could not be taken back) | A trial ended (`reverted`, `timed_out`: the layout before it is back; `revert_failed`: it was to be taken back, but its layout is still shown, unsaved) |
 | `paused`, `resumed` | none | The daemon state changed (not sent for a `pause` of a paused daemon, or a `resume` of an active one) |
@@ -217,7 +229,8 @@ descriptors while accepting, it logs the failure, waits 100 ms and keeps serving
 
 ## What the daemon does today
 
-The daemon answers every method above. `setup` in `status` stays `null` until the
-match-and-apply loop (M2-05) reads the display; that loop also brings the `setup_changed`
-event and applies by the daemon itself. Requests to apply send `applied`, `apply_failed`,
-`trial_started` and `trial_ended`; `pause` and `resume` send `paused` and `resumed`.
+The daemon answers every method above. The match-and-apply loop (M2-05) fills `setup` in
+`status`, sends `setup_changed`, and applies the matching profile by itself (`applied` by
+`daemon`); a setup without a profile gets nothing yet (M2-08). Requests to apply send
+`applied`, `apply_failed`, `trial_started` and `trial_ended`; `pause` and `resume` send
+`paused` and `resumed`.

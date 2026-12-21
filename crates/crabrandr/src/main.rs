@@ -93,13 +93,14 @@ fn run_daemon(args: &DaemonArgs) -> anyhow::Result<()> {
         .init();
     let socket = paths::socket_path_from_env()
         .context("cannot place the daemon socket: set XDG_RUNTIME_DIR to an absolute path")?;
-    daemon::run(&socket, display_config()?)
+    let (display, matching) = display_config()?;
+    daemon::run(&socket, display, matching)
 }
 
 /// What the daemon applies with: the X display, logind's lid state, the user's directories,
 /// and the configuration. A configuration that cannot be loaded stops the daemon before it
 /// takes the socket; it never starts with the defaults instead.
-fn display_config() -> anyhow::Result<daemon::DisplayConfig> {
+fn display_config() -> anyhow::Result<(daemon::DisplayConfig, daemon::MatchConfig)> {
     let store_root =
         paths::config_dir_from_env().context("cannot find the config directory: set HOME")?;
     let state_dir =
@@ -109,7 +110,10 @@ fn display_config() -> anyhow::Result<daemon::DisplayConfig> {
         Config::load(&path).map_err(|source| daemon::StartError::Config { path, source })?;
     // Without logind the lid state is unknown, which is not an error.
     let lid = LogindLidSource::connect().ok();
-    Ok(daemon::DisplayConfig {
+    let matching = daemon::MatchConfig {
+        debounce: std::time::Duration::from_millis(config.debounce_ms),
+    };
+    let display = daemon::DisplayConfig {
         store_root,
         state_dir,
         settings: crabrandr::engine::Settings::from_config(&config),
@@ -122,7 +126,8 @@ fn display_config() -> anyhow::Result<daemon::DisplayConfig> {
             Ok(Box::new(backend) as Box<dyn crabrandr_core::backend::DisplayBackend>)
         }),
         lid: Box::new(move || lid.as_ref().and_then(|source| source.current().ok())),
-    })
+    };
+    Ok((display, matching))
 }
 
 fn real_main(cli: &Cli) -> anyhow::Result<()> {

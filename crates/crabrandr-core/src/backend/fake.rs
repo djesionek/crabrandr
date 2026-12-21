@@ -20,8 +20,8 @@ use std::{
 
 use super::{ApplyError, ApplyStep, BackendError, BackendEvent, DisplayBackend, EventReceiver};
 use crate::model::{
-    Connection, ConnectorName, Output, OutputConfig, OutputSettings, RequestedMode, ResolvedLayout,
-    Rotation,
+    Connection, ConnectorName, Edid, Output, OutputConfig, OutputSettings, RequestedMode,
+    ResolvedLayout, Rotation,
 };
 
 /// The message of [`BackendError::ConnectionLost`] after [`FakeDisplay::drop_connection`].
@@ -155,6 +155,23 @@ impl FakeDisplay {
         output.preferred_mode = None;
         output.edid = None;
         state.emit(BackendEvent::Disconnected(connector.clone()));
+    }
+
+    /// Puts another monitor, with `edid`, on the connected output `connector`, keeping its
+    /// modes and configuration, as a KVM switch or a dock port may. Reports only
+    /// [`BackendEvent::Changed`], as X11 does for a new EDID on a connected output.
+    ///
+    /// # Panics
+    ///
+    /// If the display has no output named `connector`.
+    pub fn swap_edid(&self, connector: &ConnectorName, edid: Edid) {
+        let mut state = self.lock();
+        let output = state
+            .outputs
+            .get_mut(connector)
+            .unwrap_or_else(|| panic!("fake display has no output {connector}"));
+        output.edid = Some(edid);
+        state.emit(BackendEvent::Changed(connector.clone()));
     }
 
     /// Removes the output on `connector` altogether, as when a dock's connectors go away.
@@ -521,7 +538,7 @@ mod tests {
     use std::sync::mpsc::TryRecvError;
 
     use super::*;
-    use crate::model::{Edid, Mode, Position, Reflection, RefreshRate, Rotation, Scale};
+    use crate::model::{Mode, Position, Reflection, RefreshRate, Rotation, Scale};
 
     fn connector(name: &str) -> ConnectorName {
         ConnectorName::new(name)
@@ -1082,6 +1099,26 @@ mod tests {
         assert!(under_test.apply(&undocked()).is_err());
         display.remove(&connector("eDP-1"));
         assert_eq!(under_test.query().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_swapped_edid_is_reported_as_a_change_only() {
+        let display = docked();
+        let events = display.backend().subscribe().unwrap();
+        let edid = Edid::new(vec![9; 128]);
+        display.swap_edid(&connector("DP-1"), edid.clone());
+        assert_eq!(
+            events.try_recv(),
+            Ok(Ok(BackendEvent::Changed(connector("DP-1"))))
+        );
+        let outputs = display.backend().query().unwrap();
+        let dp = outputs
+            .iter()
+            .find(|o| o.connector == connector("DP-1"))
+            .unwrap();
+        assert_eq!(dp.edid, Some(edid));
+        assert_eq!(dp.connection, Connection::Connected);
+        assert_eq!(dp.current, enabled(0, true));
     }
 
     #[test]

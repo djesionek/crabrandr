@@ -23,7 +23,7 @@ use crabrandr_core::{
 };
 
 use crate::{
-    daemon::{DisplayConfig, Events, PauseState, Server, StartError},
+    daemon::{DisplayConfig, Events, MatchConfig, MatchLoop, PauseState, Server, StartError},
     engine::Settings,
     hooks::{CommandSpec, Finish, ProcessResult, ProcessRunner},
 };
@@ -74,15 +74,29 @@ pub struct TestDaemon {
 
 impl TestDaemon {
     pub fn start(socket: &Path) -> Result<Self, StartError> {
-        Self::start_with(socket, None)
+        Self::start_with(socket, None, None)
     }
 
     /// A daemon that applies to the display `display` connects to.
     pub fn start_with_display(socket: &Path, display: DisplayConfig) -> Result<Self, StartError> {
-        Self::start_with(socket, Some(display))
+        Self::start_with(socket, Some(display), None)
     }
 
-    fn start_with(socket: &Path, display: Option<DisplayConfig>) -> Result<Self, StartError> {
+    /// A daemon that applies to `display` and runs the match-and-apply loop, as
+    /// `crabrandr daemon` does.
+    pub fn start_matching(
+        socket: &Path,
+        display: DisplayConfig,
+        matching: MatchConfig,
+    ) -> Result<Self, StartError> {
+        Self::start_with(socket, Some(display), Some(matching))
+    }
+
+    fn start_with(
+        socket: &Path,
+        display: Option<DisplayConfig>,
+        matching: Option<MatchConfig>,
+    ) -> Result<Self, StartError> {
         let socket = socket.to_owned();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
@@ -101,7 +115,10 @@ impl TestDaemon {
                     }
                 };
                 if let Some(display) = display {
-                    server.attach_display(display).await;
+                    let applies = server.attach_display(display).await;
+                    if let Some(matching) = matching {
+                        tokio::spawn(MatchLoop::new(applies, server.events(), matching).run());
+                    }
                 }
                 let _ = ready_tx.send(Ok((server.events(), server.pause_state())));
                 let result = server

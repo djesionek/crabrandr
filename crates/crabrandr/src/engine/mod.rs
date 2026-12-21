@@ -236,6 +236,57 @@ pub struct Applied {
     pub problems: Vec<RecordProblem>,
 }
 
+/// What [`Engine::apply_matching_gated`] did. Only `Applied` changed the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Matched {
+    /// The profile `profile`, which matches the setup, was applied. `profile` is `None`
+    /// only where a caller wraps an apply of a layout that is no profile.
+    Applied {
+        profile: Option<String>,
+        applied: Applied,
+    },
+    /// The profile's layout is on screen already (R-DMN-3); no hook ran.
+    AlreadyShown { profile: String },
+    /// No profile matches the setup. `unreadable` names the profile files that could not
+    /// be read: one of them may be this setup's.
+    Unknown { unreadable: Vec<String> },
+    /// The setup is the one the caller said it last saw; no hook ran.
+    SameSetup,
+    /// The setup changed while the `pre_apply` hooks ran, so `profile` no longer matched
+    /// it and was not applied.
+    SetupChanged { profile: String },
+}
+
+/// What [`Engine::apply_matching_gated`] found and did.
+#[derive(Debug)]
+pub struct MatchAttempt {
+    /// The setup looked at; `None` if its fingerprint could not be computed.
+    pub setup: Option<SeenSetup>,
+    /// An apply was started: the gate let it through. An error with this false happened
+    /// before anything on screen could change (reading the display or the profiles, the
+    /// profile's layout, the gate).
+    pub started: bool,
+    pub result: Result<Matched, EngineError>,
+}
+
+impl MatchAttempt {
+    /// The fingerprint of the setup looked at.
+    pub fn fingerprint(&self) -> Option<&Fingerprint> {
+        self.setup.as_ref().map(|setup| &setup.fingerprint)
+    }
+}
+
+/// A setup [`Engine::apply_matching_gated`] looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenSetup {
+    pub fingerprint: Fingerprint,
+    /// The connected connectors, sorted.
+    pub connectors: Vec<ConnectorName>,
+    /// The saved profile with this fingerprint; `None` also when the profiles could not
+    /// be read.
+    pub profile: Option<String>,
+}
+
 /// A problem with the record of an apply under way (the [`ApplyJournal`]) that the engine
 /// reports next to what it did, instead of letting it stop the work: the screen comes
 /// first.
@@ -525,20 +576,142 @@ impl Engine {
             return Err(EngineError::TrialInProgress);
         }
         let prepared = self.prepare_after_pre_hooks(backend, request)?;
+        self.apply_through_gate(backend, request, &prepared, gate)
+    }
+
+    /// Applies the profile that matches the setup on screen, as the daemon does by itself
+    /// on start and on a setup change (R-DMN-1), without saving it. It applies nothing, and
+    /// runs no hook, when no profile matches, when the setup is the one with the
+    /// fingerprint `unchanged_from` (a layout change, not a setup change), when the
+    /// profile's layout is already on screen (R-DMN-3), or when `held_back` says the daemon
+    /// is paused ([`EngineError::NotStarted`], R-DMN-5). The `pre_apply` hooks may change
+    /// the setup: if the fingerprint is not the profile's afterwards, nothing is applied
+    /// either ([`Matched::SetupChanged`]). Otherwise it goes on as
+    /// [`apply_gated`](Self::apply_gated) does: `gate`, taken right before the apply, is the
+    /// real check, as a pause may come while the hooks run.
+    ///
+    /// The attempt carries the setup it looked at, whatever the result, once it got that
+    /// far: a caller that compares setups needs it after a failure too. After
+    /// [`Matched::SetupChanged`] that is the setup before the hooks: the change is the
+    /// caller's to see, so it looks again.
+    pub fn apply_matching_gated<G>(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+        unchanged_from: Option<&Fingerprint>,
+        held_back: impl FnOnce() -> bool,
+        gate: impl FnOnce() -> Option<G>,
+    ) -> MatchAttempt {
+        let mut attempt = MatchAttempt {
+            setup: None,
+            started: false,
+            result: Ok(Matched::SameSetup),
+        };
+        attempt.result =
+            self.match_and_apply(backend, lid, unchanged_from, held_back, gate, &mut attempt);
+        attempt
+    }
+
+    fn match_and_apply<G>(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+        unchanged_from: Option<&Fingerprint>,
+        held_back: impl FnOnce() -> bool,
+        gate: impl FnOnce() -> Option<G>,
+        attempt: &mut MatchAttempt,
+    ) -> Result<Matched, EngineError> {
+        if self.trial.is_running() {
+            return Err(EngineError::TrialInProgress);
+        }
+        let outputs = backend.query().map_err(EngineError::Query)?;
+        let (setup, _) = fingerprint(&outputs, lid, self.settings.lid_aware)?;
+        let fingerprint = setup.fingerprint;
+        let mut connectors: Vec<ConnectorName> = outputs
+            .iter()
+            .filter(|output| output.connection == Connection::Connected)
+            .map(|output| output.connector.clone())
+            .collect();
+        connectors.sort();
+        let listing = self.store.profiles().list();
+        let profile = listing.as_ref().ok().and_then(|listing| {
+            match_profile(listing.items.iter().map(|s| &s.value), &fingerprint)
+                .map(|profile| profile.name.clone())
+        });
+        attempt.setup = Some(SeenSetup {
+            fingerprint: fingerprint.clone(),
+            connectors,
+            profile: profile.clone(),
+        });
+        if unchanged_from == Some(&fingerprint) {
+            return Ok(Matched::SameSetup);
+        }
+        let listing = listing.map_err(EngineError::Source)?;
+        let Some(profile) = profile else {
+            return Ok(Matched::Unknown {
+                unreadable: listing.problems.into_iter().map(|(name, _)| name).collect(),
+            });
+        };
+        let request = ApplyRequest {
+            source: LayoutSource::Profile(profile.clone()),
+            save: false,
+            lid,
+        };
+        let mut prepared = self.prepare_for(&outputs, &request)?;
+        if recovery::shows(&outputs, &prepared.target) {
+            return Ok(Matched::AlreadyShown { profile });
+        }
+        if held_back() {
+            return Err(EngineError::NotStarted);
+        }
+        if self
+            .hooks
+            .has_any(HookEvent::PreApply, prepared.profile_hooks.as_ref())
+        {
+            self.run_hooks(HookEvent::PreApply, &prepared);
+            let outputs = backend.query().map_err(EngineError::Query)?;
+            let (now, _) = self::fingerprint(&outputs, lid, self.settings.lid_aware)?;
+            if now.fingerprint != fingerprint {
+                return Ok(Matched::SetupChanged { profile });
+            }
+            prepared = self.prepare_for(&outputs, &request)?;
+        }
+        let mut started = false;
+        let gate = || {
+            let held = gate();
+            started = held.is_some();
+            held
+        };
+        let applied = self.apply_through_gate(backend, &request, &prepared, gate);
+        attempt.started = started;
+        Ok(Matched::Applied {
+            profile: Some(profile),
+            applied: applied?,
+        })
+    }
+
+    /// The end of every gated apply: `gate`, the apply, the `post_apply` hooks.
+    fn apply_through_gate<G>(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        request: &ApplyRequest,
+        prepared: &Prepared,
+        gate: impl FnOnce() -> Option<G>,
+    ) -> Result<Applied, EngineError> {
         let Some(held) = gate() else {
             return Err(EngineError::NotStarted);
         };
-        let outcome = self.apply_prepared(backend, request, &prepared);
+        let outcome = self.apply_prepared(backend, request, prepared);
         drop(held);
         let applied = match outcome {
             Err(error @ EngineError::Save(_)) => {
                 // The layout is on screen, so the hooks that follow an apply run.
-                self.run_hooks(HookEvent::PostApply, &prepared);
+                self.run_hooks(HookEvent::PostApply, prepared);
                 return Err(error);
             }
             other => other?,
         };
-        self.run_hooks(HookEvent::PostApply, &prepared);
+        self.run_hooks(HookEvent::PostApply, prepared);
         Ok(applied)
     }
 
@@ -814,6 +987,16 @@ impl Engine {
         backend: &dyn DisplayBackend,
         request: &ApplyRequest,
     ) -> Result<Prepared, EngineError> {
+        let outputs = backend.query().map_err(EngineError::Query)?;
+        self.prepare_for(&outputs, request)
+    }
+
+    /// [`prepare`](Self::prepare) for `outputs` queried by the caller.
+    fn prepare_for(
+        &self,
+        outputs: &[Output],
+        request: &ApplyRequest,
+    ) -> Result<Prepared, EngineError> {
         let (layout, source_profile, profile_hooks) = match &request.source {
             LayoutSource::Profile(name) => {
                 let profile = self
@@ -839,15 +1022,14 @@ impl Engine {
             }
             LayoutSource::Layout(layout) => (layout.clone(), None, None),
         };
-        let outputs = backend.query().map_err(EngineError::Query)?;
-        let (setup, identities) = fingerprint(&outputs, request.lid, self.settings.lid_aware)?;
+        let (setup, identities) = fingerprint(outputs, request.lid, self.settings.lid_aware)?;
         let target = layout.resolve(&setup.setup).map_err(EngineError::Resolve)?;
         target.validate().map_err(EngineError::apply)?;
         if !target.outputs.values().any(OutputConfig::is_enabled) {
             return Err(EngineError::apply(ApplyError::NoEnabledOutput));
         }
         Ok(Prepared {
-            previous: recovery::current_layout(&outputs),
+            previous: recovery::current_layout(outputs),
             target,
             save: PendingSave {
                 wanted: request.save,

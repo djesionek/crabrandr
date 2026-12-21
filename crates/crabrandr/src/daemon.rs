@@ -3,9 +3,9 @@
 //! It owns the socket (mode 0600 in a private directory, one daemon at a time through a lock
 //! file, a stale socket is replaced, the file is removed on exit), reads request lines and
 //! answers them. Applies requested by clients run through [`Applies`], which owns the
-//! engine and the connection to the display (R-DMN-7). The match-and-apply loop comes with
-//! M2-05; it applies through [`Applies::apply_automatic`], which takes its permits from
-//! [`PauseState`].
+//! engine and the connection to the display (R-DMN-7). The match-and-apply loop
+//! ([`MatchLoop`], R-DMN-1) applies through [`Applies::apply_automatic`], which takes its
+//! permits from [`PauseState`].
 //!
 //! No client can stall the loop: every connection has its own task and a bounded queue of
 //! outgoing lines, and a connection whose queue is full is disconnected.
@@ -36,10 +36,14 @@ use tokio::{
 };
 
 mod applies;
+mod matching;
 mod pause;
 
-pub use applies::{Applies, AutoApplyError, Connect, DisplayConfig, REVERT_RETRY, ReadLid};
-pub use pause::{ApplyPermit, PauseError, PauseState};
+pub use applies::{
+    Applies, AutoApplied, AutoApplyError, Automatic, Connect, DisplayConfig, REVERT_RETRY, ReadLid,
+};
+pub use matching::{MatchConfig, MatchLoop, RETRY_FIRST, RETRY_MAX};
+pub use pause::{ApplyPermit, LookEnd, PauseError, PauseState};
 
 use crate::{
     paths::{self, RuntimeDirError},
@@ -152,6 +156,8 @@ struct Subscriber {
     queue: mpsc::Sender<Arc<[u8]>>,
     /// Wakes the connection so it closes.
     kick: Arc<Notify>,
+    /// One of the daemon's own loops, not a client: named in the log when it falls behind.
+    internal: Option<&'static str>,
 }
 
 impl Events {
@@ -174,7 +180,13 @@ impl Events {
             .retain(|subscriber| match subscriber.queue.try_send(line.clone()) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!("a subscriber fell behind; disconnecting it");
+                    match subscriber.internal {
+                        Some(listener) => tracing::debug!(
+                            listener,
+                            "the daemon's own listener fell behind on its events; it listens again"
+                        ),
+                        None => tracing::warn!("a subscriber fell behind; disconnecting it"),
+                    }
                     subscriber.kick.notify_one();
                     false
                 }
@@ -183,10 +195,35 @@ impl Events {
     }
 
     fn subscribe(&self, queue: mpsc::Sender<Arc<[u8]>>, kick: Arc<Notify>) -> u64 {
+        self.add(queue, kick, None)
+    }
+
+    /// Subscribes one of the daemon's own loops, `name`. When it falls behind it is dropped
+    /// and kicked like a client, but the log says so quietly: it subscribes again.
+    fn subscribe_internal(
+        &self,
+        name: &'static str,
+        queue: mpsc::Sender<Arc<[u8]>>,
+        kick: Arc<Notify>,
+    ) -> u64 {
+        self.add(queue, kick, Some(name))
+    }
+
+    fn add(
+        &self,
+        queue: mpsc::Sender<Arc<[u8]>>,
+        kick: Arc<Notify>,
+        internal: Option<&'static str>,
+    ) -> u64 {
         let mut subscribers = self.0.lock().unwrap();
         subscribers.next_id += 1;
         let id = subscribers.next_id;
-        subscribers.list.push(Subscriber { id, queue, kick });
+        subscribers.list.push(Subscriber {
+            id,
+            queue,
+            kick,
+            internal,
+        });
         id
     }
 
@@ -430,7 +467,7 @@ async fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
         Call::Status(_) => Response::ok(
             id,
             &StatusResult {
-                setup: None,
+                setup: shared.applies.as_ref().and_then(Applies::setup),
                 paused: shared.pause.is_paused(),
                 paused_since: shared.pause.since(),
                 trial: shared.applies.as_ref().is_some_and(Applies::trial_running),
@@ -655,15 +692,18 @@ fn termination() -> io::Result<impl Future<Output = ()>> {
 }
 
 /// `crabrandr daemon`: serves on `socket` in the foreground until SIGINT or SIGTERM, applying
-/// layouts to the display `display` connects to.
-pub fn run(socket: &Path, display: DisplayConfig) -> anyhow::Result<()> {
+/// layouts to the display `display` connects to, and the profile of each setup it sees
+/// ([`MatchLoop`]).
+pub fn run(socket: &Path, display: DisplayConfig, matching: MatchConfig) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
         let shutdown = termination()?;
         let mut server = Server::bind(socket)?;
-        server.attach_display(display).await;
+        let applies = server.attach_display(display).await;
+        // Stops with the runtime, when serving has ended.
+        tokio::spawn(MatchLoop::new(applies, server.events(), matching).run());
         server.serve(shutdown).await?;
         Ok(())
     })
