@@ -203,8 +203,9 @@ pub enum SaveCurrentError {
     /// is overwritten (R-PROF-9). Nothing changed.
     #[error("this setup has several profiles and {0}; {CHOOSE_FIRST}")]
     Undecided(Fallback),
-    /// A profile of another setup has this name. Nothing changed.
-    #[error("a profile called `{0}` exists already, for another setup; choose another name")]
+    /// A profile of this name exists already (of another setup, or another profile of this
+    /// one). Nothing changed.
+    #[error("a profile called `{0}` exists already; choose another name")]
     NameTaken(String),
     #[error(transparent)]
     Store(StoreError),

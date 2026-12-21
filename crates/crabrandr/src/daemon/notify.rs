@@ -113,6 +113,11 @@ impl Notices {
         notices
     }
 
+    /// Whether notices are delivered at all (`notifications` in the configuration).
+    pub fn is_enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Notices and the queue they arrive in.
     pub(crate) fn queued() -> (Self, Receiver<Notice>) {
         let (queue, received) = mpsc::sync_channel(QUEUE);

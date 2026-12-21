@@ -248,7 +248,8 @@ fn with_no_debounce_an_xrandr_run_output_by_output_is_still_saved_once() {
 
         // `debounce_ms = 0`: each step settles at once, but the first has not stayed.
         display.backend().apply(&mirrored_resolved()).unwrap();
-        tokio::time::sleep(STAY_MIN / 2).await;
+        // A fixed time, shorter than any `STAY_MIN` that is worth having.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         display.backend().apply(&small_beside_resolved()).unwrap();
         let external = daemon.external().await;
         assert!(

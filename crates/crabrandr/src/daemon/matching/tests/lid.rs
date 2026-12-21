@@ -135,6 +135,35 @@ fn closing_the_lid_while_docked_selects_its_own_profile_after_the_debounce() {
 }
 
 #[test]
+fn a_lid_closing_inside_the_stay_window_of_a_change_by_hand_saves_nothing() {
+    let dir = TempDir::new();
+    let (open, closed) = save_docked(&dir);
+    let display = laptop_only();
+    let mut config = display_config(dir.path(), &display);
+    let (mut lid, changes) = Lid::open(&mut config);
+    let profiles = || crabrandr_core::store::ProfileStore::new(dir.path().join("config"));
+    in_virtual_time(async {
+        let mut daemon = start(config, changes).await;
+        daemon.applied(&open).await;
+        daemon.no_apply().await;
+
+        // A layout by hand has settled but not yet stayed when the lid closes.
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        let _ = daemon.look().await;
+        tokio::time::sleep(DEBOUNCE / 2).await;
+        lid.set(CLOSED);
+        daemon.applied(&closed).await;
+        assert!(shows(&display, &lid_closed_resolved()));
+        daemon.no_apply().await;
+
+        tokio::time::sleep(QUIET).await;
+        let layout = |name: &str| profiles().profiles().load(name).unwrap().value.layout;
+        assert_eq!(layout(&open), extended(), "what was made by hand was saved");
+        assert_eq!(layout(&closed), lid_closed_layout());
+    });
+}
+
+#[test]
 fn a_lid_that_flaps_within_the_debounce_applies_nothing() {
     let dir = TempDir::new();
     let (open, _) = save_docked(&dir);

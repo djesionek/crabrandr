@@ -102,7 +102,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 
 - **R-PROF-1** A monitor is identified by its EDID (manufacturer, product code, serial
   number; hash of the full EDID as the stored value: `edid:` plus the lowercase hex
-  SHA-256 of the bytes `edid`, a zero byte and the raw EDID as read, all blocks included). The connector name is not part of the
+  SHA-256 of the bytes `edid`, a zero byte and the raw EDID as read, all blocks included).
+  The connector name is not part of the
   identity, so the same monitor on another dock port is still the same monitor. The internal
   panel of a laptop (R-PROF-8) is the exception: its identity is the generic marker
   `internal`, whatever its EDID, so a profile works on any laptop. If the stored mode is not
@@ -118,7 +119,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   gap: (1) all of them; (2) rightwards only those whose rows overlap the panel's, downwards
   all; (3) rightwards all, downwards only those whose columns overlap the panel's; (4) only
   the overlapping ones on both axes. If none does, or the panel names no preferred mode it
-  offers, the mode counts as missing (§7 case 5). What is compared with the screen, recorded for a trial and
+  offers, the mode counts as missing (§7 case 5). What is compared with the screen, recorded
+  for a trial and
   restored is the layout with the replacement. A monitor without a usable EDID
   (missing, shorter than the base block, bad header) is identified by `fallback:<hash>`,
   the lowercase hex SHA-256 of `fallback`, a zero byte, the connector name, a zero byte and
@@ -249,7 +251,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   setup change, lid or plug event): while paused it still detects changes but applies
   nothing of its own. The one exception is R-X11-5: with no output lit, the daemon enables
   one by the rules of §7 case 7, also while paused, for known and unknown setups alike, and
-  changes nothing else (no profile or preset, no hooks, no windows moved). An apply the user asks for through the daemon (apply, trial apply,
+  changes nothing else (no profile or preset, no hooks, no windows moved). An apply the user
+  asks for through the daemon (apply, trial apply,
   confirm, revert from the CLI or GUI) is carried out while paused, and a running trial is
   still reverted when its time is up. Pause takes effect for every automatic apply that has
   not started; one already running finishes; the answer to `pause` is sent only after the
@@ -299,8 +302,10 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   neither then nor on `resume`: it counts as seen while paused when an event of its change
   came, the change settled, or it would have been saved while paused. A look made while
   paused takes the layout on screen as one the daemon knows, and so does `resume` (a
-  change made while paused may be read only after it). This is decided (was Q7): pause
-  means "hands off", for saving too.
+  change made while paused may be read only after it). A change made by hand right after
+  `resume`, before the daemon has read the screen, is taken as known the same way and not
+  saved; the next change is. This is decided (was Q7): pause means "hands off", for saving
+  too.
   The paused state is kept in a small file in the runtime directory next to the
   socket: it survives a daemon restart or crash within the login session (a restart must not
   silently resume applying) and ends with the session, because the runtime directory is
@@ -331,13 +336,15 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   and why. The daemon keeps the layout before a trial in memory until the trial is over, and
   takes the trial back from that copy when the record of §7 case 11 is lost: gone, not a
   record crabrandr can use, not a file, or behind a path that runs through a file. The record
-  on disk counts whenever it can be read. A trial whose time is up while the display cannot be reached is reverted as soon
+  on disk counts whenever it can be read. A trial whose time is up while the display cannot
+  be reached is reverted as soon
   as it can be reached again; until the layout before it is back, `status` reports the
   revert as pending and the daemon keeps trying, without a limit while the display cannot
   be reached. A try that shows no later try can succeed ends the trial as one whose revert
   failed, as above, and the daemon accepts applies again: the layout before was applied
   again, failed, and the record was dropped. The copy in memory does not apply that layout
-  again, also when that try could not finish (say the outputs could not be queried after it). A record that
+  again, also when that try could not finish (say the outputs could not be queried after
+  it). A record that
   cannot be read for another reason (an I/O error, say no permission) may heal, so it is
   tried again, but a minute of tries (30) at most, then the trial ends the same way and the
   record is left where it is. A trial whose revert was asked for before the deadline is
@@ -348,7 +355,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   asked for after the trial was already taken back, because its time was up or because the
   daemon finished an earlier revert, succeeds and says which, as long as nothing was applied
   since; otherwise a revert without a trial is refused, also after the daemon began to take a
-  trial back before its deadline with no revert asking (after a lost connection, say). Where the record's path is a
+  trial back before its deadline with no revert asking (after a lost connection, say). Where
+  the record's path is a
   directory, the error says to remove it. Saving the layout on screen
   (`crabrandr save`) changes no display, so it does not go through the daemon: it writes the
   profile store, which the daemon reads anew for every apply (it keeps no copy of the
@@ -377,7 +385,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   trial that could not be taken back follows from why: with the record kept the next start
   takes it back; when no try can (the revert failed with the display there) its layout
   stays. An apply or a revert that has not finished when the wait ends, a hanging display
-  or hook say, is abandoned: the daemon logs it and exits. What is left behind: the record of §7 case 11, if the apply had got as far as
+  or hook say, is abandoned: the daemon logs it and exits. What is left behind: the record
+  of §7 case 11, if the apply had got as far as
   changing the screen, or a trial was not yet taken back, which the next start or CLI apply
   takes back; the screen as the
   apply left it, possibly partly applied; a layout applied but not yet saved stays unsaved;
@@ -514,7 +523,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   it. It also ends when the user chooses or saves the profile that took the place: its
   snapshot is then kept aside, what is on screen is recorded, and nothing moves. A rename or
   duplicate is no such choice. A daemon that already holds recording and may move no windows
-  (paused, R-DMN-5) leaves the snapshot where it is; the choice takes effect once it may. A snapshot kept aside
+  (paused, R-DMN-5) leaves the snapshot where it is; the choice takes effect once it may. A
+  snapshot kept aside
   is `snapshots/<profile>.toml.aside-<n>` in the state directory; renamed back to
   `<profile>.toml` it is read again. A rename
   or duplicate that fails after setting a snapshot aside says where it is. Apply is
@@ -544,7 +554,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   editor's terminal or process group do not reach it, and has a process name of its own
   (`crabrandr-watch`), so that killing the editor by its name does not kill it; while
   another process holds the lock, or if the helper cannot be started or does not get
-  ready, no trial starts and nothing is applied. When the trial has ended (kept, taken back, or failed to be taken
+  ready, no trial starts and nothing is applied. When the trial has ended (kept, taken back,
+  or failed to be taken
   back), the editor lets go of the lock and tells the helper, which exits without touching
   the display. If the editor's process ends before that, however it ends (SIGKILL
   included), the helper takes the lock, which went with that process, and runs the
@@ -567,7 +578,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   starts. The helper says what it did in one line on
   the editor's error output. The editor says while the countdown runs that a helper takes
   the layout back should the window be killed. A take-back that loses the connection to
-  the display is reported as leaving the screen unknown, never as a layout still shown: the record stays
+  the display is reported as leaving the screen unknown, never as a layout still shown: the
+  record stays
   for that recovery. A take-back that fails is judged as the daemon judges it: when the
   recovery run after a failed rollback brings the layout from before back with an output
   lit, the trial counts as taken back, with a warning; when that recovery loses the
@@ -747,7 +759,8 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
     preferred profile gets the layout (a new profile when it has none), and nothing is
     saved while a profile file cannot be read or when the preferred one of several cannot
     be followed. The saved profile is recorded as the setup's profile in `preferred.toml`,
-    but as no choice of the user's: `times_chosen` is not counted (R-PROF-9). Never saved: what a monitor plugged in or out leaves on screen (also when
+    but as no choice of the user's: `times_chosen` is not counted (R-PROF-9). Never saved:
+    what a monitor plugged in or out leaves on screen (also when
     it came back on the same setup and nothing was applied), the layout
     found at start or after the display was reached again, anything while a trial runs or
     its revert is pending, a layout with no output lit (as in case 7) or with an output
@@ -785,7 +798,8 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
     without `flock`) is never taken for free: an apply in the CLI's or the editor's own
     process, and a trial in the editor's process, is refused and applies nothing, while
     the daemon, the one place left to apply, logs it and goes on without the lock. A
-    record that cannot be read or removed never keeps case 7 from running: the problem is reported together with what case 7 did. After a failed apply
+    record that cannot be read or removed never keeps case 7 from running: the problem is
+    reported together with what case 7 did. After a failed apply
     it is reported together with the apply's own error, never instead of it.
 
 ## 8. Open questions
@@ -811,7 +825,8 @@ StatusNotifierItem support and no dependency for it are added.
 **Open; the owner decides.** A display change that settles while a trial runs is not looked
 at, and the trial may end by a revert. If the user then pauses and resumes, should the
 daemon apply the profile of the new setup over the reverted layout? Today it does, as
-R-DMN-5 says for a change seen while paused.
+R-DMN-5 says for a change seen while paused: the look that waited for the trial's end is
+still pending when the daemon is paused, and it is that look that `resume` then runs.
 
 **Recommendation:** keep it, since the setup differs from the one the reverted layout was
 made for. The alternative is to apply nothing until the next change. Raised by #168 item 2.

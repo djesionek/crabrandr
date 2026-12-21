@@ -121,22 +121,45 @@ fn display_config() -> anyhow::Result<(
     let config =
         Config::load(&path).map_err(|source| daemon::StartError::Config { path, source })?;
     let nudge = daemon::LidNudge::default();
-    let matching = daemon::MatchConfig {
-        debounce: std::time::Duration::from_millis(config.debounce_ms),
-        // A source of its own: waiting for a change blocks it.
-        lid: daemon::watch_lid(config.lid_aware, LogindLidSource::connect, nudge.clone()),
-        chooser: Some(std::sync::Arc::new(SystemChooser::from_env())),
-    };
+    let matching = match_for(&config, LogindLidSource::connect, nudge.clone());
     let wm = daemon::WmConfig {
         connect: Box::new(|| Ok(Box::new(I3Wm::connect()?) as daemon::Wm)),
         state_dir: state_dir.clone(),
         restore: config.restore.clone(),
         settle: matching.debounce,
     };
-    let display = daemon::DisplayConfig {
+    // Without logind the lid state is unknown, which is not an error.
+    let lid = daemon::lid_reader(LogindLidSource::connect, nudge);
+    let display = display_for(&config, store_root, state_dir, lid);
+    Ok((display, matching, wm, config.tray))
+}
+
+/// How the daemon follows the display's changes, from the configuration. `lid_source` opens
+/// the lid source on the watcher's own thread, and only with `lid_aware`.
+fn match_for<S: crabrandr_core::lid::LidSource + 'static>(
+    config: &Config,
+    lid_source: impl FnMut() -> Result<S, crabrandr_core::lid::LidError> + Send + 'static,
+    nudge: daemon::LidNudge,
+) -> daemon::MatchConfig {
+    daemon::MatchConfig {
+        debounce: std::time::Duration::from_millis(config.debounce_ms),
+        // A source of its own: waiting for a change blocks it.
+        lid: daemon::watch_lid(config.lid_aware, lid_source, nudge),
+        chooser: Some(std::sync::Arc::new(SystemChooser::from_env())),
+    }
+}
+
+/// What the daemon applies with, from the configuration. `lid` reads the lid state.
+fn display_for(
+    config: &Config,
+    store_root: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    lid: daemon::ReadLid,
+) -> daemon::DisplayConfig {
+    daemon::DisplayConfig {
         store_root,
         state_dir,
-        settings: crabrandr::engine::Settings::from_config(&config),
+        settings: crabrandr::engine::Settings::from_config(config),
         hooks: config.hooks.clone(),
         runner: Box::new(crabrandr::hooks::SystemRunner),
         // The error says what failed ("cannot connect to the X server: …"); the daemon puts
@@ -145,11 +168,9 @@ fn display_config() -> anyhow::Result<(
             let backend = X11Backend::connect(None)?;
             Ok(Box::new(backend) as Box<dyn crabrandr_core::backend::DisplayBackend>)
         }),
-        // Without logind the lid state is unknown, which is not an error.
-        lid: daemon::lid_reader(LogindLidSource::connect, nudge),
+        lid,
         notices: daemon::Notices::start(config.notifications),
-    };
-    Ok((display, matching, wm, config.tray))
+    }
 }
 
 fn real_main(cli: &Cli) -> anyhow::Result<()> {
@@ -181,4 +202,43 @@ fn real_main(cli: &Cli) -> anyhow::Result<()> {
     cli::run(cli, &mut env, &mut stdout)?;
     stdout.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn display(config: &str) -> daemon::DisplayConfig {
+        let config = Config::parse(config).unwrap();
+        display_for(&config, "store".into(), "state".into(), Box::new(|| None))
+    }
+
+    /// A lid source that has nothing to report.
+    struct Silent;
+
+    impl crabrandr_core::lid::LidSource for Silent {
+        fn current(&self) -> Result<LidReading, crabrandr_core::lid::LidError> {
+            Err(crabrandr_core::lid::LidError::Stopped)
+        }
+
+        fn wait_for_change(&mut self) -> Result<LidReading, crabrandr_core::lid::LidError> {
+            Err(crabrandr_core::lid::LidError::Stopped)
+        }
+    }
+
+    #[test]
+    fn the_lid_aware_setting_reaches_the_lid_watcher() {
+        let matching = |config: &str| {
+            let config = Config::parse(config).unwrap();
+            match_for(&config, || Ok(Silent), daemon::LidNudge::default())
+        };
+        assert!(matching("lid_aware = true").lid.is_some());
+        assert!(matching("lid_aware = false").lid.is_none());
+    }
+
+    #[test]
+    fn the_notifications_setting_reaches_the_daemon() {
+        assert!(display("notifications = true").notices.is_enabled());
+        assert!(!display("notifications = false").notices.is_enabled());
+    }
 }
