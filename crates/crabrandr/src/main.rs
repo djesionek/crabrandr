@@ -114,6 +114,8 @@ fn display_config() -> anyhow::Result<(daemon::DisplayConfig, daemon::MatchConfi
     let lid = LogindLidSource::connect().ok();
     let matching = daemon::MatchConfig {
         debounce: std::time::Duration::from_millis(config.debounce_ms),
+        // A source of its own: waiting for a change blocks it.
+        lid: daemon::watch_lid(config.lid_aware, LogindLidSource::connect),
     };
     let wm = daemon::WmConfig {
         connect: Box::new(|| Ok(Box::new(I3Wm::connect()?) as daemon::Wm)),

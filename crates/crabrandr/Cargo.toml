@@ -25,5 +25,7 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 thiserror = "2"
 
 [dev-dependencies]
+# A private peer-to-peer connection with a fake logind behind it.
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "p2p", "service"] }
 x11rb = { version = "0.14", default-features = false }
 tokio = { version = "1.54.2", features = ["test-util"] }

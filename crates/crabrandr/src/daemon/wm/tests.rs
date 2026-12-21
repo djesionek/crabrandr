@@ -27,7 +27,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::{
-    daemon::{MatchConfig, MatchLoop, PauseState},
+    daemon::{LidChanges, MatchConfig, MatchLoop, PauseState},
     engine::{ApplyRequest, Engine, LayoutSource, SaveResult, Settings, SystemClock},
     protocol::{ApplyParams, Response, Target, TrialApplyParams},
     testutil::{
@@ -290,6 +290,10 @@ struct Daemon {
 impl Daemon {
     /// A docked laptop with profiles for docked and alone, and the daemon's tasks.
     async fn start(wm: ConnectWm) -> Self {
+        Self::start_watching(wm, None).await
+    }
+
+    async fn start_watching(wm: ConnectWm, changes: Option<LidChanges>) -> Self {
         let dir = TempDir::new();
         let display = laptop_only();
         let alone = laptop_only();
@@ -310,7 +314,10 @@ impl Daemon {
         });
         let pause = PauseState::in_memory(events.clone());
         let applies = Applies::start(config, events.clone(), pause.clone()).await;
-        let matching = MatchConfig { debounce: DEBOUNCE };
+        let matching = MatchConfig {
+            debounce: DEBOUNCE,
+            lid: changes,
+        };
         let (looks, _) = mpsc::unbounded_channel();
         tokio::spawn(
             MatchLoop::new(applies.clone(), events.clone(), matching)
@@ -536,6 +543,36 @@ fn a_setup_change_without_a_display_event_restores_before_recording() {
 
         daemon.lid_closed.store(true, SeqCst);
         wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        let expected = WmCommand::MoveWorkspaceToOutput {
+            workspace: "2".to_owned(),
+            output: ConnectorName::new(PANEL),
+        };
+        assert!(wm.commands().contains(&expected), "{:?}", wm.commands());
+    });
+}
+
+#[test]
+fn a_lid_change_stops_recording_until_its_profile_is_restored() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let (lid, changes) = tokio::sync::watch::channel(());
+        let daemon = Daemon::start_watching(wm.connector(), Some(changes)).await;
+        quiet().await;
+        // The closed lid's profile has `2` on the panel.
+        let store = SnapshotStore::new(daemon.dir.path().join("state"));
+        let mut stored = store.load(&daemon.docked).unwrap().unwrap().snapshot;
+        for workspace in &mut stored.workspaces {
+            workspace.monitor = MonitorId::Internal;
+        }
+        store
+            .save(&daemon.closed, &mut StoredSnapshot::new(stored))
+            .unwrap();
+
+        // Neither the display nor i3 says anything: the lid's signal is all there is.
+        daemon.lid_closed.store(true, SeqCst);
+        lid.send(()).unwrap();
         quiet().await;
         let expected = WmCommand::MoveWorkspaceToOutput {
             workspace: "2".to_owned(),

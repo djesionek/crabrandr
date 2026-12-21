@@ -44,6 +44,7 @@ const POLL: Duration = Duration::from_millis(10);
 const QUIET: Duration = Duration::from_secs(10);
 const OPEN: Option<LidReading> = Some(LidReading::Lid(LidState::Open));
 
+mod lid;
 mod rescue;
 mod unknown;
 
@@ -186,6 +187,16 @@ fn three_resolved() -> ResolvedLayout {
 /// Saves `layout` as the profile of the setup `setup` shows, as a user's apply does, and
 /// returns its name.
 fn save_profile(dir: &TempDir, setup: &FakeDisplay, layout: Layout) -> String {
+    save_profile_with(dir, setup, layout, OPEN)
+}
+
+/// [`save_profile`] with the lid as `lid` says.
+fn save_profile_with(
+    dir: &TempDir,
+    setup: &FakeDisplay,
+    layout: Layout,
+    lid: Option<LidReading>,
+) -> String {
     let mut engine = Engine::new(
         dir.path().join("config"),
         dir.path().join("scratch"),
@@ -195,7 +206,7 @@ fn save_profile(dir: &TempDir, setup: &FakeDisplay, layout: Layout) -> String {
     let request = ApplyRequest {
         source: LayoutSource::Layout(layout),
         save: true,
-        lid: OPEN,
+        lid,
     };
     match engine.apply(&mut setup.backend(), &request).unwrap().saved {
         SaveResult::Created(name) => name,
@@ -241,11 +252,28 @@ impl Daemon {
     }
 
     async fn start_with(config: DisplayConfig, pause: PauseState, events: Events) -> Self {
+        Self::launch(config, pause, events, None).await
+    }
+
+    async fn start_watching(config: DisplayConfig, lid: Option<crate::daemon::LidChanges>) -> Self {
+        let events = Events::default();
+        Self::launch(config, PauseState::in_memory(events.clone()), events, lid).await
+    }
+
+    async fn launch(
+        config: DisplayConfig,
+        pause: PauseState,
+        events: Events,
+        lid: Option<crate::daemon::LidChanges>,
+    ) -> Self {
         let (queue, heard) = mpsc::channel(256);
         events.subscribe(queue, Arc::new(Notify::new()));
         let applies = Applies::start(config, events.clone(), pause.clone()).await;
         let (sender, looks) = mpsc::unbounded_channel();
-        let config = MatchConfig { debounce: DEBOUNCE };
+        let config = MatchConfig {
+            debounce: DEBOUNCE,
+            lid,
+        };
         let matching =
             MatchLoop::new(applies.clone(), events, config).observed(Intake::Poll(POLL), sender);
         let task = tokio::spawn(matching.run());

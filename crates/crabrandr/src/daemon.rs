@@ -43,6 +43,7 @@ use tokio::{
 };
 
 mod applies;
+mod lid;
 mod link;
 mod matching;
 mod pause;
@@ -51,6 +52,7 @@ mod wm;
 pub use applies::{
     Applies, AutoApplied, AutoApplyError, Automatic, Connect, DisplayConfig, REVERT_RETRY, ReadLid,
 };
+pub use lid::{LidChanges, watch_lid};
 pub use matching::{MatchConfig, MatchLoop, RETRY_FIRST, RETRY_MAX};
 pub use pause::{ApplyPermit, LookEnd, PauseError, PauseState, Resumed};
 pub use wm::{ConnectWm, Wm, WmConfig, WmLoop};
