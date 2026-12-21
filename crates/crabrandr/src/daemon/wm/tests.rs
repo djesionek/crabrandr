@@ -939,8 +939,8 @@ fn a_users_restore_that_could_not_run_is_dropped_when_the_setup_changes() {
         quiet().await;
         pause(&daemon).await;
 
-        // i3 never shows the outputs of the apply.
-        wm.show(&UNDOCKED, evacuated_state());
+        // i3 shows neither the outputs of the apply nor, later, those of the panel alone.
+        wm.show(&[(PANEL, false), (DOCK, false)], evacuated_state());
         daemon.apply_extended().await;
         quiet().await;
         daemon.display.disconnect(&ConnectorName::new(DOCK));

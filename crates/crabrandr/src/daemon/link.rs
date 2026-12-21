@@ -265,4 +265,28 @@ mod tests {
         display.apply(&extended_resolved()).unwrap();
         assert!(link.settled_at(quiet).unwrap() >= started + APPLY + quiet);
     }
+
+    #[tokio::test]
+    async fn an_apply_of_the_daemons_own_ends_hands_off_without_counting_as_the_users() {
+        let pause = PauseState::in_memory(Events::default());
+        let link = WmLink::new(pause.clone());
+        let mut display = Watched {
+            backend: Box::new(laptop_only().backend()),
+            link: link.clone(),
+        };
+        let setup = Fingerprint::new("a");
+        pause.pause(Duration::ZERO).await.unwrap();
+        link.setup_changed();
+        pause.resume().unwrap();
+        assert!(!link.may_move(&setup), "seen while paused");
+
+        {
+            let _automatic = link.automatically();
+            display.apply(&extended_resolved()).unwrap();
+        }
+        assert!(link.may_move(&setup), "resume's own apply");
+        assert!(!link.unplaced(), "taken for the user's");
+        pause.pause(Duration::ZERO).await.unwrap();
+        assert!(!link.may_move(&setup));
+    }
 }
