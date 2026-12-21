@@ -11,3 +11,20 @@ workspace = true
 [dependencies]
 crabrandr = { path = "../crabrandr" }
 crabrandr-core = { path = "../crabrandr-core" }
+crabrandr-x11 = { path = "../crabrandr-x11" }
+anyhow = "1"
+# Software renderer and X11 only: no GPU stack to build, and crabrandr is an X11 tool.
+# Pinned to the minor version (IMPLEMENTATION §7).
+iced = { version = "~0.14", default-features = false, features = [
+    "crisp",
+    "linux-theme-detection",
+    "tiny-skia",
+    "tokio",
+    "web-colors",
+    "x11",
+] }
+tokio = { version = "1.54.2", features = ["rt"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1.54.2", features = ["rt", "macros"] }
