@@ -25,6 +25,7 @@ use crate::{
     },
     testutil::{
         HANG_GUARD, TempDir, TestDaemon, display_config, extended, extended_resolved, laptop_only,
+        laptop_resolved,
     },
 };
 
@@ -1526,8 +1527,17 @@ fn gate() -> (Gate, mpsc::Receiver<()>, mpsc::Sender<()>) {
 
 /// The display config of a daemon whose first apply waits at `gate`.
 fn gated_config(dir: &TempDir, display: &FakeDisplay, gate: Gate) -> DisplayConfig {
+    gated_config_armed_by(dir, display, Arc::new(Mutex::new(Some(gate))))
+}
+
+/// The display config of a daemon whose next apply waits at the gate in `gate`, if one is
+/// there by then.
+fn gated_config_armed_by(
+    dir: &TempDir,
+    display: &FakeDisplay,
+    gate: Arc<Mutex<Option<Gate>>>,
+) -> DisplayConfig {
     let mut config = display_config(dir.path(), display);
-    let gate = Arc::new(Mutex::new(Some(gate)));
     let display = display.clone();
     config.connect = Box::new(move || {
         Ok(Box::new(Gated {
@@ -1707,6 +1717,70 @@ fn a_shutdown_during_the_first_connection_is_bounded_too() {
     finished
         .recv_timeout(HANG_GUARD)
         .expect("the daemon waits for a connection that hangs");
+    assert!(matches!(
+        TestDaemon::start(&tmp.socket()),
+        Err(StartError::AlreadyRunning(_))
+    ));
+}
+
+/// Starts a trial of the extended layout on the daemon `raw` is connected to.
+fn start_trial(raw: &mut Raw) {
+    raw.send_line(
+        &json!({"id": 2, "method": "trial_apply",
+            "params": {"target": {"kind": "layout", "layout": extended()}, "timeout_secs": 180}})
+        .to_string(),
+    );
+    let answer = raw.recv_raw().expect("no answer to the trial");
+    assert!(answer.contains("timeout_secs"), "{answer}");
+}
+
+#[test]
+fn a_stopping_daemon_takes_the_running_trial_back_before_it_lets_go() {
+    let tmp = TempDir::new();
+    let display = laptop_only();
+    let slot = Arc::new(Mutex::new(None));
+    let config = gated_config_armed_by(&tmp, &display, slot.clone());
+    let mut daemon = TestDaemon::start_with_display(&tmp.socket(), config).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    start_trial(&mut raw);
+    assert_eq!(display.applied(), [extended_resolved()]);
+    let (gate, reached, open) = gate();
+    *slot.lock().unwrap() = Some(gate);
+
+    daemon.begin_stop();
+    reached.recv_timeout(HANG_GUARD).expect("no revert started");
+    assert_still_locked(&tmp.socket());
+    assert!(!daemon.stopped(), "stopped with the revert under way");
+
+    open.send(()).unwrap();
+    daemon.stop();
+    assert_eq!(display.applied(), [extended_resolved(), laptop_resolved()]);
+    assert!(!journal(&tmp).exists());
+    assert!(!tmp.socket().exists());
+}
+
+#[test]
+fn a_second_signal_abandons_the_revert_of_a_trial_and_leaves_its_record() {
+    let tmp = TempDir::new();
+    let display = laptop_only();
+    let slot = Arc::new(Mutex::new(None));
+    let config = gated_config_armed_by(&tmp, &display, slot.clone());
+    // A wait longer than the hang guard: only the second signal can end it in time.
+    let mut daemon =
+        TestDaemon::start_with_shutdown_wait(&tmp.socket(), config, HANG_GUARD * 10).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    start_trial(&mut raw);
+    let (gate, reached, _open) = gate();
+    *slot.lock().unwrap() = Some(gate);
+
+    daemon.begin_stop();
+    reached.recv_timeout(HANG_GUARD).expect("no revert started");
+    daemon.abandon.notify_one();
+    daemon.stop();
+    assert_eq!(display.applied(), [extended_resolved()]);
+    assert!(journal(&tmp).exists(), "the trial has no record");
     assert!(matches!(
         TestDaemon::start(&tmp.socket()),
         Err(StartError::AlreadyRunning(_))

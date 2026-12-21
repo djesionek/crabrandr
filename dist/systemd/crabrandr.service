@@ -22,7 +22,8 @@ Restart=on-failure
 RestartSec=2
 RestartPreventExitStatus=3 4
 SuccessExitStatus=3
-# A stopping daemon waits up to 30 seconds for a running apply. Said here so that a shorter
+# A stopping daemon takes up to 30 seconds to finish a running apply and take back an
+# unconfirmed trial. Said here so that a shorter
 # DefaultTimeoutStopSec of the system does not kill it in the middle.
 TimeoutStopSec=45
 
