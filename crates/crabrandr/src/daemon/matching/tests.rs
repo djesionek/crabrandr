@@ -1060,7 +1060,11 @@ fn resume_soon_after_the_return(after: Duration) {
         display.backend().apply(&mirrored_resolved()).unwrap();
         daemon.no_apply().await;
         display.disconnect(&ConnectorName::new("DP-1"));
-        tokio::time::sleep(after).await;
+        // Even a sleep of no time yields, and the idle runtime then moves its virtual time
+        // on until the loop has heard the return: with no sleep, `resume` comes first.
+        if !after.is_zero() {
+            tokio::time::sleep(after).await;
+        }
         let on_screen = display.applied();
         daemon.pause.resume().unwrap();
         daemon.no_apply().await;
