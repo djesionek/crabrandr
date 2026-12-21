@@ -126,6 +126,7 @@ pub(crate) fn harness() -> Harness {
         socket: Some(dir.path().join("crabrandr.sock")),
         store_root: dir.path().join("config"),
         state_dir: dir.path().join("state"),
+        home: Some(dir.path().join("home")),
         settings: Settings::default(),
         hooks: HooksConfig {
             pre_apply: vec!["before-apply".to_owned()],

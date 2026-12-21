@@ -45,6 +45,8 @@ pub struct Session {
     pub store_root: PathBuf,
     /// Where the engine keeps its record of an apply under way.
     pub state_dir: PathBuf,
+    /// The user's home directory, where ARandR keeps its scripts; `None` when unknown.
+    pub home: Option<PathBuf>,
     pub settings: Settings,
     /// The `[hooks]` table of the configuration (R-DMN-4).
     pub hooks: HooksConfig,
@@ -56,11 +58,16 @@ pub struct Session {
 impl Session {
     /// The session on the X display, with the user's directories and configuration.
     pub fn from_env() -> anyhow::Result<Self> {
-        Self::load(
+        let session = Self::load(
             paths::config_dir_from_env(),
             paths::state_dir_from_env(),
             paths::socket_path_from_env(),
-        )
+        )?;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Ok(Self {
+            home: home.filter(|home| home.is_absolute()),
+            ..session
+        })
     }
 
     /// [`Session::from_env`] with the places given. A configuration that cannot be loaded is
@@ -79,6 +86,7 @@ impl Session {
             hooks: config.hooks,
             store_root,
             state_dir,
+            home: None,
             connect: Box::new(|| {
                 // The error's own line says why; its source would repeat it.
                 let backend =

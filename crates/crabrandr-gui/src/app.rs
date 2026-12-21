@@ -22,6 +22,11 @@
 //! list is read when it is opened, after each change to it and after a trial that may have
 //! changed it.
 //!
+//! # ARandR scripts (R-GUI-5)
+//!
+//! The "Import script…" and "Export script…" buttons show the file dialog ([`scripts`]) in
+//! place of the editor. Neither changes the screen; what went wrong is a dialog.
+//!
 //! [`App::update`] decides what a message does and answers with an [`Effect`]; nothing else
 //! applies anything.
 
@@ -42,7 +47,7 @@ use iced::{
 use crate::{
     chooser::blocking,
     editor::{self, Edit, Editor, Input, Monitor},
-    profiles,
+    profiles, scripts,
     session::{Mode, Session},
     trial::{self, Answer, Control, Ended, Failure, Update},
 };
@@ -97,6 +102,10 @@ pub enum Message {
     Profiles(profiles::Message),
     /// The answer to [`profiles::change`].
     Changed(Result<Vec<String>, String>),
+    /// The "Import script…" and "Export script…" buttons.
+    ShowScripts(scripts::Kind),
+    /// A button or field of the file dialog.
+    Scripts(scripts::Message),
 }
 
 /// What [`App::update`] wants done.
@@ -113,6 +122,8 @@ pub enum Effect {
         seen: Vec<Monitor>,
         entry: profiles::Entry,
     },
+    /// What the file dialog wants: a folder read, or a script imported or exported.
+    Scripts(scripts::Effect),
     /// Read the profile list.
     List,
     /// Change the saved profiles.
@@ -175,6 +186,8 @@ pub struct App {
     /// The list of profiles is shown in place of the editor.
     listing: bool,
     profiles: profiles::Panel,
+    /// The file dialog for ARandR scripts, shown in place of the editor while open.
+    scripts: scripts::Panel,
     /// What the trial asked for last is of, if it was applied from the list.
     keeping: Option<profiles::Entry>,
 }
@@ -199,6 +212,12 @@ impl App {
             closing: false,
             listing: false,
             profiles: profiles::Panel::default(),
+            scripts: scripts::Panel::new(
+                session
+                    .as_ref()
+                    .ok()
+                    .and_then(|session| session.home.as_deref()),
+            ),
             keeping: None,
         }
     }
@@ -221,6 +240,7 @@ impl App {
             Message::Trial(update) => return self.trial_update(update),
             Message::Ask(ask) => return self.ask(ask),
             Message::Escape if self.dialog.is_some() && !self.busy() => self.dialog = None,
+            Message::Escape if self.scripts.kind().is_some() => self.scripts.close(),
             // In the list, without a trial: out of the question, then out of the list.
             Message::Escape if self.listing && !self.busy() => {
                 if !self.profiles.cancel() {
@@ -241,6 +261,12 @@ impl App {
             }
             Message::Listed(listing) => self.profiles.listed(listing),
             Message::Profiles(message) => return self.profiles_update(message),
+            // Opened from the editor's buttons only, which a trial replaces.
+            Message::ShowScripts(kind) if !self.busy() && !self.closing && !self.listing => {
+                return Effect::Scripts(self.scripts.open(kind));
+            }
+            Message::ShowScripts(_) => {}
+            Message::Scripts(message) => return self.scripts_update(message),
             Message::Changed(result) => {
                 self.profiles.changed(result);
                 return if self.closing && !self.busy() {
@@ -290,6 +316,28 @@ impl App {
                     entry,
                 }
             }
+        }
+    }
+
+    fn scripts_update(&mut self, message: scripts::Message) -> Effect {
+        // While the window waits to close, nothing new is started.
+        let starts = matches!(message, scripts::Message::Accept);
+        if starts && self.closing {
+            return Effect::Nothing;
+        }
+        let finishes = self.scripts.working();
+        let effect = self.scripts.update(message);
+        if let Some((title, why)) = self.scripts.take_failure() {
+            self.show(Dialog::new(title, vec![why]));
+            // The window stays, for the failure and the warnings to be read.
+            self.closing = false;
+        }
+        if finishes && !self.scripts.working() && self.closing {
+            return Effect::Exit;
+        }
+        match effect {
+            scripts::Effect::Nothing => Effect::Nothing,
+            effect => Effect::Scripts(effect),
         }
     }
 
@@ -508,7 +556,7 @@ impl App {
     fn close(&mut self) -> Effect {
         self.closing = true;
         match &self.trial {
-            Trial::None if self.profiles.working() => Effect::Nothing,
+            Trial::None if self.profiles.working() || self.scripts.working() => Effect::Nothing,
             Trial::None => Effect::Exit,
             Trial::Starting => Effect::Nothing,
             Trial::Running { .. } => self.ask(Ask::TakeBack),
@@ -534,6 +582,10 @@ impl App {
 
     pub fn profiles(&self) -> &profiles::Panel {
         &self.profiles
+    }
+
+    pub fn scripts(&self) -> &scripts::Panel {
+        &self.scripts
     }
 
     pub fn dialog(&self) -> Option<&Dialog> {
@@ -608,6 +660,8 @@ impl App {
             Trial::None => row![
                 button("Apply").on_press_maybe(self.can_apply().then_some(Message::Apply)),
                 button("Profiles…").on_press(Message::ShowProfiles(true)),
+                button("Import script…").on_press(Message::ShowScripts(scripts::Kind::Import)),
+                button("Export script…").on_press(Message::ShowScripts(scripts::Kind::Export)),
             ]
             .spacing(8)
             .into(),
@@ -618,7 +672,9 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         let notes = self.notes().into_iter().map(|note| text(note).into());
-        let column = if self.listing {
+        let column = if self.scripts.kind().is_some() {
+            column![self.scripts.view().map(Message::Scripts)]
+        } else if self.listing {
             self.list_view()
         } else {
             column![
@@ -750,6 +806,11 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
             ),
             Err(error) => Task::done(Message::Trial(Update::Refused(Failure::plain(error)))),
         },
+        Effect::Scripts(effect) => match session {
+            Ok(session) => scripts::perform(effect, session).map(Message::Scripts),
+            // Without a session there is no display and no store to reach.
+            Err(error) => Task::done(Message::Scripts(effect.refused(error.clone()))),
+        },
         Effect::List => match session {
             Ok(session) => Task::perform(
                 blocking(Arc::clone(session), profiles::list),
@@ -833,6 +894,7 @@ mod tests {
     use crate::session::tests::{fake_daemon, harness};
 
     mod managing;
+    mod scripts;
     mod trial;
 
     fn started() -> App {

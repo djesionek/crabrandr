@@ -76,6 +76,7 @@ fn session_of(h: &Harness) -> Session {
         socket: h.session.socket.clone(),
         store_root: h.session.store_root.clone(),
         state_dir: h.session.state_dir.clone(),
+        home: h.session.home.clone(),
         settings: h.session.settings.clone(),
         hooks: h.session.hooks.clone(),
         connect: Box::new(move || Ok(Box::new(display.backend()))),
