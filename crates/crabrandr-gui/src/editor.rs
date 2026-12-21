@@ -26,8 +26,9 @@ const SNAP: f64 = 12.0;
 /// How far, in canvas pixels, the pointer has to move before a press is a drag, so that a
 /// click moves nothing.
 const DRAG_START: f64 = 3.0;
-/// The furthest from 0,0 a drag takes an output: RandR's positions are 16-bit.
-const FURTHEST: f64 = i16::MAX as f64;
+/// The furthest apart a drag takes two positions, so that a layout starting at 0,0 stays
+/// within RandR's 16-bit positions.
+const FURTHEST: i64 = i16::MAX as i64;
 
 /// One connected monitor as the editor shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +92,15 @@ fn rect(settings: &OutputSettings) -> Rect {
         w,
         h,
     }
+}
+
+/// The coordinate of the dragged output, kept within [`FURTHEST`] of those of all others.
+/// Only it is limited: the others must not move against each other.
+fn within(to: i64, others: impl Iterator<Item = i64> + Clone) -> i64 {
+    let low = others.clone().max().unwrap_or(0) - FURTHEST;
+    let high = others.min().unwrap_or(0) + FURTHEST;
+    // Not `clamp`, which panics on others that are already further apart than that.
+    to.max(low).min(high)
 }
 
 fn position(x: i64, y: i64) -> Position {
@@ -163,23 +173,24 @@ impl Editor {
                 };
                 let mut moving = rects.remove(i);
                 let point = drag.view.point_to_screen(at);
-                let to = |v: f64| v.round().clamp(-FURTHEST, FURTHEST) as i64;
-                moving.x = to(point.0 - drag.grab.0);
-                moving.y = to(point.1 - drag.grab.1);
+                moving.x = (point.0 - drag.grab.0).round() as i64;
+                moving.y = (point.1 - drag.grab.1).round() as i64;
                 if snapping {
                     let threshold = (SNAP / drag.view.scale).round() as i64;
                     (moving.x, moving.y) = snap(moving, &rects, threshold);
                 }
-                self.move_to(drag.monitor, position(moving.x, moving.y));
+                let to = position(
+                    within(moving.x, rects.iter().map(|r| r.x)),
+                    within(moving.y, rects.iter().map(|r| r.y)),
+                );
+                self.move_to(drag.monitor, to);
             }
             Input::Release => {
                 if self.drag.take().is_some_and(|drag| drag.started) {
                     let (monitors, rects) = self.placed();
                     let (x, y) = origin(&rects);
-                    // Shifting can take another output past the limit again.
-                    let shifted = |v: i64| v.min(FURTHEST as i64);
                     for (monitor, rect) in monitors.into_iter().zip(rects) {
-                        let to = position(shifted(rect.x - x), shifted(rect.y - y));
+                        let to = position(rect.x - x, rect.y - y);
                         self.move_to(monitor, to);
                     }
                 }

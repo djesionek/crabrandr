@@ -358,6 +358,236 @@ fn shifting_back_to_0_0_keeps_within_what_randr_can_address() {
     assert_eq!((a.0, b.0), (0, 32767));
 }
 
+#[test]
+fn dragging_one_output_far_away_twice_leaves_the_others_as_they_were() {
+    let mut editor = editor([on("A", 0, 0), on("B", 1920, 0), on("C", 3840, 0)]);
+    for _ in 0..2 {
+        let a = positions(&editor)[0];
+        let at = on_canvas(&editor, (f64::from(a.0) + 960.0, f64::from(a.1) + 540.0));
+        editor.update(Input::Press { at, canvas: CANVAS });
+        editor.update(Input::Move {
+            at: (-1500.0, at.1),
+            snap: false,
+        });
+        editor.update(Input::Release);
+        let [a, b, c] = positions(&editor)[..] else {
+            panic!()
+        };
+        assert_eq!(
+            (a.0, c.0 - b.0, c.1 - b.1),
+            (0, 1920, 0),
+            "{a:?} {b:?} {c:?}"
+        );
+        assert!(c.0 <= 32767);
+    }
+}
+
+/// xorshift64: the same layouts and drags on every run.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    fn between(&mut self, from: i64, to: i64) -> i64 {
+        from + self.below((to - from + 1) as u64) as i64
+    }
+}
+
+/// One to five outputs, some off, in a layout that starts at 0,0: near each other, so that
+/// they overlap and mirror often, or as far apart as positions go.
+fn random_monitors(random: &mut Random) -> Vec<Monitor> {
+    let far = random.below(4) == 0;
+    let mut monitors: Vec<Monitor> = (0..random.between(1, 5))
+        .map(|i| {
+            let (w, h) = [(1920, 1080), (1280, 1024), (3840, 2160)][random.below(3) as usize];
+            let place = |random: &mut Random| {
+                let v = if far {
+                    [0, 1920, 30000, 32767][random.below(4) as usize]
+                } else {
+                    random.between(0, 4) * 960
+                };
+                v as i32
+            };
+            let config = if i > 0 && random.below(6) == 0 {
+                OutputConfig::Disabled
+            } else {
+                OutputConfig::Enabled(settings(place(random), place(random), w, h))
+            };
+            monitor(&format!("DP-{i}"), config)
+        })
+        .collect();
+    let (x, y) = origin(&editor(monitors.clone()).placed().1);
+    for monitor in &mut monitors {
+        if let OutputConfig::Enabled(settings) = &mut monitor.config {
+            settings.position.x -= x as i32;
+            settings.position.y -= y as i32;
+        }
+    }
+    monitors
+}
+
+/// Anywhere on or around the canvas, now and then very far out.
+fn random_pointer(random: &mut Random) -> (f64, f64) {
+    let far = if random.below(5) == 0 { 1000 } else { 1 };
+    (
+        (random.between(-1600, 2400) * far) as f64,
+        (random.between(-1000, 1500) * far) as f64,
+    )
+}
+
+/// A screen point inside one of the outputs, whichever is seen there.
+fn random_grab(random: &mut Random, rects: &[Rect]) -> (f64, f64) {
+    let r = rects[random.below(rects.len() as u64) as usize];
+    (
+        (r.x + random.between(0, r.w - 1)) as f64 + 0.5,
+        (r.y + random.between(0, r.h - 1)) as f64 + 0.5,
+    )
+}
+
+/// Every pair sharing screen pixels is named under the canvas.
+fn assert_no_unreported_overlap(editor: &Editor) {
+    let (monitors, rects) = editor.placed();
+    let notes = editor.notes();
+    for a in 0..rects.len() {
+        for b in a + 1..rects.len() {
+            let Some(area) = rects[a].intersection(rects[b]) else {
+                continue;
+            };
+            let name = |i: usize| &editor.monitors[monitors[i]].connector;
+            let note = if rects[a] == rects[b] {
+                format!("Mirrored: {} and {}", name(a), name(b))
+            } else {
+                format!(
+                    "Overlap: {} and {} share {}x{} pixels",
+                    name(a),
+                    name(b),
+                    area.w,
+                    area.h
+                )
+            };
+            assert!(notes.contains(&note), "{note} not in {notes:?}");
+        }
+    }
+}
+
+/// Every monitor but the dragged one keeps all its settings, and they all move by the same
+/// amount.
+fn assert_only_moved_together(before: &[Monitor], after: &[Monitor], dragged: usize) {
+    let mut shift = None;
+    for (i, (was, is)) in before.iter().zip(after).enumerate() {
+        let (Some(was_on), Some(is_on)) = (was.config.settings(), is.config.settings()) else {
+            assert_eq!(was, is);
+            continue;
+        };
+        let mut unmoved = *is_on;
+        unmoved.position = was_on.position;
+        assert_eq!(&unmoved, was_on);
+        if i != dragged {
+            let by = (
+                is_on.position.x - was_on.position.x,
+                is_on.position.y - was_on.position.y,
+            );
+            assert_eq!(*shift.get_or_insert(by), by, "{before:?} {after:?}");
+        }
+    }
+}
+
+/// Drags the monitor back to where it was among the others, if any of it can be seen.
+fn drag_back(editor: &mut Editor, before: &[Monitor], dragged: usize) -> bool {
+    let (monitors, rects) = editor.placed();
+    let i = monitors.iter().position(|&m| m == dragged).unwrap();
+    let r = rects[i];
+    let grab = (1..8)
+        .flat_map(|x| (1..8).map(move |y| (r.x + r.w * x / 8, r.y + r.h * y / 8)))
+        // Between pixels, so that rounding cannot carry the point onto an edge.
+        .map(|(x, y)| (x as f64 + 0.5, y as f64 + 0.5))
+        .find(|&point| hit(&rects, point) == Some(i));
+    let Some(grab) = grab else { return false };
+    let was = |m: usize| before[m].config.settings().unwrap().position;
+    // Where it has to go, measured from any other output.
+    let to = monitors.iter().position(|&m| m != dragged).map(|j| {
+        let other = monitors[j];
+        (
+            rects[j].x + i64::from(was(dragged).x - was(other).x),
+            rects[j].y + i64::from(was(dragged).y - was(other).y),
+        )
+    });
+    let Some(to) = to else { return false };
+    let at = on_canvas(editor, grab);
+    let target = on_canvas(
+        editor,
+        (grab.0 + (to.0 - r.x) as f64, grab.1 + (to.1 - r.y) as f64),
+    );
+    editor.update(Input::Press { at, canvas: CANVAS });
+    // Far off first, so that a short way back still counts as a drag.
+    for at in [(at.0 + 100.0, at.1), target] {
+        editor.update(Input::Move { at, snap: false });
+    }
+    editor.update(Input::Release);
+    true
+}
+
+#[test]
+fn random_drags_move_only_the_dragged_output_and_hide_no_overlap() {
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let mut returned = 0;
+    for _ in 0..2000 {
+        let mut kept = editor(random_monitors(&mut random));
+        for _ in 0..6 {
+            let before = kept.monitors.clone();
+            let grab = random_grab(&mut random, &kept.placed().1);
+            let at = on_canvas(&kept, grab);
+
+            // There and back in one drag.
+            let mut there = editor(before.clone());
+            there.update(Input::Press { at, canvas: CANVAS });
+            for to in [random_pointer(&mut random), at] {
+                there.update(Input::Move {
+                    at: to,
+                    snap: false,
+                });
+            }
+            there.update(Input::Release);
+            assert_eq!(there.monitors, before);
+
+            kept.update(Input::Press { at, canvas: CANVAS });
+            let dragged = kept.drag.unwrap().monitor;
+            let snap = random.below(2) == 0;
+            for _ in 0..random.between(1, 3) {
+                let at = random_pointer(&mut random);
+                kept.update(Input::Move { at, snap });
+                assert_only_moved_together(&before, &kept.monitors, dragged);
+                assert_no_unreported_overlap(&kept);
+            }
+            kept.update(Input::Release);
+            assert_only_moved_together(&before, &kept.monitors, dragged);
+            assert_no_unreported_overlap(&kept);
+            // `Position` holds integers; they also have to be ones RandR takes.
+            let after = positions(&kept);
+            assert!(
+                after
+                    .iter()
+                    .all(|&(x, y)| (0..=32767).contains(&x) && (0..=32767).contains(&y)),
+                "{after:?}"
+            );
+            assert_eq!(origin(&kept.placed().1), (0, 0));
+
+            // And back in a second drag, on the refitted canvas.
+            let mut back = editor(kept.monitors.clone());
+            if drag_back(&mut back, &before, dragged) {
+                assert_eq!(back.monitors, before);
+                returned += 1;
+            }
+        }
+    }
+    assert!(returned > 5000, "{returned}");
+}
+
 const BOUNDS: Rectangle = Rectangle {
     x: 16.0,
     y: 40.0,
