@@ -2347,7 +2347,7 @@ mod matching {
         f.display.disconnect(&connector("DP-1"));
         let attempt = f.apply_matching(None);
         assert!(
-            matches!(&attempt.result, Ok(Matched::Unknown { unreadable }) if unreadable.is_empty()),
+            matches!(&attempt.result, Ok(Matched::Unknown { unreadable, .. }) if unreadable.is_empty()),
             "{attempt:?}"
         );
         assert_eq!(attempt.fingerprint(), Some(&f.fingerprint()));

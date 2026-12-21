@@ -190,7 +190,7 @@ Events, `{"event": "<name>", ...}`:
 | Event | Fields | Sent when |
 |---|---|---|
 | `setup_changed` | `setup` (as in `status`) | The loop looked at the setup after a debounced change (or for the first time) and its fingerprint is not the one `status` showed. One per settled change, sent before the daemon's own `applied` for it; never for a layout change on the same setup, such as the daemon's own applies. During a trial it waits until the trial has ended |
-| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request; for `daemon`, the profile of the setup it applied) | A layout was applied (`daemon`: by the daemon itself, never while paused) |
+| `applied` | `by` (`daemon`, `client`, `external`), `profile` (string or null: the profile named in the request; for `daemon`, the profile of the setup it applied, null for the preset of an unknown setup) | A layout was applied (`daemon`: by the daemon itself, never while paused) |
 | `apply_failed` | `message`, and the fields of an apply failure (below) | An apply failed. Not sent when the daemon's own look failed before any apply started (the display or the profiles could not be read, or the profile's layout does not fit the setup): that is only logged |
 | `trial_started` | `timeout_secs` | A trial began |
 | `trial_ended` | `outcome` (`confirmed`, `reverted`, `timed_out`, `revert_failed`), `message` (only with `revert_failed`: why the trial could not be taken back) | A trial ended (`reverted`, `timed_out`: the layout before it is back; `revert_failed`: it was to be taken back, but its layout is still shown, unsaved) |
@@ -231,6 +231,9 @@ descriptors while accepting, it logs the failure, waits 100 ms and keeps serving
 
 The daemon answers every method above. The match-and-apply loop (M2-05) fills `setup` in
 `status`, sends `setup_changed`, and applies the matching profile by itself (`applied` by
-`daemon`); a setup without a profile gets nothing yet (M2-08). Requests to apply send
+`daemon`); a setup without a profile gets the preset of `on_unknown_setup = "preset:<name>"`
+(`applied` by `daemon` with `profile: null`) and nothing otherwise, as there is no chooser to
+open yet (R-DMN-2). If no output is lit then, the daemon switches one on (SPEC §7 case 7,
+not while paused), with no event. Requests to apply send
 `applied`, `apply_failed`, `trial_started` and `trial_ended`; `pause` and `resume` send
 `paused` and `resumed`.

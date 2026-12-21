@@ -46,7 +46,7 @@ use std::{
 use crate::hooks::{HookContext, HookEvent, HookExec, ProcessRunner};
 use crabrandr_core::{
     backend::{ApplyError, BackendError, DisplayBackend},
-    config::{Config, HooksConfig},
+    config::{Config, HooksConfig, OnUnknownSetup},
     fingerprint::SetupFingerprint,
     identity::{MonitorIdentity, identify},
     lid::LidReading,
@@ -54,6 +54,7 @@ use crabrandr_core::{
         Connection, ConnectorName, Fingerprint, Hooks, Layout, Output, OutputConfig, Profile,
         ResolveError, ResolvedLayout, SetupError,
     },
+    preset::{self, Preset, PresetError, PresetMonitor},
     recovery::{self, ApplyJournal, ApplyRecord, Decision, JournalError, RecordKind},
     store::{Collection, Fallback, Listing, ProfileStore, StoreError, Stored, generated_name},
     trial::{Trial, TrialError},
@@ -85,6 +86,9 @@ pub struct Settings {
     pub auto_save: bool,
     /// Whether the lid state is part of the fingerprint (R-PROF-3).
     pub lid_aware: bool,
+    /// What [`Engine::apply_matching_gated`] does with a setup no profile matches
+    /// (R-DMN-2).
+    pub on_unknown_setup: OnUnknownSetup,
     /// How long a trial waits for a confirmation. Shorter values count as
     /// [`MIN_CONFIRM_TIMEOUT`].
     pub confirm_timeout: Duration,
@@ -95,6 +99,7 @@ impl Settings {
         Self {
             auto_save: config.auto_save,
             lid_aware: config.lid_aware,
+            on_unknown_setup: config.on_unknown_setup.clone(),
             confirm_timeout: Duration::from_secs(config.confirm_timeout_s),
         }
     }
@@ -251,14 +256,43 @@ pub enum Matched {
     },
     /// The profile's layout is on screen already (R-DMN-3); no hook ran.
     AlreadyShown { profile: String },
-    /// No profile matches the setup. `unreadable` names the profile files that could not
-    /// be read: one of them may be this setup's.
-    Unknown { unreadable: Vec<String> },
+    /// No profile matches the setup and no layout is applied for it; `fallback` says why.
+    /// `unreadable` names the profile files that could not be read: one of them may be
+    /// this setup's.
+    Unknown {
+        unreadable: Vec<String>,
+        fallback: NoLayout,
+    },
+    /// No profile matches the setup, and the layout of the preset to use then is on
+    /// screen already; no hook ran.
+    PresetShown { preset: Preset },
     /// The setup is the one the caller said it last saw; no hook ran.
     SameSetup,
     /// The setup changed while the `pre_apply` hooks ran, so `profile` no longer matched
     /// it and was not applied.
     SetupChanged { profile: String },
+    /// Like [`SetupChanged`](Self::SetupChanged), for the preset of an unknown setup.
+    SetupChangedBeforePreset { preset: Preset },
+}
+
+/// Why nothing is applied to a setup no profile matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoLayout {
+    /// `on_unknown_setup = "nothing"`.
+    Nothing,
+    /// `on_unknown_setup = "chooser"`, and there is no chooser the engine could open.
+    NoChooser,
+    /// A preset is configured, but a profile file cannot be read and might be this
+    /// setup's (see [`Matched::Unknown`]).
+    UnreadableProfiles,
+    /// The preset cannot be generated for this setup.
+    PresetRefused { preset: Preset, error: PresetError },
+}
+
+/// What [`Engine::apply_matching_gated`] sets out to apply.
+enum Wanted {
+    Profile(String),
+    Preset(Preset),
 }
 
 /// What [`Engine::apply_matching_gated`] found and did.
@@ -602,14 +636,15 @@ impl Engine {
         self.apply_through_gate(backend, request, &prepared, gate)
     }
 
-    /// Applies the profile that matches the setup on screen, as the daemon does by itself
-    /// on start and on a setup change (R-DMN-1), without saving it. It applies nothing, and
-    /// runs no hook, when no profile matches, when the setup is the one with the
+    /// Applies the profile that matches the setup on screen, or, when none does, what
+    /// [`Settings::on_unknown_setup`] says (a preset, R-DMN-2), as the daemon does by
+    /// itself on start and on a setup change (R-DMN-1), without saving it. It applies
+    /// nothing, and runs no hook, when no profile matches and no preset can be used, when the setup is the one with the
     /// fingerprint `unchanged_from` (a layout change, not a setup change), when the
-    /// profile's layout is already on screen (R-DMN-3), or when `held_back` says the daemon
+    /// layout to apply is already on screen (R-DMN-3), or when `held_back` says the daemon
     /// is paused ([`EngineError::NotStarted`], R-DMN-5). The `pre_apply` hooks may change
-    /// the setup: if the fingerprint is not the profile's afterwards, nothing is applied
-    /// either ([`Matched::SetupChanged`]). Otherwise it goes on as
+    /// the setup: if the fingerprint is not the same afterwards, nothing is applied either
+    /// ([`Matched::SetupChanged`], [`Matched::SetupChangedBeforePreset`]). Otherwise it goes on as
     /// [`apply_gated`](Self::apply_gated) does: `gate`, taken right before the apply, is the
     /// real check, as a pause may come while the hooks run.
     ///
@@ -649,7 +684,7 @@ impl Engine {
         }
         let outputs = backend.query().map_err(EngineError::Query)?;
         let (setup, _) = fingerprint(&outputs, lid, self.settings.lid_aware)?;
-        let fingerprint = setup.fingerprint;
+        let fingerprint = setup.fingerprint.clone();
         let mut connectors: Vec<ConnectorName> = outputs
             .iter()
             .filter(|output| output.connection == Connection::Connected)
@@ -674,19 +709,36 @@ impl Engine {
             return Ok(Matched::SameSetup);
         }
         let listing = listing.map_err(EngineError::Source)?;
-        let Some(profile) = profile else {
-            return Ok(Matched::Unknown {
-                unreadable: listing.problems.into_iter().map(|(name, _)| name).collect(),
-            });
+        let wanted = match profile {
+            Some(profile) => Wanted::Profile(profile),
+            None => {
+                let unreadable = listing.problems.into_iter().map(|(name, _)| name).collect();
+                let fallback = match self.settings.on_unknown_setup {
+                    OnUnknownSetup::Preset(preset) => Ok(preset),
+                    OnUnknownSetup::Nothing => Err(NoLayout::Nothing),
+                    OnUnknownSetup::Chooser => Err(NoLayout::NoChooser),
+                };
+                match fallback {
+                    Ok(preset) => Wanted::Preset(preset),
+                    Err(fallback) => {
+                        return Ok(Matched::Unknown {
+                            unreadable,
+                            fallback,
+                        });
+                    }
+                }
+            }
         };
-        let request = ApplyRequest {
-            source: LayoutSource::Profile(profile.clone()),
-            save: false,
-            lid,
+        let mut request = match self.request_for(&wanted, &outputs, lid)? {
+            Ok(request) => request,
+            Err(unknown) => return Ok(unknown),
         };
         let mut prepared = self.prepare_for(&outputs, &request)?;
         if recovery::shows(&outputs, &prepared.target) {
-            return Ok(Matched::AlreadyShown { profile });
+            return Ok(match wanted {
+                Wanted::Profile(profile) => Matched::AlreadyShown { profile },
+                Wanted::Preset(preset) => Matched::PresetShown { preset },
+            });
         }
         if held_back() {
             return Err(EngineError::NotStarted);
@@ -699,8 +751,17 @@ impl Engine {
             let outputs = backend.query().map_err(EngineError::Query)?;
             let (now, _) = self::fingerprint(&outputs, lid, self.settings.lid_aware)?;
             if now.fingerprint != fingerprint {
-                return Ok(Matched::SetupChanged { profile });
+                return Ok(match wanted {
+                    Wanted::Profile(profile) => Matched::SetupChanged { profile },
+                    Wanted::Preset(preset) => Matched::SetupChangedBeforePreset { preset },
+                });
             }
+            // The hooks may have changed what the monitors offer, or the profile files: a
+            // preset is checked and made anew.
+            request = match self.request_for(&wanted, &outputs, lid)? {
+                Ok(request) => request,
+                Err(unknown) => return Ok(unknown),
+            };
             prepared = self.prepare_for(&outputs, &request)?;
         }
         let mut started = false;
@@ -712,7 +773,10 @@ impl Engine {
         let applied = self.apply_through_gate(backend, &request, &prepared, gate);
         attempt.started = started;
         Ok(Matched::Applied {
-            profile: Some(profile),
+            profile: match wanted {
+                Wanted::Profile(profile) => Some(profile),
+                Wanted::Preset(_) => None,
+            },
             applied: applied?,
         })
     }
@@ -750,6 +814,66 @@ impl Engine {
             .choose(fingerprint, name)
             .err()
             .map(|error| RecordProblem::NotRemembered(error.to_string()))
+    }
+
+    /// The apply of what is `wanted` for `outputs`, never saved. `Err` in the `Ok` is the
+    /// answer when there is nothing to apply: the preset is refused for these monitors, or
+    /// a profile file cannot be read.
+    fn request_for(
+        &self,
+        wanted: &Wanted,
+        outputs: &[Output],
+        lid: Option<LidReading>,
+    ) -> Result<Result<ApplyRequest, Matched>, EngineError> {
+        let source = match wanted {
+            Wanted::Profile(name) => LayoutSource::Profile(name.clone()),
+            Wanted::Preset(preset) => {
+                let listing = self.store.profiles().list().map_err(EngineError::Source)?;
+                if !listing.problems.is_empty() {
+                    return Ok(Err(Matched::Unknown {
+                        unreadable: listing.problems.into_iter().map(|(name, _)| name).collect(),
+                        fallback: NoLayout::UnreadableProfiles,
+                    }));
+                }
+                let (setup, _) = fingerprint(outputs, lid, self.settings.lid_aware)?;
+                // In the order `crabrandr preset` uses: by connector.
+                let mut connected: Vec<&Output> = outputs
+                    .iter()
+                    .filter(|output| output.connection == Connection::Connected)
+                    .collect();
+                connected.sort_by(|a, b| a.connector.cmp(&b.connector));
+                let monitors: Vec<PresetMonitor> = connected
+                    .into_iter()
+                    .map(|output| PresetMonitor {
+                        monitor: setup
+                            .setup
+                            .monitor_of(&output.connector)
+                            .expect("every connected output is in the setup")
+                            .clone(),
+                        internal: output.connector.is_internal(),
+                        modes: output.modes.clone(),
+                        preferred_mode: output.preferred_mode,
+                    })
+                    .collect();
+                match preset::generate(*preset, &monitors, lid) {
+                    Ok(layout) => LayoutSource::Layout(layout),
+                    Err(error) => {
+                        return Ok(Err(Matched::Unknown {
+                            unreadable: Vec::new(),
+                            fallback: NoLayout::PresetRefused {
+                                preset: *preset,
+                                error,
+                            },
+                        }));
+                    }
+                }
+            }
+        };
+        Ok(Ok(ApplyRequest {
+            source,
+            save: false,
+            lid,
+        }))
     }
 
     /// The end of every gated apply: `gate`, the apply, the `post_apply` hooks.
@@ -1020,6 +1144,24 @@ impl Engine {
             rescue,
             record_problem,
         })
+    }
+
+    /// The check for a dark screen (SPEC §7 case 7) as the daemon makes it after a look
+    /// that applies nothing: when no connected output is lit, `gate` is asked for leave and
+    /// one output is switched on. A refusal is [`EngineError::NotStarted`]. `gate` is not
+    /// called while an output is lit.
+    pub fn rescue_gated<G>(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+        gate: impl FnOnce() -> Option<G>,
+    ) -> Result<Option<Rescue>, EngineError> {
+        let outputs = backend.query().map_err(EngineError::Query)?;
+        if recovery::rescue_layout(&outputs, lid).is_none() {
+            return Ok(None);
+        }
+        let _held = gate().ok_or(EngineError::NotStarted)?;
+        self.rescue(backend, lid)
     }
 
     /// Queries, and switches one output on if no connected output is (SPEC §7 case 7).

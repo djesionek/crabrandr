@@ -33,8 +33,8 @@
 //! is owed once the daemon is resumed (R-DMN-5). It keeps the fingerprint of the setup
 //! whose layout on screen the user has settled on (`settled`): the setup last looked at
 //! when the daemon was paused, then the setup of every apply the user made while paused
-//! ([`PauseState::chosen`]), and of every look that found the profile's layout already
-//! shown or no profile at all ([`PauseState::looked`]). A refused look is owed only when
+//! ([`PauseState::chosen`]), and of every look that found the layout to apply already
+//! shown or nothing to apply ([`PauseState::looked`]). A refused look is owed only when
 //! its setup is not that one; whatever settles a setup forgets what was owed. The file
 //! keeps the settled fingerprint next to the time, unless a look is owed then, so a
 //! daemon restarted while paused owes its first look only if the setup differs from it.
@@ -88,7 +88,7 @@ impl Inner {
 pub enum LookEnd {
     /// The pause refused its apply.
     Refused,
-    /// The profile's layout is shown already, or no profile matches: nothing to apply.
+    /// The layout to apply is shown already, or there is none for the setup.
     Settled,
     /// Anything else.
     Other,

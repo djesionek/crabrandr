@@ -534,7 +534,8 @@ pub enum AutoApplyError {
 /// What an apply the daemon starts by itself applies ([`Applies::apply_automatic`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Automatic {
-    /// The profile that matches the setup on screen, unless the setup is the one with the
+    /// The profile that matches the setup on screen, or the preset for an unknown setup
+    /// (R-DMN-2), unless the setup is the one with the
     /// fingerprint `unchanged_from`: see [`Engine::apply_matching_gated`]. Never saved.
     Matching { unchanged_from: Option<Fingerprint> },
     /// A layout given by the caller.
@@ -810,16 +811,38 @@ impl Applies {
                     result,
                 } = attempt;
                 worker.check_connection(&result);
+                // Nothing is applied to this setup; it must not be left dark for that.
+                let mut dark_and_paused = false;
+                if matches!(result, Ok(Matched::Unknown { .. })) {
+                    let (engine, backend) = worker.parts();
+                    let rescued = engine.rescue_gated(backend, lid, || pause.permit());
+                    worker.check_connection(&rescued);
+                    match rescued {
+                        Ok(None) => {}
+                        Ok(Some(rescue)) => {
+                            tracing::warn!(?rescue, "no output was lit");
+                            worker.forget_last_trial(&Ok::<_, EngineError>(()));
+                        }
+                        Err(EngineError::NotStarted) => dark_and_paused = true,
+                        Err(error) => {
+                            tracing::error!(%error, "cannot check that an output is lit");
+                        }
+                    }
+                }
                 // Only an apply may have changed the screen.
                 if !matches!(&result, Ok(matched) if !matches!(matched, Matched::Applied { .. })) {
                     worker.forget_last_trial(&result);
                 }
                 if let Some(setup) = setup.as_ref().filter(|_| looked) {
                     let end = match &result {
+                        // Owed on resume, like any apply the pause held back.
+                        _ if dark_and_paused => LookEnd::Refused,
                         Err(EngineError::NotStarted) => LookEnd::Refused,
-                        Ok(Matched::AlreadyShown { .. } | Matched::Unknown { .. }) => {
-                            LookEnd::Settled
-                        }
+                        Ok(
+                            Matched::AlreadyShown { .. }
+                            | Matched::PresetShown { .. }
+                            | Matched::Unknown { .. },
+                        ) => LookEnd::Settled,
                         _ => LookEnd::Other,
                     };
                     pause.looked(&setup.fingerprint.to_string(), end);
