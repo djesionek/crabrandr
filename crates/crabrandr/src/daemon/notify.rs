@@ -8,7 +8,8 @@
 //! unreachable display is only logged.
 //!
 //! Each cause is told once: the same failure of the same profile on the same setup again is
-//! not, until that setup has got its layout.
+//! not, until that setup has got its layout, by the daemon or by a client. A notice that
+//! surely was not shown does not count as told.
 //!
 //! The daemon never waits for the notification service. A notice goes into a bounded queue
 //! that a thread of its own empties; when the service does not answer and the queue is
@@ -19,13 +20,14 @@ use std::{
     collections::{HashMap, HashSet},
     mem,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
     time::Duration,
 };
 
+use tokio::time::timeout;
 use zbus::{Connection, Variant, connection};
 
 use super::applies::connection_lost;
@@ -38,7 +40,8 @@ use crate::{
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
-/// How long a call to the notification service may stay unanswered.
+/// How long connecting to the notification service, and then its answer to a notice, may
+/// take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many notices may wait for the service.
@@ -49,10 +52,12 @@ const QUEUE: usize = 16;
 pub(crate) struct Notice {
     pub(crate) summary: String,
     pub(crate) body: String,
+    /// Forgotten again when the notice surely was not shown.
+    cause: Option<Cause>,
 }
 
 /// A cause already told.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Cause {
     setup: Option<String>,
     profile: Option<String>,
@@ -60,12 +65,11 @@ struct Cause {
     kind: String,
 }
 
-#[derive(Default)]
-struct Told {
-    causes: HashSet<Cause>,
-    /// The unreadable profile files last seen.
-    unreadable: Vec<String>,
-}
+/// The causes already told.
+type Told = Arc<Mutex<HashSet<Cause>>>;
+
+/// How the kind of a cause begins when profile files cannot be read.
+const UNREADABLE: &str = "unreadable";
 
 /// Where the daemon reports its failures. Cloning gives another handle to the same queue
 /// and memory of what was told. The default tells nobody.
@@ -74,7 +78,7 @@ pub struct Notices(Option<Arc<Inner>>);
 
 struct Inner {
     queue: SyncSender<Notice>,
-    told: Mutex<Told>,
+    told: Told,
 }
 
 impl Notices {
@@ -92,9 +96,14 @@ impl Notices {
             return Self::default();
         }
         let (notices, queue) = Self::queued();
+        let told = notices
+            .0
+            .as_ref()
+            .map(|inner| inner.told.clone())
+            .unwrap_or_default();
         let spawned = thread::Builder::new()
             .name("crabrandr-notify".to_owned())
-            .spawn(move || deliver(&queue, connect));
+            .spawn(move || deliver(&queue, &told, connect));
         if let Err(error) = spawned {
             tracing::warn!(%error, "cannot start the thread for desktop notifications");
         }
@@ -106,7 +115,7 @@ impl Notices {
         let (queue, received) = mpsc::sync_channel(QUEUE);
         let inner = Inner {
             queue,
-            told: Mutex::default(),
+            told: Told::default(),
         };
         (Self(Some(Arc::new(inner))), received)
     }
@@ -126,7 +135,7 @@ impl Notices {
             .as_ref()
             .and_then(|seen| seen.profile.as_deref())
             .or(named);
-        let mut told = inner.told.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut told = lock(&inner.told);
 
         if let Some(error) = &attempt.unavailable {
             let notice = not_applied(profile, error_message(error));
@@ -142,25 +151,29 @@ impl Notices {
                 | Matched::PresetShown { .. },
             ) if attempt.unavailable.is_none() => {
                 // The setup has its layout: the next failure on it is news.
-                told.causes
-                    .retain(|cause| cause.setup.is_some() && cause.setup != setup);
+                forget(&mut told, setup.as_deref());
             }
             Ok(Matched::Unknown {
                 unreadable,
                 fallback,
             }) => {
-                if *unreadable != told.unreadable {
-                    told.unreadable.clone_from(unreadable);
-                    if !unreadable.is_empty() {
-                        let files: Vec<String> = unreadable
-                            .iter()
-                            .map(|name| format!("`{name}.toml`"))
-                            .collect();
-                        inner.send(Notice {
-                            summary: "No profile was applied".to_owned(),
-                            body: format!("Cannot read {}", files.join(", ")),
-                        });
-                    }
+                if unreadable.is_empty() {
+                    // Readable again: broken once more, they are news.
+                    told.retain(|cause| {
+                        cause.setup != setup || !cause.kind.starts_with(UNREADABLE)
+                    });
+                } else {
+                    let files: Vec<String> = unreadable
+                        .iter()
+                        .map(|name| format!("`{name}.toml`"))
+                        .collect();
+                    let notice = Notice {
+                        summary: "No profile was applied".to_owned(),
+                        body: format!("Cannot read {}", files.join(", ")),
+                        cause: None,
+                    };
+                    let kind = format!("{UNREADABLE} {unreadable:?}");
+                    inner.tell(&mut told, &setup, None, &kind, notice);
                 }
                 if let NoLayout::PresetRefused { preset, error } = fallback {
                     let notice = not_applied(
@@ -174,13 +187,21 @@ impl Notices {
             // Not failures: paused, or a trial runs.
             Err(EngineError::NotStarted | EngineError::TrialInProgress) => {}
             // The layout is on screen.
-            Err(EngineError::Save(_)) => {}
+            Err(EngineError::Save(_)) => forget(&mut told, setup.as_deref()),
             // The loop connects again; there may be no screen to show anything on.
             Err(error) if connection_lost(error) => {}
             Err(error) => {
                 let notice = not_applied(profile, error_message(error));
                 inner.tell(&mut told, &setup, profile, &kind(error), notice);
             }
+        }
+    }
+
+    /// The setup with the fingerprint `setup` has got a layout that a client asked for:
+    /// the next failure on it is news.
+    pub(super) fn laid_out(&self, setup: &str) {
+        if let Some(inner) = &self.0 {
+            forget(&mut lock(&inner.told), Some(setup));
         }
     }
 
@@ -191,6 +212,7 @@ impl Notices {
             inner.send(Notice {
                 summary: "The trial layout could not be taken back".to_owned(),
                 body: why.to_owned(),
+                cause: None,
             });
         }
     }
@@ -200,28 +222,42 @@ impl Inner {
     /// Sends `notice` unless its cause was told.
     fn tell(
         &self,
-        told: &mut Told,
+        told: &mut HashSet<Cause>,
         setup: &Option<String>,
         profile: Option<&str>,
         kind: &str,
-        notice: Notice,
+        mut notice: Notice,
     ) {
         let cause = Cause {
             setup: setup.clone(),
             profile: profile.map(str::to_owned),
             kind: kind.to_owned(),
         };
-        if told.causes.insert(cause) {
-            self.send(notice);
+        if told.insert(cause.clone()) {
+            notice.cause = Some(cause.clone());
+            if !self.send(notice) {
+                told.remove(&cause);
+            }
         }
     }
 
-    /// Queues `notice` without waiting.
-    fn send(&self, notice: Notice) {
-        if let Err(error) = self.queue.try_send(notice) {
+    /// Queues `notice` without waiting. Returns whether there was room.
+    fn send(&self, notice: Notice) -> bool {
+        let sent = self.queue.try_send(notice);
+        if let Err(error) = &sent {
             tracing::debug!(%error, "a desktop notification is dropped");
         }
+        sent.is_ok()
     }
+}
+
+fn lock(told: &Told) -> MutexGuard<'_, HashSet<Cause>> {
+    told.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Forgets the causes of `setup`, and those of no particular setup.
+fn forget(told: &mut HashSet<Cause>, setup: Option<&str>) {
+    told.retain(|cause| cause.setup.is_some() && cause.setup.as_deref() != setup);
 }
 
 fn not_applied(profile: Option<&str>, reason: String) -> Notice {
@@ -232,6 +268,7 @@ fn not_applied(profile: Option<&str>, reason: String) -> Notice {
     Notice {
         summary,
         body: reason,
+        cause: None,
     }
 }
 
@@ -245,38 +282,70 @@ fn kind(error: &EngineError) -> String {
 }
 
 /// Shows the notices of `queue`, one at a time, until it closes. Connects when there is
-/// something to show, and again after a failure.
+/// something to show, and again after a failure. A cause whose notice surely was not shown
+/// is forgotten, so that it is told the next time.
 fn deliver(
     queue: &Receiver<Notice>,
+    told: &Told,
     mut connect: impl FnMut() -> zbus::Result<connection::Builder<'static>>,
 ) {
+    // Only for the time limits.
+    let timer = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(timer) => timer,
+        Err(error) => {
+            tracing::warn!(%error, "cannot show desktop notifications");
+            return;
+        }
+    };
     let mut bus: Option<Connection> = None;
     while let Ok(notice) = queue.recv() {
-        let shown = zbus::block_on(async {
-            let connection = match bus.take() {
-                Some(connection) => connection,
-                None => connect()?.method_timeout(CALL_TIMEOUT).build().await?,
-            };
-            show(&connection, &notice).await?;
-            zbus::Result::Ok(connection)
+        let shown = timer.block_on(async {
+            // Nothing is on screen until `Notify`, so a limit passed here loses nothing.
+            let prepared = timeout(CALL_TIMEOUT, async {
+                let connection = match bus.take() {
+                    Some(connection) => connection,
+                    None => connect()?.build().await?,
+                };
+                let markup = reads_markup(&connection).await;
+                zbus::Result::Ok((connection, markup))
+            })
+            .await
+            .map_err(|late| (late.to_string(), false))?;
+            let (connection, markup) = prepared.map_err(|error| (error.to_string(), false))?;
+            match timeout(CALL_TIMEOUT, show(&connection, &notice, markup)).await {
+                Ok(Ok(())) => Ok(connection),
+                Ok(Err(error)) => Err((error.to_string(), false)),
+                // It may be on screen all the same: told, not to be repeated.
+                Err(late) => Err((late.to_string(), true)),
+            }
         });
         match shown {
             Ok(connection) => bus = Some(connection),
-            Err(error) => {
+            Err((error, maybe_shown)) => {
                 tracing::warn!(%error, summary = %notice.summary, "cannot show a desktop notification");
+                if let Some(cause) = notice.cause.filter(|_| !maybe_shown) {
+                    lock(told).remove(&cause);
+                }
             }
         }
     }
 }
 
-async fn show(connection: &Connection, notice: &Notice) -> zbus::Result<()> {
-    // A server that reads markup in the body must get the text's own `<` and `&` escaped;
-    // any other would show the escapes.
-    let markup = connection
+/// Whether the server reads markup in the body.
+async fn reads_markup(connection: &Connection) -> bool {
+    connection
         .call_method(Some(SERVICE), PATH, Some(SERVICE), "GetCapabilities", &())
         .await
         .and_then(|reply| reply.body().deserialize::<Vec<String>>())
-        .is_ok_and(|capabilities| capabilities.iter().any(|name| name == "body-markup"));
+        .is_ok_and(|capabilities| capabilities.iter().any(|name| name == "body-markup"))
+}
+
+async fn show(connection: &Connection, notice: &Notice, markup: bool) -> zbus::Result<()> {
+    // A server that reads markup in the body must get the text's own `<` and `&` escaped;
+    // any other would show the escapes.
     let body = if markup {
         notice
             .body

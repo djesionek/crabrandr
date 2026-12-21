@@ -593,8 +593,13 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
   failed or did not start, unreadable profile files or a refused preset that leave a setup
   without a layout, and a trial that could not be taken back. A request by a client is
   answered to the client instead, and an unreachable display is only logged. A cause is told
-  once for a setup until that setup has got its layout. The daemon never waits for the
-  notification service.
+  once for a setup until that setup has got its layout, from the daemon or by a client's
+  `apply` or confirmed trial; unreadable files that become readable and break again are
+  news too. A notification that surely was not shown (no bus or no service, an error answer,
+  a full queue) does not count as told and is shown the next time the cause comes up; one
+  the service did not answer within 5 s may be on screen and counts. The daemon never waits
+  for the notification service, not even when it exits: a notification raised during the
+  exit may be lost.
 
 ## 7. Edge cases the implementation must handle
 

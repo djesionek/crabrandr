@@ -119,3 +119,69 @@ fn a_trial_that_cannot_be_taken_back_is_told() {
         daemon.stop();
     });
 }
+
+/// The docked setup, whose automatic apply failed and was told.
+async fn told_failure(dir: &TempDir) -> (FakeDisplay, Daemon, Receiver<Notice>) {
+    let display = laptop_only();
+    save_profile(dir, &display, extended());
+    let display = laptop_only();
+    let (config, received) = config(dir, &display);
+    fail_next_apply(&display);
+    let mut daemon = Daemon::start(config).await;
+    assert!(docked_look(&mut daemon).await.is_err());
+    received.try_recv().expect("the failure is told");
+    (display, daemon, received)
+}
+
+async fn fails_and_is_told(
+    display: &FakeDisplay,
+    daemon: &mut Daemon,
+    received: &Receiver<Notice>,
+) {
+    fail_next_apply(display);
+    replug(display);
+    assert!(docked_look(daemon).await.is_err());
+    assert!(
+        received.try_recv().is_ok(),
+        "news after the client's layout"
+    );
+}
+
+#[test]
+fn a_clients_apply_makes_the_next_failure_news() {
+    let dir = TempDir::new();
+    in_virtual_time(async {
+        let (display, mut daemon, received) = told_failure(&dir).await;
+        let params = ApplyParams {
+            target: Target::Layout { layout: extended() },
+            save: false,
+        };
+        let response = daemon.applies.apply(1, params).await;
+        assert!(
+            matches!(response, crate::protocol::Response::Ok { .. }),
+            "{response:?}"
+        );
+        fails_and_is_told(&display, &mut daemon, &received).await;
+        daemon.stop();
+    });
+}
+
+#[test]
+fn a_confirmed_trial_makes_the_next_failure_news() {
+    let dir = TempDir::new();
+    in_virtual_time(async {
+        let (display, mut daemon, received) = told_failure(&dir).await;
+        let params = TrialApplyParams {
+            target: Target::Layout { layout: extended() },
+            timeout_secs: 30,
+        };
+        daemon.applies.trial_apply(1, params).await;
+        let response = daemon.applies.confirm(2).await;
+        assert!(
+            matches!(response, crate::protocol::Response::Ok { .. }),
+            "{response:?}"
+        );
+        fails_and_is_told(&display, &mut daemon, &received).await;
+        daemon.stop();
+    });
+}

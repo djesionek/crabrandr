@@ -10,7 +10,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crabrandr_core::{
@@ -171,6 +171,75 @@ fn disabled_notices_never_connect() {
     assert!(notices.0.is_none());
 }
 
+/// Waits until the delivery thread has forgotten what it could not show.
+fn wait_until_forgotten(notices: &Notices) {
+    let told = &notices.0.as_ref().unwrap().told;
+    let deadline = Instant::now() + WAIT;
+    while !lock(told).is_empty() {
+        assert!(Instant::now() < deadline, "the cause is still told");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_cause_whose_notice_could_not_be_delivered_is_told_again() {
+    let (stream, shown) = serve(&[], false);
+    let notices = Notices::start_with(true, connect_to(stream, 1));
+    let attempt = || failed(Some("a"), "one", refused("x"));
+    notices.attempted(&attempt(), None);
+    wait_until_forgotten(&notices);
+    notices.attempted(&attempt(), None);
+    assert_eq!(shown.recv_timeout(WAIT).unwrap().1, A);
+}
+
+#[test]
+fn a_cause_dropped_for_a_full_queue_is_told_again() {
+    let (notices, received) = Notices::queued();
+    for _ in 0..QUEUE {
+        notices.unreverted("fill");
+    }
+    notices.attempted(&failed(Some("a"), "one", refused("x")), None);
+    assert_eq!(told(&received).len(), QUEUE);
+    notices.attempted(&failed(Some("a"), "one", refused("x")), None);
+    assert_eq!(told(&received), [A]);
+}
+
+#[test]
+fn a_bus_that_never_answers_the_handshake_is_given_up() {
+    let (silent, _peer) = UnixStream::pair().unwrap();
+    let (stream, shown) = serve(&[], false);
+    let mut streams = vec![stream, silent];
+    let notices = Notices::start_with(true, move || {
+        let stream = streams
+            .pop()
+            .ok_or_else(|| zbus::Error::Failure("gone".to_owned()))?;
+        Ok(connection::Builder::unix_stream(stream).p2p())
+    });
+    notices.unreverted("lost");
+    notices.unreverted("shown");
+    assert_eq!(shown.recv_timeout(WAIT).unwrap().2, "shown");
+}
+
+#[test]
+fn a_notice_left_unanswered_counts_as_told_and_does_not_stop_the_next() {
+    let (hung, first) = serve(&[], true);
+    let (working, second) = serve(&[], false);
+    let mut streams = vec![working, hung];
+    let notices = Notices::start_with(true, move || {
+        let stream = streams
+            .pop()
+            .ok_or_else(|| zbus::Error::Failure("gone".to_owned()))?;
+        Ok(connection::Builder::unix_stream(stream).p2p())
+    });
+    notices.attempted(&failed(Some("a"), "one", refused("x")), None);
+    first.recv_timeout(WAIT).unwrap();
+    notices.unreverted("next");
+    assert_eq!(second.recv_timeout(WAIT).unwrap().2, "next");
+    // It may have been shown, so it is not repeated.
+    notices.attempted(&failed(Some("a"), "one", refused("x")), None);
+    assert!(second.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
 // --- What an attempt leads to -------------------------------------------------------------
 
 fn seen(profile: Option<&str>, setup: &str) -> Option<SeenSetup> {
@@ -307,10 +376,15 @@ fn unreadable_files_and_a_refused_preset_are_told_once() {
     let first = unknown("one", &["desk"], NoLayout::UnreadableProfiles);
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].body, "Cannot read `desk.toml`");
-    // The same files, whatever the setup.
-    assert!(unknown("two", &["desk"], NoLayout::UnreadableProfiles).is_empty());
+    assert!(unknown("one", &["desk"], NoLayout::UnreadableProfiles).is_empty());
+    // Once for each setup.
+    assert_eq!(
+        unknown("two", &["desk"], NoLayout::UnreadableProfiles).len(),
+        1
+    );
     assert!(unknown("two", &[], NoLayout::Nothing).is_empty());
     assert_eq!(unknown("two", &["desk"], NoLayout::Nothing).len(), 1);
+    assert!(unknown("one", &["desk"], NoLayout::Nothing).is_empty());
 
     let refused = || NoLayout::PresetRefused {
         preset: Preset::Mirror,
@@ -320,4 +394,26 @@ fn unreadable_files_and_a_refused_preset_are_told_once() {
     assert_eq!(preset.len(), 1);
     assert!(preset[0].body.contains("mirror"), "{}", preset[0].body);
     assert!(unknown("three", &[], refused()).is_empty());
+}
+
+#[test]
+fn unreadable_files_are_news_again_once_their_setup_has_had_its_layout() {
+    let (notices, received) = Notices::queued();
+    let broken = || {
+        let result = Ok(Matched::Unknown {
+            unreadable: vec!["desk".to_owned()],
+            fallback: NoLayout::UnreadableProfiles,
+        });
+        notices.attempted(&attempt(seen(None, "one"), result), None);
+        told(&received).len()
+    };
+    assert_eq!(broken(), 1);
+    // By the daemon.
+    notices.attempted(&shown_already("one"), None);
+    assert_eq!(broken(), 1);
+    // By a client; that of another setup says nothing.
+    notices.laid_out("two");
+    assert_eq!(broken(), 0);
+    notices.laid_out("one");
+    assert_eq!(broken(), 1);
 }

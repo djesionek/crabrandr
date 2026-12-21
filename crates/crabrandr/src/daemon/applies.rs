@@ -1080,6 +1080,9 @@ impl Applies {
                     .and_then(|backend| worker.engine.setup_fingerprint(backend, lid)),
                 Err(_) => None,
             };
+            if let Some(setup) = &shown_on {
+                worker.notices.laid_out(&setup.to_string());
+            }
             laid_out.lock().unwrap().extend(shown_on);
             if let Ok(done) = &result {
                 let (engine, _) = worker.parts();
@@ -1395,6 +1398,9 @@ impl Applies {
             ) {
                 pause.chosen(worker.trial_fingerprint.as_deref());
                 let shown_on = worker.trial_fingerprint.as_deref().map(Fingerprint::new);
+                if let Some(setup) = &shown_on {
+                    worker.notices.laid_out(&setup.to_string());
+                }
                 laid_out.lock().unwrap().extend(shown_on);
                 worker.kept = None;
             }
