@@ -678,7 +678,7 @@ fn status_shows_a_trial_the_daemon_could_not_take_back() {
     let target = crate::protocol::Target::Layout {
         layout: crate::testutil::extended(),
     };
-    client.trial_apply(target, 600).unwrap();
+    client.trial_apply(target, 180).unwrap();
     // Taking the trial back fails at its first step and is rolled back.
     let steps = display.steps(&crate::testutil::laptop_resolved());
     display.fail_apply_at(steps[0].clone(), "the monitor says no");

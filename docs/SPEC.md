@@ -186,7 +186,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   the display backend themselves, so the daemon never mistakes their changes for external
   ones (§7 case 10). The daemon offers a trial apply that is saved only after confirmation
   and can be reverted (used by R-GUI-3). One trial runs at a time, and no other apply runs
-  beside it. It is reverted when `confirm_timeout_s` passes without a confirmation; a
+  beside it. It is reverted when `confirm_timeout_s` passes without a confirmation. No
+  trial waits longer than 180 s: a request for a longer one is refused with an error that
+  names the limit, and no trial starts. A
   confirmation that arrives at or after the deadline is too late and reverts too. A trial
   cut short by a crash is reverted at the next start (§7 case 11). If reverting fails (the
   previous layout's monitor was unplugged during the trial, say), the trial ends unsaved
@@ -365,8 +367,9 @@ post_apply = []
 hook_timeout_s = 10
 ```
 
-`confirm_timeout_s` and `hooks.hook_timeout_s` must be at least 1 (0 is rejected with an error
-naming the key); `debounce_ms = 0` is valid and means no debounce.
+`confirm_timeout_s` and `hooks.hook_timeout_s` must be at least 1, and `confirm_timeout_s` at
+most 180 (R-DMN-7); a value outside that is rejected with an error naming the key.
+`debounce_ms = 0` is valid and means no debounce.
 
 ## 6. Quality requirements
 

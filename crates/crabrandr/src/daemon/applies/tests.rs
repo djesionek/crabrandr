@@ -197,6 +197,27 @@ fn a_failed_apply_answers_apply_failed_with_where_it_failed() {
 }
 
 #[test]
+fn a_trial_longer_than_the_limit_is_refused_and_does_not_start() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        for timeout_secs in [181, u32::MAX] {
+            let answer = daemon.trial(timeout_secs).await;
+            assert_eq!(error_code(&answer), "invalid_params", "{answer}");
+            let message = answer["error"]["message"].as_str().unwrap();
+            assert!(message.contains("limit of 180 seconds"), "{message}");
+        }
+        assert!(display.applied().is_empty());
+        assert!(!journal_exists(&dir));
+        assert!(daemon.events().is_empty());
+        let answer = json_of(daemon.applies.confirm(3).await);
+        assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+        assert_eq!(daemon.trial(180).await["result"]["timeout_secs"], 180);
+    });
+}
+
+#[test]
 fn a_trial_is_saved_only_once_confirmed() {
     let dir = TempDir::new();
     let display = laptop_only();
@@ -1507,7 +1528,7 @@ fn a_trial_whose_requested_revert_fails_ends_unreverted() {
     let display = laptop_only();
     in_virtual_time(async {
         let mut daemon = Daemon::start(&dir, &display).await;
-        daemon.trial(600).await;
+        daemon.trial(180).await;
         assert_eq!(daemon.next_event().await["event"], "trial_started");
         fail_the_layout_before(&display);
         let answer = json_of(daemon.applies.revert(5).await);
@@ -1539,7 +1560,7 @@ fn a_revert_whose_rollback_failed_is_over_once_the_recovery_brought_the_layout_b
     let display = laptop_only();
     in_virtual_time(async {
         let mut daemon = Daemon::start(&dir, &display).await;
-        daemon.trial(600).await;
+        daemon.trial(180).await;
         assert_eq!(daemon.next_event().await["event"], "trial_started");
         fail_the_layout_before(&display);
         display.fail_rollback("the rollback says no");
@@ -1652,7 +1673,7 @@ fn a_revert_whose_rollback_failed_and_that_loses_the_connection_after_the_layout
     );
     in_virtual_time(async {
         let mut daemon = Daemon::start_with(config).await;
-        daemon.trial(600).await;
+        daemon.trial(180).await;
         assert_eq!(daemon.next_event().await["event"], "trial_started");
         fail_the_layout_before(&display);
         display.fail_rollback("the rollback says no");
@@ -1928,9 +1949,9 @@ fn the_client_runs_a_trial_through_the_daemon() {
     let mut client = Client::connect(&runtime.socket()).unwrap().unwrap();
     client.hello().unwrap();
     let started = client
-        .trial_apply(Target::Layout { layout: extended() }, 600)
+        .trial_apply(Target::Layout { layout: extended() }, 180)
         .unwrap();
-    assert_eq!(started.timeout_secs, 600);
+    assert_eq!(started.timeout_secs, 180);
     assert!(client.status().unwrap().trial);
     assert!(profile_names(&dir).is_empty());
     client.revert().unwrap();
@@ -1938,7 +1959,7 @@ fn the_client_runs_a_trial_through_the_daemon() {
     assert!(!client.status().unwrap().trial);
 
     client
-        .trial_apply(Target::Layout { layout: extended() }, 600)
+        .trial_apply(Target::Layout { layout: extended() }, 180)
         .unwrap();
     let confirmed = client.confirm().unwrap();
     assert!(confirmed.saved);

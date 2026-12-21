@@ -63,7 +63,7 @@ the range the daemon speaks. Both are 1 today.
 | `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>"}` |
 | `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool, "revert_pending": true (only while a revert is pending), "revert_failed": string (only after a trial that could not be taken back, until something is applied)}` |
 | `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | an apply result (below) |
-| `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}`, the timeout the daemon uses: at least 1 |
+| `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}`, the timeout the daemon uses: at least 1. `n` above 180 is refused with `invalid_params` |
 | `confirm` | `{}` | an apply result |
 | `revert` | `{}` | `{"warnings": [...]}`, `warnings` only when there are any |
 | `pause`, `resume` | `{}` | `{}` |
@@ -84,7 +84,9 @@ there are none.
 
 `apply` applies a layout and, with `save` and `auto_save` on, saves it for the setup.
 `trial_apply` applies one without saving: `confirm` keeps and saves it as `apply` would,
-`revert` takes it back, and the daemon takes it back by itself once `timeout_secs` passed. A
+`revert` takes it back, and the daemon takes it back by itself once `timeout_secs` passed.
+The limit for `timeout_secs` is 180 seconds: a longer one is refused with `invalid_params`,
+the message names the limit, and no trial starts. A
 `confirm` that arrives at or after that deadline is too late: the trial is taken back and the
 answer is `invalid_state`. One trial runs at a time, and no other apply runs beside it:
 `apply` and `trial_apply` during a trial, and `confirm` or `revert` without one, fail with

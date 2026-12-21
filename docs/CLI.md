@@ -127,7 +127,9 @@ at most one apply is queued ahead. When the wait runs out the command fails with
 the daemon goes on with the apply, and `crabrandr status` shows the layout once it is applied.
 The check for a daemon is a snapshot: a daemon that starts just after it is not seen by that
 apply. There is no trial apply (confirm or revert) on the command line: R-DMN-7 gives that
-to the daemon, because only a process that keeps running can hold the timer.
+to the daemon, because only a process that keeps running can hold the timer. A trial waits at most 180
+seconds for its confirmation: the daemon refuses a longer `trial_apply`, and a
+`confirm_timeout_s` above 180 in `config.toml` is an invalid value, like 0.
 
 `apply` runs the hooks (R-DMN-4): the global ones from `[hooks]` in `config.toml`, then the profile's own, before and after the layout, on either route (through the daemon, the daemon runs them). A failing or hanging hook never fails the apply. `save` runs none.
 

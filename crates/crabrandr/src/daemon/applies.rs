@@ -76,7 +76,7 @@ use std::{
 
 use crabrandr_core::{
     backend::{ApplyError, BackendError, DisplayBackend},
-    config::HooksConfig,
+    config::{HooksConfig, MAX_CONFIRM_TIMEOUT_S},
     lid::LidReading,
 };
 use tokio::{
@@ -746,8 +746,16 @@ impl Applies {
         result
     }
 
-    /// `trial_apply`. Carried out while the daemon is paused, like `apply`.
+    /// `trial_apply`. Carried out while the daemon is paused, like `apply`. A timeout above
+    /// [`MAX_CONFIRM_TIMEOUT_S`] is refused before anything happens.
     pub async fn trial_apply(&self, id: u64, params: TrialApplyParams) -> Response {
+        if u64::from(params.timeout_secs) > MAX_CONFIRM_TIMEOUT_S {
+            let message = format!(
+                "timeout_secs is {}, above the limit of {MAX_CONFIRM_TIMEOUT_S} seconds",
+                params.timeout_secs
+            );
+            return Response::error(Some(id), ErrorCode::InvalidParams, message);
+        }
         let source = match layout_source(id, params.target) {
             Ok(source) => source,
             Err(response) => return response,
