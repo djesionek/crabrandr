@@ -283,7 +283,10 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   chose, so updates stay stopped and the snapshot is kept (R-WM-2) until a later apply or a
   change seen while not paused, which is restored. While nothing about the outputs changed
   it goes on recording, so what the user arranges by hand is what is remembered. That events
-  may have been missed (i3 or the display reconnected) does not count as such a change. On
+  may have been missed (i3 or the display reconnected) does not count as such a change, and
+  an in-place restart of i3 does not end a hold either. The daemon logs at info level, once per
+  hold, that it is not moving or recording; `resume` alone does not restart either, only a
+  later apply or a change seen while not paused. On
   `resume` nothing is restored for what happened while paused, except together with an
   automatic apply that `resume` itself makes. The restore that belongs to an apply the user
   asked for (an apply, or a trial and its confirmation or revert) runs while paused, like

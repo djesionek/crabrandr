@@ -17,6 +17,7 @@
 //! case 10, see `applies::autosave`).
 
 use std::{
+    collections::BTreeMap,
     io,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -27,7 +28,7 @@ use std::{
 
 use crabrandr_core::{
     backend::{ApplyError, BackendError, DisplayBackend, EventReceiver},
-    model::{Fingerprint, Output, ResolvedLayout},
+    model::{Capabilities, ConnectorName, Fingerprint, Output, ResolvedLayout},
     wm::{WmEvent, snapshot::SnapshotTracker},
 };
 use tokio::{sync::Notify, time::Instant};
@@ -258,6 +259,10 @@ impl DisplayBackend for Watched {
         self.backend.query()
     }
 
+    fn capabilities(&self) -> Result<BTreeMap<ConnectorName, Capabilities>, BackendError> {
+        self.backend.capabilities()
+    }
+
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
         self.link.touch();
         self.link.tracker().on_apply();
@@ -304,6 +309,7 @@ mod tests {
         daemon::Events,
         testutil::{extended_resolved, laptop_only},
     };
+    use crabrandr_core::model::{Orientation, Reflection, Rotation};
 
     /// A display that takes a while to apply.
     struct Slow(Box<dyn DisplayBackend>);
@@ -336,6 +342,25 @@ mod tests {
         let started = Instant::now();
         display.apply(&extended_resolved()).unwrap();
         assert!(link.settled_at(quiet).unwrap() >= started + APPLY + quiet);
+    }
+
+    #[test]
+    fn the_wrapper_reports_what_the_wrapped_backend_can_do() {
+        let able = Capabilities {
+            orientations: vec![Orientation {
+                rotation: Rotation::Normal,
+                reflection: Reflection::Normal,
+                scalable: true,
+            }],
+        };
+        let display = laptop_only();
+        display.set_capabilities(ConnectorName::new("DP-1"), able.clone());
+        let watched = Watched {
+            backend: Box::new(display.backend()),
+            link: WmLink::new(PauseState::in_memory(Events::default())),
+        };
+        let got = watched.capabilities().unwrap();
+        assert_eq!(got.get(&ConnectorName::new("DP-1")), Some(&able));
     }
 
     #[tokio::test]
