@@ -120,8 +120,6 @@ fn display_config() -> anyhow::Result<(
     let path = store_root.join("config.toml");
     let config =
         Config::load(&path).map_err(|source| daemon::StartError::Config { path, source })?;
-    // Without logind the lid state is unknown, which is not an error.
-    let lid = LogindLidSource::connect().ok();
     let matching = daemon::MatchConfig {
         debounce: std::time::Duration::from_millis(config.debounce_ms),
         // A source of its own: waiting for a change blocks it.
@@ -146,7 +144,8 @@ fn display_config() -> anyhow::Result<(
             let backend = X11Backend::connect(None)?;
             Ok(Box::new(backend) as Box<dyn crabrandr_core::backend::DisplayBackend>)
         }),
-        lid: Box::new(move || lid.as_ref().and_then(|source| source.current().ok())),
+        // Without logind the lid state is unknown, which is not an error.
+        lid: daemon::lid_reader(LogindLidSource::connect),
         notices: daemon::Notices::start(config.notifications),
     };
     Ok((display, matching, wm, config.tray))
