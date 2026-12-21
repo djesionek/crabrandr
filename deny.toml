@@ -29,6 +29,13 @@ confidence-threshold = 0.93
 # Known vulnerabilities, unmaintained and yanked crates fail the check.
 unmaintained = "all"
 yanked = "deny"
+# Each entry is an unmaintained notice, not a vulnerability.
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained, not a vulnerability; comes with the iced 0.14 text stack; remove with an iced release that drops it" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained, not a vulnerability; comes with iced linux-theme-detection through mundy; remove with an iced release that drops it" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained, not a vulnerability; comes with iced linux-theme-detection through mundy; remove with an iced release that drops it" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained, not a vulnerability; comes with iced linux-theme-detection through mundy; remove with an iced release that drops it" },
+]
 
 [bans]
 multiple-versions = "warn"
