@@ -247,6 +247,20 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   (`crabrandr save`) changes no display, so it does not go through the daemon: it writes the
   profile store, which the daemon reads anew for every apply (it keeps no copy of the
   profiles), so the next apply or match sees the saved profile.
+- **R-DMN-8** A daemon that is told to stop (SIGINT, SIGTERM) keeps its lock and its socket
+  until the apply under way has finished, so neither a second daemon nor a CLI apply runs
+  recovery (§7 case 11) beside it. This covers every apply: asked for, automatic, the
+  revert of a trial whose time is up and the recovery at start. From then on the daemon
+  starts no apply, those already queued included, and serves no client: open connections
+  are closed, so the client of the running apply gets no answer, and a client that
+  connects during the wait is not served (it times out, or sees the connection close; it
+  does not apply by itself). The wait is at most 30 s, hooks included. An apply that has
+  not finished by then, a hanging display or hook say, is abandoned: the daemon logs it
+  and exits. What is left behind: the record of §7 case 11, if the apply had got as far as
+  changing the screen, which the next start or CLI apply takes back; the screen as the
+  apply left it, possibly partly applied; a layout applied but not yet saved stays unsaved;
+  the socket file, which the next daemon replaces; a running hook process, unless the
+  service manager ends it. The lock is let go only by the end of the process.
 
 ### 4.4 Window manager integration (i3)
 

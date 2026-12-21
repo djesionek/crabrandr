@@ -23,7 +23,7 @@ use crabrandr_core::{
 };
 
 use crate::{
-    daemon::{DisplayConfig, Events, MatchConfig, MatchLoop, PauseState, Server, StartError},
+    daemon::{DisplayConfig, Events, MatchConfig, PauseState, Server, StartError, run_server},
     engine::Settings,
     hooks::{CommandSpec, Finish, ProcessResult, ProcessRunner},
 };
@@ -74,12 +74,12 @@ pub struct TestDaemon {
 
 impl TestDaemon {
     pub fn start(socket: &Path) -> Result<Self, StartError> {
-        Self::start_with(socket, None, None)
+        Self::start_with(socket, None, None, None)
     }
 
     /// A daemon that applies to the display `display` connects to.
     pub fn start_with_display(socket: &Path, display: DisplayConfig) -> Result<Self, StartError> {
-        Self::start_with(socket, Some(display), None)
+        Self::start_with(socket, Some(display), None, None)
     }
 
     /// A daemon that applies to `display` and runs the match-and-apply loop, as
@@ -89,13 +89,23 @@ impl TestDaemon {
         display: DisplayConfig,
         matching: MatchConfig,
     ) -> Result<Self, StartError> {
-        Self::start_with(socket, Some(display), Some(matching))
+        Self::start_with(socket, Some(display), Some(matching), None)
+    }
+
+    /// A daemon with a display that waits only `wait` for a running apply when stopped.
+    pub fn start_with_shutdown_wait(
+        socket: &Path,
+        display: DisplayConfig,
+        wait: Duration,
+    ) -> Result<Self, StartError> {
+        Self::start_with(socket, Some(display), None, Some(wait))
     }
 
     fn start_with(
         socket: &Path,
         display: Option<DisplayConfig>,
         matching: Option<MatchConfig>,
+        shutdown_wait: Option<Duration>,
     ) -> Result<Self, StartError> {
         let socket = socket.to_owned();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -106,28 +116,26 @@ impl TestDaemon {
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime.block_on(async {
-                let mut server = match Server::bind(&socket) {
-                    Ok(server) => server,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                        return;
-                    }
-                };
-                if let Some(display) = display {
-                    let applies = server.attach_display(display).await;
-                    if let Some(matching) = matching {
-                        tokio::spawn(MatchLoop::new(applies, server.events(), matching).run());
-                    }
+            let mut server = match runtime.block_on(async { Server::bind(&socket) }) {
+                Ok(server) => server,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
                 }
+            };
+            if let Some(wait) = shutdown_wait {
+                server.set_shutdown_wait(wait);
+            }
+            let shutdown = async {
+                let _ = stop_rx.await;
+            };
+            let ready = |server: &Server| {
                 let _ = ready_tx.send(Ok((server.events(), server.pause_state())));
-                let result = server
-                    .serve(async {
-                        let _ = stop_rx.await;
-                    })
-                    .await;
-                let _ = done_tx.send(result);
-            });
+            };
+            let result = runtime
+                .block_on(run_server(server, display, matching, shutdown, ready))
+                .map(|stopped| stopped.shut_down(runtime));
+            let _ = done_tx.send(result);
         });
         let (events, pause) = ready_rx
             .recv_timeout(HANG_GUARD)
@@ -140,9 +148,28 @@ impl TestDaemon {
         })
     }
 
+    /// Asks the daemon to shut down, without waiting for it.
+    pub fn begin_stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    /// Whether the daemon has finished shutting down.
+    pub fn stopped(&self) -> bool {
+        match self.done.try_recv() {
+            Ok(result) => {
+                result.expect("serve failed");
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("the daemon thread is gone"),
+        }
+    }
+
     /// Asks the daemon to shut down and waits until it has, socket file removed.
     pub fn stop(mut self) {
-        self.stop.take().unwrap().send(()).ok();
+        self.begin_stop();
         self.done
             .recv_timeout(HANG_GUARD)
             .expect("the daemon did not stop within the hang guard")

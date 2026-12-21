@@ -6,19 +6,26 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
+use crabrandr_core::{
+    backend::{ApplyError, BackendError, DisplayBackend, EventReceiver, fake::FakeDisplay},
+    model::{Output, ResolvedLayout},
+    recovery::JOURNAL_FILE,
+};
 use serde_json::{Value, json};
 
 use crate::{
-    client::{Client, daemon_state},
+    client::{Client, daemon_state, route_with_timeout},
     protocol::{
         ApplyFailure, ErrorCode, Event, IDLE_TIMEOUT, MAX_CONNECTIONS, MAX_LINE_BYTES,
         MIN_PROTOCOL_VERSION, OUTBOUND_QUEUE, PROTOCOL_VERSION, Rollback,
     },
-    testutil::{HANG_GUARD, TempDir, TestDaemon},
+    testutil::{
+        HANG_GUARD, TempDir, TestDaemon, display_config, extended, extended_resolved, laptop_only,
+    },
 };
 
 use super::*;
@@ -1468,4 +1475,188 @@ fn status_and_setup_changed_follow_the_setup_the_loop_sees() {
     // No profile for either setup: nothing applied, nothing more said.
     assert!(display.applied().is_empty());
     daemon.stop();
+}
+
+// --- Shutdown with an apply under way (R-DMN-8) ---------------------------------------------
+
+/// A backend whose first apply says it has started and then waits to be released, as a
+/// slow or hanging X server would hold it.
+struct Gated {
+    inner: Box<dyn DisplayBackend>,
+    gate: Arc<Mutex<Option<Gate>>>,
+}
+
+struct Gate {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl Gate {
+    fn pass(self) {
+        self.entered.send(()).unwrap();
+        // Ends when released, or when the test is over and the sender is gone.
+        let _ = self.release.recv();
+    }
+}
+
+impl DisplayBackend for Gated {
+    fn query(&self) -> Result<Vec<Output>, BackendError> {
+        self.inner.query()
+    }
+
+    fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        self.inner.apply(layout)
+    }
+
+    fn subscribe(&self) -> Result<EventReceiver, BackendError> {
+        self.inner.subscribe()
+    }
+}
+
+/// A gate, the news that it was reached, and the way to open it.
+fn gate() -> (Gate, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, reached) = mpsc::channel();
+    let (open, release) = mpsc::channel();
+    (Gate { entered, release }, reached, open)
+}
+
+/// The display config of a daemon whose first apply waits at `gate`.
+fn gated_config(dir: &TempDir, display: &FakeDisplay, gate: Gate) -> DisplayConfig {
+    let mut config = display_config(dir.path(), display);
+    let gate = Arc::new(Mutex::new(Some(gate)));
+    let display = display.clone();
+    config.connect = Box::new(move || {
+        Ok(Box::new(Gated {
+            inner: Box::new(display.backend()),
+            gate: gate.clone(),
+        }) as Box<dyn DisplayBackend>)
+    });
+    config
+}
+
+fn apply_request(id: u64) -> Value {
+    json!({"id": id, "method": "apply",
+        "params": {"target": {"kind": "layout", "layout": extended()}}})
+}
+
+fn journal(dir: &TempDir) -> std::path::PathBuf {
+    dir.path().join("state").join(JOURNAL_FILE)
+}
+
+/// Neither a second daemon nor a CLI apply gets past the daemon on `socket`.
+fn assert_still_locked(socket: &Path) {
+    assert!(matches!(
+        TestDaemon::start(socket),
+        Err(StartError::AlreadyRunning(_))
+    ));
+    // A route to `Direct` is what would let a CLI apply run recovery.
+    let routed = route_with_timeout(Some(socket), Duration::from_millis(100));
+    assert!(routed.is_err(), "a CLI apply would run beside the daemon's");
+}
+
+#[test]
+fn a_stopping_daemon_keeps_its_lock_until_the_running_apply_has_ended() {
+    let tmp = TempDir::new();
+    let display = laptop_only();
+    let (gate, reached, open) = gate();
+    let config = gated_config(&tmp, &display, gate);
+    let mut daemon = TestDaemon::start_with_display(&tmp.socket(), config).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    raw.send_line(&apply_request(2).to_string());
+    reached.recv_timeout(HANG_GUARD).expect("no apply started");
+
+    daemon.begin_stop();
+    // The daemon drops its connections once it is shutting down.
+    assert!(raw.recv_raw().is_none());
+    assert_still_locked(&tmp.socket());
+    assert!(!daemon.stopped(), "stopped with the apply under way");
+    assert!(journal(&tmp).exists(), "the apply has no record");
+
+    open.send(()).unwrap();
+    daemon.stop();
+    // The apply ran to its end before the daemon let go.
+    assert_eq!(display.applied(), [extended_resolved()]);
+    assert!(!journal(&tmp).exists());
+    assert!(!tmp.socket().exists());
+    TestDaemon::start(&tmp.socket()).unwrap().stop();
+}
+
+#[test]
+fn a_hanging_apply_is_abandoned_and_leaves_its_record_and_the_lock() {
+    let tmp = TempDir::new();
+    let display = laptop_only();
+    let (gate, reached, _open) = gate();
+    let config = gated_config(&tmp, &display, gate);
+    let daemon =
+        TestDaemon::start_with_shutdown_wait(&tmp.socket(), config, Duration::from_millis(100))
+            .unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    raw.send_line(&apply_request(2).to_string());
+    reached.recv_timeout(HANG_GUARD).expect("no apply started");
+
+    // Returns although the apply is never released.
+    daemon.stop();
+    assert!(display.applied().is_empty());
+    assert!(journal(&tmp).exists(), "the abandoned apply has no record");
+    // The lock stays until the process ends, which here is the test's: the apply's thread
+    // still runs and may still write.
+    assert!(tmp.socket().exists());
+    assert!(matches!(
+        TestDaemon::start(&tmp.socket()),
+        Err(StartError::AlreadyRunning(_))
+    ));
+}
+
+#[test]
+fn a_shutdown_during_the_first_connection_is_bounded_too() {
+    let tmp = TempDir::new();
+    let display = laptop_only();
+    let (gate, reached, _open) = gate();
+    let mut config = display_config(tmp.path(), &display);
+    let mut gate = Some(gate);
+    let mut connect = config.connect;
+    config.connect = Box::new(move || {
+        if let Some(gate) = gate.take() {
+            gate.pass();
+        }
+        connect()
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (done, finished) = mpsc::channel();
+    let socket = tmp.socket();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let held = runtime.block_on(async {
+            let mut server = Server::bind(&socket).unwrap();
+            server.set_shutdown_wait(Duration::from_millis(100));
+            let shutdown = async {
+                let _ = stopped.await;
+            };
+            run_server(server, Some(config), None, shutdown, |_| {
+                panic!("served although it was told to stop")
+            })
+            .await
+            .unwrap()
+        });
+        held.shut_down(runtime);
+        done.send(()).unwrap();
+    });
+    reached.recv_timeout(HANG_GUARD).expect("never connected");
+    stop.send(()).unwrap();
+    finished
+        .recv_timeout(HANG_GUARD)
+        .expect("the daemon waits for a connection that hangs");
+    assert!(matches!(
+        TestDaemon::start(&tmp.socket()),
+        Err(StartError::AlreadyRunning(_))
+    ));
 }

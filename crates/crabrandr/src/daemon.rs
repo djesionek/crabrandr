@@ -7,6 +7,10 @@
 //! ([`MatchLoop`], R-DMN-1) applies through [`Applies::apply_automatic`], which takes its
 //! permits from [`PauseState`].
 //!
+//! On shutdown the daemon starts no further apply, waits up to [`SHUTDOWN_WAIT`] for the
+//! one under way, and only then removes the socket and lets the lock go ([`Stopped`]), so
+//! neither a second daemon nor a CLI apply runs recovery beside it.
+//!
 //! No client can stall the loop: every connection has its own task and a bounded queue of
 //! outgoing lines, and a connection whose queue is full is disconnected.
 //!
@@ -31,6 +35,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
+    runtime::Runtime,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
 };
@@ -57,6 +62,10 @@ use crate::{
 /// How long the accept loop waits after a failed `accept` (typically out of file
 /// descriptors) before it tries again.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// How long a stopping daemon waits for the apply under way (R-DMN-8). Below systemd's
+/// default stop timeout of 90 s.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
 
 /// Exit status of `crabrandr daemon` when another daemon already holds the socket. Service
 /// managers must not treat it as a crash: the unit lists it in `RestartPreventExitStatus=`.
@@ -245,9 +254,49 @@ pub struct Server {
     pause: PauseState,
     /// `None` until [`Server::attach_display`]; requests to apply fail until then.
     applies: Option<Applies>,
-    // Field order is drop order: the socket closes, its file goes, then the lock is let go.
+    file: SocketFile,
+    lock: File,
+    /// [`SHUTDOWN_WAIT`], shorter in tests.
+    shutdown_wait: Duration,
+}
+
+/// What a daemon that stopped serving still holds: its socket and its lock. Keep it until
+/// the runtime has shut down ([`Stopped::shut_down`]).
+///
+/// Dropping it closes the socket, removes its file and lets the lock go, unless an apply
+/// was abandoned: then all three stay as they are until the process ends, as that apply's
+/// thread runs until then. The kernel releases the lock at exit; the next daemon replaces
+/// the socket file and takes the apply back from its record (SPEC §7 case 11).
+#[must_use]
+pub struct Stopped {
+    held: Option<Held>,
+    abandoned: bool,
+}
+
+/// Field order is drop order: the socket closes, its file goes, then the lock is let go.
+struct Held {
+    _listener: StdUnixListener,
     _file: SocketFile,
     _lock: File,
+}
+
+impl Stopped {
+    /// Shuts `runtime` down, without waiting for an abandoned apply, then lets go.
+    pub fn shut_down(self, runtime: Runtime) {
+        if self.abandoned {
+            runtime.shutdown_background();
+        } else {
+            drop(runtime);
+        }
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        if self.abandoned {
+            std::mem::forget(self.held.take());
+        }
+    }
 }
 
 /// Takes the lock that makes this the only daemon on `socket`.
@@ -311,8 +360,9 @@ impl Server {
             events,
             pause,
             applies: None,
-            _file: file,
-            _lock: lock,
+            file,
+            lock,
+            shutdown_wait: SHUTDOWN_WAIT,
         })
     }
 
@@ -330,16 +380,23 @@ impl Server {
     /// an apply cut short by a crash is taken back, SPEC §7 case 11) before any client is
     /// served. Taking the socket first makes sure only one daemon does this.
     pub async fn attach_display(&mut self, config: DisplayConfig) -> Applies {
-        let applies = Applies::start(config, self.events.clone(), self.pause.clone()).await;
+        let applies = Applies::new(config, self.events.clone(), self.pause.clone());
+        // Kept before it connects: a shutdown during the recovery waits for it too.
         self.applies = Some(applies.clone());
+        applies.reconnect().await;
         applies
     }
 
-    /// Serves clients until `shutdown` completes, then drops the connections and removes
-    /// the socket file. At most [`MAX_CONNECTIONS`] clients are served at once; one more
+    #[cfg(test)]
+    pub(crate) fn set_shutdown_wait(&mut self, wait: Duration) {
+        self.shutdown_wait = wait;
+    }
+
+    /// Serves clients until `shutdown` completes, then drops the connections and stops
+    /// ([`Server::stop`]). At most [`MAX_CONNECTIONS`] clients are served at once; one more
     /// gets a `too_many_connections` error and is closed. A failing `accept` is logged and
     /// retried after a pause.
-    pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+    pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<Stopped> {
         let mut connections = JoinSet::new();
         let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         tokio::pin!(shutdown);
@@ -377,9 +434,63 @@ impl Server {
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
             }
         }
-        tracing::info!("shutting down");
-        Ok(())
+        drop(connections);
+        self.stop().await
     }
+
+    /// Stops without serving: no further apply starts, and the one under way gets
+    /// [`SHUTDOWN_WAIT`] to finish. The socket and the lock go to the [`Stopped`] returned.
+    async fn stop(self) -> io::Result<Stopped> {
+        tracing::info!("shutting down");
+        let finished = match &self.applies {
+            Some(applies) => applies.stop(self.shutdown_wait).await,
+            None => true,
+        };
+        if !finished {
+            tracing::warn!(
+                wait = ?self.shutdown_wait,
+                "an apply has not finished; abandoning it. The next start takes it back \
+                 from its record"
+            );
+        }
+        Ok(Stopped {
+            held: Some(Held {
+                _listener: self.listener.into_std()?,
+                _file: self.file,
+                _lock: self.lock,
+            }),
+            abandoned: !finished,
+        })
+    }
+}
+
+/// Runs a bound `server` until `shutdown` completes: attaches `display`, starts the
+/// match-and-apply loop, calls `ready` and serves. A shutdown that comes while the first
+/// connection and recovery run stops the daemon as one while serving does.
+pub(crate) async fn run_server(
+    mut server: Server,
+    display: Option<DisplayConfig>,
+    matching: Option<MatchConfig>,
+    shutdown: impl Future<Output = ()>,
+    ready: impl FnOnce(&Server),
+) -> io::Result<Stopped> {
+    tokio::pin!(shutdown);
+    if let Some(display) = display {
+        let attached = tokio::select! {
+            biased;
+            () = &mut shutdown => None,
+            applies = server.attach_display(display) => Some(applies),
+        };
+        let Some(applies) = attached else {
+            return server.stop().await;
+        };
+        if let Some(matching) = matching {
+            // Stops with the runtime.
+            tokio::spawn(MatchLoop::new(applies, server.events(), matching).run());
+        }
+    }
+    ready(&server);
+    server.serve(shutdown).await
 }
 
 /// Tells a client over the limit so, without waiting for it: a fresh socket has room for
@@ -698,15 +809,14 @@ pub fn run(socket: &Path, display: DisplayConfig, matching: MatchConfig) -> anyh
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let stopped = runtime.block_on(async {
         let shutdown = termination()?;
-        let mut server = Server::bind(socket)?;
-        let applies = server.attach_display(display).await;
-        // Stops with the runtime, when serving has ended.
-        tokio::spawn(MatchLoop::new(applies, server.events(), matching).run());
-        server.serve(shutdown).await?;
-        Ok(())
-    })
+        let server = Server::bind(socket)?;
+        let stopped = run_server(server, Some(display), Some(matching), shutdown, |_| {}).await?;
+        anyhow::Ok(stopped)
+    })?;
+    stopped.shut_down(runtime);
+    Ok(())
 }
 
 #[cfg(test)]
