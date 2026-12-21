@@ -29,8 +29,10 @@
 //! # Paused
 //!
 //! A paused daemon moves no windows (R-DMN-5): a restore that is due then, or that stems
-//! from a suspension during the pause, runs no commands, which resumes recording what is
-//! on screen. The restore of an apply the user asked for runs all the same.
+//! from a change seen during the pause, is not run, and the tracker stays suspended, so
+//! the snapshot is kept. So does a restore the pause cut off. A later apply, or a change
+//! seen while active, is restored again. While nothing suspends the tracker it goes on
+//! recording, paused or not. The restore of an apply the user asked for runs all the same.
 //!
 //! # Without a window manager
 //!
@@ -419,12 +421,12 @@ impl WmLoop {
             Some(&outputs),
         )?;
         self.restored = Some((profile.name.clone(), profile.fingerprint.clone()));
-        let executed = if self.link.may_move(&profile.fingerprint) {
-            self.carry_out(profile, outputs, read).await
-        } else {
-            // Paused: what is on screen is kept and recorded from here on.
-            Ok(Vec::new())
-        };
+        if !self.link.claim_move(&profile.fingerprint) {
+            // Hands off. What is on screen may be what the window manager made of the
+            // change, not what the user arranged: it is not recorded either.
+            return None;
+        }
+        let executed = self.carry_out(profile, outputs, read).await;
         let resumed = self.link.tracker().finish_restore(ticket, &executed);
         if resumed {
             self.link.restored();

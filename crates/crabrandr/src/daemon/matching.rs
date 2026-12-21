@@ -300,7 +300,7 @@ impl MatchLoop {
         let mut plugged = false;
         let mut due = Some(Due::Always);
         // Changes before this subscription are unknown (R-WM-2).
-        self.applies.wm().setup_changed();
+        self.applies.wm().changes_missed();
         loop {
             if self.applies.take_owed() {
                 // Resumed: what the pause held back is looked at now.

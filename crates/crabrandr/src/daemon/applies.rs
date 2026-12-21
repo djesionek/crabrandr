@@ -209,9 +209,13 @@ impl Worker {
         });
         let lid = (self.lid)();
         let trial = self.engine.trial_deadline();
-        let recovered = self.engine.recover(&mut *backend, lid);
-        log_recovery(&recovered);
         let taking_back = trial.is_some() || self.revert_pending;
+        // Taking back the user's trial is their apply; anything else the recovery puts on
+        // screen is the daemon's own (R-DMN-5).
+        let automatic = (!taking_back).then(|| self.link.automatically());
+        let recovered = self.engine.recover(&mut *backend, lid);
+        drop(automatic);
+        log_recovery(&recovered);
         if !taking_back && settled_record(&recovered) {
             // A record left after a trial ended unreverted was used: the screen no longer
             // follows from that trial, so nothing more is said about it.

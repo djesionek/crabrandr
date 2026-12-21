@@ -221,8 +221,13 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   change after that is held back and owed as before. All applies, automatic or asked for,
   run one at a time.
   Paused means hands off the windows too (R-WM): the daemon moves none for a change seen
-  while paused, neither after the debounce nor later on `resume`, while it goes on
-  recording where they are, so what the user arranged by hand is what is remembered. On
+  while paused, neither after the debounce nor later on `resume`, and it drops a restore
+  that comes due or is cut off while paused. Nor does it record what is on screen then:
+  after an output change, setup change or apply, i3's arrangement may not be what the user
+  chose, so updates stay stopped and the snapshot is kept (R-WM-2) until a later apply or a
+  change seen while not paused, which is restored. While nothing about the outputs changed
+  it goes on recording, so what the user arranges by hand is what is remembered. That events
+  may have been missed (i3 or the display reconnected) does not count as such a change. On
   `resume` nothing is restored for what happened while paused, except together with an
   automatic apply that `resume` itself makes. The restore that belongs to an apply the user
   asked for (an apply, or a trial and its confirmation or revert) runs while paused, like
@@ -305,9 +310,9 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   has settled, a profile is active, and i3 is reachable and reports that profile's outputs
   as active. Whether a layout had to be applied does not matter (R-DMN-3 skips only the
   apply). Because updates start stopped, this includes the daemon's start, where it waits
-  for the daemon's first look at the setup. While the daemon is paused, and for updates
-  stopped while it was paused, the restore moves nothing and only resumes the updates
-  (R-DMN-5), except the restore of an apply the user asked for. The restore
+  for the daemon's first look at the setup. While the daemon is paused, and for changes
+  seen while it was paused, no restore runs and updates stay stopped (R-DMN-5), except the
+  restore of an apply the user asked for. The restore
   uses the active profile's snapshot, in this order: move each still-existing workspace
   to its monitor; move each still-existing window to its workspace; make the previously
   visible workspace visible on each monitor; focus the previously focused workspace. Of a

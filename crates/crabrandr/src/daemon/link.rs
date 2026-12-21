@@ -46,7 +46,8 @@ struct Owed {
     automatic: bool,
     /// The restore of an apply the user asked for is still to run.
     asked: Asked,
-    /// Tracking was last suspended while paused: that is never restored later.
+    /// Nothing may be moved for what suspended the tracker: it was seen, or its restore
+    /// was due, while paused.
     hands_off: bool,
     /// The match-and-apply loop has looked at the setup once.
     looked: bool,
@@ -63,11 +64,14 @@ enum Asked {
 }
 
 /// While it lives, applies are the daemon's own.
-pub(super) struct Automatically(WmLink);
+pub(super) struct Automatically {
+    link: WmLink,
+    before: bool,
+}
 
 impl Drop for Automatically {
     fn drop(&mut self) {
-        self.0.owed().automatic = false;
+        self.link.owed().automatic = self.before;
     }
 }
 
@@ -96,7 +100,15 @@ impl WmLink {
     /// The display reported a change, or changes may have been missed.
     pub(super) fn setup_changed(&self) {
         self.tracker().on_setup_change();
-        self.suspended();
+        self.change_seen();
+        self.stamp();
+        self.poke();
+    }
+
+    /// The display is watched anew: changes may have been missed.
+    pub(super) fn changes_missed(&self) {
+        self.tracker().on_setup_change();
+        self.changes_unknown();
         self.stamp();
         self.poke();
     }
@@ -104,19 +116,31 @@ impl WmLink {
     /// Takes in an event of the window manager.
     pub(super) fn wm_event(&self, event: WmEvent) {
         self.tracker().on_wm_event(event);
-        if matches!(event, WmEvent::OutputsChanged | WmEvent::Resync) {
-            self.suspended();
+        match event {
+            WmEvent::OutputsChanged => self.change_seen(),
+            WmEvent::Resync => self.changes_unknown(),
+            _ => {}
         }
     }
 
-    fn suspended(&self) {
+    /// A change seen while active may be restored, one seen while paused may not.
+    fn change_seen(&self) {
         let paused = self.0.pause.is_paused();
         self.owed().hands_off = paused;
     }
 
+    /// Changes that may have been missed never lift the hands off.
+    fn changes_unknown(&self) {
+        let paused = self.0.pause.is_paused();
+        self.owed().hands_off |= paused;
+    }
+
     pub(super) fn automatically(&self) -> Automatically {
-        self.owed().automatic = true;
-        Automatically(self.clone())
+        let before = std::mem::replace(&mut self.owed().automatic, true);
+        Automatically {
+            link: self.clone(),
+            before,
+        }
     }
 
     /// Whether an apply the user asked for still needs [`applied_on`](Self::applied_on).
@@ -153,6 +177,16 @@ impl WmLink {
         let paused = self.0.pause.is_paused();
         let owed = self.owed();
         matches!(&owed.asked, Asked::On(on) if on == setup) || !(paused || owed.hands_off)
+    }
+
+    /// [`may_move`](Self::may_move) for a restore that is due now. One the pause refuses
+    /// is dropped for good: resuming does not bring it back.
+    pub(super) fn claim_move(&self, setup: &Fingerprint) -> bool {
+        let may = self.may_move(setup);
+        if !may && self.0.pause.is_paused() {
+            self.owed().hands_off = true;
+        }
+        may
     }
 
     /// A restore finished and tracking resumed: nothing is owed any more.
@@ -264,6 +298,19 @@ mod tests {
         let started = Instant::now();
         display.apply(&extended_resolved()).unwrap();
         assert!(link.settled_at(quiet).unwrap() >= started + APPLY + quiet);
+    }
+
+    #[tokio::test]
+    async fn an_apply_wakes_the_window_manager_task() {
+        let link = WmLink::new(PauseState::in_memory(Events::default()));
+        let mut display = Watched {
+            backend: Box::new(laptop_only().backend()),
+            link: link.clone(),
+        };
+        display.apply(&extended_resolved()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), link.poked())
+            .await
+            .expect("not woken");
     }
 
     #[tokio::test]

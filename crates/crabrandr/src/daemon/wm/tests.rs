@@ -73,6 +73,8 @@ struct Wm {
 struct Shared {
     state: WmState,
     held: Vec<WmEvent>,
+    /// How often the outputs were read.
+    reads: usize,
     executed: Vec<(Instant, WmCommand)>,
     on_execute: Option<OnExecute>,
     /// What changes right after the next state read, before its barrier.
@@ -117,6 +119,13 @@ impl Wm {
 
 impl WmIntegration for Wm {
     fn outputs(&mut self) -> Result<Vec<WmOutput>, WmError> {
+        let reads = {
+            let mut shared = self.shared.lock().unwrap();
+            shared.reads += 1;
+            shared.reads
+        };
+        // A task that spins keeps virtual time from advancing: fail it, do not hang.
+        assert!(reads < 1000, "the window manager task spins");
         self.fake.outputs()
     }
 
@@ -802,6 +811,44 @@ fn nothing_is_restored_before_the_first_look_at_the_setup() {
             !applies.wm().tracker().is_tracking(),
             "restored before the match loop looked"
         );
+        // The look wakes the task, though nothing else happens.
+        applies.wm().looked(None);
+        quiet().await;
+        assert!(applies.wm().tracker().is_tracking());
+    });
+}
+
+#[test]
+fn a_recovery_at_start_is_not_taken_for_the_users_apply() {
+    in_virtual_time(async {
+        let dir = TempDir::new();
+        let display = laptop_only();
+        // A trial that its daemon never ended.
+        let mut engine = Engine::new(
+            dir.path().join("config"),
+            dir.path().join("state"),
+            Settings::default(),
+            Box::new(SystemClock),
+        );
+        let request = ApplyRequest {
+            source: LayoutSource::Layout(extended()),
+            save: false,
+            lid: Some(LidReading::Lid(LidState::Open)),
+        };
+        engine
+            .trial_apply(&mut display.backend(), &request)
+            .unwrap();
+        let setup = engine
+            .setup_fingerprint(&display.backend(), Some(LidReading::Lid(LidState::Open)))
+            .expect("the setup");
+        drop(engine);
+        let events = Events::default();
+        let pause = PauseState::in_memory(events.clone());
+        pause.pause(Duration::ZERO).await.unwrap();
+        let applied = display.applied().len();
+        let applies = Applies::start(display_config(dir.path(), &display), events, pause).await;
+        assert!(display.applied().len() > applied, "nothing recovered");
+        assert!(!applies.wm().may_move(&setup));
     });
 }
 
@@ -811,29 +858,16 @@ async fn pause(daemon: &Daemon) {
     daemon.pause.pause(Duration::from_secs(1)).await.unwrap();
 }
 
-#[test]
-fn a_paused_daemon_moves_nothing_and_records_what_the_user_arranged() {
-    in_virtual_time(async {
-        let wm = Wm::default();
-        wm.show(&DOCKED, docked_state());
-        let daemon = Daemon::start(wm.connector()).await;
-        quiet().await;
-        pause(&daemon).await;
-
-        wm.show(&DOCKED, flickered_state());
-        wm.emit(WmEvent::OutputsChanged);
-        quiet().await;
-        assert_eq!(wm.commands(), []);
-        assert_eq!(daemon.recorded("2"), Some(MonitorId::Internal));
-
-        daemon.pause.resume().unwrap();
-        quiet().await;
-        assert_eq!(wm.commands(), []);
-    });
+/// Nothing is moved, and the snapshot of the docked setup is as it was before the pause.
+fn assert_untouched(daemon: &Daemon, wm: &Wm) {
+    assert_eq!(wm.commands(), []);
+    assert_eq!(daemon.recorded("2"), Some(external_monitor()));
+    assert_eq!(daemon.recorded("3"), None);
+    assert!(!daemon.applies.wm().tracker().is_tracking());
 }
 
 #[test]
-fn resume_does_not_restore_for_a_change_seen_while_paused() {
+fn a_paused_daemon_records_what_the_user_arranges_while_the_outputs_stay() {
     in_virtual_time(async {
         let wm = Wm::default();
         wm.show(&DOCKED, docked_state());
@@ -841,17 +875,93 @@ fn resume_does_not_restore_for_a_change_seen_while_paused() {
         quiet().await;
         pause(&daemon).await;
 
-        // i3 does not show the profile's outputs until after the resume.
-        wm.show(&UNDOCKED, evacuated_state());
-        wm.emit(WmEvent::OutputsChanged);
-        quiet().await;
-        daemon.pause.resume().unwrap();
-        quiet().await;
         wm.show(&DOCKED, flickered_state());
         wm.emit(WmEvent::WorkspacesChanged);
         quiet().await;
         assert_eq!(wm.commands(), []);
         assert_eq!(daemon.recorded("2"), Some(MonitorId::Internal));
+    });
+}
+
+#[test]
+fn a_change_seen_while_paused_is_neither_restored_nor_recorded() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        pause(&daemon).await;
+
+        wm.show(&DOCKED, flickered_state());
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        assert_untouched(&daemon, &wm);
+
+        daemon.pause.resume().unwrap();
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        assert_untouched(&daemon, &wm);
+
+        // Nothing spins while it stays that way.
+        let reads = wm.shared.lock().unwrap().reads;
+        quiet().await;
+        assert_eq!(wm.shared.lock().unwrap().reads, reads);
+
+        // A change seen while active is restored again.
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        assert!(wm.commands().contains(&move_to_dock()));
+    });
+}
+
+#[test]
+fn a_connection_lost_after_a_pause_does_not_bring_the_restore_back() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        pause(&daemon).await;
+        wm.show(&DOCKED, flickered_state());
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        daemon.pause.resume().unwrap();
+
+        wm.fake
+            .fail_next(Call::Outputs, WmError::Connection("gone".to_owned()));
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        quiet().await;
+        assert_untouched(&daemon, &wm);
+    });
+}
+
+#[test]
+fn a_pause_before_the_window_manager_has_the_outputs_keeps_the_snapshot() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        wm.show(&UNDOCKED, evacuated_state());
+        daemon.display.disconnect(&ConnectorName::new(DOCK));
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        // Re-docked and applied, all while active.
+        daemon.display.connect(monitor(false));
+        quiet().await;
+        assert!(daemon.shows(&extended_resolved()));
+        pause(&daemon).await;
+
+        wm.show(&DOCKED, evacuated_state());
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        assert_untouched(&daemon, &wm);
+
+        daemon.pause.resume().unwrap();
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        assert_untouched(&daemon, &wm);
     });
 }
 
@@ -977,5 +1087,11 @@ fn a_pause_stops_a_restore_that_is_running() {
         quiet().await;
         assert!(daemon.pause.is_paused());
         assert_eq!(wm.commands().len(), 1, "{:?}", wm.commands());
+        // Half restored: never recorded (R-WM-2).
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        assert_eq!(daemon.recorded("2"), Some(external_monitor()));
+        assert_eq!(daemon.recorded("3"), None);
+        assert!(!daemon.applies.wm().tracker().is_tracking());
     });
 }
