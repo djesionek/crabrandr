@@ -8,7 +8,10 @@ use std::sync::{
 };
 
 use crabrandr_core::{
-    backend::{DisplayBackend, fake::FakeDisplay},
+    backend::{
+        ApplyStep, DisplayBackend,
+        fake::{FakeDisplay, Step},
+    },
     identity::identify,
     lid::{LidReading, LidState},
     model::{
@@ -25,7 +28,7 @@ use crate::{
     daemon::{DisplayConfig, PauseState},
     engine::{ApplyRequest, Engine, LayoutSource, SaveResult, Settings, SystemClock},
     hooks::{CommandSpec, Finish, ProcessResult, ProcessRunner},
-    protocol::{PAUSE_WAIT, Target, TrialApplyParams},
+    protocol::{ApplyParams, PAUSE_WAIT, SetupStatus, Target, TrialApplyParams},
     testutil::{
         HANG_GUARD, HookRecorder, TempDir, display_config, edid, enabled, extended,
         extended_resolved, external_monitor, laptop_only, mode,
@@ -253,6 +256,17 @@ impl Daemon {
     }
 }
 
+impl Daemon {
+    /// The setup `status` tells now.
+    fn setup(&self) -> SetupStatus {
+        self.applies.setup().expect("the loop looked at the setup")
+    }
+}
+
+fn setup_changed(setup: &SetupStatus) -> Value {
+    json!({"event": "setup_changed", "setup": setup})
+}
+
 fn applied_by_daemon(profile: &str) -> Value {
     json!({"event": "applied", "by": "daemon", "profile": profile})
 }
@@ -268,7 +282,13 @@ fn on_start_the_profile_of_the_setup_is_applied_without_saving() {
         let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
         daemon.applied(&profiles.docked).await;
         assert!(shows(&display, &extended_resolved()));
-        assert_eq!(daemon.events(), [applied_by_daemon(&profiles.docked)]);
+        let setup = daemon.setup();
+        assert_eq!(setup.connectors, ["DP-1", "eDP-1"]);
+        assert_eq!(setup.profile.as_deref(), Some(profiles.docked.as_str()));
+        assert_eq!(
+            daemon.events(),
+            [setup_changed(&setup), applied_by_daemon(&profiles.docked)]
+        );
         assert_eq!(save_profiles_count(&dir), 3, "nothing saved");
     });
 }
@@ -324,7 +344,7 @@ fn nothing_is_applied_when_the_layout_already_equals_the_profiles() {
             "no hook runs: {:?}",
             hooks.calls()
         );
-        assert_eq!(daemon.events(), Vec::<Value>::new());
+        assert_eq!(daemon.events(), [setup_changed(&daemon.setup())]);
     });
 }
 
@@ -337,12 +357,23 @@ fn each_settled_hotplug_applies_the_profile_of_the_new_setup() {
         let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
         daemon.applied(&profiles.alone).await;
         assert!(shows(&display, &small_panel_resolved()));
+        let alone = daemon.setup();
+        assert_eq!(alone.connectors, ["eDP-1"]);
         let look = daemon.look().await;
         assert!(matches!(look, Ok(Matched::SameSetup)), "{look:?}");
+        // The daemon's own apply changed outputs: no `setup_changed` for that.
+        assert_eq!(
+            daemon.events(),
+            [setup_changed(&alone), applied_by_daemon(&profiles.alone)]
+        );
 
         let plugged = Instant::now();
         display.connect(monitor_1());
         daemon.applied(&profiles.docked).await;
+        let docked = daemon.setup();
+        assert_ne!(docked.fingerprint, alone.fingerprint);
+        assert_eq!(docked.connectors, ["DP-1", "eDP-1"]);
+        assert_eq!(docked.profile.as_deref(), Some(profiles.docked.as_str()));
         let waited = plugged.elapsed();
         assert!(
             waited >= DEBOUNCE && waited < DEBOUNCE + 2 * POLL,
@@ -353,9 +384,18 @@ fn each_settled_hotplug_applies_the_profile_of_the_new_setup() {
         // Its own changes, then the monitor goes.
         let look = daemon.look().await;
         assert!(matches!(look, Ok(Matched::SameSetup)), "{look:?}");
+        assert_eq!(
+            daemon.events(),
+            [setup_changed(&docked), applied_by_daemon(&profiles.docked)]
+        );
         display.disconnect(&ConnectorName::new("DP-1"));
         daemon.applied(&profiles.alone).await;
         assert!(shows(&display, &small_panel_resolved()));
+        assert_eq!(daemon.setup(), alone);
+        assert_eq!(
+            daemon.events(),
+            [setup_changed(&alone), applied_by_daemon(&profiles.alone)]
+        );
     });
 }
 
@@ -369,6 +409,7 @@ fn a_burst_of_hotplug_events_applies_once_for_the_setup_it_ends_in() {
         let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
         let look = daemon.look().await;
         assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+        let first = daemon.setup();
 
         // A dock that reports its monitors one by one, and one that comes and goes.
         let step = DEBOUNCE / 2;
@@ -393,7 +434,15 @@ fn a_burst_of_hotplug_events_applies_once_for_the_setup_it_ends_in() {
             display.applied(),
             [small_panel_resolved(), three_resolved()]
         );
-        assert_eq!(daemon.events(), [applied_by_daemon(&profiles.both)]);
+        // One `setup_changed` for the burst, none for the setups it went through.
+        assert_eq!(
+            daemon.events(),
+            [
+                setup_changed(&first),
+                setup_changed(&daemon.setup()),
+                applied_by_daemon(&profiles.both)
+            ]
+        );
     });
 }
 
@@ -473,19 +522,24 @@ fn a_profile_is_not_applied_to_a_setup_that_changed_before_the_apply_started() {
 }
 
 #[test]
-fn while_paused_a_change_is_seen_and_nothing_applied() {
+fn while_paused_a_change_is_seen_without_hooks_and_applied_on_resume() {
     let dir = TempDir::new();
     let profiles = save_profiles(&dir);
     let display = panel_only();
     display.backend().apply(&small_panel_resolved()).unwrap();
+    let hooks = HookRecorder::default();
+    let mut config = display_config(dir.path(), &display);
+    config.hooks.pre_apply = vec!["pre".to_owned()];
+    config.hooks.post_apply = vec!["post".to_owned()];
+    config.runner = Box::new(hooks.clone());
     in_virtual_time(async {
         let events = Events::default();
         let pause = PauseState::in_memory(events.clone());
         pause.pause(PAUSE_WAIT).await.unwrap();
-        let mut daemon =
-            Daemon::start_with(display_config(dir.path(), &display), pause, events).await;
+        let mut daemon = Daemon::start_with(config, pause, events).await;
         let look = daemon.look().await;
         assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+        let before = daemon.setup();
 
         display.connect(monitor_1());
         let look = daemon.look().await;
@@ -494,24 +548,104 @@ fn while_paused_a_change_is_seen_and_nothing_applied() {
             "{look:?}"
         );
         assert_eq!(display.applied(), [small_panel_resolved()]);
+        assert!(
+            hooks.calls().is_empty(),
+            "no hook while paused: {:?}",
+            hooks.calls()
+        );
+        // The change is seen all the same: in `status`, and as an event.
+        let seen = daemon.setup();
+        assert_ne!(seen, before);
+        assert_eq!(seen.profile.as_deref(), Some(profiles.docked.as_str()));
+        assert_eq!(
+            daemon.events(),
+            [setup_changed(&before), setup_changed(&seen)]
+        );
+        daemon.quiet().await;
 
-        // Resuming applies nothing by itself; the next setup change does.
+        // Resuming looks again at what the pause held back, once.
+        daemon.pause.resume().unwrap();
+        daemon.applied(&profiles.docked).await;
+        assert!(shows(&display, &extended_resolved()));
+        let calls: Vec<_> = hooks.calls().into_iter().map(|call| call.1).collect();
+        assert_eq!(calls, ["pre_apply", "post_apply"]);
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::SameSetup)), "{look:?}");
+        daemon.quiet().await;
+    });
+}
+
+#[test]
+fn resuming_applies_nothing_when_nothing_changed_while_paused() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::Applied { .. })), "{look:?}");
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::SameSetup)), "{look:?}");
+        // Something else is put on screen by hand, on the same setup, while paused.
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        display.backend().apply(&small_panel_resolved()).unwrap();
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::SameSetup)), "{look:?}");
         daemon.pause.resume().unwrap();
         daemon.quiet().await;
-        assert_eq!(display.applied(), [small_panel_resolved()]);
-        display.connect(monitor_2());
-        daemon.applied(&profiles.both).await;
-        assert!(shows(&display, &three_resolved()));
+        assert_eq!(
+            display.applied(),
+            [extended_resolved(), small_panel_resolved()]
+        );
+    });
+}
+
+#[test]
+fn a_client_apply_runs_its_hooks_while_paused() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = laptop_only();
+    display.backend().apply(&extended_resolved()).unwrap();
+    let hooks = HookRecorder::default();
+    let mut config = display_config(dir.path(), &display);
+    config.hooks.pre_apply = vec!["pre".to_owned()];
+    config.hooks.post_apply = vec!["post".to_owned()];
+    config.runner = Box::new(hooks.clone());
+    in_virtual_time(async {
+        let events = Events::default();
+        let pause = PauseState::in_memory(events.clone());
+        pause.pause(PAUSE_WAIT).await.unwrap();
+        let mut daemon = Daemon::start_with(config, pause, events).await;
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+        let params = ApplyParams {
+            target: Target::Layout {
+                layout: small_panel(),
+            },
+            save: false,
+        };
+        let response = daemon.applies.apply(1, params).await;
+        assert!(
+            matches!(response, crate::protocol::Response::Ok { .. }),
+            "{response:?}"
+        );
+        assert!(shows(&display, &small_panel_resolved()));
+        let calls: Vec<_> = hooks.calls().into_iter().map(|call| call.1).collect();
+        assert_eq!(calls, ["pre_apply", "post_apply"]);
     });
 }
 
 /// Pauses the daemon from inside the `pre_apply` hook, as a user who runs `crabrandr pause`
 /// while the hook runs. It does not wait for permits: virtual time stands still while the
 /// hook runs, so a permit held over the hook would make that wait endless.
-struct PauseInHook(PauseState);
+/// Only the first hook pauses.
+struct PauseInHook(PauseState, AtomicBool);
 
 impl ProcessRunner for PauseInHook {
     fn run(&self, _spec: &CommandSpec, _timeout: Duration) -> std::io::Result<ProcessResult> {
+        if self.1.swap(true, SeqCst) {
+            return Ok(exited());
+        }
         let paused = tokio::runtime::Handle::current().block_on(self.0.pause(Duration::ZERO));
         assert!(
             paused.is_ok(),
@@ -524,14 +658,14 @@ impl ProcessRunner for PauseInHook {
 #[test]
 fn the_permit_is_taken_right_before_the_apply_so_a_pause_during_the_hooks_stops_it() {
     let dir = TempDir::new();
-    save_profiles(&dir);
+    let profiles = save_profiles(&dir);
     let display = laptop_only();
     in_virtual_time(async {
         let events = Events::default();
         let pause = PauseState::in_memory(events.clone());
         let mut config = display_config(dir.path(), &display);
         config.hooks.pre_apply = vec!["pre".to_owned()];
-        config.runner = Box::new(PauseInHook(pause.clone()));
+        config.runner = Box::new(PauseInHook(pause.clone(), AtomicBool::new(false)));
         let mut daemon = Daemon::start_with(config, pause, events).await;
         let look = daemon.look().await;
         assert!(
@@ -540,6 +674,11 @@ fn the_permit_is_taken_right_before_the_apply_so_a_pause_during_the_hooks_stops_
         );
         assert!(display.applied().is_empty());
         assert!(daemon.pause.is_paused());
+        daemon.quiet().await;
+        // The apply the pause stopped is not lost: resuming makes it.
+        daemon.pause.resume().unwrap();
+        daemon.applied(&profiles.docked).await;
+        assert!(shows(&display, &extended_resolved()));
     });
 }
 
@@ -573,6 +712,7 @@ fn a_change_during_a_trial_is_applied_once_the_trial_has_ended() {
             daemon.events(),
             [
                 json!({"event": "trial_ended", "outcome": "reverted"}),
+                setup_changed(&daemon.setup()),
                 applied_by_daemon(&profiles.both),
             ]
         );
@@ -680,5 +820,147 @@ fn the_forwarding_thread_hands_over_changes_until_delivery_ends() {
             .await
             .unwrap();
         assert!(end.is_none(), "{end:?}");
+    });
+}
+
+/// Records every hook and puts another monitor on `DP-1` in the first `pre_apply` hook:
+/// X11 reports that as a changed output only.
+#[derive(Clone)]
+struct SwapOnce {
+    display: FakeDisplay,
+    done: Arc<AtomicBool>,
+}
+
+impl ProcessRunner for SwapOnce {
+    fn run(&self, spec: &CommandSpec, _timeout: Duration) -> std::io::Result<ProcessResult> {
+        if spec.env["CRABRANDR_HOOK"] == "pre_apply" && !self.done.swap(true, SeqCst) {
+            self.display.swap_edid(&ConnectorName::new("DP-1"), edid(3));
+        }
+        Ok(exited())
+    }
+}
+
+#[test]
+fn a_monitor_swapped_on_its_connector_during_the_hooks_gets_its_own_profile() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let swapped_setup = FakeDisplay::new([
+        panel(),
+        output("DP-1", Some(edid(3)), OutputConfig::Disabled),
+    ]);
+    let swapped_monitor = identify(
+        &ConnectorName::new("DP-1"),
+        Some(&edid(3)),
+        Some(&mode(1920, 1080)),
+        false,
+    )
+    .id;
+    let swapped_layout = Layout {
+        outputs: [
+            (MonitorId::Internal, enabled(0, false)),
+            (swapped_monitor, enabled(1920, true)),
+        ]
+        .into(),
+    };
+    let swapped = save_profile(&dir, &swapped_setup, swapped_layout);
+    let display = laptop_only();
+    let mut config = display_config(dir.path(), &display);
+    config.hooks.pre_apply = vec!["pre".to_owned()];
+    config.runner = Box::new(SwapOnce {
+        display: display.clone(),
+        done: Arc::default(),
+    });
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(config).await;
+        let look = daemon.look().await;
+        assert!(
+            matches!(&look, Ok(Matched::SetupChanged { profile }) if *profile == profiles.docked),
+            "{look:?}"
+        );
+        daemon.applied(&swapped).await;
+        assert!(shows(&display, &extended_resolved()));
+        assert_eq!(daemon.setup().profile.as_deref(), Some(swapped.as_str()));
+    });
+}
+
+#[test]
+fn a_look_that_cannot_read_the_profiles_sends_no_apply_failed() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(
+        dir.path().join("config").join("profiles"),
+        "not a directory",
+    )
+    .unwrap();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        let look = daemon.look().await;
+        assert!(
+            matches!(look, Err(AutoApplyError::Engine(EngineError::Source(_)))),
+            "{look:?}"
+        );
+        // The setup is seen all the same; no profile is known for it.
+        let setup = daemon.setup();
+        assert_eq!(setup.profile, None);
+        assert_eq!(daemon.events(), [setup_changed(&setup)]);
+        assert!(display.applied().is_empty());
+    });
+}
+
+#[test]
+fn a_failed_apply_sends_apply_failed() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let display = laptop_only();
+    display.fail_apply_at(Step::global(ApplyStep::ScreenSize), "boom");
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        let look = daemon.look().await;
+        assert!(look.is_err(), "{look:?}");
+        let events = daemon.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0], setup_changed(&daemon.setup()));
+        assert_eq!(events[1]["event"], "apply_failed");
+        // Not tried again until the next setup change.
+        daemon.quiet().await;
+        display.disconnect(&ConnectorName::new("DP-1"));
+        daemon.applied(&profiles.alone).await;
+    });
+}
+
+#[test]
+fn a_loop_dropped_from_the_event_hub_listens_again_and_looks() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let display = panel_only();
+    display.backend().apply(&small_panel_resolved()).unwrap();
+    in_virtual_time(async {
+        let events = Events::default();
+        let pause = PauseState::in_memory(events.clone());
+        let mut daemon =
+            Daemon::start_with(display_config(dir.path(), &display), pause, events.clone()).await;
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        display.connect(monitor_1());
+        let look = daemon.look().await;
+        assert!(
+            matches!(look, Err(AutoApplyError::Engine(EngineError::NotStarted))),
+            "{look:?}"
+        );
+        // More events than any queue holds, without yielding: the loop falls behind and
+        // is dropped from the hub (and so is the test's listener).
+        for _ in 0..300 {
+            events.publish(&crate::protocol::Event::Paused);
+        }
+        assert_eq!(events.subscribers(), 0);
+        // It listens again and looks once.
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::SameSetup)), "{look:?}");
+        assert_eq!(events.subscribers(), 1);
+        // It hears the resume, so the change the pause held back is applied.
+        daemon.pause.resume().unwrap();
+        daemon.applied(&profiles.docked).await;
     });
 }

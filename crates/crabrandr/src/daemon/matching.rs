@@ -22,16 +22,30 @@
 //!
 //! The fingerprint it last saw is kept whatever the look led to: applied, already shown,
 //! paused, no profile, or a failed apply. So the events a failed apply and its rollback
-//! cause do not lead to another try; the next setup change does.
+//! cause do not lead to another try; the next setup change does. When the `pre_apply`
+//! hooks changed the setup, the fingerprint kept is the one before the hooks, so the next
+//! settled burst looks again even when the change was reported only as a changed output
+//! (a monitor swapped on the same connector).
 //!
 //! # Trials, pause and an unknown setup
 //!
 //! While a trial runs or its revert is pending no look is made: a change that settles then
 //! stays due, and the loop looks once the trial has ended (it hears `trial_ended`). A trial
 //! that starts between the check and the apply makes the engine refuse; the change stays
-//! due the same way. While paused the loop looks, and the pause gate refuses the apply
-//! (R-DMN-5); resuming applies nothing by itself, the next setup change does. A setup no
-//! profile matches gets nothing here (R-DMN-2 is M2-08's).
+//! due the same way.
+//!
+//! While paused the loop still looks, so `status` and `setup_changed` follow the setup, but
+//! runs no `pre_apply` hook and applies nothing (R-DMN-5): the engine checks the pause
+//! before the hooks, and the permit taken right before the apply stops one that a pause
+//! during the hooks would let through. A look the pause refused is not lost: on `resume`
+//! the loop looks once more, whatever the setup is then. If no look was refused while
+//! paused, resuming applies nothing.
+//!
+//! A setup no profile matches gets nothing here (R-DMN-2 is M2-08's).
+//!
+//! The loop hears the daemon's events (`trial_ended`, `resumed`) through the event hub.
+//! When it falls behind there and is dropped, it subscribes again and looks once, as a
+//! setup change may have waited for an event it missed.
 //!
 //! # The connection
 //!
@@ -54,6 +68,9 @@ use tokio::{
 
 use super::{Applies, AutoApplyError, Automatic, Events};
 use crate::engine::{EngineError, Matched};
+
+/// The loop's name on the event hub.
+const LISTENER: &str = "match-and-apply";
 
 /// The first wait before connecting again.
 pub const RETRY_FIRST: Duration = Duration::from_secs(1);
@@ -207,6 +224,8 @@ pub struct MatchLoop {
     intake: Intake,
     /// The fingerprint of the setup last looked at.
     last: Option<Fingerprint>,
+    /// A look the pause refused: it is made again once the daemon is resumed.
+    refused: bool,
     /// Where every look is reported, in tests.
     looks: Option<mpsc::UnboundedSender<Look>>,
 }
@@ -219,6 +238,7 @@ impl MatchLoop {
             config,
             intake: Intake::Thread,
             last: None,
+            refused: false,
             looks: None,
         }
     }
@@ -262,11 +282,18 @@ impl MatchLoop {
     async fn watch(&mut self, mut changes: Changes) {
         let (queue, mut heard) = mpsc::channel(super::OUTBOUND_QUEUE);
         let kick = Arc::new(Notify::new());
-        let mut subscription = self.events.subscribe(queue.clone(), kick.clone());
+        let mut subscription =
+            self.events
+                .subscribe_internal(LISTENER, queue.clone(), kick.clone());
         let mut debouncer = Debouncer::new(self.config.debounce);
         let mut plugged = false;
         let mut due = Some(Due::Always);
         loop {
+            if self.refused && !self.applies.paused() {
+                // Resumed: what the pause held back is looked at now.
+                self.refused = false;
+                due = Some(due.map_or(Due::Always, |due| due.merge(Due::Always)));
+            }
             if let Some(look) = due
                 && debouncer.deadline().is_none()
                 && !self.applies.trial_running()
@@ -304,12 +331,18 @@ impl MatchLoop {
                         due = Some(due.map_or(settled, |due| due.merge(settled)));
                     }
                 }
-                // A trial that ended lets a due look go ahead; other events only wake it.
-                // `queue` is kept, so this never ends.
+                // A trial that ended or a resume lets a look go ahead; other events only
+                // wake it. `queue` is kept, so this never ends.
                 _ = heard.recv() => {}
                 () = kick.notified() => {
-                    // Fell behind on the daemon's events and was dropped: listen again.
-                    subscription = self.events.subscribe(queue.clone(), kick.clone());
+                    // Fell behind on the daemon's events and was dropped: listen again, and
+                    // look, as what it missed may have been waited for.
+                    while heard.try_recv().is_ok() {}
+                    subscription =
+                        self.events.subscribe_internal(LISTENER, queue.clone(), kick.clone());
+                    due = Some(due.map_or(Due::IfSetupChanged, |due| {
+                        due.merge(Due::IfSetupChanged)
+                    }));
                 }
             }
         }
@@ -352,16 +385,21 @@ impl MatchLoop {
             }
             Ok(Matched::SameSetup) => After::Done,
             Ok(Matched::SetupChanged { profile }) => {
-                // The change that made it is reported and leads to another look.
+                // `last` is the setup before the change, so the change, once settled,
+                // leads to another look however the display reports it.
                 tracing::info!(%profile, "the setup changed before its profile was applied");
                 After::Done
             }
             Err(AutoApplyError::Engine(EngineError::TrialInProgress)) => After::StillDue,
-            Err(AutoApplyError::Engine(EngineError::NotStarted)) => After::Done,
+            Err(AutoApplyError::Engine(EngineError::NotStarted)) => {
+                // Paused: looked at again on resume.
+                self.refused = true;
+                After::Done
+            }
             Err(AutoApplyError::NoDisplay(_)) => After::Reconnect,
             Err(AutoApplyError::Engine(error)) => {
-                // Logged and announced (`apply_failed`) by the apply path. Tried again on
-                // the next setup change, not before.
+                // Logged, and announced (`apply_failed`) if an apply was started, by the
+                // apply path. Tried again on the next setup change, not before.
                 if super::applies::connection_lost(error) {
                     After::Reconnect
                 } else {

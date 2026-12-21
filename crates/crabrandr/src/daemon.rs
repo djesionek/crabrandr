@@ -156,6 +156,8 @@ struct Subscriber {
     queue: mpsc::Sender<Arc<[u8]>>,
     /// Wakes the connection so it closes.
     kick: Arc<Notify>,
+    /// One of the daemon's own loops, not a client: named in the log when it falls behind.
+    internal: Option<&'static str>,
 }
 
 impl Events {
@@ -178,7 +180,13 @@ impl Events {
             .retain(|subscriber| match subscriber.queue.try_send(line.clone()) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!("a subscriber fell behind; disconnecting it");
+                    match subscriber.internal {
+                        Some(listener) => tracing::debug!(
+                            listener,
+                            "the daemon's own listener fell behind on its events; it listens again"
+                        ),
+                        None => tracing::warn!("a subscriber fell behind; disconnecting it"),
+                    }
                     subscriber.kick.notify_one();
                     false
                 }
@@ -187,10 +195,35 @@ impl Events {
     }
 
     fn subscribe(&self, queue: mpsc::Sender<Arc<[u8]>>, kick: Arc<Notify>) -> u64 {
+        self.add(queue, kick, None)
+    }
+
+    /// Subscribes one of the daemon's own loops, `name`. When it falls behind it is dropped
+    /// and kicked like a client, but the log says so quietly: it subscribes again.
+    fn subscribe_internal(
+        &self,
+        name: &'static str,
+        queue: mpsc::Sender<Arc<[u8]>>,
+        kick: Arc<Notify>,
+    ) -> u64 {
+        self.add(queue, kick, Some(name))
+    }
+
+    fn add(
+        &self,
+        queue: mpsc::Sender<Arc<[u8]>>,
+        kick: Arc<Notify>,
+        internal: Option<&'static str>,
+    ) -> u64 {
         let mut subscribers = self.0.lock().unwrap();
         subscribers.next_id += 1;
         let id = subscribers.next_id;
-        subscribers.list.push(Subscriber { id, queue, kick });
+        subscribers.list.push(Subscriber {
+            id,
+            queue,
+            kick,
+            internal,
+        });
         id
     }
 
@@ -434,7 +467,7 @@ async fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
         Call::Status(_) => Response::ok(
             id,
             &StatusResult {
-                setup: None,
+                setup: shared.applies.as_ref().and_then(Applies::setup),
                 paused: shared.pause.is_paused(),
                 paused_since: shared.pause.since(),
                 trial: shared.applies.as_ref().is_some_and(Applies::trial_running),

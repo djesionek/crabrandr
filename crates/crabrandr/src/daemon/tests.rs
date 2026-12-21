@@ -1399,3 +1399,73 @@ fn a_pause_held_back_by_a_running_apply_is_answered_after_the_usual_client_timeo
         assert_eq!(answer, json!({"id": 2, "result": {}}));
     });
 }
+
+/// The next event on `raw`, skipping answers.
+fn next_event(raw: &mut Raw) -> Value {
+    loop {
+        let line = raw.recv().expect("the daemon closed the connection");
+        if line.get("event").is_some() {
+            return line;
+        }
+    }
+}
+
+/// The match-and-apply loop over the socket: `status` tells the setup it last saw, and
+/// every settled setup change sends one `setup_changed`, before the daemon's own apply.
+#[test]
+fn status_and_setup_changed_follow_the_setup_the_loop_sees() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use crabrandr_core::model::{Connection, ConnectorName, Output, OutputConfig};
+
+    use crate::testutil::{display_config, edid, laptop_only, mode};
+
+    let runtime = TempDir::new();
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let mut config = display_config(dir.path(), &display);
+    // The display is out of reach until the client listens, so it misses nothing.
+    let reachable = Arc::new(AtomicBool::new(false));
+    let (open, backend) = (reachable.clone(), display.clone());
+    config.connect = Box::new(move || {
+        anyhow::ensure!(open.load(SeqCst), "not yet");
+        Ok(Box::new(backend.backend()))
+    });
+    let matching = MatchConfig {
+        debounce: Duration::from_millis(20),
+    };
+    let daemon = TestDaemon::start_matching(&runtime.socket(), config, matching).unwrap();
+    let mut raw = Raw::connect(&runtime.socket());
+    raw.hello();
+    assert!(raw.ask(json!({"id": 2, "method": "subscribe"}))["result"].is_object());
+    let status = raw.ask(json!({"id": 3, "method": "status"}));
+    assert_eq!(status["result"]["setup"], Value::Null, "{status}");
+
+    reachable.store(true, SeqCst);
+    let event = next_event(&mut raw);
+    assert_eq!(event["event"], "setup_changed", "{event}");
+    let first = event["setup"].clone();
+    assert_eq!(first["connectors"], json!(["DP-1", "eDP-1"]));
+    assert_eq!(first["profile"], Value::Null);
+    let status = raw.ask(json!({"id": 4, "method": "status"}));
+    assert_eq!(status["result"]["setup"], first);
+
+    display.connect(Output {
+        connector: ConnectorName::new("DP-2"),
+        connection: Connection::Connected,
+        modes: vec![mode(1920, 1080)],
+        preferred_mode: Some(mode(1920, 1080)),
+        current: OutputConfig::Disabled,
+        edid: Some(edid(2)),
+    });
+    let event = next_event(&mut raw);
+    assert_eq!(event["event"], "setup_changed", "{event}");
+    let second = event["setup"].clone();
+    assert_ne!(second["fingerprint"], first["fingerprint"]);
+    assert_eq!(second["connectors"], json!(["DP-1", "DP-2", "eDP-1"]));
+    let status = raw.ask(json!({"id": 5, "method": "status"}));
+    assert_eq!(status["result"]["setup"], second);
+    // No profile for either setup: nothing applied, nothing more said.
+    assert!(display.applied().is_empty());
+    daemon.stop();
+}

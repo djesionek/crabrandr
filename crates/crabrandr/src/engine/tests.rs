@@ -2233,6 +2233,8 @@ fn a_trial_can_have_its_own_timeout() {
 // --- The daemon's own apply of the profile that matches (R-DMN-1, R-DMN-3) ---------------
 
 mod matching {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
     use super::*;
     use crate::hooks::{CommandSpec, Finish, ProcessResult};
 
@@ -2290,8 +2292,13 @@ mod matching {
 
     impl Fixture {
         fn apply_matching(&mut self, unchanged_from: Option<&Fingerprint>) -> MatchAttempt {
-            self.engine
-                .apply_matching_gated(&mut self.backend, OPEN, unchanged_from, || Some(()))
+            self.engine.apply_matching_gated(
+                &mut self.backend,
+                OPEN,
+                unchanged_from,
+                || false,
+                || Some(()),
+            )
         }
     }
 
@@ -2305,7 +2312,15 @@ mod matching {
         };
         assert_eq!(profile.as_deref(), Some("desk"));
         assert_eq!(applied.saved, SaveResult::Off);
-        assert_eq!(attempt.setup, Some(f.fingerprint()));
+        assert_eq!(
+            attempt.setup,
+            Some(SeenSetup {
+                fingerprint: f.fingerprint(),
+                connectors: vec![connector("DP-1"), connector("eDP-1")],
+                profile: Some("desk".to_owned()),
+            })
+        );
+        assert!(attempt.started);
         assert!(f.shows(&extended_resolved()));
         assert_eq!(f.profiles(), before);
         assert_eq!(*runner.calls.lock().unwrap(), ["pre_apply", "post_apply"]);
@@ -2335,7 +2350,8 @@ mod matching {
             matches!(&attempt.result, Ok(Matched::Unknown { unreadable }) if unreadable.is_empty()),
             "{attempt:?}"
         );
-        assert_eq!(attempt.setup, Some(f.fingerprint()));
+        assert_eq!(attempt.fingerprint(), Some(&f.fingerprint()));
+        assert_eq!(attempt.setup.unwrap().profile, None);
         assert!(f.display.applied().is_empty());
         assert!(runner.calls.lock().unwrap().is_empty());
     }
@@ -2349,7 +2365,9 @@ mod matching {
             matches!(attempt.result, Ok(Matched::SameSetup)),
             "{attempt:?}"
         );
-        assert_eq!(attempt.setup, Some(seen));
+        assert_eq!(attempt.fingerprint(), Some(&seen));
+        // The profile is told even so: a client may have saved one since.
+        assert_eq!(attempt.setup.unwrap().profile.as_deref(), Some("desk"));
         assert!(f.display.applied().is_empty());
         assert!(runner.calls.lock().unwrap().is_empty());
     }
@@ -2357,13 +2375,17 @@ mod matching {
     #[test]
     fn a_profile_is_not_applied_once_the_hooks_saw_its_setup_change() {
         let (mut f, runner) = fixture(true);
+        let before = f.fingerprint();
         let attempt = f.apply_matching(None);
         assert!(
             matches!(&attempt.result, Ok(Matched::SetupChanged { profile }) if profile == "desk"),
             "{attempt:?}"
         );
-        // The setup it saw last is the one after the change.
-        assert_eq!(attempt.setup, Some(f.fingerprint()));
+        // The setup it tells is the one before the change, so the caller sees a change
+        // when it looks again, however the display reported it.
+        assert_eq!(attempt.fingerprint(), Some(&before));
+        assert_ne!(f.fingerprint(), before);
+        assert!(!attempt.started);
         assert!(f.display.applied().is_empty());
         assert_eq!(*runner.calls.lock().unwrap(), ["pre_apply"]);
         assert!(!f.journal_exists());
@@ -2372,15 +2394,71 @@ mod matching {
     #[test]
     fn a_closed_gate_applies_nothing_and_still_tells_the_setup() {
         let (mut f, _) = fixture(false);
-        let attempt = f
-            .engine
-            .apply_matching_gated(&mut f.backend, OPEN, None, || None::<()>);
+        let attempt =
+            f.engine
+                .apply_matching_gated(&mut f.backend, OPEN, None, || false, || None::<()>);
         assert!(
             matches!(attempt.result, Err(EngineError::NotStarted)),
             "{attempt:?}"
         );
-        assert_eq!(attempt.setup, Some(f.fingerprint()));
+        assert_eq!(attempt.fingerprint(), Some(&f.fingerprint()));
+        assert!(!attempt.started);
         assert!(f.display.applied().is_empty());
+    }
+
+    #[test]
+    fn while_held_back_no_hook_runs_and_nothing_is_applied() {
+        let (mut f, runner) = fixture(false);
+        let gate_asked = AtomicBool::new(false);
+        let attempt = f.engine.apply_matching_gated(
+            &mut f.backend,
+            OPEN,
+            None,
+            || true,
+            || {
+                gate_asked.store(true, SeqCst);
+                Some(())
+            },
+        );
+        assert!(
+            matches!(attempt.result, Err(EngineError::NotStarted)),
+            "{attempt:?}"
+        );
+        assert_eq!(attempt.fingerprint(), Some(&f.fingerprint()));
+        assert!(!attempt.started);
+        assert!(!gate_asked.load(SeqCst));
+        assert!(runner.calls.lock().unwrap().is_empty(), "no hook runs");
+        assert!(f.display.applied().is_empty());
+    }
+
+    #[test]
+    fn held_back_is_not_asked_when_nothing_is_to_be_applied() {
+        let (mut f, _) = fixture(false);
+        f.display.backend().apply(&extended_resolved()).unwrap();
+        let attempt = f.engine.apply_matching_gated(
+            &mut f.backend,
+            OPEN,
+            None,
+            || panic!("asked"),
+            || Some(()),
+        );
+        assert!(
+            matches!(attempt.result, Ok(Matched::AlreadyShown { .. })),
+            "{attempt:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_apply_counts_as_started() {
+        let (mut f, _) = fixture(false);
+        f.display
+            .fail_apply_at(Step::global(ApplyStep::ScreenSize), "boom");
+        let attempt = f.apply_matching(None);
+        assert!(
+            matches!(attempt.result, Err(EngineError::Apply { .. })),
+            "{attempt:?}"
+        );
+        assert!(attempt.started);
     }
 
     #[test]

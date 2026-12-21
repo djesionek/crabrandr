@@ -90,12 +90,13 @@ use crate::{
     client::error_message,
     engine::{
         ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT, MatchAttempt,
-        Matched, RecordOutcome, RecordProblem, RecoveryReport, SaveResult, Settings, TrialEnd,
+        Matched, RecordOutcome, RecordProblem, RecoveryReport, SaveResult, SeenSetup, Settings,
+        TrialEnd,
     },
     hooks::ProcessRunner,
     protocol::{
         Actor, ApplyFailure, ApplyParams, ApplyResult, ErrorCode, Event, Response, RevertResult,
-        SaveKind, Target, TrialApplyParams, TrialApplyResult, TrialOutcome,
+        SaveKind, SetupStatus, Target, TrialApplyParams, TrialApplyResult, TrialOutcome,
     },
 };
 
@@ -594,6 +595,8 @@ pub struct Applies {
     trial: Arc<Mutex<TrialSlot>>,
     events: Events,
     pause: PauseState,
+    /// What [`setup`](Self::setup) answers.
+    setup: Arc<Mutex<Option<SetupStatus>>>,
 }
 
 impl Applies {
@@ -628,6 +631,7 @@ impl Applies {
             trial: Arc::default(),
             events,
             pause,
+            setup: Arc::default(),
         };
         applies.reconnect().await;
         applies
@@ -653,6 +657,11 @@ impl Applies {
     pub fn trial_running(&self) -> bool {
         let slot = self.trial.lock().unwrap();
         slot.deadline.is_some() || slot.revert_pending
+    }
+
+    /// Whether the daemon is paused: it applies nothing by itself (R-DMN-5).
+    pub fn paused(&self) -> bool {
+        self.pause.is_paused()
     }
 
     /// Whether a trial's time is up and its revert waits for the display.
@@ -713,12 +722,19 @@ impl Applies {
     /// An apply the daemon starts by itself: the seam for the match-and-apply loop.
     /// It takes a permit from the pause state through the engine's gate, so while paused it
     /// applies nothing and returns [`EngineError::NotStarted`]; the permit is held from right
-    /// before the layout is applied until it is applied and saved, never during a hook.
-    /// During a trial it is refused with [`EngineError::TrialInProgress`]. Publishes
-    /// `applied` (by `daemon`) or `apply_failed`; a refusal, or an apply that was not needed
-    /// ([`Matched`] other than `Applied`), publishes nothing.
+    /// before the layout is applied until it is applied and saved, never during a hook. A
+    /// look at the setup ([`Automatic::Matching`]) checks the pause before the `pre_apply`
+    /// hooks too, so while paused they do not run for it. During a trial it is refused with
+    /// [`EngineError::TrialInProgress`].
+    ///
+    /// Publishes `applied` (by `daemon`) or `apply_failed`. A refusal, an apply that was not
+    /// needed ([`Matched`] other than `Applied`), or a look that failed before any apply
+    /// started (the display or the profiles could not be read) publishes nothing; the last
+    /// is logged. A look keeps the setup it saw for `status` ([`setup`](Self::setup)) and
+    /// publishes `setup_changed` first when its fingerprint is not the one kept before.
     pub async fn apply_automatic(&self, what: Automatic) -> AutoApplied {
         let pause = self.pause.clone();
+        let kept = self.setup.clone();
         let named = match &what {
             Automatic::Layout { source, .. } => profile_of(source),
             Automatic::Matching { .. } => None,
@@ -735,17 +751,24 @@ impl Applies {
                 }
                 let lid = (worker.lid)();
                 let (engine, backend) = worker.parts();
-                let MatchAttempt { setup, result } = match what {
-                    Automatic::Matching { unchanged_from } => {
-                        engine.apply_matching_gated(backend, lid, unchanged_from.as_ref(), || {
-                            pause.permit()
-                        })
-                    }
+                let looked = matches!(what, Automatic::Matching { .. });
+                let attempt = match what {
+                    Automatic::Matching { unchanged_from } => engine.apply_matching_gated(
+                        backend,
+                        lid,
+                        unchanged_from.as_ref(),
+                        || pause.is_paused(),
+                        || pause.permit(),
+                    ),
                     Automatic::Layout { source, save } => {
                         let request = ApplyRequest { source, save, lid };
                         let result = engine.apply_gated(backend, &request, || pause.permit());
                         MatchAttempt {
-                            setup: result.as_ref().ok().map(|done| done.fingerprint.clone()),
+                            setup: None,
+                            started: !matches!(
+                                result,
+                                Err(EngineError::NotStarted | EngineError::TrialInProgress)
+                            ),
                             result: result.map(|applied| Matched::Applied {
                                 profile: named.clone(),
                                 applied,
@@ -753,43 +776,84 @@ impl Applies {
                         }
                     }
                 };
+                let fingerprint =
+                    attempt
+                        .fingerprint()
+                        .cloned()
+                        .or_else(|| match &attempt.result {
+                            Ok(Matched::Applied { applied, .. }) => {
+                                Some(applied.fingerprint.clone())
+                            }
+                            _ => None,
+                        });
+                let MatchAttempt {
+                    setup,
+                    started,
+                    result,
+                } = attempt;
                 worker.check_connection(&result);
                 // Only an apply may have changed the screen.
                 if !matches!(&result, Ok(matched) if !matches!(matched, Matched::Applied { .. })) {
                     worker.forget_last_trial(&result);
+                }
+                let mut outcome = Outcome::answer_none();
+                if let Some(setup) = setup.filter(|_| looked) {
+                    let status = setup_status(setup);
+                    let mut kept = kept.lock().unwrap();
+                    let changed = kept
+                        .as_ref()
+                        .is_none_or(|kept| kept.fingerprint != status.fingerprint);
+                    if changed {
+                        outcome = outcome.with(Event::SetupChanged {
+                            setup: status.clone(),
+                        });
+                    }
+                    *kept = Some(status);
                 }
                 let applied = |profile: Option<String>| Event::Applied {
                     by: Actor::Daemon,
                     profile,
                 };
                 let outcome = match &result {
-                    Ok(Matched::Applied { profile, .. }) => {
-                        Outcome::answer_none().with(applied(profile.clone()))
-                    }
-                    Ok(_) => Outcome::answer_none(),
+                    Ok(Matched::Applied { profile, .. }) => outcome.with(applied(profile.clone())),
+                    Ok(_) => outcome,
                     Err(EngineError::Save(error)) => {
                         tracing::error!(%error, "the layout was applied but not saved");
-                        Outcome::answer_none().with(applied(named))
+                        outcome.with(applied(named))
                     }
                     Err(EngineError::NotStarted) => {
                         tracing::info!("paused: not applying");
-                        Outcome::answer_none()
-                    }
-                    Err(EngineError::TrialInProgress) => Outcome::answer_none(),
-                    Err(error) => {
-                        let mut outcome = failed(0, error);
-                        outcome.response = None;
                         outcome
+                    }
+                    Err(EngineError::TrialInProgress) => outcome,
+                    Err(error) if !started => {
+                        let message = error_message(error);
+                        tracing::warn!(%message, "cannot look at the setup; nothing applied");
+                        outcome
+                    }
+                    Err(error) => {
+                        let mut events = outcome.events;
+                        events.extend(failed(0, error).events);
+                        Outcome {
+                            response: None,
+                            events,
+                        }
                     }
                 };
                 let attempt = AutoApplied {
-                    setup,
+                    setup: fingerprint,
                     result: result.map_err(AutoApplyError::Engine),
                 };
                 (attempt, outcome)
             })
             .await;
         result
+    }
+
+    /// The setup the daemon's last look at the display saw, for `status`; `None` before
+    /// the first. Its `profile` is as of that look.
+    pub fn setup(&self) -> Option<SetupStatus> {
+        self.setup.lock().unwrap().clone()
     }
 
     /// Connects if there is no connection (running the recovery first, as every call
@@ -1202,6 +1266,15 @@ fn apply_result(
 
 /// The answer to an engine error, and the `apply_failed` event when the answer is one. The
 /// message is the one the in-process apply gives ([`error_message`]).
+/// A setup the engine saw, as `status` and `setup_changed` tell it.
+fn setup_status(setup: SeenSetup) -> SetupStatus {
+    SetupStatus {
+        fingerprint: setup.fingerprint.to_string(),
+        profile: setup.profile,
+        connectors: setup.connectors.iter().map(ToString::to_string).collect(),
+    }
+}
+
 fn failed(id: u64, error: &EngineError) -> Outcome {
     let failure = match error {
         EngineError::TrialInProgress | EngineError::NoTrial | EngineError::NotStarted => {
