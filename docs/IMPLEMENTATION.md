@@ -24,7 +24,7 @@ Versions and licences were checked on crates.io on 2026-12-19. All are compatibl
 | Paths | Hand-written XDG lookup in the binary | `directories` pulls in `option-ext` (MPL-2.0), which `deny.toml` does not allow. The lookup is a few lines: `$XDG_CONFIG_HOME` or `~/.config`, relative values ignored. |
 | Notifications | `org.freedesktop.Notifications` with `zbus` | R-Q-6. The daemon already uses `zbus` for the lid, the call is one method, and tests serve it on a private peer-to-peer connection. |
 | GUI | `iced` 0.14 with the X11 backend and the software renderer (`tiny-skia`), no `wgpu`; its canvas widget (feature added with M5-01) | `iced` is decided in SPEC §1. Backend and renderer are an orchestrator ruling the owner can reverse: the tool must work without GPU drivers, and the spec has no Wayland in v1. |
-| Tray | XEmbed over `x11rb`, own menu; no StatusNotifierItem in 0.1 | i3bar shows XEmbed icons only, and a bridge would be one more program to install. Findings of spike M6-01: SPEC §8 Q1. |
+| Tray | XEmbed over `x11rb`, own menu; StatusNotifier-only hosts are open (SPEC §8 Q8) | i3bar shows XEmbed icons only, and a bridge would be one more program to install. Findings of spike M6-01: SPEC §8 Q1. |
 | Daemon protocol | JSON lines over a Unix socket | Decided (SPEC §1): small, no extra dependency, scriptable and easy to test. |
 | Dependency policy | `cargo-deny` in CI | Enforces the licence rule and flags advisories. |
 
@@ -304,8 +304,8 @@ applies its layout:
 `M0-01 → M1-01 → M1-06 → M1-07 → M1-11 → M1-12 → M1-13 → M1-14 → M1-15 → M2-04 → M2-05`
 
 All five decision issues (M0-04, M0-06, M0-07, M3-01, M4-01) were answered on 2026-12-19, so
-nothing but M0-01 stands in front of the critical path. The last open question, the tray,
-was settled by spike M6-01.
+nothing but M0-01 stands in front of the critical path. Spike M6-01 settled how the tray
+reaches i3bar; whether 0.1 also needs StatusNotifier-only hosts is open (SPEC §8 Q8).
 
 Off the critical path, these can proceed in parallel:
 
