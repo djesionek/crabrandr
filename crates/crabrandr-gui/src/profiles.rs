@@ -251,6 +251,14 @@ impl Panel {
         listing.on_keep.as_deref()
     }
 
+    /// The text of a profile's row.
+    pub fn row_text(&self, profile: &Row) -> String {
+        match self.keep_note(&Entry::Profile(profile.name.clone())) {
+            Some(note) => format!("{} ({note})", profile.label()),
+            None => profile.label(),
+        }
+    }
+
     /// Starts the view anew, before it is read again.
     pub fn open(&mut self) {
         self.prompt = None;
@@ -358,12 +366,8 @@ impl Panel {
         }
         for profile in &listing.profiles {
             let name = &profile.name;
-            let label = match self.keep_note(&Entry::Profile(name.clone())) {
-                Some(note) => format!("{} ({note})", profile.label()),
-                None => profile.label(),
-            };
             let entry = row![
-                text(label).width(Length::Fill),
+                text(self.row_text(profile)).width(Length::Fill),
                 press("Apply", Message::Apply(Entry::Profile(name.clone()))),
                 press("Rename", Message::Rename(name.clone())),
                 press("Duplicate", Message::Duplicate(name.clone())),

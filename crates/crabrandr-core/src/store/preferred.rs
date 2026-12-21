@@ -66,6 +66,12 @@ impl ProfileStore {
         SetupMatch { profile, fallback }
     }
 
+    /// The name recorded as [chosen](Self::choose) for the setup with `fingerprint`;
+    /// `None` also when the file of choices cannot be read.
+    pub fn choice(&self, fingerprint: &Fingerprint) -> Option<String> {
+        chosen(&read(&self.root).ok()?, fingerprint).ok()?
+    }
+
     /// Remembers `name` as the profile the user chose for the setup with `fingerprint`.
     /// Writes no profile. A file of choices that cannot be read is left as it is.
     pub fn choose(&self, fingerprint: &Fingerprint, name: &str) -> Result<(), StoreError> {

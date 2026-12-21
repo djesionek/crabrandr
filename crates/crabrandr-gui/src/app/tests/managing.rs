@@ -441,6 +441,57 @@ async fn what_keeping_another_setups_profile_replaces_is_said_before_apply_and_k
 }
 
 #[tokio::test]
+async fn the_rows_say_what_keeping_replaces() {
+    let mut w = Window::new().await;
+    w.add("desk", w.setup(), 0);
+    w.add("travel", Fingerprint::new("elsewhere"), 100);
+    w.open().await;
+
+    let texts: Vec<String> = w
+        .listing()
+        .profiles
+        .iter()
+        .map(|row| w.app.profiles().row_text(row))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "▶ desk (matches the current setup)",
+            "travel (keeping it replaces the profile `desk`)"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_list_is_read_again_when_a_trial_starts_from_it() {
+    let mut w = Window::new().await;
+    w.add("desk", w.setup(), 0);
+    w.add("travel", Fingerprint::new("elsewhere"), 100);
+    w.open().await;
+    // What keeping replaces is another profile by now.
+    w.store().profiles().rename("desk", "office").unwrap();
+
+    let entry = Entry::Profile("travel".to_owned());
+    let effect = w.app.update(Message::Profiles(List::Apply(entry)));
+    let task = perform(effect, &w.session);
+    let mut updates = iced_runtime::task::into_stream(task).unwrap();
+    let Some(Action::Output(started)) = updates.next().await else {
+        panic!("no answer to the trial");
+    };
+    let effect = w.app.update(started);
+    w.run(effect).await;
+
+    let line = "Before you choose: keeping it replaces the profile `office`.".to_owned();
+    assert!(w.app.notes().contains(&line), "{:?}", w.app.notes());
+
+    w.send(Message::Ask(Ask::TakeBack)).await;
+    let Some(Action::Output(ended)) = updates.next().await else {
+        panic!("no end of the trial");
+    };
+    w.send(ended).await;
+}
+
+#[tokio::test]
 async fn the_question_about_a_profile_that_is_gone_is_dropped() {
     let mut w = Window::new().await;
     w.add("desk", w.setup(), 0);

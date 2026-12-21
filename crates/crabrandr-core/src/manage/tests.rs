@@ -245,7 +245,10 @@ fn deleting_the_profile_in_use_deletes_its_snapshot_and_says_what_is_used_now() 
 
     assert_eq!(
         notes,
-        ["`b` was the profile of its setup; `a` is used for that setup now."]
+        [
+            "`b` was the profile of its setup; `a` is used for that setup now.",
+            HELD_NOTE
+        ]
     );
     assert_eq!(dirs.names(), ["a"]);
     assert_eq!(dirs.workspace("b"), None);
@@ -257,6 +260,57 @@ fn deleting_the_profile_in_use_deletes_its_snapshot_and_says_what_is_used_now() 
         notes,
         ["`a` was the only profile of its setup; it has none now."]
     );
+}
+
+const HELD_NOTE: &str = "If that setup is connected now, later window arrangements are not \
+                         recorded until the display changes or a layout is applied.";
+
+#[test]
+fn a_delete_says_that_recording_stops_only_when_the_successor_has_another_snapshot() {
+    for (successor, held) in [(None, false), (Some("same"), false), (Some("other"), true)] {
+        let dirs = Dirs::new();
+        dirs.add("a");
+        dirs.add("b");
+        dirs.record("a", "same");
+        if let Some(workspace) = successor {
+            dirs.record("b", workspace);
+        }
+        let notes = delete_profile(&dirs.store(), &dirs.snapshots(), "a").unwrap();
+        assert_eq!(
+            notes.contains(&HELD_NOTE.to_owned()),
+            held,
+            "{successor:?}: {notes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_duplicate_that_fails_after_setting_a_snapshot_aside_says_where_it_is() {
+    let dirs = Dirs::new();
+    dirs.add("desk");
+    fs::create_dir_all(dirs.0.join("state/snapshots")).unwrap();
+    fs::write(dirs.0.join("state/snapshots/desk.toml"), "?").unwrap();
+    dirs.record("copy", "orphan");
+
+    let error = duplicate_profile(&dirs.store(), &dirs.snapshots(), "desk", "copy").unwrap_err();
+
+    let aside = set_aside(&dirs);
+    assert!(error.to_string().contains(&aside[0].0), "{error}");
+    assert!(matches!(error, ManageError::After { .. }), "{error:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rename_that_fails_after_setting_a_snapshot_aside_says_where_it_is() {
+    let dirs = Dirs::new();
+    dirs.add("desk");
+    dirs.record("home", "orphan");
+    let _locked = ReadOnly::new(dirs.0.join("config/profiles"));
+
+    let error = rename_profile(&dirs.store(), &dirs.snapshots(), "desk", "home").unwrap_err();
+
+    let aside = set_aside(&dirs);
+    assert!(error.to_string().contains(&aside[0].0), "{error}");
 }
 
 #[test]
