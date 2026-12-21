@@ -1792,10 +1792,38 @@ impl Engine {
         )
     }
 
-    /// [`remember`](Self::remember) after [`save_current`](Self::save_current): the profile
-    /// is written either way, so a failure is only logged.
-    fn remember_saved(&self, fingerprint: &Fingerprint, name: &str) {
-        if let Some(problem) = self.remember(fingerprint, name) {
+    /// [`save_current`](Self::save_current) of a layout made outside the daemon, which the
+    /// daemon saves by itself (SPEC §7 case 10): the saved profile is recorded as the one
+    /// in use for the setup, but as no choice of the user's, so nothing is counted in
+    /// `times_chosen` (R-PROF-9). Never renames.
+    pub fn save_current_automatically(
+        &self,
+        outputs: &[Output],
+        lid: Option<LidReading>,
+    ) -> Result<SavedCurrent, SaveCurrentError> {
+        self.save_layout(
+            outputs,
+            lid,
+            None,
+            Saver::Daemon,
+            |profiles, stored| profiles.save(stored),
+            |profiles, from, to| profiles.rename(from, to),
+        )
+    }
+
+    /// [`remember`](Self::remember) after [`save_current`](Self::save_current), or, for
+    /// the daemon's own save, a record that counts no choice: the profile is written
+    /// either way, so a failure is only logged.
+    fn remember_saved(&self, fingerprint: &Fingerprint, name: &str, by: Saver) {
+        let problem = match by {
+            Saver::User => self.remember(fingerprint, name),
+            Saver::Daemon => self
+                .store
+                .keep_choice(fingerprint, name)
+                .err()
+                .map(|error| RecordProblem::NotRemembered(error.to_string())),
+        };
+        if let Some(problem) = problem {
             tracing::warn!("{problem}");
         }
     }
@@ -1807,6 +1835,19 @@ impl Engine {
         outputs: &[Output],
         lid: Option<LidReading>,
         name: Option<&str>,
+        write: impl FnOnce(&Collection<Profile>, &mut Stored<Profile>) -> Result<(), StoreError>,
+        rename: impl FnOnce(&Collection<Profile>, &str, &str) -> Result<(), StoreError>,
+    ) -> Result<SavedCurrent, SaveCurrentError> {
+        self.save_layout(outputs, lid, name, Saver::User, write, rename)
+    }
+
+    /// [`Engine::save_current_with`] for the user's save or the daemon's own.
+    fn save_layout(
+        &self,
+        outputs: &[Output],
+        lid: Option<LidReading>,
+        name: Option<&str>,
+        by: Saver,
         write: impl FnOnce(&Collection<Profile>, &mut Stored<Profile>) -> Result<(), StoreError>,
         rename: impl FnOnce(&Collection<Profile>, &str, &str) -> Result<(), StoreError>,
     ) -> Result<SavedCurrent, SaveCurrentError> {
@@ -1876,7 +1917,7 @@ impl Engine {
             )
             .map_err(SaveCurrentError::Store)?;
         let (Some(to), Some((from, previous))) = (rename_to, matched) else {
-            self.remember_saved(&setup.fingerprint, &bound);
+            self.remember_saved(&setup.fingerprint, &bound, by);
             return Ok(SavedCurrent {
                 fingerprint: setup.fingerprint,
                 result: kind,
@@ -1903,7 +1944,7 @@ impl Engine {
                 restore_failed: restored,
             });
         }
-        self.remember_saved(&setup.fingerprint, to);
+        self.remember_saved(&setup.fingerprint, to, by);
         Ok(SavedCurrent {
             fingerprint: setup.fingerprint,
             result: kind,
@@ -1911,6 +1952,14 @@ impl Engine {
             renamed_from: Some(from),
         })
     }
+}
+
+/// Who saves the layout on screen: the user (`crabrandr save`, the GUI), whose save is a
+/// choice of the profile, or the daemon by itself.
+#[derive(Debug, Clone, Copy)]
+enum Saver {
+    User,
+    Daemon,
 }
 
 /// The identity of every connected output and the setup's fingerprint.

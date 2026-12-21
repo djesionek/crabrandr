@@ -32,6 +32,7 @@ the things ARandR users bolt on with scripts today:
 | Internal panel identity (was Q5) | A laptop's internal panel is identified by a generic `internal` marker, not by its EDID, so profiles are portable between laptops (R-PROF-1). |
 | Scaling (was Q4) | v1 supports the RandR scale factor per output, as `xrandr --scale` does. DPI settings (`Xft.dpi`) are not managed; this is documented as a limitation. |
 | Window restore default (was Q3) | `restore.windows = true`. Each profile keeps its own window arrangement: windows re-sorted while another profile was active return to their remembered workspaces. Users can switch it off. |
+| Layouts made by hand while paused (was Q7) | Never saved, neither while paused nor on `resume`: pause means "hands off" (R-DMN-5, §7 case 10). |
 | Chooser form (was Q2) | An own iced window in v1. A `crabrandr chooser --dmenu` mode for rofi/dmenu is a later item. |
 | Language | English for spec, docs, issues |
 | License | `MIT OR Apache-2.0`. Clean reimplementation: no code is taken from ARandR (GPL-3) or autorandr (GPL-3). |
@@ -291,8 +292,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   neither then nor on `resume`: it counts as seen while paused when an event of its change
   came, the change settled, or it would have been saved while paused. A look made while
   paused takes the layout on screen as one the daemon knows, and so does `resume` (a
-  change made while paused may be read only after it). Whether such a change should
-  be saved after all is open (Q7).
+  change made while paused may be read only after it). This is decided (was Q7): pause
+  means "hands off", for saving too.
   The paused state is kept in a small file in the runtime directory next to the
   socket: it survives a daemon restart or crash within the login session (a restart must not
   silently resume applying) and ends with the session, because the runtime directory is
@@ -710,12 +711,12 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
     done. Saving is that of R-PROF-7: the setup's
     preferred profile gets the layout (a new profile when it has none), and nothing is
     saved while a profile file cannot be read or when the preferred one of several cannot
-    be followed. Never saved: what a monitor plugged in or out leaves on screen (also when
+    be followed. The saved profile is recorded as the setup's profile in `preferred.toml`,
+    but as no choice of the user's: `times_chosen` is not counted (R-PROF-9). Never saved: what a monitor plugged in or out leaves on screen (also when
     it came back on the same setup and nothing was applied), the layout
     found at start or after the display was reached again, anything while a trial runs or
     its revert is pending, a layout with no output lit (as in case 7) or with an output
-    showing a mode it does not offer, and, for now, a change seen while paused (R-DMN-5,
-    open as Q7). A change
+    showing a mode it does not offer, and a change seen while paused (R-DMN-5). A change
     seen during a trial is looked at once the trial is over. Any other layout made outside
     that is not saved (`auto_save = false` included) is not looked at again; the next
     change is.
@@ -758,13 +759,8 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
   speak StatusNotifierItem. Needs a spike: XEmbed directly, or require a bridge such as
   `snixembed`. Blocks R-TRAY-1 only.
 
-- **Q7 — Layouts made outside the daemon while paused.** Should a layout made by hand
-  while the daemon is paused be saved (§7 case 10), at once or on `resume`? For now it
-  never is (R-DMN-5), as pause means "hands off"; saving it would remember what the user
-  chose by hand.
-
-Q2–Q6 were decided on 2026-12-19 and are recorded in §1 ("Decisions already made") and in
-the requirements they affect.
+Q2–Q6 were decided on 2026-12-19 and Q7 on 2026-12-21; they are recorded in §1 ("Decisions
+already made") and in the requirements they affect.
 
 ## 9. Later (not v1)
 

@@ -195,6 +195,13 @@ fn a_layout_changed_by_hand_on_a_setup_without_a_profile_gets_one() {
         assert_eq!(layout_of(&dir, &profile), mirrored());
         let loaded = store(&dir).profiles().load(&profile).unwrap().value;
         assert_eq!(loaded.fingerprint, fingerprint_of(&dir, &display));
+        // Recorded as the setup's profile, but as no choice of the user's.
+        let setup = fingerprint_of(&dir, &display);
+        assert_eq!(
+            store(&dir).choice(&setup).as_deref(),
+            Some(profile.as_str())
+        );
+        assert_eq!(store(&dir).times_chosen(&setup), 0);
         // `status` names the new profile.
         assert_eq!(daemon.setup().profile.as_deref(), Some(profile.as_str()));
     });
@@ -275,6 +282,33 @@ fn with_several_profiles_the_preferred_one_is_replaced() {
         );
         assert_eq!(layout_of(&dir, "b-chosen"), mirrored());
         assert_eq!(layout_of(&dir, "a-first"), extended());
+    });
+}
+
+#[test]
+fn a_layout_saved_by_the_daemon_counts_no_choice_of_the_users() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let setup = fingerprint_of(&dir, &display);
+    put_profile(&dir, "a-first", &setup, extended());
+    put_profile(&dir, "b-chosen", &setup, extended());
+    // Chosen twice by the user (R-PROF-9); the window manager task watches the count.
+    store(&dir).choose(&setup, "b-chosen").unwrap();
+    store(&dir).choose(&setup, "b-chosen").unwrap();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        daemon.applied("b-chosen").await;
+        daemon.no_apply().await;
+        daemon.nothing_saved().await;
+
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        let external = daemon.external().await;
+        assert!(
+            saved(&external, "b-chosen", SaveKind::Replaced),
+            "{external:?}"
+        );
+        assert_eq!(store(&dir).choice(&setup).as_deref(), Some("b-chosen"));
+        assert_eq!(store(&dir).times_chosen(&setup), 2);
     });
 }
 

@@ -30,9 +30,10 @@
 //!
 //! Nothing is saved, and the layout is taken as known so that it is not looked at again,
 //! when `auto_save` is off, when no output is lit or an enabled output shows a mode it does
-//! not offer, or while paused ([`SAVE_WHILE_PAUSED`]; for now, SPEC Q7). Nothing is saved, and the layout is
-//! left as it is, while a trial runs or its revert is pending. Saving goes through
-//! [`Engine::save_current`](crate::engine::Engine::save_current), as `crabrandr save`: it
+//! not offer, or while paused ([`SAVE_WHILE_PAUSED`]). Nothing is saved, and the layout
+//! is left as it is, while a trial runs or its revert is pending. Saving goes through
+//! [`Engine::save_current_automatically`](crate::engine::Engine::save_current_automatically),
+//! as `crabrandr save` but counting no choice of the user's (R-PROF-9): it
 //! saves nothing while a record of an apply is in place, while a profile file cannot be
 //! read, or when the setup has several profiles and the preferred one cannot be followed
 //! (R-PROF-7, R-PROF-9); otherwise it replaces the layout of the setup's preferred profile,
@@ -55,10 +56,9 @@ use crate::engine::SaveKind;
 /// Whether a layout made outside the daemon is saved when it was seen while the daemon was
 /// paused (R-DMN-5).
 ///
-/// This is an open decision, kept in this one place so it is easy to change. The answer for
-/// now is the conservative one: no. A change seen while paused (an event of its burst came
-/// while paused, or the daemon was paused when it settled or when it would have been saved)
-/// is taken as known and never saved, neither then nor on `resume`. A look made while
+/// Decided (SPEC §1, was Q7): no, pause means "hands off". A change seen while paused (an
+/// event of its burst came while paused, or the daemon was paused when it settled or when
+/// it would have been saved) is taken as known and never saved, neither then nor on `resume`. A look made while
 /// paused takes the layout on screen as known too, and so does `resume`
 /// ([`Applies::note_resumed`](super::Applies::note_resumed)): a change made while paused
 /// may be read only after it.
@@ -210,7 +210,7 @@ impl Worker {
             );
             return External::Ignored(ignored);
         }
-        match self.engine.save_current(&outputs, lid, None) {
+        match self.engine.save_current_automatically(&outputs, lid) {
             Ok(saved) => {
                 tracing::info!(
                     profile = %saved.profile,
