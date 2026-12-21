@@ -28,6 +28,8 @@ tokio = { version = "1.54.2", features = ["rt"] }
 [dev-dependencies]
 # To lay out the view and to run the boot tasks and subscription in tests; the versions
 # iced itself uses.
+# A bundled font for the drawing tests, so they need none of the system's.
+iced = { version = "~0.14", default-features = false, features = ["fira-sans"] }
 iced_core = "~0.14"
 iced_futures = "~0.14"
 iced_runtime = "~0.14"

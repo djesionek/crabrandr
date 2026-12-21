@@ -335,10 +335,14 @@ fn a_number_typed_while_listing_without_an_entry_selects_nothing() {
     }
 }
 
+/// Bundled with iced through the dev-only `fira-sans` feature: the text is laid out and drawn
+/// the same on every machine, also one without any system font.
+const TEST_FONT: Font = Font::with_name("Fira Sans");
+
 /// Where the lines of head and foot end up, laid out as in the window but without one.
 fn fixed_lines(chooser: &Chooser) -> Vec<Rectangle> {
     let window = window_settings().size;
-    let renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let renderer = iced::Renderer::new(TEST_FONT, Pixels(16.0));
     let mut view = chooser.view();
     let mut tree = Tree::new(view.as_widget());
     let limits = Limits::new(Size::ZERO, window);
@@ -395,7 +399,7 @@ fn long_messages_leave_the_rows_and_the_key_hint_in_the_window() {
 /// another.
 fn pixels(chooser: &Chooser) -> Vec<u8> {
     let window = window_settings().size;
-    let mut renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let mut renderer = iced::Renderer::new(TEST_FONT, Pixels(16.0));
     let mut view = chooser.view();
     let mut tree = Tree::new(view.as_widget());
     let limits = Limits::new(Size::ZERO, window);

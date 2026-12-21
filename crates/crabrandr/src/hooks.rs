@@ -505,7 +505,10 @@ fn reset_sigchld() -> io::Result<()> {
 }
 
 /// Runs [`reset_sigchld`] until it has succeeded once in this process. A failure is not
-/// remembered: the usual cause, too many open files, passes, and the next hook tries again.
+/// remembered here: the usual cause, too many open files, passes, and the next hook tries
+/// again. The signal driver itself does remember a failed registration of the handler, though
+/// (tokio registers once per signal and keeps the result): after that one, every later call
+/// fails too, and no hook is started by this process.
 ///
 /// A panic is turned into an error too: tokio panics if it cannot create the socket pair of
 /// its signal driver, and that must not unwind into the apply. The panic hook still reports
