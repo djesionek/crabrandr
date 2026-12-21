@@ -74,6 +74,8 @@ pub enum Command {
     Preset(PresetArgs),
     /// Save the layout on screen as the profile for the connected setup.
     Save(SaveArgs),
+    /// Open the chooser popup (`crabrandr-gui chooser`).
+    Chooser,
     /// Import an ARandR script as a profile for the connected setup, or as an unbound layout.
     Import(ImportArgs),
     /// Write the layout on screen, or a saved profile or layout, as an ARandR script.
@@ -156,15 +158,20 @@ pub fn run(cli: &Cli, env: &mut Env, out: &mut dyn Write) -> anyhow::Result<()> 
         Command::Export(args) => migrate::run_export(args, cli.json, &*env, out),
         Command::Pause | Command::Resume => pause::run(cli, env.socket, out),
         // Long-running, so `main` starts it before any display connection.
+        Command::Chooser => anyhow::bail!("`chooser` is not run through the command runner"),
         Command::Daemon(_) => anyhow::bail!("`daemon` is not run through the command runner"),
     }
 }
 
 impl Command {
     /// False for the commands that need no display connection: `pause` and `resume` talk to
-    /// the daemon only, and `daemon` is started before any connection.
+    /// the daemon only, `daemon` is started before any connection, and `chooser` is another
+    /// program.
     pub fn needs_display(&self) -> bool {
-        !matches!(self, Self::Pause | Self::Resume | Self::Daemon(_))
+        !matches!(
+            self,
+            Self::Pause | Self::Resume | Self::Daemon(_) | Self::Chooser
+        )
     }
 }
 

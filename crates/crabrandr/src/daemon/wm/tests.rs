@@ -317,6 +317,7 @@ impl Daemon {
         let matching = MatchConfig {
             debounce: DEBOUNCE,
             lid: changes,
+            chooser: None,
         };
         let (looks, _) = mpsc::unbounded_channel();
         tokio::spawn(

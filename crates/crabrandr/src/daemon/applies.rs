@@ -827,6 +827,8 @@ pub struct Applies {
     /// The hooks the engine was built with, and where it reads profiles from, likewise.
     hooks: Arc<HooksConfig>,
     store_root: Arc<Path>,
+    /// `on_unknown_setup = "chooser"`.
+    chooser_wanted: bool,
 }
 
 impl Applies {
@@ -846,6 +848,8 @@ impl Applies {
         let link = WmLink::new(pause.clone());
         let hooks = Arc::new(config.hooks.clone());
         let store_root = Arc::from(config.store_root.as_path());
+        let chooser_wanted =
+            config.settings.on_unknown_setup == crabrandr_core::config::OnUnknownSetup::Chooser;
         let worker = Worker {
             state_dir: config.state_dir.clone(),
             apply_lock: None,
@@ -885,7 +889,13 @@ impl Applies {
             queued: Arc::default(),
             hooks,
             store_root,
+            chooser_wanted,
         }
+    }
+
+    /// Whether the configuration asks for the chooser (R-DMN-2).
+    pub(super) fn chooser_wanted(&self) -> bool {
+        self.chooser_wanted
     }
 
     /// Starts no further engine call, waits for the one under way, what follows it on the

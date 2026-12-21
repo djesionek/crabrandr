@@ -1,0 +1,138 @@
+//! The daemon's chooser process, with a shell in the place of the graphical program.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use crabrandr::chooser::{OpenChooser, SystemChooser};
+
+/// Only a hang guard.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// A directory of the test's own, removed when the test ends, failed or not.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A chooser that runs `script` in a shell, on the display `display`.
+fn shell(script: String, display: &str) -> SystemChooser {
+    SystemChooser::new(
+        "/bin/sh".into(),
+        vec!["-c".into(), script.into()],
+        Some(display.into()),
+    )
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(HANG_GUARD, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} did not happen"));
+}
+
+/// The complete lines of the file.
+fn lines(path: &Path) -> Vec<String> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Gone, reaped too: a zombie still has its directory.
+fn gone(pid: &str) -> bool {
+    !Path::new("/proc").join(pid).exists()
+}
+
+/// Ends the processes written to `started` however the test ends.
+struct KillOnDrop<'a>(&'a Path);
+
+impl Drop for KillOnDrop<'_> {
+    fn drop(&mut self) {
+        for line in lines(self.0) {
+            let pid = line.split(' ').next().and_then(|pid| pid.parse().ok());
+            if let Some(pid) = pid.and_then(rustix::process::Pid::from_raw)
+                && !gone(&pid.to_string())
+            {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn it_starts_on_the_session_display_without_waiting_and_closes_the_earlier_one() {
+    let dir = TempDir::new("chooser-starts");
+    let started = dir.0.join("started");
+    let _kill = KillOnDrop(&started);
+    // Its output closed: one that outlives a failed test must not hold the test's pipe.
+    let chooser = shell(
+        format!(
+            "echo \"$$ $DISPLAY\" >> '{}'; exec sleep 30 >/dev/null 2>&1",
+            started.display()
+        ),
+        ":77",
+    );
+
+    // Returns while the program runs for half a minute more.
+    chooser.open().unwrap();
+    until("the first start", || lines(&started).len() == 1).await;
+    let first = lines(&started)[0].clone();
+    let (first, display) = first.split_once(' ').unwrap();
+    assert_eq!(display, ":77");
+    assert!(!gone(first));
+
+    chooser.open().unwrap();
+    until("the second start", || lines(&started).len() == 2).await;
+    until("the first chooser's end", || gone(first)).await;
+    let second = lines(&started)[1].split(' ').next().unwrap().to_owned();
+    assert!(!gone(&second));
+
+    // The daemon going away leaves the window open.
+    drop(chooser);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!gone(&second));
+}
+
+#[tokio::test]
+async fn a_chooser_that_ends_is_reaped() {
+    let dir = TempDir::new("chooser-ends");
+    let started = dir.0.join("started");
+    let chooser = shell(format!("echo $$ > '{}'; exit 3", started.display()), ":0");
+    chooser.open().unwrap();
+    until("the start", || !lines(&started).is_empty()).await;
+    let pid = lines(&started)[0].clone();
+    until("the reaping", || gone(&pid)).await;
+}
+
+#[tokio::test]
+async fn without_a_display_or_a_program_nothing_is_started_and_it_says_why() {
+    for display in [None, Some("")] {
+        let chooser = SystemChooser::new("/bin/true".into(), Vec::new(), display.map(Into::into));
+        let why = chooser.open().unwrap_err();
+        assert!(why.contains("no display"), "{why}");
+    }
+    let dir = TempDir::new("chooser-missing-program");
+    let missing = dir.0.join("crabrandr-gui");
+    let chooser = SystemChooser::new(missing.clone(), Vec::new(), Some(":0".into()));
+    let why = chooser.open().unwrap_err();
+    assert!(why.contains(&missing.display().to_string()), "{why}");
+}

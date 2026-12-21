@@ -5,6 +5,7 @@ use std::{io::Write, process::ExitCode};
 use anyhow::Context;
 use clap::Parser;
 use crabrandr::{
+    chooser::{self, SystemChooser},
     cli::{self, Cli, Command, DaemonArgs, Env},
     daemon,
     lid::LogindLidSource,
@@ -43,6 +44,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::Daemon(daemon_args) = &cli.command {
         return finish_daemon(run_daemon(daemon_args));
+    }
+    if let Command::Chooser = cli.command {
+        return finish(Err(chooser::exec()));
     }
     if !cli.command.needs_display() {
         return finish(daemon_control(&cli));
@@ -116,6 +120,7 @@ fn display_config() -> anyhow::Result<(daemon::DisplayConfig, daemon::MatchConfi
         debounce: std::time::Duration::from_millis(config.debounce_ms),
         // A source of its own: waiting for a change blocks it.
         lid: daemon::watch_lid(config.lid_aware, LogindLidSource::connect),
+        chooser: Some(std::sync::Arc::new(SystemChooser::from_env())),
     };
     let wm = daemon::WmConfig {
         connect: Box::new(|| Ok(Box::new(I3Wm::connect()?) as daemon::Wm)),

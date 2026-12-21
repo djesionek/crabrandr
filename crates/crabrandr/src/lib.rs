@@ -3,6 +3,7 @@
 //! and daemon (`crabrandr daemon`).
 
 pub mod apply_lock;
+pub mod chooser;
 pub mod cli;
 pub mod client;
 pub mod daemon;
