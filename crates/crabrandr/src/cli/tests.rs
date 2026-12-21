@@ -663,12 +663,11 @@ fn the_daemon_line_says_how_the_last_trial_stands() {
     );
     assert_eq!(
         line(true, true, None),
-        "Daemon: running (version 1), active, trial apply timed out, revert pending"
+        "Daemon: running (version 1), active, trial revert pending"
     );
     assert_eq!(
         line(false, false, Some("its record is gone")),
-        "Daemon: running (version 1), active, trial apply timed out, not taken back \
-         (its record is gone)"
+        "Daemon: running (version 1), active, trial not taken back (its record is gone)"
     );
 }
 

@@ -46,7 +46,7 @@ struct DaemonJson {
     paused_since: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trial: Option<bool>,
-    /// Only when true: the trial's time is up and its revert waits for the display.
+    /// Only when true: the trial is to be taken back and that waits for the display.
     #[serde(skip_serializing_if = "Option::is_none")]
     revert_pending: Option<bool>,
     /// Only while the last trial could not be taken back and nothing was applied since: why.
@@ -227,17 +227,9 @@ pub(super) fn daemon_line(daemon: &DaemonReport) -> String {
                 None => "active".to_owned(),
             },
             match &d.status.revert_failed {
-                _ if d.status.revert_pending && d.status.revert_asked => {
-                    ", trial revert pending".to_owned()
-                }
-                _ if d.status.revert_pending => {
-                    ", trial apply timed out, revert pending".to_owned()
-                }
+                _ if d.status.revert_pending => ", trial revert pending".to_owned(),
                 _ if d.status.trial => ", trial apply pending".to_owned(),
-                Some(why) if d.status.revert_asked => {
-                    format!(", trial not taken back ({why})")
-                }
-                Some(why) => format!(", trial apply timed out, not taken back ({why})"),
+                Some(why) => format!(", trial not taken back ({why})"),
                 None => String::new(),
             },
         ),

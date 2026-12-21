@@ -3007,3 +3007,179 @@ fn stopping_takes_back_the_trial_of_the_apply_it_waited_for() {
         assert!(!journal_exists(&dir));
     });
 }
+
+/// A backend that loses its connection at the query that follows a failed apply, while
+/// `armed`: the query of the check for a dark screen, after the layout before could not be
+/// applied again. Fires once.
+struct LoseAfterFailedApply {
+    inner: Box<dyn DisplayBackend>,
+    armed: Arc<AtomicBool>,
+    failed: AtomicBool,
+}
+
+impl DisplayBackend for LoseAfterFailedApply {
+    fn query(&self) -> Result<Vec<crabrandr_core::model::Output>, BackendError> {
+        if self.failed.swap(false, SeqCst) && self.armed.swap(false, SeqCst) {
+            return Err(BackendError::ConnectionLost(
+                "the test loses the connection".to_owned(),
+            ));
+        }
+        self.inner.query()
+    }
+
+    fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        self.inner
+            .apply(layout)
+            .inspect_err(|_| self.failed.store(true, SeqCst))
+    }
+
+    fn subscribe(&self) -> Result<crabrandr_core::backend::EventReceiver, BackendError> {
+        self.inner.subscribe()
+    }
+}
+
+#[test]
+fn a_dropped_record_is_not_replaced_by_the_copy_when_the_check_lost_the_connection() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut config = display_config(dir.path(), &display);
+    let mut connect = config.connect;
+    let lose = armed.clone();
+    config.connect = Box::new(move || {
+        let inner = connect()?;
+        Ok(Box::new(LoseAfterFailedApply {
+            inner,
+            armed: lose.clone(),
+            failed: AtomicBool::new(false),
+        }) as Box<dyn DisplayBackend>)
+    });
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(180).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        // Fails once: applying the layout before again would succeed.
+        fail_the_layout_before(&display);
+        armed.store(true, SeqCst);
+        let answer = json_of(daemon.applies.revert(5).await);
+        assert_eq!(error_code(&answer), "apply_failed", "{answer}");
+        assert!(!armed.load(SeqCst), "the connection was not lost");
+        assert_eq!(daemon.next_event().await["event"], "apply_failed");
+        assert!(daemon.applies.revert_pending());
+        assert!(!journal_exists(&dir));
+
+        let message = assert_revert_failed(
+            &mut daemon,
+            &dir,
+            "the layout before it could not be applied again: ",
+        )
+        .await;
+        assert!(message.contains("the monitor says no"), "{message}");
+        assert!(shows(&display, &extended_resolved()));
+    });
+}
+
+/// After the trial was taken back, a take-back that began before the deadline with nobody
+/// asking: `reverted`, and a later `revert` is refused as one without a trial.
+async fn assert_reverted_early(daemon: &mut Daemon, display: &FakeDisplay) {
+    assert_eq!(
+        daemon.next_event().await,
+        json!({"event": "trial_ended", "outcome": "reverted"})
+    );
+    assert!(!daemon.applies.revert_pending());
+    assert!(!daemon.applies.trial_running());
+    assert!(shows(display, &laptop_resolved()));
+    let answer = json_of(daemon.applies.revert(8).await);
+    assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+}
+
+/// A trial's connection is lost, and the recovery that takes it back before the deadline
+/// fails at its first query; it succeeds `after` that.
+fn a_first_recovery_failed_before_the_deadline_is_no_time_out(after: Duration) {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let fail_on = Arc::new(AtomicUsize::new(0));
+    let config = failing_query_config(&dir, &display, reachable, fail_on.clone());
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(180).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        display.drop_connection();
+        assert!(daemon.applies.subscribe().await.is_err());
+        fail_on.store(1, SeqCst);
+        assert!(daemon.applies.subscribe().await.is_err());
+        assert!(daemon.applies.revert_pending());
+        tokio::time::sleep(after).await;
+        assert!(daemon.applies.revert_pending());
+        fail_on.store(0, SeqCst);
+        assert_reverted_early(&mut daemon, &display).await;
+
+        // The next trial is timed out as ever.
+        daemon.trial(5).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        assert_eq!(
+            daemon.next_event().await,
+            json!({"event": "trial_ended", "outcome": "timed_out"})
+        );
+    });
+}
+
+#[test]
+fn a_take_back_that_first_failed_before_the_deadline_is_not_called_a_time_out() {
+    a_first_recovery_failed_before_the_deadline_is_no_time_out(Duration::ZERO);
+}
+
+#[test]
+fn a_take_back_begun_before_the_deadline_that_works_after_it_is_not_called_a_time_out() {
+    a_first_recovery_failed_before_the_deadline_is_no_time_out(Duration::from_secs(200));
+}
+
+#[test]
+fn a_take_back_that_lost_the_connection_before_the_deadline_is_not_called_a_time_out() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        daemon.trial(180).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        display.drop_connection();
+        assert!(daemon.applies.subscribe().await.is_err());
+        // The recovery on the new connection loses it too.
+        let steps = display.steps(&laptop_resolved());
+        display.drop_connection_at(steps[0].clone());
+        assert!(daemon.applies.subscribe().await.is_err());
+        assert!(daemon.applies.revert_pending());
+        assert_reverted_early(&mut daemon, &display).await;
+    });
+}
+
+#[test]
+fn a_revert_that_itself_takes_back_an_early_pending_trial_succeeds() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let reachable = Arc::new(AtomicBool::new(true));
+    let fail_on = Arc::new(AtomicUsize::new(0));
+    let config = failing_query_config(&dir, &display, reachable, fail_on.clone());
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_with(config).await;
+        daemon.trial(180).await;
+        assert_eq!(daemon.next_event().await["event"], "trial_started");
+        display.drop_connection();
+        assert!(daemon.applies.subscribe().await.is_err());
+        fail_on.store(1, SeqCst);
+        assert!(daemon.applies.subscribe().await.is_err());
+        tokio::time::sleep(Duration::from_secs(201)).await;
+        assert!(daemon.applies.revert_pending());
+        fail_on.store(0, SeqCst);
+
+        let answer = json_of(daemon.applies.revert(7).await);
+        assert!(answer.get("error").is_none(), "{answer}");
+        assert!(
+            answer["result"]
+                .get("warnings")
+                .is_none_or(|w| w == &json!([]))
+        );
+        assert_reverted_early(&mut daemon, &display).await;
+    });
+}

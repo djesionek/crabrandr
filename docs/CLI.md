@@ -67,11 +67,8 @@ the runtime directory is owned by someone else or open to others (it must be mod
 `running` is false and `error` says why. The text output ends with a `Daemon:` line:
 `not running`, `running (version …), active|paused since <time>`, or `unknown (<reason>)`;
 `, trial apply pending` follows while a trial waits for `confirm` or `revert`;
-`, trial apply timed out, revert pending` while a revert is pending, or `, trial revert pending`
-when a `revert` asked for it before the deadline; and
-`, trial apply timed out, not taken back (<why>)` after a trial whose layout could not be
-taken back, or `, trial not taken back (<why>)` when a `revert` asked in time, until something
-is applied. The exit code
+`, trial revert pending` while a revert is pending; and `, trial not taken back (<why>)` after a
+trial whose layout could not be taken back, until something is applied. The exit code
 stays 0 unless the display part fails.
 
 | Field | Type | Meaning |

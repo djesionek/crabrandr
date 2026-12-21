@@ -172,8 +172,8 @@ pub struct StatusResult {
     /// A trial apply is waiting for `confirm` or `revert`, or, with `revert_pending`, for
     /// the display to be taken back.
     pub trial: bool,
-    /// The trial is to be taken back (its time is up, or a `revert` asked), but the display
-    /// cannot be reached to do it; that happens as soon as it can. Sent only when true.
+    /// The trial is to be taken back (its time is up, a `revert` asked, or a connection was
+    /// lost), but that has not worked yet; it happens as soon as it can. Sent only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revert_pending: bool,
     /// The last trial could not be taken back and never will be (the layout before it

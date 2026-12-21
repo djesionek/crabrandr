@@ -99,8 +99,10 @@ answer is `invalid_state`. One trial runs at a time, and no other apply runs bes
 time was up or because the daemon finished an earlier `revert` (also once a pending revert went
 through), with nothing applied since, succeeds, with the warning `the trial was already taken
 back: its time was up` or `the trial was already taken back, as asked`; it applies nothing and
-sends no event. A trial the daemon took back before its deadline with no `revert` asking, as
-after a lost connection, is not such a case: a later `revert` fails with `invalid_state`. A daemon told to stop during a trial takes it back before it exits, with no event, as
+sends no event. A trial the daemon began to take back before its deadline with no `revert`
+asking, as after a lost connection, is not such a case: a later `revert` fails with
+`invalid_state`, except that a `revert` whose own reaching of the display takes back the
+pending trial succeeds, with no warning. A daemon told to stop during a trial takes it back before it exits, with no event, as
 its connections are closed by then (SPEC R-DMN-8). The trial is also kept in the apply record
 (SPEC §7 case 11): a daemon that crashes during a trial, or cannot reach the display when it
 stops, takes it back at its next start, before it serves anyone. Applies
@@ -131,13 +133,15 @@ display, these four methods answer `internal` with a message that says so; the d
 serving and connects again with the next request, taking back first whatever the lost
 connection cut short.
 
-A trial whose time is up while the daemon cannot reach the display, or whose revert lost the
-connection, is *revert pending*: `status` shows `"trial": true, "revert_pending": true`. The
+A trial whose time is up while the daemon cannot reach the display, whose revert lost the
+connection, or which the daemon began to take back after a lost connection and could not yet,
+is *revert pending*: `status` shows `"trial": true, "revert_pending": true`. The
 daemon tries to reach the display every 2 seconds, and each time it can, takes the trial
 back with the recovery of SPEC §7 case 11. Only when that brings the layout before the trial
 back, with an output lit, is the trial over: the daemon sends `trial_ended` with `timed_out`,
 or `reverted` if a `revert` asked for it before the deadline (`status` then shows
-`"revert_asked": true` while it is pending).
+`"revert_asked": true` while it is pending) or if the daemon first tried to take it back
+before the deadline, however late that works.
 Otherwise (the record of the trial cannot be read because of an I/O error, the layout before
 was applied again but the screen is left unknown, no output can be lit, a request fails) the
 revert stays pending and the daemon tries again 2 seconds later. A request that reaches the
