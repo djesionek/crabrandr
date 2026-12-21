@@ -7,10 +7,12 @@
 //! the profile store uses, so a reader finds the old record or the new one, never half.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
+use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use super::{ApplyRecord, RecordKind};
@@ -82,9 +84,10 @@ impl ApplyJournal {
     }
 
     /// The record, or `None` if there is none. [`JournalError::Invalid`] means a file is
-    /// there that cannot be used.
+    /// there that cannot be used. Never blocks on something that is not a regular file (a
+    /// FIFO, say): that is a [`JournalError::Io`] that says "not a file".
     pub fn read(&self) -> Result<Option<ApplyRecord>, JournalError> {
-        let text = match fs::read_to_string(&self.path) {
+        let text = match read_text(&self.path) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             // Bytes that are not UTF-8 are no record, as unparsable text is none.
@@ -124,4 +127,24 @@ impl ApplyJournal {
             source,
         }
     }
+}
+
+/// The text of the regular file at `path`.
+fn read_text(path: &Path) -> io::Result<String> {
+    let not_a_file = || io::Error::other("not a file");
+    // Without `NONBLOCK`, opening a FIFO waits for a writer. The type is asked of what was
+    // opened, so nothing can swap the path in between.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let mut file = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fs::File::from(fd),
+        // A socket, say, cannot be opened at all.
+        Err(_) if fs::metadata(path).is_ok_and(|m| !m.is_file()) => return Err(not_a_file()),
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_a_file());
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
