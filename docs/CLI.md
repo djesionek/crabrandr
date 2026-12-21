@@ -361,7 +361,8 @@ still the one this daemon created. The daemon serves at most 64 clients at once.
 
 `crabrandr pause` stops the daemon applying layouts by itself, so manual experiments are not
 overridden (R-DMN-5); `crabrandr resume` lets it go on. The daemon still notices display
-changes while paused, it just does not act on them. What you ask for yourself still works
+changes while paused, it just does not act on them, with one exception: if no output is lit,
+it switches one on (SPEC §7 case 7, R-X11-5). What you ask for yourself still works
 while paused: `crabrandr apply` (through the daemon) and the GUI's trial apply, confirm and
 revert. Both talk to the daemon only, so they
 need no X display. Pausing a paused daemon (or resuming an active one) is not an error. The

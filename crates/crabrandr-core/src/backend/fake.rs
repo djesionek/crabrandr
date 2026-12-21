@@ -21,7 +21,7 @@ use std::{
 use super::{ApplyError, ApplyStep, BackendError, BackendEvent, DisplayBackend, EventReceiver};
 use crate::model::{
     Capabilities, Connection, ConnectorName, Edid, Output, OutputConfig, OutputSettings,
-    RequestedMode, ResolvedLayout, Rotation,
+    ResolvedLayout, Rotation,
 };
 
 /// The message of [`BackendError::ConnectionLost`] after [`FakeDisplay::drop_connection`].
@@ -157,6 +157,26 @@ impl FakeDisplay {
         output.preferred_mode = None;
         output.edid = None;
         state.emit(BackendEvent::Disconnected(connector.clone()));
+    }
+
+    /// Switches every output off behind the daemon's back, as `xrandr --off` for each one
+    /// does (a [`DisplayBackend::apply`] refuses to). Reports [`BackendEvent::Changed`] for
+    /// each output that was enabled.
+    pub fn switch_off_all(&self) {
+        let mut state = self.lock();
+        let enabled: Vec<ConnectorName> = state
+            .outputs
+            .values()
+            .filter(|output| output.current.is_enabled())
+            .map(|output| output.connector.clone())
+            .collect();
+        for connector in enabled {
+            if let Some(output) = state.outputs.get_mut(&connector) {
+                output.current = OutputConfig::Disabled;
+            }
+            state.emit(BackendEvent::Changed(connector));
+        }
+        state.primary = None;
     }
 
     /// Puts another monitor, with `edid`, on the connected output `connector`, keeping its
@@ -311,7 +331,7 @@ impl State {
                 .get(connector)
                 .ok_or_else(|| rejected(Some(connector), "no such output".to_owned()))?;
             if let Some(settings) = config.settings()
-                && !offers(output, &settings.mode)
+                && !output.offers(&settings.mode)
             {
                 let mode = settings.mode;
                 let reason = format!("mode {}x{} not offered", mode.width, mode.height);
@@ -497,18 +517,6 @@ fn screen_size(layout: &ResolvedLayout) -> (u64, u64) {
             )
         })
         .fold((0, 0), |(w, h), (x, y)| (w.max(x), h.max(y)))
-}
-
-/// Whether `output` offers `requested`. A refresh rate, if requested, must match exactly.
-fn offers(output: &Output, requested: &RequestedMode) -> bool {
-    output.modes.iter().any(|mode| {
-        mode.width == requested.width
-            && mode.height == requested.height
-            && mode.interlaced == requested.interlaced
-            && requested
-                .refresh
-                .is_none_or(|refresh| Some(refresh) == mode.refresh)
-    })
 }
 
 impl FakeBackend {

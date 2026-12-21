@@ -200,7 +200,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 - **R-DMN-5** The daemon can be paused and resumed (`crabrandr pause|resume`), so manual
   experiments are not overridden. Pause stops only what the daemon applies by itself (on a
   setup change, lid or plug event): while paused it still detects changes but applies
-  nothing of its own. An apply the user asks for through the daemon (apply, trial apply,
+  nothing of its own. The one exception is R-X11-5: with no output lit, the daemon enables
+  one by the rules of §7 case 7, also while paused, for known and unknown setups alike, and
+  changes nothing else (no profile or preset, no hooks, no windows moved). An apply the user asks for through the daemon (apply, trial apply,
   confirm, revert from the CLI or GUI) is carried out while paused, and a running trial is
   still reverted when its time is up. Pause takes effect for every automatic apply that has
   not started; one already running finishes; the answer to `pause` is sent only after the
@@ -478,6 +480,13 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
 4. Monitor without readable EDID (some KVMs, adapters) → identity `fallback:<hash>` from
    connector name plus preferred mode; profile is flagged as low-confidence (R-PROF-1).
 5. Profile wants a mode the monitor no longer offers → apply fails cleanly (R-X11-3), chooser opens.
+   For the daemon that is: nothing of the profile is applied, the failure is reported
+   (`apply_failed`), and the setup gets what an unknown setup gets (`on_unknown_setup`,
+   R-DMN-2), with the chooser where one can be opened; case 7 follows if no output is lit.
+   The profile is left as it is. The check runs after the `pre_apply` hooks, which may add
+   the mode; they run once per look, so not again for the preset. An apply the user asks
+   for only fails. R-PROF-1's preferred mode for the internal panel is not implemented yet
+   (#157): until then a mode missing on the panel is treated like any other.
 6. Lid closed while docked → own fingerprint (R-PROF-3); internal panel disabled by profile.
 7. Last external monitor unplugged while internal is disabled → never zero outputs
    (R-X11-5): enable the internal panel with its preferred mode. With the lid closed, or
@@ -491,9 +500,15 @@ most 180 (R-DMN-7); a value outside that is rejected with an error naming the ke
    (R-PROF-3), so a laptop never stays dark for want of logind. The same check runs at
    every start whatever else case 11 found, and after every failed revert of a trial
    (R-DMN-7) or failed re-apply of a previous layout (case 11). The daemon also runs it after
-   a look at a setup that no profile matches and no preset is applied to (R-DMN-2). That
-   check is an apply of the daemon's own: while paused it is held back and owed on resume
-   (R-DMN-5).
+   every look at the setup that did not find or put the wanted layout on screen: no usable
+   profile and no preset, a failed apply, or an apply the pause held back. It runs while
+   paused too (R-DMN-5), and not while a trial runs or its revert is pending; the look made
+   once the trial has ended runs it. After a look at a setup whose fingerprint is that of
+   the last one (a monitor replugged, a resume and a reconnect included), or whose
+   fingerprint cannot be told, what is on screen may have been put there on that setup, so
+   an output is enabled only if none is enabled at all, a panel behind a closed lid
+   included. A check that failed is not repeated until a look finds the setup changed, the
+   wanted layout on screen or put there, or an output enabled.
 8. i3 restarts in place → container ids change; windows are matched by X11 window id
    (R-WM-4).
 9. User moved windows deliberately while another profile was active → they return to the

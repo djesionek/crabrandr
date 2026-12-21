@@ -27,6 +27,13 @@
 //! settled burst looks again even when the change was reported only as a changed output
 //! (a monitor swapped on the same connector).
 //!
+//! # A dark screen
+//!
+//! After every look that did not find or put the wanted layout on screen, one output is
+//! switched on if none is lit (SPEC §7 case 7), paused or not. After a look at a setup with
+//! the fingerprint of the one before, however the look came about, only if none is enabled
+//! at all.
+//!
 //! # Trials, pause and an unknown setup
 //!
 //! While a trial runs or its revert is pending no look is made: a change that settles then
@@ -48,8 +55,8 @@
 //!
 //! A setup no profile matches gets the preset of `on_unknown_setup = "preset:<name>"`,
 //! through the same checks as a profile, and nothing otherwise (R-DMN-2); no preset while a
-//! profile file cannot be read. If no output is then lit, one is switched on (SPEC §7 case
-//! 7), unless paused. The preset is not
+//! profile file cannot be read. So does a setup whose profile asks for a mode that is not
+//! offered, after `apply_failed` (SPEC §7 case 5). The preset is not
 //! saved, so the setup stays unknown; what keeps it from being applied over and over is
 //! what holds for a profile: nothing while the setup is unchanged or the layout is shown.
 //!
@@ -408,7 +415,7 @@ impl MatchLoop {
                 if self.last.clone().is_none_or(|setup| {
                     self.said.insert(setup, said.clone()).as_ref() != Some(&said)
                 }) {
-                    log_unknown(unreadable, fallback);
+                    log_unknown(attempt.unavailable, unreadable, fallback);
                 }
                 After::Done
             }
@@ -451,8 +458,14 @@ impl MatchLoop {
     }
 }
 
-/// The one line about a setup without a profile that no layout is applied to.
-fn log_unknown(unreadable: &[String], fallback: &NoLayout) {
+/// The one line about a setup that no layout is applied to: it has no profile, or, with
+/// `unavailable`, one that asks for a mode that is not offered.
+fn log_unknown(unavailable: bool, unreadable: &[String], fallback: &NoLayout) {
+    let subject = if unavailable {
+        "the profile of this setup cannot be used"
+    } else {
+        "no profile for this setup"
+    };
     let why = match fallback {
         NoLayout::Nothing | NoLayout::UnreadableProfiles => String::new(),
         NoLayout::NoChooser => " (the daemon cannot open the chooser)".to_owned(),
@@ -467,12 +480,12 @@ fn log_unknown(unreadable: &[String], fallback: &NoLayout) {
             .collect();
         tracing::warn!(
             ?files,
-            "no profile for this setup, and some profile files cannot be read; nothing applied{why}"
+            "{subject}, and some profile files cannot be read; nothing applied{why}"
         );
     } else if matches!(fallback, NoLayout::PresetRefused { .. }) {
-        tracing::warn!("no profile for this setup; nothing applied{why}");
+        tracing::warn!("{subject}; nothing applied{why}");
     } else {
-        tracing::info!("no profile for this setup; nothing applied{why}");
+        tracing::info!("{subject}; nothing applied{why}");
     }
 }
 

@@ -521,7 +521,7 @@ fn a_dark_screen_after_nothing_is_applied_gets_the_panel() {
 }
 
 #[test]
-fn while_paused_the_dark_screen_check_waits_for_resume() {
+fn while_paused_the_dark_screen_check_runs_all_the_same() {
     let dir = TempDir::new();
     let display = laptop_only();
     in_virtual_time(async {
@@ -531,11 +531,12 @@ fn while_paused_the_dark_screen_check_waits_for_resume() {
         daemon.pause.pause(PAUSE_WAIT).await.unwrap();
         display.disconnect(&ConnectorName::new("DP-1"));
         daemon.no_apply().await;
-        assert_eq!(display.applied().len(), 1, "nothing while paused");
+        assert!(shows(&display, &full_panel_resolved()));
+        assert_eq!(display.applied().len(), 2, "the preset and the rescue");
 
         daemon.pause.resume().unwrap();
         daemon.no_apply().await;
-        assert!(shows(&display, &full_panel_resolved()));
+        assert_eq!(display.applied().len(), 2);
     });
 }
 
