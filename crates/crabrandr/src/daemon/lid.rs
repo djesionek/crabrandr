@@ -25,7 +25,8 @@ use super::{
 
 /// Tells the lid reader that the watcher's source has just opened, so the reader opens its
 /// own at the next read instead of up to [`RETRY_MAX`] later: the loop, told of a change, must
-/// not read the lid as unknown. Clones share it.
+/// not read the lid as unknown. It holds until a read has opened the source, however many
+/// reads fail first. Clones share it.
 #[derive(Clone, Debug, Default)]
 pub struct LidNudge(Arc<AtomicBool>);
 
@@ -34,8 +35,12 @@ impl LidNudge {
         self.0.store(true, Ordering::SeqCst);
     }
 
-    fn take(&self) -> bool {
-        self.0.swap(false, Ordering::SeqCst)
+    fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn clear(&self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -141,9 +146,13 @@ fn lid_reader_every<S: LidSource + Send + 'static>(
     let mut source = connect().ok();
     let mut tried = Instant::now();
     Box::new(move || {
-        if source.is_none() && (nudge.take() || tried.elapsed() >= every) {
+        if source.is_none() && (nudge.is_set() || tried.elapsed() >= every) {
             source = connect().ok();
             tried = Instant::now();
+            // Sticky: a try that fails does not use up the nudge.
+            if source.is_some() {
+                nudge.clear();
+            }
         }
         source.as_ref().and_then(|source| source.current().ok())
     })
@@ -232,6 +241,23 @@ mod tests {
         });
         assert!(matches!(told, Ok(Ok(()))), "the loop was not told");
         assert_eq!(calls.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn a_nudge_holds_until_a_read_has_opened_the_source() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let nudge = LidNudge::default();
+        // Fails at start and at the first nudged read.
+        let mut read = lid_reader(connect_on(3, &calls), nudge.clone());
+        nudge.set();
+        assert_eq!(read(), None, "the nudged read fails");
+        assert_eq!(
+            read(),
+            Some(OPEN),
+            "the nudge was not used up by the failed read"
+        );
+        assert_eq!(calls.load(SeqCst), 3);
+        assert!(!nudge.is_set());
     }
 
     #[test]
