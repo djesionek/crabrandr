@@ -1270,3 +1270,36 @@ fn the_chosen_profile_is_told_and_applied_at_the_next_plug_and_at_start() {
         daemon.applied("zulu").await;
     });
 }
+
+#[test]
+fn a_confirmed_trial_of_a_profile_is_told_at_once() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let store = crabrandr_core::store::ProfileStore::new(dir.path().join("config"));
+    store
+        .profiles()
+        .duplicate(&profiles.docked, "zulu")
+        .unwrap();
+    let display = laptop_only();
+    display.backend().apply(&extended_resolved()).unwrap();
+
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        daemon.look().await.unwrap();
+        // The layout on screen already, so no output changes and no look follows.
+        let params = TrialApplyParams {
+            target: Target::Profile {
+                name: "zulu".to_owned(),
+            },
+            timeout_secs: 15,
+        };
+        daemon.applies.trial_apply(1, params).await;
+        assert_eq!(
+            daemon.setup().profile.as_deref(),
+            Some(profiles.docked.as_str())
+        );
+        daemon.applies.confirm(2).await;
+        assert_eq!(daemon.setup().profile.as_deref(), Some("zulu"));
+        daemon.stop();
+    });
+}

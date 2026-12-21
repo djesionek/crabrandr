@@ -101,7 +101,11 @@ this setup; the command says so in a warning that names the file. `save` refuses
 Several profiles may share the setup's fingerprint. Applying one of them by name, without
 `--no-save`, makes it the setup's profile until another is chosen (R-PROF-9); a layout that
 is no profile of the setup is saved into the chosen one. The choice is kept in
-`preferred.toml` in the configuration directory, not in the profile files.
+`preferred.toml` in the configuration directory, not in the profile files. If the choice
+cannot be followed (the profile was renamed or removed by hand, or `preferred.toml` cannot
+be read) and the setup has several profiles, no layout is saved over any of them: an apply
+warns, `save` and `import --replace` fail. Apply the profile you want by name, after fixing
+or removing an unreadable `preferred.toml`.
 
 Before it applies, the command settles an apply that an earlier process did not finish
 (SPEC §7 case 11): it puts the previous layout back, and lights an output if none is lit. A

@@ -138,7 +138,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   globally (`auto_save = false`) and per apply (`--no-save`). While a profile file cannot be
   read nothing is saved, as that file might be the profile for this setup; an apply still
   goes through and warns. When the setup has several profiles (R-PROF-9), the one that is
-  replaced is the preferred one.
+  replaced is the preferred one. If it has several and the preferred one cannot be followed
+  (the fallback of R-PROF-9), nothing is saved and no profile is overwritten: an apply or a
+  confirmed trial still goes through and warns, `save` and `import --replace` fail.
 - **R-PROF-8** The internal panel of a laptop is recognised by its connector type (eDP,
   LVDS, DSI). Presets and the zero-outputs rule (R-X11-5) rely on this.
 - **R-PROF-9** Several named profiles may share one setup's fingerprint. The one the user
@@ -152,10 +154,12 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   `$XDG_CONFIG_HOME/crabrandr/preferred.toml`, human-editable, as a `[setups]` table of
   `"<fingerprint>" = "<profile name>"`. Renaming a profile through crabrandr moves the
   choice with it, deleting one drops it. If the preferred profile is gone, unreadable or no
-  longer of this setup (also after renaming its file by hand), or the file cannot be read,
-  the first profile of the setup by name is used; `status` warns and the daemon logs it
-  once. A choice file that cannot be read is never overwritten; the apply warns that the
-  choice was not remembered.
+  longer of this setup (also after renaming its file by hand), or the file cannot be read
+  (a link to a missing file or an entry that is not a name count as that), the first
+  profile of the setup by name is used; `status` warns and the daemon logs it once. That
+  fallback is used to apply, never to save over (R-PROF-7). A choice file that cannot be
+  read is never overwritten; the apply warns that the choice was not remembered. The
+  chooser lists the setup's profile first, so that it is the preselected one.
 
 ### 4.3 Daemon
 

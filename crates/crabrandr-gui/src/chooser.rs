@@ -78,19 +78,26 @@ pub(crate) fn current(session: &Session) -> anyhow::Result<Current> {
     )
 }
 
-/// The profiles of the connected setup by name, then the presets that apply to it, then the
-/// editor. Reads only.
+/// The profiles of the connected setup, the preferred one first (R-PROF-9) and the others
+/// by name, then the presets that apply to it, then the editor. Reads only.
 pub fn choices(session: &Session) -> anyhow::Result<Choices> {
     let current = current(session)?;
-    let profiles = ProfileStore::new(&session.store_root)
-        .profiles()
-        .list()
-        .context("cannot read profiles")?;
-    let mut items: Vec<Item> = profiles
+    let store = ProfileStore::new(&session.store_root);
+    let profiles = store.profiles().list().context("cannot read profiles")?;
+    let fingerprint = &current.fingerprint.fingerprint;
+    let found = store.match_setup(profiles.items.iter().map(|s| &s.value), fingerprint);
+    let preferred = found.profile.map(|profile| profile.name.as_str());
+    let mut names: Vec<&str> = profiles
         .items
         .iter()
-        .filter(|stored| stored.value.fingerprint == current.fingerprint.fingerprint)
-        .map(|stored| Item::Profile(stored.value.name.clone()))
+        .filter(|stored| stored.value.fingerprint == *fingerprint)
+        .map(|stored| stored.value.name.as_str())
+        .collect();
+    // Enter takes the first entry: it must not undo the user's choice.
+    names.sort_by_key(|name| Some(*name) != preferred);
+    let mut items: Vec<Item> = names
+        .into_iter()
+        .map(|name| Item::Profile(name.to_owned()))
         .collect();
     items.extend(
         generate_all(&current.preset_monitors(), (session.lid)())
@@ -103,6 +110,7 @@ pub fn choices(session: &Session) -> anyhow::Result<Choices> {
         .problems
         .iter()
         .map(|(name, _)| format!("cannot read the profile file {name}.toml"))
+        .chain(found.fallback.map(|fallback| fallback.to_string()))
         .collect();
     Ok(Choices { items, notices })
 }

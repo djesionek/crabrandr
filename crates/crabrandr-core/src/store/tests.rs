@@ -890,3 +890,43 @@ fn an_unreadable_file_of_choices_is_reported_and_not_overwritten() {
         );
     }
 }
+
+#[test]
+fn a_choice_that_is_not_a_name_is_reported_and_not_overwritten() {
+    let (tmp, store) = two_for_one_setup();
+    let broken = "[setups]\nfp = 7\n";
+    fs::write(tmp.0.join(PREFERRED_FILE), broken).unwrap();
+
+    let (name, fallback) = matched(&tmp);
+
+    assert_eq!(name.as_deref(), Some("desk"));
+    assert!(
+        matches!(fallback, Some(Fallback::Unreadable(_))),
+        "{fallback:?}"
+    );
+    assert!(store.choose(&Fingerprint::new("fp"), "work").is_err());
+    assert_eq!(
+        fs::read_to_string(tmp.0.join(PREFERRED_FILE)).unwrap(),
+        broken
+    );
+}
+
+#[test]
+fn a_link_of_choices_to_a_missing_file_is_not_replaced() {
+    use std::os::unix::fs::symlink;
+    let (tmp, store) = two_for_one_setup();
+    let link = tmp.0.join(PREFERRED_FILE);
+    symlink(tmp.0.join("missing.toml"), &link).unwrap();
+
+    assert!(matches!(matched(&tmp).1, Some(Fallback::Unreadable(_))));
+    assert!(matches!(
+        store.choose(&Fingerprint::new("fp"), "work"),
+        Err(StoreError::BrokenLink(_))
+    ));
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}

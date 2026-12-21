@@ -2588,6 +2588,130 @@ mod choice {
         );
     }
 
+    /// Makes the choice of `work` impossible to follow: by hand, the file of choices is
+    /// broken or the profile is renamed. Returns the profiles as they are then.
+    fn lose_the_choice(f: &mut Fixture, rename: bool) -> Vec<Profile> {
+        apply(f, by_name("work"), true);
+        let config = f.dir.path().join("config");
+        if rename {
+            let profiles = config.join("profiles");
+            std::fs::rename(profiles.join("work.toml"), profiles.join("office.toml")).unwrap();
+        } else {
+            std::fs::write(config.join("preferred.toml"), "[").unwrap();
+        }
+        f.profiles()
+    }
+
+    /// A layout that neither profile of [`two`] holds.
+    fn new_layout() -> Layout {
+        let mut layout = extended();
+        layout
+            .outputs
+            .insert(MonitorId::Internal, settings(0, false));
+        layout.outputs.insert(monitor(1), settings(1920, true));
+        layout
+    }
+
+    #[test]
+    fn a_lost_choice_among_several_profiles_saves_no_applied_or_confirmed_layout() {
+        for rename in [false, true] {
+            let mut f = two();
+            let before = lose_the_choice(&mut f, rename);
+
+            let applied = apply(&mut f, LayoutSource::Layout(new_layout()), true);
+            assert_eq!(applied.saved, SaveResult::Off);
+            assert!(
+                matches!(applied.problems[..], [RecordProblem::Undecided(_)]),
+                "{:?}",
+                applied.problems
+            );
+            assert_eq!(f.profiles(), before);
+
+            let trial = request(LayoutSource::Layout(new_layout()));
+            f.engine.trial_apply(&mut f.backend, &trial).unwrap();
+            let end = f.engine.confirm(&mut f.backend, OPEN).unwrap();
+            assert!(
+                matches!(
+                    &end,
+                    TrialEnd::Confirmed(SaveResult::Off, problems)
+                        if matches!(problems[..], [RecordProblem::Undecided(_)])
+                ),
+                "{end:?}"
+            );
+            assert_eq!(f.profiles(), before);
+        }
+    }
+
+    #[test]
+    fn a_lost_choice_among_several_profiles_makes_save_and_replace_fail() {
+        for rename in [false, true] {
+            let mut f = two();
+            let before = lose_the_choice(&mut f, rename);
+            f.display.backend().apply(&extended_resolved()).unwrap();
+            let outputs = f.backend.query().unwrap();
+
+            for name in [None, Some("zulu")] {
+                let saved = f.engine.save_current(&outputs, OPEN, name);
+                assert!(
+                    matches!(saved, Err(SaveCurrentError::Undecided(_))),
+                    "{saved:?}"
+                );
+            }
+            let script = "xrandr --output eDP-1 --mode 1920x1080 --pos 1920x0 --output DP-1 \
+                          --primary --mode 1920x1080 --pos 0x0\n";
+            let imported = f
+                .engine
+                .import_script(&outputs, OPEN, script, None, None, true);
+            assert!(
+                matches!(imported, Err(ImportError::Undecided(_))),
+                "{imported:?}"
+            );
+            assert_eq!(f.profiles(), before);
+        }
+    }
+
+    #[test]
+    fn a_lost_choice_of_an_only_profile_is_saved_over() {
+        let mut f = Fixture::new(laptop_only());
+        f.create_profile("desk", f.fingerprint(), other());
+        std::fs::write(f.dir.path().join("config/preferred.toml"), "[").unwrap();
+        let applied = apply(&mut f, LayoutSource::Layout(extended()), true);
+        assert_eq!(applied.saved, SaveResult::Replaced("desk".to_owned()));
+    }
+
+    /// Adds `aaa`, sorted before every other profile: the setup's profile stays `name` only
+    /// if it was remembered.
+    fn assert_remembered(f: &Fixture, name: &str) {
+        f.create_profile("aaa", f.fingerprint(), other());
+        assert_eq!(chosen(f).as_deref(), Some(name));
+    }
+
+    #[test]
+    fn the_profile_an_apply_saves_the_layout_in_is_remembered() {
+        let mut f = Fixture::new(laptop_only());
+        let applied = apply(&mut f, LayoutSource::Layout(extended()), true);
+        let SaveResult::Created(name) = applied.saved else {
+            panic!("{:?}", applied.saved);
+        };
+        assert_remembered(&f, &name);
+    }
+
+    #[test]
+    fn the_profile_save_writes_is_remembered() {
+        let f = Fixture::new(laptop_only());
+        let saved = f.save_current(Some("desk")).unwrap();
+        assert_remembered(&f, &saved.profile);
+    }
+
+    #[test]
+    fn the_profile_save_renames_is_remembered() {
+        // Nothing chosen yet, so the rename has no choice to take along.
+        let f = two();
+        let saved = f.save_current(Some("zulu")).unwrap();
+        assert_eq!(saved.renamed_from.as_deref(), Some("desk"));
+        assert_remembered(&f, "zulu");
+    }
+
     /// Collects what is logged.
     #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<u8>>>);

@@ -1303,8 +1303,6 @@ fn apply_result(
     }
 }
 
-/// The answer to an engine error, and the `apply_failed` event when the answer is one. The
-/// message is the one the in-process apply gives ([`error_message`]).
 /// After an apply the user asked for: the profile of the setup kept for `status` may be
 /// another one now, and the apply may change no output, so no look would follow.
 fn follow_choice(kept: &Mutex<Option<SetupStatus>>, engine: &Engine, applied: &Fingerprint) {
@@ -1316,6 +1314,8 @@ fn follow_choice(kept: &Mutex<Option<SetupStatus>>, engine: &Engine, applied: &F
     }
 }
 
+/// The answer to an engine error, and the `apply_failed` event when the answer is one. The
+/// message is the one the in-process apply gives ([`error_message`]).
 /// A setup the engine saw, as `status` and `setup_changed` tell it.
 fn setup_status(setup: SeenSetup) -> SetupStatus {
     SetupStatus {

@@ -150,6 +150,40 @@ fn several_matching_profiles_are_listed_by_name() {
 }
 
 #[test]
+fn the_preferred_profile_is_first_so_enter_keeps_the_choice() {
+    let d = docked();
+    d.profile("desk", true);
+    d.profile_of("work", true, Preset::Mirror);
+    let store = ProfileStore::new(&d.harness.session.store_root);
+    let fingerprint = current(&d.harness.session).unwrap().fingerprint.fingerprint;
+    store.choose(&fingerprint, "work").unwrap();
+
+    let choices = choices(&d.harness.session).unwrap();
+    assert_eq!(choices.items, expected(&["work", "desk"]));
+    let mut chooser = listed(&choices.items);
+    let Effect::Apply(item) = chooser.update(Message::Key(Key::Enter)) else {
+        panic!("Enter applies the first entry");
+    };
+    assert_eq!(item, Item::Profile("work".to_owned()));
+}
+
+#[test]
+fn a_choice_that_cannot_be_followed_is_named() {
+    let d = docked();
+    d.profile("desk", true);
+    let store = ProfileStore::new(&d.harness.session.store_root);
+    let fingerprint = current(&d.harness.session).unwrap().fingerprint.fingerprint;
+    store.choose(&fingerprint, "gone").unwrap();
+
+    let notices = choices(&d.harness.session).unwrap().notices;
+
+    assert!(
+        matches!(&notices[..], [notice] if notice.contains("`gone`")),
+        "{notices:?}"
+    );
+}
+
+#[test]
 fn presets_that_do_not_apply_to_the_setup_are_left_out() {
     let mut h = harness();
     let display = FakeDisplay::new([output("eDP-1", 0)]);

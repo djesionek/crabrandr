@@ -51,7 +51,10 @@ impl ProfileStore {
         fingerprint: &Fingerprint,
     ) -> SetupMatch<'a> {
         let (chosen, mut fallback) = match read(&self.root) {
-            Ok(doc) => (chosen(&doc, fingerprint), None),
+            Ok(doc) => match chosen(&doc, fingerprint) {
+                Ok(chosen) => (chosen, None),
+                Err(error) => (None, Some(Fallback::Unreadable(error.to_string()))),
+            },
             Err(error) => (None, Some(Fallback::Unreadable(error.to_string()))),
         };
         let profile = match_profile(profiles, fingerprint, chosen.as_deref());
@@ -67,7 +70,7 @@ impl ProfileStore {
     /// Writes no profile. A file of choices that cannot be read is left as it is.
     pub fn choose(&self, fingerprint: &Fingerprint, name: &str) -> Result<(), StoreError> {
         let mut doc = read(&self.root)?;
-        if chosen(&doc, fingerprint).as_deref() == Some(name) {
+        if chosen(&doc, fingerprint)?.as_deref() == Some(name) {
             return Ok(());
         }
         if doc.get(SETUPS).is_none() {
@@ -108,9 +111,25 @@ pub(super) fn follow(dir: &Path, from: &str, to: Option<&str>) {
     let _ = write(root, &doc);
 }
 
-fn chosen(doc: &DocumentMut, fingerprint: &Fingerprint) -> Option<String> {
-    let setups: &dyn TableLike = doc.get(SETUPS)?.as_table_like()?;
-    Some(setups.get(fingerprint.as_str())?.as_str()?.to_owned())
+/// The name chosen for the setup; an error if its entry is not a name.
+fn chosen(doc: &DocumentMut, fingerprint: &Fingerprint) -> Result<Option<String>, StoreError> {
+    let setups: Option<&dyn TableLike> = doc.get(SETUPS).and_then(Item::as_table_like);
+    let Some(entry) = setups.and_then(|setups| setups.get(fingerprint.as_str())) else {
+        return Ok(None);
+    };
+    match entry.as_str() {
+        Some(name) => Ok(Some(name.to_owned())),
+        None => Err(invalid(format!(
+            "the entry of `{fingerprint}` is not a profile name"
+        ))),
+    }
+}
+
+fn invalid(message: String) -> StoreError {
+    StoreError::Invalid {
+        name: PREFERRED_FILE.to_owned(),
+        message,
+    }
 }
 
 /// The file of choices in `root`; empty when there is none.
@@ -118,12 +137,12 @@ fn read(root: &Path) -> Result<DocumentMut, StoreError> {
     let path = root.join(PREFERRED_FILE);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        // A link to nowhere is not "no file": writing would replace the link.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(&path) {
+            Ok(_) => return Err(StoreError::BrokenLink(PREFERRED_FILE.to_owned())),
+            Err(_) => String::new(),
+        },
         Err(e) => return Err(io_error(&path, e)),
-    };
-    let invalid = |message: String| StoreError::Invalid {
-        name: PREFERRED_FILE.to_owned(),
-        message,
     };
     let doc: DocumentMut = text
         .parse()

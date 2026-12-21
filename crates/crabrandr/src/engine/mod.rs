@@ -192,6 +192,10 @@ pub enum SaveCurrentError {
         if .0.len() == 1 { "it" } else { "them" }
     )]
     Unreadable(Vec<String>),
+    /// The setup has several profiles and which one is preferred cannot be told, so none
+    /// is overwritten (R-PROF-9). Nothing changed.
+    #[error("this setup has several profiles and {0}; {CHOOSE_FIRST}")]
+    Undecided(Fallback),
     /// A profile of another setup has this name. Nothing changed.
     #[error("a profile called `{0}` exists already, for another setup; choose another name")]
     NameTaken(String),
@@ -310,7 +314,18 @@ pub enum RecordProblem {
     /// so the next match may take another profile of the setup.
     #[error("the chosen profile was not remembered: {0}")]
     NotRemembered(String),
+    /// The layout was applied but not saved: the setup has several profiles and which one
+    /// is preferred cannot be told (R-PROF-9).
+    #[error(
+        "the layout was applied but not saved, as this setup has several profiles and {0}; \
+         {CHOOSE_FIRST}"
+    )]
+    Undecided(Fallback),
 }
+
+/// What the user can do when a save is refused because the preferred profile is unknown.
+const CHOOSE_FIRST: &str = "choose one with `crabrandr apply <name>`, then save again (a \
+     preferred.toml that cannot be read has to be fixed or removed first)";
 
 /// A trial that is running: applied, not saved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1220,6 +1235,9 @@ impl Engine {
                 Some(RecordProblem::NotSaved(files.join(", "))),
             ));
         }
+        if let Some(fallback) = self.undecided(&listing, &pending.fingerprint) {
+            return Ok((SaveResult::Off, Some(RecordProblem::Undecided(fallback))));
+        }
         let (kind, name) = self.bind_layout(
             &mut listing,
             &pending.fingerprint,
@@ -1237,6 +1255,22 @@ impl Engine {
             },
             problem,
         ))
+    }
+
+    /// Why no layout may be saved into a profile of the setup with `fingerprint`: the
+    /// user's choice cannot be followed and `listing` holds several profiles it could have
+    /// been, so the one [`ProfileStore::match_setup`] picks may not be the user's.
+    fn undecided(&self, listing: &Listing<Profile>, fingerprint: &Fingerprint) -> Option<Fallback> {
+        let several = listing
+            .items
+            .iter()
+            .filter(|stored| stored.value.fingerprint == *fingerprint)
+            .nth(1)
+            .is_some();
+        let found = self
+            .store
+            .match_setup(listing.items.iter().map(|s| &s.value), fingerprint);
+        found.fallback.filter(|_| several)
     }
 
     /// The step `apply`'s save and [`Engine::save_current`] share: puts `layout` into the
@@ -1373,6 +1407,9 @@ impl Engine {
                     .map(|(name, _)| format!("{name}.toml"))
                     .collect(),
             ));
+        }
+        if let Some(fallback) = self.undecided(&listing, &setup.fingerprint) {
+            return Err(SaveCurrentError::Undecided(fallback));
         }
         let matched = self
             .store
