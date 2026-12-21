@@ -141,6 +141,34 @@ fn three() -> Layout {
     }
 }
 
+/// The panel alone at 1920x1080: a layout of the user's own, not [`small_panel`].
+fn full_panel_resolved() -> ResolvedLayout {
+    ResolvedLayout {
+        outputs: [(ConnectorName::new("eDP-1"), enabled(0, true))].into(),
+    }
+}
+
+/// The panel and `DP-1` showing the same: a layout of the user's own, not [`extended`].
+fn mirrored() -> Layout {
+    Layout {
+        outputs: [
+            (MonitorId::Internal, enabled(0, true)),
+            (external_monitor(), enabled(0, false)),
+        ]
+        .into(),
+    }
+}
+
+fn mirrored_resolved() -> ResolvedLayout {
+    ResolvedLayout {
+        outputs: [
+            (ConnectorName::new("eDP-1"), enabled(0, true)),
+            (ConnectorName::new("DP-1"), enabled(0, false)),
+        ]
+        .into(),
+    }
+}
+
 fn three_resolved() -> ResolvedLayout {
     ResolvedLayout {
         outputs: [
@@ -200,6 +228,7 @@ struct Daemon {
     pause: PauseState,
     looks: mpsc::UnboundedReceiver<Look>,
     heard: mpsc::Receiver<Arc<[u8]>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Daemon {
@@ -216,13 +245,43 @@ impl Daemon {
         let config = MatchConfig { debounce: DEBOUNCE };
         let matching =
             MatchLoop::new(applies.clone(), events, config).observed(Intake::Poll(POLL), sender);
-        tokio::spawn(matching.run());
+        let task = tokio::spawn(matching.run());
         Self {
             applies,
             pause,
             looks,
             heard,
+            task,
         }
+    }
+
+    /// Stops the loop, as a daemon that exits.
+    fn stop(self) {
+        self.task.abort();
+    }
+
+    /// Waits until no look comes within [`QUIET`], asserting that none applied anything.
+    async fn no_apply(&mut self) {
+        while let Ok(look) = tokio::time::timeout(QUIET, self.looks.recv()).await {
+            let look = look.expect("the loop stopped");
+            assert!(
+                !matches!(look, Ok(Matched::Applied { .. })),
+                "expected nothing applied, got {look:?}"
+            );
+        }
+    }
+
+    /// Applies `layout` as a client does, without saving it.
+    async fn client_apply(&self, layout: Layout) {
+        let params = ApplyParams {
+            target: Target::Layout { layout },
+            save: false,
+        };
+        let response = self.applies.apply(1, params).await;
+        assert!(
+            matches!(response, crate::protocol::Response::Ok { .. }),
+            "{response:?}"
+        );
     }
 
     /// Waits for the next look.
@@ -632,6 +691,195 @@ fn a_client_apply_runs_its_hooks_while_paused() {
         assert!(shows(&display, &small_panel_resolved()));
         let calls: Vec<_> = hooks.calls().into_iter().map(|call| call.1).collect();
         assert_eq!(calls, ["pre_apply", "post_apply"]);
+    });
+}
+
+/// Starts on the panel alone with its profile shown, then pauses: the look at start
+/// settled the setup the user pauses on.
+async fn paused_on_the_panel(dir: &TempDir, display: &FakeDisplay) -> Daemon {
+    display.backend().apply(&small_panel_resolved()).unwrap();
+    let mut daemon = Daemon::start(display_config(dir.path(), display)).await;
+    let look = daemon.look().await;
+    assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+    daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+    daemon
+}
+
+async fn refused(daemon: &mut Daemon) {
+    let look = daemon.look().await;
+    assert!(
+        matches!(look, Err(AutoApplyError::Engine(EngineError::NotStarted))),
+        "{look:?}"
+    );
+}
+
+#[test]
+fn a_layout_the_user_applied_while_paused_is_kept_on_resume() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = panel_only();
+    in_virtual_time(async {
+        let mut daemon = paused_on_the_panel(&dir, &display).await;
+        display.connect(monitor_1());
+        refused(&mut daemon).await;
+        // The user makes the new setup their own: the held-back look is forgotten.
+        daemon.client_apply(mirrored()).await;
+        daemon.no_apply().await;
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert_eq!(display.applied().last(), Some(&mirrored_resolved()));
+        assert!(shows(&display, &mirrored_resolved()));
+    });
+}
+
+#[test]
+fn a_layout_made_by_hand_after_a_change_and_back_is_kept_on_resume() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = panel_only();
+    in_virtual_time(async {
+        let mut daemon = paused_on_the_panel(&dir, &display).await;
+        display.connect(monitor_1());
+        refused(&mut daemon).await;
+        // Back to the panel alone, whose profile is still shown: nothing is owed.
+        display.disconnect(&ConnectorName::new("DP-1"));
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+        // A layout of the user's own, by hand (`xrandr`), not through the daemon.
+        display.backend().apply(&full_panel_resolved()).unwrap();
+        daemon.no_apply().await;
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert!(shows(&display, &full_panel_resolved()));
+    });
+}
+
+#[test]
+fn a_change_after_the_users_own_apply_while_paused_is_applied_on_resume() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let display = panel_only();
+    in_virtual_time(async {
+        let mut daemon = paused_on_the_panel(&dir, &display).await;
+        display.connect(monitor_1());
+        refused(&mut daemon).await;
+        daemon.client_apply(mirrored()).await;
+        daemon.no_apply().await;
+        // The setup changes again: the user's layout was for the setup before.
+        display.connect(monitor_2());
+        refused(&mut daemon).await;
+        daemon.no_apply().await;
+        daemon.pause.resume().unwrap();
+        daemon.applied(&profiles.both).await;
+        assert!(shows(&display, &three_resolved()));
+        daemon.no_apply().await;
+    });
+}
+
+/// A pause state kept in `file`, with the events it publishes on.
+fn pause_in(file: &std::path::Path) -> (PauseState, Events) {
+    let events = Events::default();
+    (
+        PauseState::new(events.clone(), Some(file.to_owned())),
+        events,
+    )
+}
+
+/// Runs a daemon on the panel alone with its profile shown and pauses it. Then `DP-1` is
+/// plugged in, and the user applies a layout of their own on that setup. Stops the daemon
+/// and returns the pause file.
+async fn paused_with_own_layout_then_stopped(
+    dir: &TempDir,
+    display: &FakeDisplay,
+) -> std::path::PathBuf {
+    let file = dir.path().join("crabrandr.paused");
+    display.backend().apply(&small_panel_resolved()).unwrap();
+    let (pause, events) = pause_in(&file);
+    let mut daemon = Daemon::start_with(display_config(dir.path(), display), pause, events).await;
+    let look = daemon.look().await;
+    assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+    daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+    display.connect(monitor_1());
+    refused(&mut daemon).await;
+    daemon.client_apply(mirrored()).await;
+    daemon.no_apply().await;
+    // The file keeps the setup the user settled on.
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        kept.lines().nth(1),
+        Some(daemon.setup().fingerprint.as_str())
+    );
+    daemon.stop();
+    file
+}
+
+#[test]
+fn a_restart_while_paused_with_a_layout_made_by_hand_and_no_change_applies_nothing() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = laptop_only();
+    display.backend().apply(&extended_resolved()).unwrap();
+    let file = dir.path().join("crabrandr.paused");
+    in_virtual_time(async {
+        let (pause, events) = pause_in(&file);
+        let mut daemon =
+            Daemon::start_with(display_config(dir.path(), &display), pause, events).await;
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        // By hand (`xrandr`), on the same setup.
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        daemon.no_apply().await;
+        daemon.stop();
+
+        // Restarted while paused: the setup is the one paused on, so nothing is owed.
+        let (pause, events) = pause_in(&file);
+        let mut daemon =
+            Daemon::start_with(display_config(dir.path(), &display), pause, events).await;
+        refused(&mut daemon).await;
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert!(shows(&display, &mirrored_resolved()));
+    });
+}
+
+#[test]
+fn a_restart_while_paused_does_not_apply_over_the_users_layout_on_resume() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let display = panel_only();
+    in_virtual_time(async {
+        let file = paused_with_own_layout_then_stopped(&dir, &display).await;
+        // Restarted, still paused, on the same setup: the look at start is refused, and
+        // owed nothing, as the setup is the one the file keeps.
+        let (pause, events) = pause_in(&file);
+        assert!(pause.is_paused());
+        let mut daemon =
+            Daemon::start_with(display_config(dir.path(), &display), pause, events).await;
+        refused(&mut daemon).await;
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert!(shows(&display, &mirrored_resolved()));
+    });
+}
+
+#[test]
+fn a_restart_while_paused_after_a_setup_change_applies_on_resume() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let display = panel_only();
+    in_virtual_time(async {
+        let file = paused_with_own_layout_then_stopped(&dir, &display).await;
+        // The setup changes while no daemon runs.
+        display.connect(monitor_2());
+        let (pause, events) = pause_in(&file);
+        let mut daemon =
+            Daemon::start_with(display_config(dir.path(), &display), pause, events).await;
+        refused(&mut daemon).await;
+        daemon.no_apply().await;
+        daemon.pause.resume().unwrap();
+        daemon.applied(&profiles.both).await;
+        assert!(shows(&display, &three_resolved()));
     });
 }
 

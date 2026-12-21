@@ -181,12 +181,20 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   affected by pause, their hooks included. A setup change seen while paused is not lost:
   on `resume` the loop looks once more if an automatic apply was held back by the pause
   (refused before the hooks or at the permit), and applies the profile of the setup shown
-  then; if nothing was held back while paused, resuming applies nothing. All applies,
-  automatic or asked for, run one at a time.
+  then; if nothing was held back while paused, resuming applies nothing. What the user did
+  by hand while paused wins: an apply the user asked for (`apply`, a preset, a confirmed
+  trial) forgets the held-back apply, and so does a later look that finds the profile's
+  layout already shown or no profile for the setup. A held-back apply is not owed for the
+  setup the user paused on, or the setup of the user's last apply while paused; a setup
+  change after that is held back and owed as before. All applies, automatic or asked for,
+  run one at a time.
   The paused state is kept in a small file in the runtime directory next to the
   socket: it survives a daemon restart or crash within the login session (a restart must not
   silently resume applying) and ends with the session, because the runtime directory is
-  cleared at logout. `status` shows since when the daemon is paused.
+  cleared at logout. The file also keeps the fingerprint of the setup the user settled on
+  while paused (none while an apply is owed), so a daemon restarted while paused owes its
+  first look only when the setup differs from it: a restart alone does not lead to an apply
+  on resume. `status` shows since when the daemon is paused.
 - **R-DMN-6** Runs as a systemd user service or from the WM's autostart; a unit file ships
   with the project.
 - **R-DMN-7** While a daemon runs, CLI and GUI apply layouts through it instead of talking to

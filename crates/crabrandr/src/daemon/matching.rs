@@ -38,8 +38,13 @@
 //! runs no `pre_apply` hook and applies nothing (R-DMN-5): the engine checks the pause
 //! before the hooks, and the permit taken right before the apply stops one that a pause
 //! during the hooks would let through. A look the pause refused is not lost: on `resume`
-//! the loop looks once more, whatever the setup is then. If no look was refused while
-//! paused, resuming applies nothing.
+//! the loop looks once more, whatever the setup is then. What the user settled on while
+//! paused wins, though: an apply the user asked for (`apply`, a confirmed trial), or a later
+//! look that found the profile's layout shown or no profile, forgets the refused look, and
+//! so does a refused look at the setup the user had when pausing. A later setup change is
+//! owed again. The pause state ([`PauseState`](super::PauseState)) keeps this, and keeps the
+//! settled setup in its file, so a daemon restarted while paused owes its first look only
+//! when the setup differs. If nothing is owed, resuming applies nothing.
 //!
 //! A setup no profile matches gets nothing here (R-DMN-2 is M2-08's).
 //!
@@ -224,8 +229,6 @@ pub struct MatchLoop {
     intake: Intake,
     /// The fingerprint of the setup last looked at.
     last: Option<Fingerprint>,
-    /// A look the pause refused: it is made again once the daemon is resumed.
-    refused: bool,
     /// Where every look is reported, in tests.
     looks: Option<mpsc::UnboundedSender<Look>>,
 }
@@ -238,7 +241,6 @@ impl MatchLoop {
             config,
             intake: Intake::Thread,
             last: None,
-            refused: false,
             looks: None,
         }
     }
@@ -289,9 +291,8 @@ impl MatchLoop {
         let mut plugged = false;
         let mut due = Some(Due::Always);
         loop {
-            if self.refused && !self.applies.paused() {
+            if self.applies.take_owed() {
                 // Resumed: what the pause held back is looked at now.
-                self.refused = false;
                 due = Some(due.map_or(Due::Always, |due| due.merge(Due::Always)));
             }
             if let Some(look) = due
@@ -392,8 +393,7 @@ impl MatchLoop {
             }
             Err(AutoApplyError::Engine(EngineError::TrialInProgress)) => After::StillDue,
             Err(AutoApplyError::Engine(EngineError::NotStarted)) => {
-                // Paused: looked at again on resume.
-                self.refused = true;
+                // Paused: the pause state notes whether resuming owes this look.
                 After::Done
             }
             Err(AutoApplyError::NoDisplay(_)) => After::Reconnect,

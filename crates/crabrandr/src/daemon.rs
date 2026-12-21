@@ -43,7 +43,7 @@ pub use applies::{
     Applies, AutoApplied, AutoApplyError, Automatic, Connect, DisplayConfig, REVERT_RETRY, ReadLid,
 };
 pub use matching::{MatchConfig, MatchLoop, RETRY_FIRST, RETRY_MAX};
-pub use pause::{ApplyPermit, PauseError, PauseState};
+pub use pause::{ApplyPermit, LookEnd, PauseError, PauseState};
 
 use crate::{
     paths::{self, RuntimeDirError},

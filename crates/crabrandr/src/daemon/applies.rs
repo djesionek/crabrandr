@@ -85,7 +85,7 @@ use tokio::{
     task::AbortHandle,
 };
 
-use super::{Events, PauseState};
+use super::{Events, LookEnd, PauseState};
 use crate::{
     client::error_message,
     engine::{
@@ -664,6 +664,12 @@ impl Applies {
         self.pause.is_paused()
     }
 
+    /// Whether a look the pause refused is owed now that the daemon is active; see
+    /// [`PauseState::take_owed`].
+    pub fn take_owed(&self) -> bool {
+        self.pause.take_owed()
+    }
+
     /// Whether a trial's time is up and its revert waits for the display.
     pub fn revert_pending(&self) -> bool {
         self.trial.lock().unwrap().revert_pending
@@ -683,6 +689,7 @@ impl Applies {
             Err(response) => return response,
         };
         let profile = profile_of(&source);
+        let pause = self.pause.clone();
         self.request(id, move |worker| {
             if let Err(error) = worker.ensure_backend() {
                 return Outcome::answer(no_display(id, error));
@@ -701,6 +708,12 @@ impl Applies {
                 by: Actor::Client,
                 profile,
             };
+            // The user's own layout: while paused, resuming applies nothing over it.
+            match &result {
+                Ok(done) => pause.chosen(Some(&done.fingerprint.to_string())),
+                Err(EngineError::Save(_)) => pause.chosen(None),
+                Err(_) => {}
+            }
             match result {
                 Ok(done) => Outcome::answer(Response::ok(
                     id,
@@ -795,6 +808,16 @@ impl Applies {
                 // Only an apply may have changed the screen.
                 if !matches!(&result, Ok(matched) if !matches!(matched, Matched::Applied { .. })) {
                     worker.forget_last_trial(&result);
+                }
+                if let Some(setup) = setup.as_ref().filter(|_| looked) {
+                    let end = match &result {
+                        Err(EngineError::NotStarted) => LookEnd::Refused,
+                        Ok(Matched::AlreadyShown { .. } | Matched::Unknown { .. }) => {
+                            LookEnd::Settled
+                        }
+                        _ => LookEnd::Other,
+                    };
+                    pause.looked(&setup.fingerprint.to_string(), end);
                 }
                 let mut outcome = Outcome::answer_none();
                 if let Some(setup) = setup.filter(|_| looked) {
@@ -924,6 +947,7 @@ impl Applies {
 
     /// `confirm`.
     pub async fn confirm(&self, id: u64) -> Response {
+        let pause = self.pause.clone();
         self.request(id, move |worker| {
             if let Err(error) = worker.ensure_backend() {
                 return Outcome::answer(no_display(id, error));
@@ -932,6 +956,13 @@ impl Applies {
             let (engine, backend) = worker.parts();
             let result = engine.confirm(backend, lid);
             worker.check_connection(&result);
+            // A confirmed trial is the user's own layout, like an `apply`.
+            if matches!(
+                result,
+                Ok(TrialEnd::Confirmed(..)) | Err(EngineError::Save(_))
+            ) {
+                pause.chosen(worker.trial_fingerprint.as_deref());
+            }
             match result {
                 Ok(TrialEnd::Confirmed(saved, problems)) => {
                     let fingerprint = worker.trial_fingerprint.take().unwrap_or_default();
