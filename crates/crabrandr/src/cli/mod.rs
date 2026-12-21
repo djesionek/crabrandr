@@ -52,8 +52,28 @@ pub struct Env<'a> {
     pub hook_runner: Option<Box<dyn ProcessRunner>>,
 }
 
+/// The end of `--help` and of the man page.
+const AFTER_HELP: &str = "\
+Configuration: config.toml, profiles/ and layouts/ (the unbound layouts) are in
+$XDG_CONFIG_HOME/crabrandr, by default ~/.config/crabrandr.
+
+State: the daemon and every apply keep their records in $XDG_STATE_HOME/crabrandr, by
+default ~/.local/state/crabrandr.
+
+Socket: the daemon listens on $XDG_RUNTIME_DIR/crabrandr.sock.
+
+Exit status: 0 on success, 1 on failure, 2 for a usage error. The daemon also exits with 3
+when another daemon is running and with 4 when config.toml cannot be loaded.
+
+Bug reports: `crabrandr debug dump --help` describes how to record the display state.";
+
 #[derive(Debug, Parser)]
-#[command(name = "crabrandr", version, about = "Display layout manager for X11")]
+#[command(
+    name = "crabrandr",
+    version,
+    about = "Display layout manager for X11",
+    after_long_help = AFTER_HELP
+)]
 pub struct Cli {
     /// Print machine-readable JSON on stdout instead of text.
     #[arg(long, global = true)]
@@ -92,7 +112,7 @@ pub enum Command {
 pub struct ApplyArgs {
     /// Name of a profile or, when there is none of that name, of an unbound layout.
     pub name: String,
-    /// Do not save the layout as the profile for the connected setup (R-PROF-7).
+    /// Do not save the layout as the profile for the connected setup.
     #[arg(long)]
     pub no_save: bool,
 }
@@ -101,7 +121,7 @@ pub struct ApplyArgs {
 pub struct PresetArgs {
     /// extend-right, extend-left, extend-above, mirror, external-only or internal-only.
     pub name: crabrandr_core::preset::Preset,
-    /// Do not save the layout as the profile for the connected setup (R-PROF-7).
+    /// Do not save the layout as the profile for the connected setup.
     #[arg(long)]
     pub no_save: bool,
 }

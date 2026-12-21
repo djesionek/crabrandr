@@ -1,0 +1,22 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH crabrandr-export 1  "export " 
+.SH NAME
+crabrandr\-export \- Write the layout on screen, or a saved profile or layout, as an ARandR script
+.SH SYNOPSIS
+\fBcrabrandr export\fR [\fB\-\-json\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIPROFILE\fR] 
+.SH DESCRIPTION
+Write the layout on screen, or a saved profile or layout, as an ARandR script
+.SH OPTIONS
+.TP
+\fB\-\-json\fR
+Print machine\-readable JSON on stdout instead of text
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<OUTPUT>\fR
+Write the script to this new file instead of standard output; an existing file is never overwritten
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fIPROFILE\fR]
+A saved profile or, when there is none of that name, an unbound layout; by default the layout on screen

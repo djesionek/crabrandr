@@ -1,0 +1,22 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH crabrandr-preset 1  "preset " 
+.SH NAME
+crabrandr\-preset \- Apply a built\-in preset generated for the connected monitors
+.SH SYNOPSIS
+\fBcrabrandr preset\fR [\fB\-\-json\fR] [\fB\-\-no\-save\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fINAME\fR> 
+.SH DESCRIPTION
+Apply a built\-in preset generated for the connected monitors
+.SH OPTIONS
+.TP
+\fB\-\-json\fR
+Print machine\-readable JSON on stdout instead of text
+.TP
+\fB\-\-no\-save\fR
+Do not save the layout as the profile for the connected setup
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fINAME\fR>
+extend\-right, extend\-left, extend\-above, mirror, external\-only or internal\-only

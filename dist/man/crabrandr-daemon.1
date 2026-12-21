@@ -1,0 +1,19 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH crabrandr-daemon 1  "daemon " 
+.SH NAME
+crabrandr\-daemon \- Run the daemon in the foreground until interrupted
+.SH SYNOPSIS
+\fBcrabrandr daemon\fR [\fB\-\-json\fR] [\fB\-\-log\-level\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Run the daemon in the foreground until interrupted
+.SH OPTIONS
+.TP
+\fB\-\-json\fR
+Print machine\-readable JSON on stdout instead of text
+.TP
+\fB\-\-log\-level\fR \fI<LOG_LEVEL>\fR [default: info]
+Most detailed log level to print on stderr: error, warn, info, debug or trace
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
