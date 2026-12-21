@@ -7,7 +7,6 @@ use std::{
 };
 
 use crabrandr::protocol::{Call, Target};
-use crabrandr_core::store::match_profile;
 use crabrandr_core::{
     backend::fake::FakeDisplay,
     model::{
@@ -730,10 +729,8 @@ async fn a_chosen_profile_is_applied_and_stays_the_setups_profile() {
     assert_eq!(saved(&root), before);
 }
 
-/// Pins today's behaviour, which is not settled: the engine does not remember a choice
-/// between several profiles of one setup. Change this test with that decision.
 #[tokio::test]
-async fn provisional_second_matching_profile_is_applied_but_the_first_stays_the_match() {
+async fn the_second_matching_profile_chosen_becomes_the_setups_profile() {
     let starts = Arc::new(AtomicUsize::new(0));
     let d = docked();
     d.profile_of("desk", true, Preset::ExtendRight);
@@ -756,9 +753,10 @@ async fn provisional_second_matching_profile_is_applied_but_the_first_stays_the_
         OutputConfig::Enabled(settings) if settings.position.x == 1920
     ));
     assert_eq!(saved(&root), before);
-    let profiles = ProfileStore::new(&root).profiles().list().unwrap().items;
-    let matched = match_profile(profiles.iter().map(|stored| &stored.value), &fingerprint);
-    assert_eq!(matched.map(|profile| profile.name.as_str()), Some("desk"));
+    let store = ProfileStore::new(&root);
+    let profiles = store.profiles().list().unwrap().items;
+    let matched = store.match_setup(profiles.iter().map(|stored| &stored.value), &fingerprint);
+    assert_eq!(matched.profile.map(|p| p.name.as_str()), Some("work"));
 }
 
 #[tokio::test]

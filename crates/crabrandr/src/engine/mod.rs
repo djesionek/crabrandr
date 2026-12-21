@@ -11,7 +11,7 @@
 //!
 //! The engine is written against a [`DisplayBackend`], the profile store's directory, a
 //! state directory and a [`Clock`]; it does no other I/O. The decisions it relies on are
-//! core's: [`Layout::resolve`], [`match_profile`], the [`Trial`] state machine and the
+//! core's: [`Layout::resolve`], [`ProfileStore::match_setup`], the [`Trial`] state machine and the
 //! [`recovery`] functions.
 //!
 //! # Crash safety
@@ -55,7 +55,7 @@ use crabrandr_core::{
         ResolveError, ResolvedLayout, SetupError,
     },
     recovery::{self, ApplyJournal, ApplyRecord, Decision, JournalError, RecordKind},
-    store::{Collection, Listing, ProfileStore, StoreError, Stored, generated_name, match_profile},
+    store::{Collection, Fallback, Listing, ProfileStore, StoreError, Stored, generated_name},
     trial::{Trial, TrialError},
 };
 
@@ -306,6 +306,10 @@ pub enum RecordProblem {
     /// message names the files.
     #[error("the layout was applied but not saved: cannot read {0}")]
     NotSaved(String),
+    /// The layout was applied, but which profile the user chose could not be written down,
+    /// so the next match may take another profile of the setup.
+    #[error("the chosen profile was not remembered: {0}")]
+    NotRemembered(String),
 }
 
 /// A trial that is running: applied, not saved.
@@ -450,6 +454,9 @@ pub struct Engine {
     clock: Box<dyn Clock>,
     trial: Trial<PendingTrial>,
     hooks: HookExec,
+    /// The setup whose chosen profile was last reported as not followed, and why, so a
+    /// look at the same setup does not report it again.
+    reported: Option<(Fingerprint, Fallback)>,
 }
 
 /// What to save once the apply is done or the trial confirmed.
@@ -506,6 +513,7 @@ impl Engine {
             clock,
             trial: Trial::new(),
             hooks: HookExec::none(),
+            reported: None,
         }
     }
 
@@ -635,8 +643,12 @@ impl Engine {
         connectors.sort();
         let listing = self.store.profiles().list();
         let profile = listing.as_ref().ok().and_then(|listing| {
-            match_profile(listing.items.iter().map(|s| &s.value), &fingerprint)
-                .map(|profile| profile.name.clone())
+            let found = self
+                .store
+                .match_setup(listing.items.iter().map(|s| &s.value), &fingerprint);
+            let name = found.profile.map(|profile| profile.name.clone());
+            self.report_fallback(&fingerprint, found.fallback, name.as_deref());
+            name
         });
         attempt.setup = Some(SeenSetup {
             fingerprint: fingerprint.clone(),
@@ -688,6 +700,41 @@ impl Engine {
             profile: Some(profile),
             applied: applied?,
         })
+    }
+
+    /// Logs that the user's choice for the setup could not be followed, once for each
+    /// setup and reason in a row.
+    fn report_fallback(
+        &mut self,
+        fingerprint: &Fingerprint,
+        fallback: Option<Fallback>,
+        using: Option<&str>,
+    ) {
+        let found = fallback.map(|fallback| (fingerprint.clone(), fallback));
+        if found == self.reported {
+            return;
+        }
+        if let Some((_, fallback)) = &found {
+            tracing::warn!(using, "{fallback}");
+        }
+        self.reported = found;
+    }
+
+    /// The name of the profile of the setup with `fingerprint`, as a look would find it now.
+    pub fn profile_for(&self, fingerprint: &Fingerprint) -> Option<String> {
+        let listing = self.store.profiles().list().ok()?;
+        self.store
+            .match_setup(listing.items.iter().map(|s| &s.value), fingerprint)
+            .profile
+            .map(|profile| profile.name.clone())
+    }
+
+    /// Writes down that the user's choice for the setup is the profile `name` (R-PROF-9).
+    fn remember(&self, fingerprint: &Fingerprint, name: &str) -> Option<RecordProblem> {
+        self.store
+            .choose(fingerprint, name)
+            .err()
+            .map(|error| RecordProblem::NotRemembered(error.to_string()))
     }
 
     /// The end of every gated apply: `gate`, the apply, the `post_apply` hooks.
@@ -1133,7 +1180,10 @@ impl Engine {
     }
 
     /// Saves `pending.layout` as the profile for its fingerprint (R-PROF-7): into the
-    /// profile [`match_profile`] picks, or a new one named after the monitors (R-PROF-6).
+    /// profile [`ProfileStore::match_setup`] picks, or a new one named after the monitors
+    /// (R-PROF-6). The profile the apply ends in is remembered as the user's choice
+    /// (R-PROF-9); a saved profile of this setup applied by name is remembered even with
+    /// `auto_save` off, as that writes no profile.
     ///
     /// Like [`Engine::save_current`] it saves nothing while a profile file cannot be read;
     /// that is no failure, so the second value says it, for the caller to report.
@@ -1141,13 +1191,22 @@ impl Engine {
         &self,
         pending: &PendingSave,
     ) -> Result<(SaveResult, Option<RecordProblem>), StoreError> {
-        if !(self.settings.auto_save && pending.wanted) {
+        if !pending.wanted {
             return Ok((SaveResult::Off, None));
         }
         if let Some((name, fingerprint)) = &pending.source_profile
             && *fingerprint == pending.fingerprint
         {
-            return Ok((SaveResult::Unchanged(name.clone()), None));
+            let problem = self.remember(fingerprint, name);
+            let saved = if self.settings.auto_save {
+                SaveResult::Unchanged(name.clone())
+            } else {
+                SaveResult::Off
+            };
+            return Ok((saved, problem));
+        }
+        if !self.settings.auto_save {
+            return Ok((SaveResult::Off, None));
         }
         let mut listing = self.store.profiles().list()?;
         if !listing.problems.is_empty() {
@@ -1169,18 +1228,19 @@ impl Engine {
             None,
             |profiles, stored| profiles.save(stored),
         )?;
+        let problem = self.remember(&pending.fingerprint, &name);
         Ok((
             match kind {
                 SaveKind::Created => SaveResult::Created(name),
                 SaveKind::Replaced => SaveResult::Replaced(name),
                 SaveKind::Unchanged => SaveResult::Unchanged(name),
             },
-            None,
+            problem,
         ))
     }
 
     /// The step `apply`'s save and [`Engine::save_current`] share: puts `layout` into the
-    /// profile of `listing` that [`match_profile`] picks for `fingerprint`, or, when there
+    /// profile of `listing` that [`ProfileStore::match_setup`] picks for `fingerprint`, or, when there
     /// is none, into a new one called `new_name` or, without one, named after `identities`.
     /// `write` writes a replaced profile, so a test can make that fail.
     fn bind_layout(
@@ -1193,11 +1253,14 @@ impl Engine {
         write: impl FnOnce(&Collection<Profile>, &mut Stored<Profile>) -> Result<(), StoreError>,
     ) -> Result<(SaveKind, String), StoreError> {
         let profiles = self.store.profiles();
-        let matched = match_profile(
-            listing.items.iter().map(|stored| &stored.value),
-            fingerprint,
-        )
-        .map(|profile| profile.name.clone());
+        let matched = self
+            .store
+            .match_setup(
+                listing.items.iter().map(|stored| &stored.value),
+                fingerprint,
+            )
+            .profile
+            .map(|profile| profile.name.clone());
         let stored = matched.and_then(|name| {
             listing
                 .items
@@ -1259,6 +1322,14 @@ impl Engine {
         )
     }
 
+    /// [`remember`](Self::remember) after [`save_current`](Self::save_current): the profile
+    /// is written either way, so a failure is only logged.
+    fn remember_saved(&self, fingerprint: &Fingerprint, name: &str) {
+        if let Some(problem) = self.remember(fingerprint, name) {
+            tracing::warn!("{problem}");
+        }
+    }
+
     /// [`Engine::save_current`] with the layout write and the rename given, so a test can
     /// make them fail.
     fn save_current_with(
@@ -1303,11 +1374,14 @@ impl Engine {
                     .collect(),
             ));
         }
-        let matched = match_profile(
-            listing.items.iter().map(|stored| &stored.value),
-            &setup.fingerprint,
-        )
-        .map(|profile| (profile.name.clone(), profile.layout.clone()));
+        let matched = self
+            .store
+            .match_setup(
+                listing.items.iter().map(|stored| &stored.value),
+                &setup.fingerprint,
+            )
+            .profile
+            .map(|profile| (profile.name.clone(), profile.layout.clone()));
         let rename_to = match (&matched, name) {
             (Some((old, _)), Some(new)) if old != new => Some(new),
             _ => None,
@@ -1329,6 +1403,7 @@ impl Engine {
             )
             .map_err(SaveCurrentError::Store)?;
         let (Some(to), Some((from, previous))) = (rename_to, matched) else {
+            self.remember_saved(&setup.fingerprint, &bound);
             return Ok(SavedCurrent {
                 fingerprint: setup.fingerprint,
                 result: kind,
@@ -1355,6 +1430,7 @@ impl Engine {
                 restore_failed: restored,
             });
         }
+        self.remember_saved(&setup.fingerprint, to);
         Ok(SavedCurrent {
             fingerprint: setup.fingerprint,
             result: kind,

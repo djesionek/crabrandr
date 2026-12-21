@@ -2474,3 +2474,159 @@ mod matching {
 }
 
 mod migrate;
+
+// --- The chosen profile of a setup (R-PROF-9) --------------------------------------------
+
+mod choice {
+    use super::*;
+
+    /// `desk` ([`extended`]) and `work` (the same, the panel alone) for the setup on
+    /// screen.
+    fn two() -> Fixture {
+        let f = Fixture::new(laptop_only());
+        f.create_profile("desk", f.fingerprint(), extended());
+        f.create_profile("work", f.fingerprint(), other());
+        f
+    }
+
+    fn other() -> Layout {
+        let mut layout = extended();
+        for config in layout.outputs.values_mut().skip(1) {
+            *config = OutputConfig::Disabled;
+        }
+        layout
+    }
+
+    fn apply(f: &mut Fixture, source: LayoutSource, save: bool) -> Applied {
+        let request = ApplyRequest {
+            save,
+            ..request(source)
+        };
+        f.engine.apply(&mut f.backend, &request).unwrap()
+    }
+
+    fn by_name(name: &str) -> LayoutSource {
+        LayoutSource::Profile(name.to_owned())
+    }
+
+    fn chosen(f: &Fixture) -> Option<String> {
+        f.engine.profile_for(&f.fingerprint())
+    }
+
+    fn layout_of(f: &Fixture, name: &str) -> Layout {
+        let found = f.profiles().into_iter().find(|p| p.name == name);
+        found.unwrap().layout
+    }
+
+    #[test]
+    fn a_profile_applied_by_name_becomes_the_setups_profile() {
+        let mut f = two();
+        assert_eq!(chosen(&f).as_deref(), Some("desk"));
+        let before = f.profiles();
+        let applied = apply(&mut f, by_name("work"), true);
+        assert_eq!(applied.saved, SaveResult::Unchanged("work".to_owned()));
+        assert!(applied.problems.is_empty());
+        assert_eq!(chosen(&f).as_deref(), Some("work"));
+        assert_eq!(f.profiles(), before);
+    }
+
+    #[test]
+    fn auto_save_off_remembers_a_choice_and_no_save_does_not() {
+        let mut f = two();
+        apply(&mut f, by_name("work"), false);
+        assert_eq!(chosen(&f).as_deref(), Some("desk"));
+        f.engine.settings.auto_save = false;
+        assert_eq!(apply(&mut f, by_name("work"), true).saved, SaveResult::Off);
+        assert_eq!(chosen(&f).as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn a_layout_of_no_profile_replaces_the_chosen_one() {
+        let mut f = two();
+        apply(&mut f, by_name("work"), true);
+        let applied = apply(&mut f, LayoutSource::Layout(extended()), true);
+        assert_eq!(applied.saved, SaveResult::Replaced("work".to_owned()));
+        assert_eq!(layout_of(&f, "work"), extended());
+        assert_eq!(layout_of(&f, "desk"), extended());
+        assert_eq!(chosen(&f).as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn a_confirmed_trial_chooses_and_a_reverted_one_does_not() {
+        let mut f = two();
+        let trial = request(by_name("work"));
+        f.engine.trial_apply(&mut f.backend, &trial).unwrap();
+        f.engine.revert(&mut f.backend, OPEN).unwrap();
+        assert_eq!(chosen(&f).as_deref(), Some("desk"));
+        f.engine.trial_apply(&mut f.backend, &trial).unwrap();
+        f.engine.confirm(&mut f.backend, OPEN).unwrap();
+        assert_eq!(chosen(&f).as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn save_writes_the_chosen_profile_and_a_rename_keeps_it_chosen() {
+        let mut f = two();
+        apply(&mut f, by_name("work"), true);
+        f.display.backend().apply(&extended_resolved()).unwrap();
+        let outputs = f.backend.query().unwrap();
+
+        let saved = f.engine.save_current(&outputs, OPEN, Some("zulu")).unwrap();
+
+        assert_eq!(saved.renamed_from.as_deref(), Some("work"));
+        assert_eq!(chosen(&f).as_deref(), Some("zulu"));
+    }
+
+    #[test]
+    fn a_choice_that_cannot_be_written_is_a_warning_not_a_failed_apply() {
+        let mut f = two();
+        std::fs::write(f.dir.path().join("config/preferred.toml"), "[").unwrap();
+        let applied = apply(&mut f, by_name("work"), true);
+        assert!(
+            matches!(applied.problems[..], [RecordProblem::NotRemembered(_)]),
+            "{:?}",
+            applied.problems
+        );
+    }
+
+    /// Collects what is logged.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn looks_say_once_that_the_chosen_profile_is_gone() {
+        let mut f = two();
+        apply(&mut f, by_name("work"), true);
+        std::fs::remove_file(f.dir.path().join("config/profiles/work.toml")).unwrap();
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..3 {
+                let attempt = f.engine.apply_matching_gated(
+                    &mut f.backend,
+                    OPEN,
+                    None,
+                    || false,
+                    || Some(()),
+                );
+                assert_eq!(attempt.setup.unwrap().profile.as_deref(), Some("desk"));
+            }
+        });
+
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(logged.matches("`work`, is gone").count(), 1, "{logged}");
+    }
+}

@@ -324,6 +324,7 @@ fn listing_is_sorted_by_name_not_by_file_name() {
     let found = match_profile(
         listing.items.iter().map(|s| &s.value),
         &Fingerprint::new("fp"),
+        None,
     );
     assert_eq!(found.unwrap().name, "laptop");
 }
@@ -639,14 +640,14 @@ fn generated_names_are_always_valid_file_names() {
 #[test]
 fn matches_the_profile_with_the_fingerprint() {
     let profiles = [profile("desk", "fp-desk"), profile("away", "fp-away")];
-    let found = match_profile(&profiles, &Fingerprint::new("fp-away")).unwrap();
+    let found = match_profile(&profiles, &Fingerprint::new("fp-away"), None).unwrap();
     assert_eq!(found.name, "away");
-    assert!(match_profile(&profiles, &Fingerprint::new("fp-other")).is_none());
-    assert!(match_profile(&profiles[..0], &Fingerprint::new("fp-away")).is_none());
+    assert!(match_profile(&profiles, &Fingerprint::new("fp-other"), None).is_none());
+    assert!(match_profile(&profiles[..0], &Fingerprint::new("fp-away"), None).is_none());
 
     let twins = [profile("a", "same"), profile("b", "same")];
     assert_eq!(
-        match_profile(&twins, &Fingerprint::new("same"))
+        match_profile(&twins, &Fingerprint::new("same"), None)
             .unwrap()
             .name,
         "a"
@@ -663,6 +664,7 @@ fn matches_over_a_store_listing() {
     let found = match_profile(
         listing.items.iter().map(|s| &s.value),
         &Fingerprint::new("fp-desk"),
+        None,
     );
     assert_eq!(found.map(|p| p.name.as_str()), Some("desk"));
 }
@@ -777,5 +779,114 @@ fn rejects_other_invisible_and_formatting_characters_in_names() {
     }
     for good in ["büro", "我的", "a b", "e\u{0301}", "x+y-z_(1)"] {
         profiles.create(profile(good, "fp")).unwrap();
+    }
+}
+
+// --- The chosen profile of a setup (R-PROF-9) --------------------------------------------
+
+/// The profiles `desk` and `work` for the setup `fp`, and `away` for another.
+fn two_for_one_setup() -> (TempDir, ProfileStore) {
+    let tmp = TempDir::new();
+    let store = tmp.store();
+    for (name, fingerprint) in [("desk", "fp"), ("work", "fp"), ("away", "other")] {
+        store.profiles().create(profile(name, fingerprint)).unwrap();
+    }
+    (tmp, store)
+}
+
+/// The match for `fp` in a store reopened from disk, as after a restart.
+fn matched(tmp: &TempDir) -> (Option<String>, Option<Fallback>) {
+    let store = tmp.store();
+    let listing = store.profiles().list().unwrap();
+    let found = store.match_setup(
+        listing.items.iter().map(|s| &s.value),
+        &Fingerprint::new("fp"),
+    );
+    (found.profile.map(|p| p.name.clone()), found.fallback)
+}
+
+fn follows(name: &str) -> (Option<String>, Option<Fallback>) {
+    (Some(name.to_owned()), None)
+}
+
+#[test]
+fn the_chosen_profile_matches_and_no_profile_file_is_written() {
+    let (tmp, store) = two_for_one_setup();
+    assert_eq!(matched(&tmp), follows("desk"));
+    let files = |tmp: &TempDir| ["desk", "work", "away"].map(|name| read_profile_file(tmp, name));
+    let before = files(&tmp);
+
+    store.choose(&Fingerprint::new("fp"), "work").unwrap();
+
+    assert_eq!(matched(&tmp), follows("work"));
+    assert_eq!(files(&tmp), before);
+    let text = fs::read_to_string(tmp.0.join(PREFERRED_FILE)).unwrap();
+    assert_eq!(text, "[setups]\nfp = \"work\"\n");
+}
+
+#[test]
+fn the_choice_survives_a_rewrite_of_the_profile_and_keeps_hand_written_comments() {
+    let (tmp, store) = two_for_one_setup();
+    fs::write(tmp.0.join(PREFERRED_FILE), "# mine\n[setups]\nx = \"y\"\n").unwrap();
+    store.choose(&Fingerprint::new("fp"), "work").unwrap();
+
+    let mut stored = store.profiles().load("work").unwrap();
+    stored.value.layout.outputs.remove(&MonitorId::Internal);
+    store.profiles().save(&mut stored).unwrap();
+
+    assert_eq!(matched(&tmp), follows("work"));
+    let text = fs::read_to_string(tmp.0.join(PREFERRED_FILE)).unwrap();
+    assert!(text.starts_with("# mine\n"), "{text}");
+    assert!(text.contains("x = \"y\""), "{text}");
+}
+
+#[test]
+fn a_rename_takes_the_choice_along_and_a_delete_drops_it() {
+    let (tmp, store) = two_for_one_setup();
+    store.choose(&Fingerprint::new("fp"), "work").unwrap();
+
+    store.profiles().rename("work", "zulu").unwrap();
+    assert_eq!(matched(&tmp), follows("zulu"));
+
+    store.profiles().delete("zulu").unwrap();
+    assert_eq!(matched(&tmp), follows("desk"));
+}
+
+#[test]
+fn a_chosen_profile_that_cannot_be_used_falls_back_to_the_first_and_says_so() {
+    let (tmp, store) = two_for_one_setup();
+    let unavailable = |name: &str| {
+        (
+            Some("desk".to_owned()),
+            Some(Fallback::Unavailable(name.to_owned())),
+        )
+    };
+    // Gone, or bound to another setup.
+    for name in ["gone", "away"] {
+        store.choose(&Fingerprint::new("fp"), name).unwrap();
+        assert_eq!(matched(&tmp), unavailable(name));
+    }
+    // Unreadable.
+    store.choose(&Fingerprint::new("fp"), "work").unwrap();
+    write_profile_file(&tmp, "work", "not toml [");
+    assert_eq!(matched(&tmp), unavailable("work"));
+}
+
+#[test]
+fn an_unreadable_file_of_choices_is_reported_and_not_overwritten() {
+    let (tmp, store) = two_for_one_setup();
+    for broken in ["not toml [", "setups = 1\n"] {
+        fs::write(tmp.0.join(PREFERRED_FILE), broken).unwrap();
+        let (name, fallback) = matched(&tmp);
+        assert_eq!(name.as_deref(), Some("desk"));
+        assert!(
+            matches!(fallback, Some(Fallback::Unreadable(_))),
+            "{fallback:?}"
+        );
+        assert!(store.choose(&Fingerprint::new("fp"), "work").is_err());
+        assert_eq!(
+            fs::read_to_string(tmp.0.join(PREFERRED_FILE)).unwrap(),
+            broken
+        );
     }
 }

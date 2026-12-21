@@ -1,0 +1,140 @@
+//! The profile chosen last for each setup, of those that share its fingerprint (R-PROF-9).
+//!
+//! The file is a TOML table that the user may read and edit:
+//!
+//! ```toml
+//! [setups]
+//! "<fingerprint>" = "<profile name>"
+//! ```
+
+use std::{fs, io, path::Path};
+
+use toml_edit::{DocumentMut, Item, TableLike, value};
+
+use super::{ProfileStore, StoreError, io_error, match_profile, write_atomic};
+use crate::model::{Fingerprint, Profile};
+
+/// The file of the choices, in the store directory.
+pub const PREFERRED_FILE: &str = "preferred.toml";
+
+const SETUPS: &str = "setups";
+
+/// What [`ProfileStore::match_setup`] found.
+#[derive(Debug)]
+pub struct SetupMatch<'a> {
+    /// The profile of the setup.
+    pub profile: Option<&'a Profile>,
+    /// Set when the user's choice could not be followed, for the caller to say so.
+    pub fallback: Option<Fallback>,
+}
+
+/// Why the profile of a setup is the first one instead of the chosen one.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Fallback {
+    /// The chosen profile is not among the readable profiles of the setup.
+    #[error(
+        "the profile chosen for this setup, `{0}`, is gone, unreadable or bound to another setup"
+    )]
+    Unavailable(String),
+    /// The file of the choices cannot be read; the message says why.
+    #[error("the profile chosen for this setup is unknown: {0}")]
+    Unreadable(String),
+}
+
+impl ProfileStore {
+    /// The profile of the setup with `fingerprint` among `profiles`, a listing of this
+    /// store: the one [chosen](Self::choose) last if it is there, else the first
+    /// ([`match_profile`]).
+    pub fn match_setup<'a>(
+        &self,
+        profiles: impl IntoIterator<Item = &'a Profile>,
+        fingerprint: &Fingerprint,
+    ) -> SetupMatch<'a> {
+        let (chosen, mut fallback) = match read(&self.root) {
+            Ok(doc) => (chosen(&doc, fingerprint), None),
+            Err(error) => (None, Some(Fallback::Unreadable(error.to_string()))),
+        };
+        let profile = match_profile(profiles, fingerprint, chosen.as_deref());
+        if let Some(chosen) = chosen
+            && profile.is_none_or(|profile| profile.name != chosen)
+        {
+            fallback = Some(Fallback::Unavailable(chosen));
+        }
+        SetupMatch { profile, fallback }
+    }
+
+    /// Remembers `name` as the profile the user chose for the setup with `fingerprint`.
+    /// Writes no profile. A file of choices that cannot be read is left as it is.
+    pub fn choose(&self, fingerprint: &Fingerprint, name: &str) -> Result<(), StoreError> {
+        let mut doc = read(&self.root)?;
+        if chosen(&doc, fingerprint).as_deref() == Some(name) {
+            return Ok(());
+        }
+        if doc.get(SETUPS).is_none() {
+            doc[SETUPS] = toml_edit::table();
+        }
+        doc[SETUPS][fingerprint.as_str()] = value(name);
+        write(&self.root, &doc)
+    }
+}
+
+/// Points the choices of the profile `from` in the profile directory `dir` at `to`, or
+/// drops them. Best effort: the profile is renamed or deleted already, and a choice left
+/// behind is reported by the next match.
+pub(super) fn follow(dir: &Path, from: &str, to: Option<&str>) {
+    let Some(root) = dir.parent() else { return };
+    let Ok(mut doc) = read(root) else { return };
+    let Some(setups) = doc.get_mut(SETUPS).and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    let keys: Vec<String> = setups
+        .iter()
+        .filter(|(_, item)| item.as_str() == Some(from))
+        .map(|(key, _)| key.to_owned())
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    for key in &keys {
+        match to {
+            Some(to) => {
+                setups.insert(key, value(to));
+            }
+            None => {
+                setups.remove(key);
+            }
+        }
+    }
+    let _ = write(root, &doc);
+}
+
+fn chosen(doc: &DocumentMut, fingerprint: &Fingerprint) -> Option<String> {
+    let setups: &dyn TableLike = doc.get(SETUPS)?.as_table_like()?;
+    Some(setups.get(fingerprint.as_str())?.as_str()?.to_owned())
+}
+
+/// The file of choices in `root`; empty when there is none.
+fn read(root: &Path) -> Result<DocumentMut, StoreError> {
+    let path = root.join(PREFERRED_FILE);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(io_error(&path, e)),
+    };
+    let invalid = |message: String| StoreError::Invalid {
+        name: PREFERRED_FILE.to_owned(),
+        message,
+    };
+    let doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| invalid(e.to_string().replace('\n', " ")))?;
+    if doc.get(SETUPS).is_some_and(|item| !item.is_table_like()) {
+        return Err(invalid(format!("`{SETUPS}` is not a table")));
+    }
+    Ok(doc)
+}
+
+fn write(root: &Path, doc: &DocumentMut) -> Result<(), StoreError> {
+    let path = root.join(PREFERRED_FILE);
+    write_atomic(&path, &doc.to_string()).map_err(|e| io_error(&path, e))
+}

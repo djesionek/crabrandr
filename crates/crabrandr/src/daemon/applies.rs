@@ -690,6 +690,7 @@ impl Applies {
         };
         let profile = profile_of(&source);
         let pause = self.pause.clone();
+        let kept = self.setup.clone();
         self.request(id, move |worker| {
             if let Err(error) = worker.ensure_backend() {
                 return Outcome::answer(no_display(id, error));
@@ -713,6 +714,10 @@ impl Applies {
                 Ok(done) => pause.chosen(Some(&done.fingerprint.to_string())),
                 Err(EngineError::Save(_)) => pause.chosen(None),
                 Err(_) => {}
+            }
+            if let Ok(done) = &result {
+                let (engine, _) = worker.parts();
+                follow_choice(&kept, engine, &done.fingerprint);
             }
             match result {
                 Ok(done) => Outcome::answer(Response::ok(
@@ -948,6 +953,7 @@ impl Applies {
     /// `confirm`.
     pub async fn confirm(&self, id: u64) -> Response {
         let pause = self.pause.clone();
+        let kept = self.setup.clone();
         self.request(id, move |worker| {
             if let Err(error) = worker.ensure_backend() {
                 return Outcome::answer(no_display(id, error));
@@ -966,6 +972,8 @@ impl Applies {
             match result {
                 Ok(TrialEnd::Confirmed(saved, problems)) => {
                     let fingerprint = worker.trial_fingerprint.take().unwrap_or_default();
+                    let (engine, _) = worker.parts();
+                    follow_choice(&kept, engine, &Fingerprint::new(fingerprint.as_str()));
                     Outcome::answer(Response::ok(
                         id,
                         &apply_result(&saved, fingerprint, &problems),
@@ -1297,6 +1305,17 @@ fn apply_result(
 
 /// The answer to an engine error, and the `apply_failed` event when the answer is one. The
 /// message is the one the in-process apply gives ([`error_message`]).
+/// After an apply the user asked for: the profile of the setup kept for `status` may be
+/// another one now, and the apply may change no output, so no look would follow.
+fn follow_choice(kept: &Mutex<Option<SetupStatus>>, engine: &Engine, applied: &Fingerprint) {
+    let applied_to = applied.to_string();
+    if let Some(setup) = kept.lock().unwrap().as_mut()
+        && setup.fingerprint == applied_to
+    {
+        setup.profile = engine.profile_for(applied);
+    }
+}
+
 /// A setup the engine saw, as `status` and `setup_changed` tell it.
 fn setup_status(setup: SeenSetup) -> SetupStatus {
     SetupStatus {

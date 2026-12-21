@@ -137,14 +137,31 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   the profile for the current fingerprint, replacing the previous one. This can be turned off
   globally (`auto_save = false`) and per apply (`--no-save`). While a profile file cannot be
   read nothing is saved, as that file might be the profile for this setup; an apply still
-  goes through and warns.
+  goes through and warns. When the setup has several profiles (R-PROF-9), the one that is
+  replaced is the preferred one.
 - **R-PROF-8** The internal panel of a laptop is recognised by its connector type (eDP,
   LVDS, DSI). Presets and the zero-outputs rule (R-X11-5) rely on this.
+- **R-PROF-9** Several named profiles may share one setup's fingerprint. The one the user
+  chose last is the preferred one and is the setup's profile everywhere: at a setup change,
+  at daemon start, in `status` and `list`, and as the target of R-PROF-7. A profile is chosen
+  when an apply the user asked for succeeds: `apply <name>`, a pick in the chooser or a
+  confirmed trial of a profile of this setup, and likewise the profile a layout is saved in
+  (`save`, or an apply under R-PROF-7). Choosing writes no profile file, and a profile
+  applied by name is remembered with `auto_save = false` too; `--no-save` remembers nothing,
+  and neither do the daemon's own applies. The choices are kept in
+  `$XDG_CONFIG_HOME/crabrandr/preferred.toml`, human-editable, as a `[setups]` table of
+  `"<fingerprint>" = "<profile name>"`. Renaming a profile through crabrandr moves the
+  choice with it, deleting one drops it. If the preferred profile is gone, unreadable or no
+  longer of this setup (also after renaming its file by hand), or the file cannot be read,
+  the first profile of the setup by name is used; `status` warns and the daemon logs it
+  once. A choice file that cannot be read is never overwritten; the apply warns that the
+  choice was not remembered.
 
 ### 4.3 Daemon
 
 - **R-DMN-1** On start and on every debounced setup change: compute the fingerprint; if a
-  profile matches, apply it; if none matches, follow `on_unknown_setup`.
+  profile matches, apply it (of several, the preferred one, R-PROF-9); if none matches,
+  follow `on_unknown_setup`.
 - **R-DMN-2** `on_unknown_setup` is one of `chooser` (default: open the chooser),
   `preset:<name>` (apply that preset silently) or `nothing`.
 - **R-DMN-3** The daemon does nothing if the current layout already equals the profile's.
@@ -294,7 +311,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - **R-CHO-3** The chooser opens on `crabrandr chooser` (to be bound to a key in i3), from
   the tray icon, and automatically per R-DMN-2.
 - **R-CHO-4** A layout chosen in the chooser is saved as the profile for the setup
-  (R-PROF-7), so the chooser appears once per new setup.
+  (R-PROF-7), so the chooser appears once per new setup. A saved profile chosen there is
+  not rewritten; it becomes the setup's preferred one (R-PROF-9).
 - **R-CHO-5** Presets are also available without GUI: `crabrandr preset <name>`. Like any
   layout the user applies, the result is saved as the profile for the setup (R-PROF-7) unless
   `--no-save` is given or `auto_save = false`.

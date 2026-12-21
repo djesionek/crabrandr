@@ -22,6 +22,8 @@ struct StatusJson {
     connector_dependent: bool,
     /// Name of the saved profile for this setup, or null.
     profile: Option<String>,
+    /// Why the profile chosen last for this setup could not be followed, or null.
+    profile_warning: Option<String>,
     /// Number of files in `profiles/` that could not be read (see `list`).
     unreadable_profiles: usize,
     monitors: Vec<MonitorJson>,
@@ -134,8 +136,9 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
     let current = Current::read(&*env.backend, env.lid, env.lid_aware)?;
     let store = ProfileStore::new(env.store_root);
     let listing = store.profiles().list().context("cannot read profiles")?;
-    let profile =
-        matching_profile(&listing.items, &current.fingerprint.fingerprint).map(str::to_owned);
+    let matching = matching_profile(&store, &listing.items, &current.fingerprint.fingerprint);
+    let profile = matching.profile.map(|profile| profile.name.clone());
+    let profile_warning = matching.fallback.map(|fallback| fallback.to_string());
     let lid = lid_word(env.lid);
     // A daemon that cannot be asked is reported, and does not fail the command.
     let daemon: DaemonReport = match env.socket {
@@ -149,6 +152,7 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
             lid,
             connector_dependent: current.fingerprint.connector_dependent,
             profile,
+            profile_warning,
             unreadable_profiles: listing.problems.len(),
             monitors: current
                 .monitors
@@ -175,6 +179,9 @@ pub(super) fn run(env: &Env, json: bool, out: &mut dyn Write) -> anyhow::Result<
     match &profile {
         Some(name) => writeln!(out, "Profile: {name}")?,
         None => writeln!(out, "Profile: none (this setup is not saved)")?,
+    }
+    if let Some(warning) = &profile_warning {
+        writeln!(out, "Warning: {warning}")?;
     }
     if !listing.problems.is_empty() {
         writeln!(

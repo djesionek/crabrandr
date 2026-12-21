@@ -7,17 +7,17 @@ use crabrandr_core::{
     lid::LidReading,
     model::{Connection, ConnectorName, Fingerprint, Mode, MonitorId, OutputConfig, Profile},
     preset::PresetMonitor,
-    store::{Stored, match_profile},
+    store::{ProfileStore, SetupMatch, Stored},
 };
 
-/// Name of the profile for `fingerprint`, by core's `match_profile` (the first in the
-/// listing wins). `status` and `list` both use this, so they always agree.
+/// The profile for `fingerprint`, by the store's `match_setup`. `status` and `list` both
+/// use this, so they always agree with each other and with the daemon.
 pub(super) fn matching_profile<'a>(
+    store: &ProfileStore,
     profiles: &'a [Stored<Profile>],
     fingerprint: &Fingerprint,
-) -> Option<&'a str> {
-    match_profile(profiles.iter().map(|stored| &stored.value), fingerprint)
-        .map(|profile| profile.name.as_str())
+) -> SetupMatch<'a> {
+    store.match_setup(profiles.iter().map(|stored| &stored.value), fingerprint)
 }
 
 /// One connected monitor.

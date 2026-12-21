@@ -817,3 +817,46 @@ fn json_keys_are_exactly_the_documented_ones() {
     let plain = ok_json(&["save", "--json"], &display, &tmp.0);
     assert_documented_subset(&plain, "## `save`", 0);
 }
+
+// ---- several profiles for one setup (R-PROF-9) ----
+
+/// The name `status` tells and the names `list` marks.
+fn told(display: &FakeDisplay, root: &std::path::Path) -> (Value, Vec<String>) {
+    let status = ok_json(&["status", "--json"], display, root);
+    let list = ok_json(&["list", "--json"], display, root);
+    let marked = list["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["current"] == true)
+        .map(|p| p["name"].as_str().unwrap().to_owned())
+        .collect();
+    (status, marked)
+}
+
+#[test]
+fn the_profile_applied_last_is_the_one_status_and_list_tell() {
+    let tmp = TempDir::new();
+    let display = desk();
+    let fp = current_fingerprint(&display, &tmp.0);
+    create_profile(&tmp.0, "desk", &fp, layout_of(&[MonitorId::Internal]));
+    create_profile(&tmp.0, "work", &fp, panel_only(&display, &tmp.0));
+    create_layout(&tmp.0, "imported", panel_only(&display, &tmp.0));
+
+    ok_json(&["apply", "work", "--json"], &display, &tmp.0);
+    let (status, marked) = told(&display, &tmp.0);
+    assert_eq!(status["profile"], "work");
+    assert_eq!(status["profile_warning"], Value::Null);
+    assert_eq!(marked, ["work"]);
+
+    let v = ok_json(&["apply", "imported", "--json"], &display, &tmp.0);
+    assert_eq!(v["saved"]["profile"], "work");
+
+    std::fs::remove_file(tmp.0.join("profiles/work.toml")).unwrap();
+    let (status, marked) = told(&display, &tmp.0);
+    assert_eq!(status["profile"], "desk");
+    assert_eq!(marked, ["desk"]);
+    let (result, text) = run_with(&["status"], &display, &tmp.0, true, None);
+    result.unwrap();
+    assert_eq!(text.matches("`work`, is gone").count(), 1, "{text}");
+}

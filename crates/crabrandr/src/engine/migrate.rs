@@ -11,7 +11,7 @@ use crabrandr_core::{
         ResolveError, ResolvedLayout,
     },
     recovery::current_layout,
-    store::{StoreError, UnboundLayout, match_profile},
+    store::{StoreError, UnboundLayout},
 };
 
 use super::{Engine, EngineError, SaveKind, fingerprint};
@@ -228,10 +228,13 @@ impl Engine {
                         .collect(),
                 ));
             }
-            let matched = match_profile(
-                found.items.iter().map(|stored| &stored.value),
-                &setup.fingerprint,
-            );
+            let matched = self
+                .store
+                .match_setup(
+                    found.items.iter().map(|stored| &stored.value),
+                    &setup.fingerprint,
+                )
+                .profile;
             let same_layout = matched.is_some_and(|profile| profile.layout == layout);
             if let (Some(profile), false, false) = (matched, replace, same_layout) {
                 existing_profile = Some(profile.name.clone());
@@ -268,11 +271,14 @@ impl Engine {
         };
         let profiles = self.store.profiles();
         if let Some(name) = name
-            && match_profile(
-                listing.items.iter().map(|stored| &stored.value),
-                &setup.fingerprint,
-            )
-            .is_none()
+            && self
+                .store
+                .match_setup(
+                    listing.items.iter().map(|stored| &stored.value),
+                    &setup.fingerprint,
+                )
+                .profile
+                .is_none()
             && profiles.contains(name).map_err(ImportError::Store)?
         {
             return Err(ImportError::NameTaken {
