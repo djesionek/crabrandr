@@ -222,10 +222,10 @@ impl Screen {
 pub struct Chooser {
     phase: Phase,
     items: Vec<Item>,
-    /// None when the number typed during the listing has no entry: Enter takes nothing.
+    /// None when a number typed during the listing has no entry: Enter takes nothing.
     selected: Option<usize>,
-    /// The last number typed before the list was there.
-    typed: Option<u8>,
+    /// The arrows and numbers typed before the list was there, in order.
+    queued: Vec<Key>,
     notices: Vec<String>,
     /// Why the last choice failed.
     error: Option<String>,
@@ -238,7 +238,7 @@ impl Default for Chooser {
             phase: Phase::Listing,
             items: Vec::new(),
             selected: Some(0),
-            typed: None,
+            queued: Vec::new(),
             notices: Vec::new(),
             error: None,
             appearance: Appearance::None,
@@ -271,10 +271,14 @@ impl Chooser {
                         self.error = Some(error);
                     }
                 }
-                self.selected = match self.typed.take() {
-                    Some(number) => self.index_of(number),
-                    None => Some(0),
-                };
+                self.selected = Some(0);
+                for key in std::mem::take(&mut self.queued) {
+                    match key {
+                        // Meant for an entry which is not there: not for the one before.
+                        Key::Number(number) => self.selected = self.index_of(number),
+                        key => self.move_selection(key),
+                    }
+                }
                 Effect::Nothing
             }
             Message::Key(key) => self.press(key),
@@ -309,20 +313,10 @@ impl Chooser {
         match (&self.phase, key) {
             (Phase::Busy, _) => {}
             (_, Key::Escape) | (Phase::Done(_), Key::Enter) => return Effect::Close,
-            // Typed ahead of the list: kept for when it arrives.
-            (Phase::Listing, Key::Number(number)) => self.typed = Some(number),
-            (Phase::Choosing, Key::Up) => {
-                let last = self.items.len().saturating_sub(1);
-                let above = self.selected.and_then(|index| index.checked_sub(1));
-                self.selected = Some(above.unwrap_or(last));
-            }
-            (Phase::Choosing, Key::Down) => {
-                let below = self.selected.map_or(0, |index| index + 1);
-                self.selected = Some(below % self.items.len().max(1));
-            }
-            (Phase::Choosing, Key::Number(number)) => {
-                self.selected = self.index_of(number).or(self.selected);
-            }
+            // Typed ahead of the list: kept for when it arrives. Enter is not: nothing is
+            // applied which the user has not seen.
+            (Phase::Listing, Key::Up | Key::Down | Key::Number(_)) => self.queued.push(key),
+            (Phase::Choosing, Key::Up | Key::Down | Key::Number(_)) => self.move_selection(key),
             (Phase::Choosing, Key::Enter) => {
                 if let Some(item) = self.selected().cloned() {
                     self.phase = Phase::Busy;
@@ -336,6 +330,23 @@ impl Chooser {
             _ => {}
         }
         Effect::Nothing
+    }
+
+    /// What an arrow or a number does to the selection.
+    fn move_selection(&mut self, key: Key) {
+        match key {
+            Key::Up => {
+                let last = self.items.len().saturating_sub(1);
+                let above = self.selected.and_then(|index| index.checked_sub(1));
+                self.selected = Some(above.unwrap_or(last));
+            }
+            Key::Down => {
+                let below = self.selected.map_or(0, |index| index + 1);
+                self.selected = Some(below % self.items.len().max(1));
+            }
+            Key::Number(number) => self.selected = self.index_of(number).or(self.selected),
+            Key::Enter | Key::Escape => {}
+        }
     }
 
     pub fn theme(&self) -> Theme {

@@ -15,8 +15,12 @@ use crabrandr_core::{
         Position, Profile,
     },
 };
-use iced::{Font, Pixels, Rectangle, futures::StreamExt, keyboard::Modifiers};
-use iced_core::{layout::Limits, widget::Tree};
+use iced::{Color, Font, Pixels, Rectangle, futures::StreamExt, keyboard::Modifiers, mouse};
+use iced_core::{
+    layout::Limits,
+    renderer::{Headless, Style},
+    widget::Tree,
+};
 use iced_futures::{boxed_stream, subscription};
 use iced_runtime::Action;
 
@@ -285,6 +289,35 @@ fn a_number_typed_while_listing_is_selected_when_the_list_arrives() {
 }
 
 #[test]
+fn keys_typed_while_listing_are_replayed_in_order_when_the_list_arrives() {
+    let desk = Effect::Apply(Item::Profile("desk".to_owned()));
+    let mirror = Effect::Apply(Item::Preset(Preset::Mirror));
+    for (keys, effect) in [
+        (&[Key::Down][..], mirror.clone()),
+        (&[Key::Up], Effect::OpenEditor),
+        (&[Key::Number(2), Key::Down], Effect::OpenEditor),
+        (&[Key::Down, Key::Down, Key::Up], mirror.clone()),
+        (&[Key::Down, Key::Number(1)], desk.clone()),
+        // Enter is not kept.
+        (&[Key::Down, Key::Enter], mirror),
+        (&[Key::Enter], desk),
+    ] {
+        let mut chooser = Chooser::default();
+        for &key in keys {
+            assert_eq!(press(&mut chooser, key), Effect::Nothing, "{keys:?}");
+        }
+        arrive(&mut chooser);
+        assert_eq!(press(&mut chooser, Key::Enter), effect, "{keys:?}");
+    }
+
+    let mut chooser = Chooser::default();
+    press(&mut chooser, Key::Down);
+    press(&mut chooser, Key::Number(9));
+    arrive(&mut chooser);
+    assert_eq!(press(&mut chooser, Key::Enter), Effect::Nothing);
+}
+
+#[test]
 fn a_number_typed_while_listing_without_an_entry_selects_nothing() {
     for (key, index) in [(Key::Down, 0), (Key::Up, 2), (Key::Number(2), 1)] {
         let mut chooser = Chooser::default();
@@ -356,6 +389,52 @@ fn long_messages_leave_the_rows_and_the_key_hint_in_the_window() {
     chooser.update(Message::Applied(Ok(outcome(&[long.as_str(); 30]))));
     assert_eq!(chooser.screen().foot, ["Press Enter or Escape to close."]);
     assert_in_view(&chooser);
+}
+
+/// The pixels of the window's content, drawn without a window: one row of RGBA after
+/// another.
+fn pixels(chooser: &Chooser) -> Vec<u8> {
+    let window = window_settings().size;
+    let mut renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let mut view = chooser.view();
+    let mut tree = Tree::new(view.as_widget());
+    let limits = Limits::new(Size::ZERO, window);
+    let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    view.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &Theme::Light,
+        &Style {
+            text_color: Color::BLACK,
+        },
+        iced_core::Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &Rectangle::with_size(window),
+    );
+    let size = iced::Size::new(window.width as u32, window.height as u32);
+    renderer.screenshot(size, 1.0, Color::WHITE)
+}
+
+#[test]
+fn long_messages_are_not_drawn_over_the_key_hint() {
+    let warned = |warnings: &[&str]| {
+        let mut chooser = three();
+        press(&mut chooser, Key::Enter);
+        chooser.update(Message::Applied(Ok(outcome(warnings))));
+        chooser
+    };
+    let short = warned(&["a hook failed"]);
+    // One warning which wraps into far more lines than there is room for.
+    let long = warned(&["|gypsy| ".repeat(2000).as_str()]);
+    // From the lower edge of the room for the messages down to the window's.
+    let hint = fixed_lines(&long).pop().unwrap();
+    let row = window_settings().size.width as usize * 4;
+    let below = (hint.y - 5.0).ceil() as usize * row;
+
+    let (short, long) = (pixels(&short), pixels(&long));
+
+    assert!(short[..below] != long[..below], "no text was drawn");
+    assert!(short[below..] == long[below..]);
 }
 
 fn outcome(warnings: &[&str]) -> ApplyOutcome {
