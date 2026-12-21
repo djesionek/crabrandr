@@ -453,6 +453,9 @@ pub struct TrialStarted {
     /// The layout before the trial, as its record on disk has it: what a caller keeps for
     /// [`Engine::recover_trial`].
     pub previous: ResolvedLayout,
+    /// Stored modes the panel's preferred mode replaces in this trial, so that a caller
+    /// can say so at once and not only when the trial is confirmed.
+    pub panel_modes: Vec<PanelMode>,
     /// When the trial is reverted unless confirmed before; call [`Engine::poll`] then.
     pub deadline: Instant,
 }
@@ -1197,6 +1200,7 @@ impl Engine {
         self.run_hooks(HookEvent::PostApply, &prepared);
         let timeout = timeout.max(MIN_CONFIRM_TIMEOUT);
         let previous = prepared.previous.clone();
+        let panel_modes = prepared.panel_modes.clone();
         let pending = PendingTrial {
             previous: prepared.previous,
             save: prepared.save,
@@ -1211,6 +1215,7 @@ impl Engine {
             fingerprint,
             layout: prepared.target,
             previous,
+            panel_modes,
             deadline,
         })
     }

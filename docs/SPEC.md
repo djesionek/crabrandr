@@ -532,11 +532,11 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   writing there. Parser warnings are listed after an import. The window imports regular
   files only, not pipes or devices (the `import` command still reads them). It exports only
   to a path that ends in a file name: one that is `~`, ends in `/`, or whose last part is
-  empty, only spaces, `.` or `..` (with or without `.sh`) is refused. The box to replace is unticked
-  after every import, failed or not. A window asked to close during an import or export
-  takes it as far as it is, and stays open if it fails or if the parser warned (the
-  warnings are listed and are to be read). The list shows at most 500 entries and says how many more
-  there are, and says when entries could not be listed.
+  empty, only spaces, `.` or `..` (with or without `.sh`) is refused. The box to replace
+  is unticked after every import, failed or not. A window asked to close during an import
+  or export takes it as far as it is, and stays open if it fails or if the parser warned
+  (the warnings are listed and are to be read). The list shows at most 500 entries and
+  says how many more there are, and says when entries could not be listed.
 - **R-GUI-6** Works without the daemon running (direct apply through the backend).
   Without the daemon a trial (R-GUI-3) runs in the editor's own process, which keeps its
   deadline. Before anything is applied, the editor takes the apply lock (§7 case 11) and
