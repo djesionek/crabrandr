@@ -419,7 +419,11 @@ fn a_failed_apply_is_a_dialog_naming_the_output_and_the_step() {
     let mut tree = Tree::new(view.as_widget());
     let limits = Limits::new(iced::Size::ZERO, WINDOW);
     let node = view.as_widget_mut().layout(&mut tree, &renderer(), &limits);
-    assert_eq!(node.children().len(), 2, "no dialog over the window");
+    assert_eq!(
+        node.children()[1].children().len(),
+        2,
+        "no dialog over the window"
+    );
     drop(view);
     app.update(Message::Escape);
     assert!(app.dialog().is_none());

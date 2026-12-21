@@ -684,7 +684,7 @@ fn the_pointer_shows_what_can_be_dragged() {
 
 /// The canvas's labels use the default font, which finds nothing on a machine without system
 /// fonts: makes that the bundled one.
-fn use_the_bundled_font() {
+pub(crate) fn use_the_bundled_font() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let mut fonts = iced_graphics::text::font_system().write().unwrap();

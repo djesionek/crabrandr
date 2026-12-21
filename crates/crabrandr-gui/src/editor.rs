@@ -537,4 +537,4 @@ impl canvas::Program<Input> for Canvas<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
