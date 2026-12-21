@@ -11,6 +11,7 @@ pub mod chooser;
 pub mod editor;
 pub mod geometry;
 pub mod profiles;
+mod repaint;
 pub mod scripts;
 pub mod session;
 pub mod trial;

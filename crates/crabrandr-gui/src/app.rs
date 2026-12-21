@@ -47,7 +47,7 @@ use iced::{
 use crate::{
     chooser::blocking,
     editor::{self, Edit, Editor, Input, Monitor},
-    profiles, scripts,
+    profiles, repaint, scripts,
     session::{Mode, Session},
     trial::{self, Answer, Control, Ended, Failure, Update},
 };
@@ -688,7 +688,7 @@ impl App {
         .extend(notes)
         .spacing(8);
         let base = container(column).padding(16).center(Length::Fill);
-        match &self.dialog {
+        let view: Element<'_, Message> = match &self.dialog {
             None => base.into(),
             Some(dialog) => {
                 let lines = dialog.lines.iter().map(|line| text(line.as_str()).into());
@@ -700,7 +700,8 @@ impl App {
                 let boxed = container(body).padding(16).style(container::bordered_box);
                 stack![base, opaque(center(boxed))].into()
             }
-        }
+        };
+        repaint::whole(view)
     }
 
     /// The list in place of the editor, under the way back and a running trial.
@@ -894,6 +895,7 @@ mod tests {
     use crate::session::tests::{fake_daemon, harness};
 
     mod managing;
+    mod redraw;
     mod scripts;
     mod trial;
 
@@ -986,8 +988,8 @@ mod tests {
         let mut tree = Tree::new(view.as_widget());
         let limits = Limits::new(iced::Size::ZERO, WINDOW);
         let node = view.as_widget_mut().layout(&mut tree, &renderer(), &limits);
-        // The status, the hint, then the canvas.
-        node.children()[0].children()[2].bounds()
+        // What repaints lies under the view; then the status, the hint and the canvas.
+        node.children()[1].children()[0].children()[2].bounds()
     }
 
     fn monitor(connector: &str, x: i32) -> Monitor {
@@ -1086,7 +1088,7 @@ mod tests {
         let mut tree = Tree::new(view.as_widget());
         let limits = Limits::new(iced::Size::ZERO, WINDOW);
         let node = view.as_widget_mut().layout(&mut tree, &renderer(), &limits);
-        let mut node = &node.children()[0];
+        let mut node = &node.children()[1].children()[0];
         let mut origin = node.bounds().position() - iced::Point::ORIGIN;
         for &child in path {
             node = &node.children()[child];
@@ -1251,7 +1253,7 @@ mod tests {
         let mut tree = Tree::new(view.as_widget());
         let limits = Limits::new(iced::Size::ZERO, WINDOW);
         let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let rows = node.children()[0].children();
+        let rows = node.children()[1].children()[0].children();
         // The status, the hint, the canvas, the settings, the Apply button and the note.
         assert_eq!(rows.len(), 6);
         let canvas = rows[2].bounds();
