@@ -496,6 +496,19 @@ fn a_greyed_out_enabled_box_says_why() {
     assert!(only.toggle_blocked().unwrap().contains("last enabled"));
 }
 
+/// The reason is part of the settings panel: one more row than when there is none.
+#[test]
+fn the_reason_is_shown_in_the_panel() {
+    use iced_core::Widget as _;
+    let rows = |editor: &Editor| editor.panel().as_widget().children().len();
+    let mut free = editor([on("eDP-1", 0, 0), on("DP-1", 1920, 0)]);
+    free.edit(Edit::Select(1));
+    assert!(free.toggle_blocked().is_none());
+    let only = editor([on("eDP-1", 0, 0)]);
+    assert!(only.toggle_blocked().is_some());
+    assert_eq!(rows(&only), rows(&free) + 1);
+}
+
 #[test]
 fn an_edit_during_a_drag_ends_the_drag_first() {
     let mut editor = two();
