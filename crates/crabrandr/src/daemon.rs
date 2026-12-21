@@ -900,6 +900,7 @@ pub fn run(
     display: DisplayConfig,
     matching: MatchConfig,
     wm: WmConfig,
+    listening: impl FnOnce(),
 ) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -910,6 +911,8 @@ pub fn run(
         let mut server = Server::bind(socket)?;
         server.abandon = abandon;
         let events = server.events();
+        // This is the one daemon on the socket, and clients can connect.
+        listening();
         // The window manager task starts with the match-and-apply loop, once the display is
         // attached, and stops with the runtime.
         let restore = |server: &Server| {

@@ -4,7 +4,7 @@ use std::{ffi::OsString, process::ExitCode, sync::Arc};
 
 use crabrandr::lid::LogindLidSource;
 use crabrandr_core::{backend::DisplayBackend, lid::LidSource};
-use crabrandr_gui::{app, chooser, session::Session, watch};
+use crabrandr_gui::{app, chooser, session::Session, tray, watch};
 use crabrandr_x11::X11Backend;
 
 fn main() -> ExitCode {
@@ -12,10 +12,11 @@ fn main() -> ExitCode {
     let popup = match args.as_slice() {
         [] => false,
         [command] if command == "chooser" => true,
+        [command] if command == "tray" => return run_tray(),
         // Started by the editor itself, never by hand: no window (crabrandr_gui::watch).
         [command, rest @ ..] if command == watch::COMMAND => return watch_trial(rest),
         _ => {
-            eprintln!("usage: crabrandr-gui [chooser]");
+            eprintln!("usage: crabrandr-gui [chooser|tray]");
             return ExitCode::from(2);
         }
     };
@@ -37,6 +38,17 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("crabrandr-gui: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The tray icon (R-TRAY-1). No window of its own, so nothing of iced is started.
+fn run_tray() -> ExitCode {
+    match tray::run(Session::from_env()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("crabrandr-gui: {error:#}");
             ExitCode::FAILURE
         }
     }

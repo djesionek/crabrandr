@@ -54,3 +54,20 @@ fn only_a_service_of_the_users_systemd_starts_it_in_a_scope() {
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(chooser.wrapper, SCOPE.map(OsString::from));
 }
+
+#[test]
+fn the_tray_is_started_on_the_display_only_when_it_is_enabled() {
+    let start = |enabled, display: Option<&str>| {
+        tray_command(enabled, "crabrandr-gui".into(), display.map(Into::into))
+    };
+    let command = start(true, Some(":7")).unwrap();
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["tray"]);
+    assert!(
+        command
+            .get_envs()
+            .any(|(key, value)| key == "DISPLAY" && value == Some(":7".as_ref()))
+    );
+    assert!(start(false, Some(":7")).is_none());
+    assert!(start(true, None).is_none());
+    assert!(start(true, Some("")).is_none());
+}

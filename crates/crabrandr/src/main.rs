@@ -98,15 +98,21 @@ fn run_daemon(args: &DaemonArgs) -> anyhow::Result<()> {
         .init();
     let socket = paths::socket_path_from_env()
         .context("cannot place the daemon socket: set XDG_RUNTIME_DIR to an absolute path")?;
-    let (display, matching, wm) = display_config()?;
-    daemon::run(&socket, display, matching, wm)
+    let (display, matching, wm, tray) = display_config()?;
+    daemon::run(&socket, display, matching, wm, move || {
+        chooser::start_tray(tray)
+    })
 }
 
 /// What the daemon applies with: the X display, logind's lid state, the user's directories,
 /// and the configuration. A configuration that cannot be loaded stops the daemon before it
 /// takes the socket; it never starts with the defaults instead.
-fn display_config() -> anyhow::Result<(daemon::DisplayConfig, daemon::MatchConfig, daemon::WmConfig)>
-{
+fn display_config() -> anyhow::Result<(
+    daemon::DisplayConfig,
+    daemon::MatchConfig,
+    daemon::WmConfig,
+    bool,
+)> {
     let store_root =
         paths::config_dir_from_env().context("cannot find the config directory: set HOME")?;
     let state_dir =
@@ -143,7 +149,7 @@ fn display_config() -> anyhow::Result<(daemon::DisplayConfig, daemon::MatchConfi
         lid: Box::new(move || lid.as_ref().and_then(|source| source.current().ok())),
         notices: daemon::Notices::start(config.notifications),
     };
-    Ok((display, matching, wm))
+    Ok((display, matching, wm, config.tray))
 }
 
 fn real_main(cli: &Cli) -> anyhow::Result<()> {

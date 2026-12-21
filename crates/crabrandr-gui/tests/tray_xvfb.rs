@@ -1,0 +1,540 @@
+//! The tray icon against a real X server, i3 and i3bar (R-TRAY-1, R-TRAY-2, R-CHO-3).
+//!
+//! Needs `Xvfb`, `i3`, `i3bar` and `xrandr`, and the `crabrandr` binary beside this crate's,
+//! so it is ignored by default. CI runs it in the job of the other X tests; by hand:
+//!
+//! ```text
+//! cargo build -p crabrandr
+//! cargo test -p crabrandr-gui --test tray_xvfb -- --ignored
+//! ```
+//!
+//! It never touches a display it did not start: it refuses to run with `DISPLAY` or
+//! `WAYLAND_DISPLAY` set, and gives every process an empty environment with home, XDG
+//! directories, i3 socket and D-Bus addresses inside a private temporary directory.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use crabrandr::client::Client;
+use x11rb::{
+    connection::Connection as _,
+    protocol::{
+        xproto::{self, AtomEnum, ConnectionExt as _, MapState, Window},
+        xtest::ConnectionExt as _,
+    },
+    rust_connection::RustConnection,
+};
+
+const HANG_GUARD: Duration = Duration::from_secs(30);
+/// Long enough for something that must not happen to have happened.
+const SETTLE: Duration = Duration::from_millis(800);
+
+const UP: u32 = 0xff52;
+const DOWN: u32 = 0xff54;
+const RETURN: u32 = 0xff0d;
+const ESCAPE: u32 = 0xff1b;
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A child process, killed on drop. Its log is printed when the test is failing.
+struct Process {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Process {
+    fn spawn(mut command: Command, log: PathBuf) -> Self {
+        let program = command.get_program().to_owned();
+        let child = command
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap_or_else(|error| panic!("cannot start {program:?}: {error}"));
+        Self { child, log }
+    }
+
+    fn exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the process did not exit");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if thread::panicking() {
+            let log = fs::read_to_string(&self.log).unwrap_or_default();
+            eprintln!("--- {} ---\n{log}", self.log.display());
+        }
+    }
+}
+
+fn command(tmp: &Path, program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    // A `systemd-run` of our own comes first, so that no run of this test starts a unit,
+    // wherever it runs from: it only runs what it is given.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let first = [tmp.join("bin")].into_iter();
+    let path = std::env::join_paths(first.chain(std::env::split_paths(&path))).unwrap();
+    command.env("PATH", path);
+    let no_bus = format!("unix:path={}", tmp.join("no-bus").display());
+    command
+        .env("LC_ALL", "C.UTF-8")
+        .env("HOME", tmp.join("home"))
+        .env("XDG_CONFIG_HOME", tmp.join("config"))
+        .env("XDG_DATA_HOME", tmp.join("data"))
+        .env("XDG_STATE_HOME", tmp.join("state"))
+        .env("XDG_RUNTIME_DIR", tmp.join("run"))
+        .env("I3SOCK", tmp.join("i3.sock"))
+        .env("DBUS_SESSION_BUS_ADDRESS", &no_bus)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &no_bus)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
+fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        if let Some(found) = probe() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "waited for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A window of the tray: the icon or the menu.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    parent: Window,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    override_redirect: bool,
+    mapped: bool,
+}
+
+struct Session {
+    x: RustConnection,
+    root: Window,
+    display: String,
+    _xvfb: Process,
+    tmp: TempDir,
+}
+
+impl Session {
+    fn start(name: &str) -> Self {
+        for name in ["DISPLAY", "WAYLAND_DISPLAY"] {
+            assert!(
+                std::env::var_os(name).is_none(),
+                "{name} is set; this test only runs with it unset, so that it cannot reach a \
+                 real display"
+            );
+        }
+        let tmp = TempDir(std::env::temp_dir().join(format!("cg-{name}-{}", std::process::id())));
+        for dir in [
+            "",
+            "bin",
+            "home",
+            "config/crabrandr",
+            "data",
+            "state",
+            "run",
+        ] {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(tmp.0.join(dir))
+                .unwrap();
+        }
+        let fake = tmp.0.join("bin/systemd-run");
+        let script = "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n";
+        fs::write(&fake, script).unwrap();
+        fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let mut xvfb = command(&tmp.0, "Xvfb");
+        xvfb.args(["-displayfd", "1", "-screen", "0", "1280x720x24"])
+            .args(["-nolisten", "tcp"])
+            .stdout(Stdio::piped());
+        let mut xvfb = Process::spawn(xvfb, tmp.0.join("xvfb.log"));
+        let stdout = xvfb.child.stdout.take().unwrap();
+        let (sender, number) = mpsc::channel();
+        thread::spawn(move || {
+            let mut line = String::new();
+            let read = BufReader::new(stdout).read_line(&mut line);
+            let _ = sender.send(read.map(|_| line));
+        });
+        let number = number
+            .recv_timeout(HANG_GUARD)
+            .expect("Xvfb did not say its display number")
+            .unwrap();
+        let display = format!(":{}", number.trim());
+        let (x, screen) = x11rb::connect(Some(&display)).unwrap();
+        let root = x.setup().roots[screen].root;
+        Self {
+            x,
+            root,
+            display,
+            _xvfb: xvfb,
+            tmp,
+        }
+    }
+
+    fn config(&self, text: &str) {
+        let text = format!("on_unknown_setup = \"nothing\"\n{text}");
+        fs::write(self.tmp.0.join("config/crabrandr/config.toml"), text).unwrap();
+    }
+
+    fn spawn(&self, program: impl AsRef<std::ffi::OsStr>, args: &[&str], log: &str) -> Process {
+        let mut command = command(&self.tmp.0, program);
+        command.args(args).env("DISPLAY", &self.display);
+        Process::spawn(command, self.tmp.0.join(log))
+    }
+
+    fn tray(&self, log: &str) -> Process {
+        self.spawn(env!("CARGO_BIN_EXE_crabrandr-gui"), &["tray"], log)
+    }
+
+    fn daemon(&self) -> Process {
+        let daemon = Path::new(env!("CARGO_BIN_EXE_crabrandr-gui")).with_file_name("crabrandr");
+        assert!(
+            daemon.is_file(),
+            "build the daemon first: cargo build -p crabrandr"
+        );
+        self.spawn(daemon, &["daemon"], "daemon.log")
+    }
+
+    /// i3 with a bar at the bottom that has a tray.
+    fn i3(&self, tray_output: &str) -> Process {
+        let socket = self.tmp.0.join("i3.sock");
+        let config = self.tmp.0.join("i3.conf");
+        fs::write(
+            &config,
+            format!(
+                "# i3 config file (v4)\nfont fixed\nipc-socket {}\n\
+                 bar {{\n  position bottom\n  tray_output {tray_output}\n  font fixed\n}}\n",
+                socket.display()
+            ),
+        )
+        .unwrap();
+        let i3 = self.spawn("i3", &["-c", config.to_str().unwrap()], "i3.log");
+        wait_until("i3 to listen", || {
+            crabrandr_i3::Client::connect_to(&socket)
+                .ok()?
+                .get_outputs()
+                .ok()
+        });
+        i3
+    }
+
+    fn run(&self, program: &str, args: &[&str]) {
+        let status = self.spawn(program, args, "run.log").exit();
+        assert!(status.success(), "{program} {args:?}: {status}");
+    }
+
+    fn atom(&self, name: &str) -> u32 {
+        let cookie = self.x.intern_atom(false, name.as_bytes()).unwrap();
+        cookie.reply().unwrap().atom
+    }
+
+    fn owner(&self, selection: &str) -> Window {
+        let atom = self.atom(selection);
+        self.x
+            .get_selection_owner(atom)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .owner
+    }
+
+    /// Every window whose class is `class`, wherever it is in the tree.
+    fn windows(&self, class: &str) -> Vec<Seen> {
+        let mut found = Vec::new();
+        let mut stack = vec![self.root];
+        while let Some(parent) = stack.pop() {
+            let Ok(tree) = self.x.query_tree(parent).unwrap().reply() else {
+                continue;
+            };
+            for window in tree.children {
+                stack.push(window);
+                if self.class_is(window, class)
+                    && let Some(seen) = self.seen(window, parent)
+                {
+                    found.push(seen);
+                }
+            }
+        }
+        found
+    }
+
+    fn class_is(&self, window: Window, class: &str) -> bool {
+        self.x
+            .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+            .unwrap()
+            .reply()
+            .is_ok_and(|p| {
+                p.value
+                    .split(|&b| b == 0)
+                    .any(|part| part == class.as_bytes())
+            })
+    }
+
+    fn seen(&self, window: Window, parent: Window) -> Option<Seen> {
+        let size = self.x.get_geometry(window).unwrap().reply().ok()?;
+        let attributes = self.x.get_window_attributes(window).unwrap().reply().ok()?;
+        let at = self
+            .x
+            .translate_coordinates(window, self.root, 0, 0)
+            .unwrap()
+            .reply()
+            .ok()?;
+        Some(Seen {
+            parent,
+            x: at.dst_x.into(),
+            y: at.dst_y.into(),
+            width: size.width.into(),
+            height: size.height.into(),
+            override_redirect: attributes.override_redirect,
+            mapped: attributes.map_state == MapState::VIEWABLE,
+        })
+    }
+
+    /// The icon once it is inside a tray.
+    fn docked(&self) -> Option<Seen> {
+        self.windows("crabrandr-tray")
+            .into_iter()
+            .find(|w| !w.override_redirect && w.mapped && w.parent != self.root)
+    }
+
+    fn icon(&self) -> Seen {
+        let icon = wait_until("the icon to dock", || self.docked());
+        // The bar lays its clients out after it has taken them.
+        thread::sleep(Duration::from_millis(200));
+        self.docked().unwrap_or(icon)
+    }
+
+    fn menu(&self) -> Option<Seen> {
+        self.windows("crabrandr-tray")
+            .into_iter()
+            .find(|w| w.override_redirect && w.mapped)
+    }
+
+    fn fake(&self, kind: u8, detail: u8, x: i32, y: i32) {
+        self.x
+            .xtest_fake_input(kind, detail, 0, self.root, x as i16, y as i16, 0)
+            .unwrap();
+        self.x.flush().unwrap();
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    fn click(&self, button: u8, x: i32, y: i32) {
+        self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x, y);
+        self.fake(xproto::BUTTON_PRESS_EVENT, button, x, y);
+        self.fake(xproto::BUTTON_RELEASE_EVENT, button, x, y);
+    }
+
+    fn key(&self, keysym: u32) {
+        let setup = self.x.setup();
+        let (first, count) = (setup.min_keycode, setup.max_keycode - setup.min_keycode + 1);
+        let map = self
+            .x
+            .get_keyboard_mapping(first, count)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let index = map
+            .keysyms
+            .chunks(usize::from(map.keysyms_per_keycode))
+            .position(|syms| syms.first() == Some(&keysym))
+            .expect("the key is on the keyboard");
+        let code = first + u8::try_from(index).unwrap();
+        self.fake(xproto::KEY_PRESS_EVENT, code, 0, 0);
+        self.fake(xproto::KEY_RELEASE_EVENT, code, 0, 0);
+    }
+
+    fn open_menu(&self) -> Seen {
+        let icon = self.icon();
+        self.click(3, icon.x + icon.width / 2, icon.y + icon.height / 2);
+        let menu = wait_until("the menu", || self.menu());
+        thread::sleep(Duration::from_millis(100));
+        menu
+    }
+
+    fn menu_closes(&self) {
+        wait_until("the menu to close", || self.menu().is_none().then_some(()));
+    }
+
+    fn paused(&self) -> Option<bool> {
+        let mut client = Client::connect(&self.tmp.0.join("run/crabrandr.sock")).ok()??;
+        client.hello().ok()?;
+        Some(client.status().ok()?.paused)
+    }
+
+    fn profiles(&self) -> usize {
+        fs::read_dir(self.tmp.0.join("config/crabrandr/profiles"))
+            .map_or(0, |entries| entries.count())
+    }
+}
+
+#[test]
+#[ignore = "needs Xvfb, i3, i3bar and a built crabrandr"]
+fn the_daemons_tray_icon_serves_its_menu_in_i3bar() {
+    let session = Session::start("menu");
+    session.config("");
+    let _i3 = session.i3("screen");
+    let _daemon = session.daemon();
+    wait_until("the daemon", || session.paused());
+
+    let icon = session.icon();
+    // One icon, however often the program is started.
+    let status = session.tray("second.log").exit();
+    assert!(status.success(), "{status}");
+    assert_eq!(session.windows("crabrandr-tray").len(), 1);
+
+    // The bar is at the bottom and the tray at its right: the menu opens up and leftwards,
+    // wholly on the screen.
+    let menu = session.open_menu();
+    assert!(menu.y + menu.height <= icon.y, "{menu:?} {icon:?}");
+    assert!(
+        menu.x >= 0 && menu.x + menu.width <= 1280 && menu.y >= 0,
+        "{menu:?}"
+    );
+
+    // A click elsewhere closes it, and so does Escape.
+    session.click(1, 5, 5);
+    session.menu_closes();
+    session.open_menu();
+    session.key(ESCAPE);
+    session.menu_closes();
+
+    // Up from nothing is the last entry, the editor; up again is pause.
+    session.open_menu();
+    session.key(UP);
+    session.key(UP);
+    session.key(RETURN);
+    session.menu_closes();
+    wait_until("the pause", || session.paused()?.then_some(()));
+    session.open_menu();
+    session.key(UP);
+    session.key(UP);
+    session.key(RETURN);
+    wait_until("the resume", || (!session.paused()?).then_some(()));
+
+    // The first entry that can be picked is a preset: it is applied and saved.
+    assert_eq!(session.profiles(), 0);
+    session.open_menu();
+    session.key(DOWN);
+    session.key(RETURN);
+    wait_until("the profile", || (session.profiles() == 1).then_some(()));
+    let log = fs::read_to_string(session.tmp.0.join("daemon.log")).unwrap();
+    assert!(!log.contains("panicked"), "{log}");
+
+    // A left click opens the chooser, one of it however often.
+    let click = || {
+        let icon = session.icon();
+        session.click(1, icon.x + icon.width / 2, icon.y + icon.height / 2);
+    };
+    let choosers = || {
+        let found = session.windows("crabrandr-chooser");
+        found.into_iter().filter(|w| w.mapped).count()
+    };
+    click();
+    wait_until("the chooser", || (choosers() == 1).then_some(()));
+    click();
+    thread::sleep(SETTLE * 2);
+    assert_eq!(choosers(), 1);
+}
+
+#[test]
+#[ignore = "needs Xvfb, i3, i3bar and xrandr"]
+fn the_icon_follows_the_tray_and_ends_with_the_display() {
+    let session = Session::start("life");
+    session.config("");
+    // No tray yet: the program waits.
+    let mut tray = session.tray("tray.log");
+    wait_until("the tray's marker", || {
+        (session.owner("_CRABRANDR_TRAY_S0") != 0).then_some(())
+    });
+    thread::sleep(SETTLE);
+    assert!(tray.running());
+
+    let _i3 = session.i3("primary");
+    session.run("xrandr", &["--output", "screen", "--primary"]);
+    session.icon();
+
+    // Without a primary output i3bar has no tray.
+    session.run("xrandr", &["--noprimary"]);
+    wait_until("the icon to go", || {
+        session.docked().is_none().then_some(())
+    });
+    thread::sleep(SETTLE);
+    assert!(tray.running());
+    session.run("xrandr", &["--output", "screen", "--primary"]);
+    session.icon();
+
+    // An i3 restart takes the bar and its tray along.
+    let before = session.owner("_NET_SYSTEM_TRAY_S0");
+    let socket = session.tmp.0.join("i3.sock");
+    let _ = crabrandr_i3::Client::connect_to(&socket)
+        .unwrap()
+        .run_command("restart");
+    wait_until("another tray", || {
+        let owner = session.owner("_NET_SYSTEM_TRAY_S0");
+        (owner != 0 && owner != before).then_some(())
+    });
+    session.icon();
+    assert_eq!(session.windows("crabrandr-tray").len(), 1);
+    assert!(tray.running());
+
+    // The menu still works, without a daemon too.
+    session.open_menu();
+    session.key(ESCAPE);
+    session.menu_closes();
+
+    let log = tray.log.clone();
+    drop(session);
+    tray.exit();
+    let log = fs::read_to_string(log).unwrap_or_default();
+    assert!(!log.contains("panicked"), "{log}");
+}
+
+#[test]
+#[ignore = "needs Xvfb, i3, i3bar and a built crabrandr"]
+fn tray_false_puts_nothing_on_the_display() {
+    let session = Session::start("off");
+    session.config("tray = false\n");
+    let _i3 = session.i3("screen");
+    let _daemon = session.daemon();
+    wait_until("the daemon", || session.paused());
+    let status = session.tray("tray.log").exit();
+    assert!(status.success(), "{status}");
+    thread::sleep(SETTLE);
+    assert_eq!(session.owner("_CRABRANDR_TRAY_S0"), 0);
+    assert!(session.windows("crabrandr-tray").is_empty());
+}

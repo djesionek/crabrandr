@@ -626,8 +626,10 @@ name = "crabrandr-gui"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "cosmic-text",
  "crabrandr",
  "crabrandr-core",
+ "crabrandr-i3",
  "crabrandr-x11",
  "iced",
  "iced_core",
@@ -639,6 +641,7 @@ dependencies = [
  "serde_json",
  "tiny-skia",
  "tokio",
+ "x11rb 0.14.0",
 ]
 
 [[package]]

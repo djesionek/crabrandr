@@ -568,6 +568,12 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   setup, pause/resume daemon, open editor.
 - **R-TRAY-2** The tray is optional and can be disabled in the config.
 
+The icon is a process of its own, `crabrandr-gui tray`, which the daemon starts unless
+`tray = false`; it can also be started by hand, one per screen, and works without the daemon
+(pause/resume is then greyed out). A right click opens the menu and a left click the chooser
+(R-CHO-3). Picking a preset or profile does what picking it in the chooser does. A failure or
+warning is shown as a popup at the icon. Without a tray the icon waits for one.
+
 ### 4.8 CLI
 
 Subcommands of `crabrandr`:

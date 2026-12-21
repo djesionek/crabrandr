@@ -50,7 +50,39 @@ fn unknown_arguments_are_refused() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            "usage: crabrandr-gui [chooser]\n"
+            "usage: crabrandr-gui [chooser|tray]\n"
         );
     }
+}
+
+/// `crabrandr-gui tray` with `config` as its configuration.
+fn tray(name: &str, config: &str) -> Output {
+    let home = std::env::temp_dir().join(format!("cg-tray-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(home.join(".config/crabrandr")).unwrap();
+    std::fs::write(home.join(".config/crabrandr/config.toml"), config).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crabrandr-gui"));
+    command.env_clear().env("HOME", &home).arg("tray");
+    let output = command.output().unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+    output
+}
+
+#[test]
+fn a_disabled_tray_does_not_look_for_a_display() {
+    let output = tray("off", "tray = false");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn an_enabled_tray_without_a_display_says_why_and_fails() {
+    let output = tray("on", "tray = true");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("crabrandr-gui: cannot connect to the X server: "),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
 }
