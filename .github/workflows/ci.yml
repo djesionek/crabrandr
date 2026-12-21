@@ -53,3 +53,26 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+  integration:
+    name: Xvfb and i3
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Xvfb, i3 and xrandr
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends xvfb xfonts-base i3-wm x11-xserver-utils
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Ignored by default, as it needs the programs above.
+      - name: Integration test
+        run: cargo test -p crabrandr --test xvfb_i3 -- --include-ignored
