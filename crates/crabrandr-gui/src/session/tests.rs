@@ -162,6 +162,7 @@ pub(crate) fn fake_daemon(socket: &Path, refusal: Option<&'static str>) -> Arc<M
                         &HelloResult {
                             version: PROTOCOL_VERSION,
                             daemon: "test".to_owned(),
+                            apply_bound_ms: None,
                         },
                     ),
                     (Call::Apply(_), Some(message)) => Response::Err {

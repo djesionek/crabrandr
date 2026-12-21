@@ -144,6 +144,11 @@ pub struct HelloResult {
     pub version: u32,
     /// The crabrandr version of the daemon.
     pub daemon: String,
+    /// The longest, in milliseconds, that a request to apply sent now may take to be
+    /// answered: the applies queued ahead of it and its own, each with its hooks. Absent
+    /// from a daemon older than this field, or one with no display to apply to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_bound_ms: Option<u64>,
 }
 
 /// The connected setup as the daemon last saw it.

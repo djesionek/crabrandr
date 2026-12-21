@@ -78,10 +78,10 @@
 //! trial behind it otherwise is `invalid_state`.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -103,7 +103,7 @@ use super::{
     link::{Watched, WmLink},
 };
 use crate::{
-    client::error_message,
+    client::{error_message, hook_wait},
     engine::{
         ActiveProfile, ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT,
         MatchAttempt, Matched, RecordOutcome, RecordProblem, RecoveryReport, SaveResult, SeenSetup,
@@ -111,8 +111,9 @@ use crate::{
     },
     hooks::ProcessRunner,
     protocol::{
-        Actor, ApplyFailure, ApplyParams, ApplyResult, ErrorCode, Event, Response, RevertResult,
-        SaveKind, SetupStatus, Target, TrialApplyParams, TrialApplyResult, TrialOutcome,
+        Actor, ApplyFailure, ApplyParams, ApplyResult, ErrorCode, Event, PAUSE_WAIT, Response,
+        RevertResult, SaveKind, SetupStatus, Target, TrialApplyParams, TrialApplyResult,
+        TrialOutcome,
     },
 };
 
@@ -742,6 +743,22 @@ impl Outcome {
     }
 }
 
+/// One engine call that runs or waits for the engine, counted until dropped.
+struct Queued(Arc<AtomicUsize>);
+
+impl Queued {
+    fn enter(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The daemon's apply path. Cloning gives another handle to the same engine.
 #[derive(Clone)]
 pub struct Applies {
@@ -754,6 +771,11 @@ pub struct Applies {
     /// Set by [`stop`](Self::stop): no further engine call starts.
     stopping: Arc<AtomicBool>,
     link: WmLink,
+    /// The engine calls that run or wait for the engine, for [`apply_bound`](Self::apply_bound).
+    queued: Arc<AtomicUsize>,
+    /// The hooks the engine was built with, and where it reads profiles from, likewise.
+    hooks: Arc<HooksConfig>,
+    store_root: Arc<Path>,
 }
 
 impl Applies {
@@ -771,6 +793,8 @@ impl Applies {
     pub(super) fn new(config: DisplayConfig, events: Events, pause: PauseState) -> Self {
         let clock = RuntimeClock::new();
         let link = WmLink::new(pause.clone());
+        let hooks = Arc::new(config.hooks.clone());
+        let store_root = Arc::from(config.store_root.as_path());
         let worker = Worker {
             engine: Engine::configured(
                 config.store_root,
@@ -805,6 +829,9 @@ impl Applies {
             setup: Arc::default(),
             link,
             stopping: Arc::default(),
+            queued: Arc::default(),
+            hooks,
+            store_root,
         }
     }
 
@@ -867,6 +894,22 @@ impl Applies {
             })
             .await;
         connected
+    }
+
+    /// The longest a request to apply that arrives now may take to be answered (R-DMN-7):
+    /// every engine call ahead of it, its own, and one that may get in first (an apply of
+    /// the daemon's own, say), each the longest its hooks may run ([`hook_wait`], both
+    /// phases, with the hooks this daemon runs) plus [`PAUSE_WAIT`] for the rest. Does
+    /// not wait for the engine.
+    pub async fn apply_bound(&self) -> Duration {
+        let calls = self.queued.load(Ordering::SeqCst).saturating_add(2);
+        let (hooks, store_root) = (self.hooks.clone(), self.store_root.clone());
+        let hooks = tokio::task::spawn_blocking(move || hook_wait(&hooks, &store_root))
+            .await
+            .expect("reading the profiles panicked");
+        hooks
+            .saturating_add(PAUSE_WAIT)
+            .saturating_mul(u32::try_from(calls).unwrap_or(u32::MAX))
     }
 
     /// Whether a trial is waiting for `confirm` or `revert`, or for the display to be
@@ -1442,6 +1485,7 @@ impl Applies {
         &self,
         op: impl FnOnce(&mut Worker) -> (T, Outcome) + Send + 'static,
     ) -> (T, Option<Response>) {
+        let _queued = Queued::enter(&self.queued);
         let mut worker: OwnedMutexGuard<Worker> = self.worker.clone().lock_owned().await;
         if self.stopping.load(Ordering::SeqCst) {
             drop(worker);

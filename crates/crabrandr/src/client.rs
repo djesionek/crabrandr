@@ -56,6 +56,9 @@ pub struct Client {
     hook_wait: Duration,
     /// The longest an apply may take without its hooks; part of [`apply_timeout`].
     apply_bound: Duration,
+    /// The bound the daemon reported in its last `hello`, if it reports one. It replaces
+    /// the estimate made of the two above.
+    reported_bound: Option<Duration>,
     /// Events that arrived while waiting for an answer.
     events: VecDeque<Event>,
 }
@@ -100,6 +103,7 @@ impl Client {
             timeout,
             hook_wait: Duration::ZERO,
             apply_bound: PAUSE_WAIT,
+            reported_bound: None,
             events: VecDeque::new(),
         }))
     }
@@ -162,7 +166,9 @@ impl Client {
     /// `hello`, with the versions this build speaks.
     pub fn hello(&mut self) -> anyhow::Result<HelloResult> {
         let result = self.call(Call::Hello(HelloParams::current()))?;
-        Ok(serde_json::from_value(result)?)
+        let hello: HelloResult = serde_json::from_value(result)?;
+        self.reported_bound = hello.apply_bound_ms.map(Duration::from_millis);
+        Ok(hello)
     }
 
     pub fn status(&mut self) -> anyhow::Result<StatusResult> {
@@ -198,9 +204,15 @@ impl Client {
 
     /// Sets how long the hooks of one apply may take, as [`hook_wait`] gives it. The daemon
     /// runs the hooks of every apply (R-DMN-4), so a request that may apply waits that much
-    /// longer for its answer.
+    /// longer for its answer. Only for a daemon that does not report its bound in `hello`.
     pub fn set_hook_wait(&mut self, hook_wait: Duration) {
         self.hook_wait = hook_wait;
+    }
+
+    /// Tests forget what the daemon reported, as if it were too old to report it.
+    #[cfg(test)]
+    pub(crate) fn forget_reported_bound(&mut self) {
+        self.reported_bound = None;
     }
 
     /// Tests stand in a short apply bound for [`PAUSE_WAIT`], to see the wait run out.
@@ -210,7 +222,8 @@ impl Client {
     }
 
     /// `apply`: applies `target` and, with `save`, saves it for the setup (R-PROF-7). Waits
-    /// [`apply_timeout`] for the answer.
+    /// for the answer as long as the daemon says it may take, or [`apply_timeout`] when it
+    /// does not say.
     pub fn apply(&mut self, target: Target, save: bool) -> anyhow::Result<ApplyResult> {
         self.apply_call(Call::Apply(ApplyParams { target, save }))
     }
@@ -241,11 +254,19 @@ impl Client {
         self.apply_call(Call::Revert(NoParams {}))
     }
 
-    /// A call that may apply a layout, so may wait for an apply to finish. When the wait
-    /// runs out, the error says that the daemon may still apply: the wait is a bound
-    /// worked out here ([`apply_timeout`]), and the daemon may need longer.
+    /// A call that may apply a layout, so may wait for an apply to finish. A daemon that
+    /// reports its bound is asked again right before the call, as the applies queued in it
+    /// change; the wait is the usual one plus that bound. For an older daemon it is the
+    /// estimate made here ([`apply_timeout`]). When the wait runs out, the error says that
+    /// the daemon may still apply.
     fn apply_call<T: DeserializeOwned>(&mut self, call: Call) -> anyhow::Result<T> {
-        let wait = apply_timeout(self.timeout, self.hook_wait, self.apply_bound);
+        if self.reported_bound.is_some() {
+            self.hello()?;
+        }
+        let wait = match self.reported_bound {
+            Some(bound) => self.timeout.saturating_add(bound),
+            None => apply_timeout(self.timeout, self.hook_wait, self.apply_bound),
+        };
         let result = self.call_within(call, wait).map_err(|error| {
             if timed_out(&error) {
                 anyhow::anyhow!(
@@ -305,7 +326,7 @@ pub fn pause_timeout(timeout: Duration) -> Duration {
 }
 
 /// How long a client with the usual `timeout` waits for the answer to a request that may
-/// apply: the apply itself and one queued before it, each its hooks (`hook_wait`, see
+/// apply, when the daemon is too old to report it in `hello`: the apply itself and one queued before it, each its hooks (`hook_wait`, see
 /// [`hook_wait`]) plus `apply_bound` for the rest ([`PAUSE_WAIT`], as `pause` assumes).
 /// It assumes the daemon's hooks are those of the configuration file as it is now (the
 /// daemon reads it at its start) and at most one apply queued ahead. Saturates instead of

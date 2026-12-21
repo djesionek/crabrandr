@@ -128,16 +128,23 @@ progress; confirm or revert it first`. A daemon that accepts the connection but 
 answer within 5 seconds, or cannot be used (its runtime directory is open to others, it
 speaks another protocol version), fails the command with `cannot tell whether a daemon is
 running: …`; it never falls back to a direct apply. Once the daemon took the request, the
-CLI waits for its answer for 5 seconds plus twice what one apply may take, to cover an apply
-the daemon runs ahead of it: 30 seconds for the apply, plus, for each hook, `hook_timeout_s`
-(at least 1) and 0.5 seconds. The hooks counted are the global ones before and after the
-layout, from `config.toml` as the CLI reads it, and those of the saved profile that has the
-most. Without hooks that is 65 seconds; with two global hooks and the default timeout of 10
-seconds, 107. The wait assumes that the daemon runs the hooks `config.toml` holds now (the
-daemon reads it at its start, so a daemon started with other hooks may need longer) and that
-at most one apply is queued ahead. When the wait runs out the command fails with
+CLI waits for its answer for 5 seconds plus the bound the daemon reports in `hello`, which
+the CLI asks for again right before the request ([PROTOCOL.md](PROTOCOL.md), Applies). The
+daemon counts the hooks it runs itself, whatever `config.toml` holds by now, and the applies
+queued ahead. With nothing queued and no hooks the wait is 65 seconds; with two global hooks
+and the default timeout of 10 seconds, 107.
+
+A daemon older than that reports no bound, and the CLI estimates one: 5 seconds plus twice
+what one apply may take, to cover an apply the daemon runs ahead of it: 30 seconds for the
+apply, plus, for each hook, `hook_timeout_s` (at least 1) and 0.5 seconds. The hooks counted
+are the global ones before and after the layout, from `config.toml` as the CLI reads it, and
+those of the saved profile that has the most. The estimate assumes that the daemon runs the
+hooks `config.toml` holds now and that at most one apply is queued ahead.
+
+When the wait runs out the command fails with
 ``the daemon did not answer within N s; it may still apply the layout, see `crabrandr status` ``:
-the daemon goes on with the apply, and `crabrandr status` shows the layout once it is applied.
+it does not apply by itself instead. The daemon goes on with the apply, and
+`crabrandr status` shows the layout once it is applied.
 The check for a daemon is a snapshot: a daemon that starts just after it is not seen by that
 apply. There is no trial apply (confirm or revert) on the command line: R-DMN-7 gives that
 to the daemon, because only a process that keeps running can hold the timer. A trial waits

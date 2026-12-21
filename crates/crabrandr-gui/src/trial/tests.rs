@@ -672,6 +672,7 @@ fn serve(
             Call::Hello(_) => Ok(serde_json::to_value(HelloResult {
                 version: PROTOCOL_VERSION,
                 daemon: "test".to_owned(),
+                apply_bound_ms: None,
             })
             .unwrap()),
             Call::Subscribe(_) => {
