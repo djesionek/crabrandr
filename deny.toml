@@ -17,12 +17,25 @@ allow = [
     "CC0-1.0",
     "Unicode-3.0",
 ]
+# Permissive and compatible with MIT OR Apache-2.0; allowed for these crates only. iced's
+# clipboard support pulls them in for Windows.
+exceptions = [
+    { crate = "clipboard-win", allow = ["BSL-1.0"] },
+    { crate = "error-code", allow = ["BSL-1.0"] },
+]
 confidence-threshold = 0.93
 
 [advisories]
 # Known vulnerabilities, unmaintained and yanked crates fail the check.
 unmaintained = "all"
 yanked = "deny"
+# Each entry is an unmaintained notice, not a vulnerability.
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained, not a vulnerability; comes with the iced 0.14 text stack; remove with an iced release that drops it" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained, not a vulnerability; comes with iced linux-theme-detection through mundy; remove with an iced release that drops it" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained, not a vulnerability; comes with iced linux-theme-detection through mundy; remove with an iced release that drops it" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained, not a vulnerability; comes with iced linux-theme-detection through mundy; remove with an iced release that drops it" },
+]
 
 [bans]
 multiple-versions = "warn"
