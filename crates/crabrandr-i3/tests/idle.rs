@@ -8,11 +8,11 @@ use std::os::unix::net::UnixListener;
 use std::thread;
 use std::time::Duration;
 
-use crabrandr_core::wm::WmIntegration;
+use crabrandr_core::wm::{WmEvent, WmIntegration};
 use crabrandr_i3::I3Wm;
 
 mod common;
-use common::join;
+use common::{HANG_GUARD, join, within_guard};
 
 /// How often the thread named `name` was switched out by waiting, from `/proc`.
 fn voluntary_switches(name: &str) -> u64 {
@@ -32,6 +32,14 @@ fn voluntary_switches(name: &str) -> u64 {
     panic!("no thread named {name}");
 }
 
+fn send(s: &mut impl Write, kind: u32, payload: &[u8]) {
+    let mut buf = b"i3-ipc".to_vec();
+    buf.extend((payload.len() as u32).to_ne_bytes());
+    buf.extend(kind.to_ne_bytes());
+    buf.extend(payload);
+    s.write_all(&buf).unwrap();
+}
+
 fn read_frame(s: &mut impl Read) -> Option<()> {
     let mut h = [0u8; 14];
     s.read_exact(&mut h).ok()?;
@@ -47,17 +55,18 @@ fn the_forwarding_thread_sleeps_until_an_event_comes() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("i3.sock");
     let listener = UnixListener::bind(&path).unwrap();
+    let (wake, go) = std::sync::mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let (_client, _) = listener.accept().unwrap();
         let (mut s, _) = listener.accept().unwrap();
         read_frame(&mut s).unwrap();
-        let reply = br#"[{"success":true}]"#;
-        let reply = &reply[1..reply.len() - 1];
-        let mut buf = b"i3-ipc".to_vec();
-        buf.extend((reply.len() as u32).to_ne_bytes());
-        buf.extend(2u32.to_ne_bytes());
-        buf.extend(reply);
-        s.write_all(&buf).unwrap();
+        send(&mut s, 2, br#"{"success":true}"#);
+        go.recv().unwrap();
+        send(
+            &mut s,
+            0x8000_0003,
+            br#"{"change":"new","container":{"id":1,"type":"con"}}"#,
+        );
         while read_frame(&mut s).is_some() {}
     });
 
@@ -70,6 +79,10 @@ fn the_forwarding_thread_sleeps_until_an_event_comes() {
     let woken = voluntary_switches("crabrandr-i3-forward") - before;
     // A 20 ms poll would wake it about 25 times in this time.
     assert!(woken <= 2, "the idle forwarding thread woke {woken} times");
+    // It still wakes for an event.
+    wake.send(()).unwrap();
+    let event = within_guard(subscription.recv_timeout(HANG_GUARD), "the window event");
+    assert_eq!(event.unwrap(), WmEvent::WindowsChanged);
     drop(subscription);
     join(server, "the fake i3 server thread");
     let _ = std::fs::remove_dir_all(&dir);
