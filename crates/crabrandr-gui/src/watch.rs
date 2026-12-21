@@ -18,6 +18,15 @@
 //! taken back neither, so neither is taken back (again). If the helper cannot reach the
 //! display, the record stays for the next apply or daemon start.
 //!
+//! An editor that is stopped (`SIGSTOP`, or `SIGTSTP` from the terminal's Ctrl-Z) holds
+//! the lock and the input without ending the trial. So the helper is told how long the
+//! trial may take at most: the editor gives a bound when it starts the helper (the
+//! longest the trial and the applies around it may take) and, once the trial is on, the
+//! time to its deadline plus the longest its take-back may take ([`UNTIL`]); a bound only
+//! ever shortens. When the bound has passed with neither [`DONE`] nor the end of the
+//! input, the helper kills the editor (`SIGKILL`; one that is stopped dies all the same)
+//! and goes on as for an editor that is gone.
+//!
 //! The lock decides who settles the record. If another process takes it first (a daemon
 //! that started meanwhile and waited for it, or an apply), that process runs the recovery
 //! before anything else, and the helper, which does not get the lock within [`GRACE`],
@@ -25,7 +34,7 @@
 
 use std::{
     ffi::OsString,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, ChildStdin, Command, ExitCode, Stdio},
     sync::mpsc,
@@ -37,13 +46,21 @@ use anyhow::Context;
 use crabrandr::{
     apply_lock,
     client::error_message,
-    engine::{Engine, RecoveryReport, Settings, SystemClock},
+    engine::{Engine, RecordOutcome, RecoveryReport, Settings, SystemClock},
 };
 use crabrandr_core::{backend::DisplayBackend, lid::LidReading, recovery::ApplyJournal};
 
-/// The argument of `crabrandr-gui` that starts the helper, followed by the store root and
-/// the state directory.
+/// The argument of `crabrandr-gui` that starts the helper, followed by the store root, the
+/// state directory and the first bound, in milliseconds ([`Watcher::start`]).
 pub const COMMAND: &str = "watch-trial";
+
+/// The helper's process name, so that killing the editor by its name (`pkill
+/// crabrandr-gui`) does not kill the helper too. At most 15 bytes, as the system keeps.
+pub const PROCESS_NAME: &str = "crabrandr-watch";
+
+/// The start of a line from the editor that gives the helper a new bound, in milliseconds
+/// from when it is read, as in `until 2500`.
+pub const UNTIL: &str = "until ";
 
 /// The line the helper writes on its standard output once it is ready.
 pub const READY: &str = "crabrandr watch-trial: ready";
@@ -70,14 +87,15 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Starts `command` as the helper and waits until it is ready. The helper gets a pipe
-    /// for its input and output, no error output (it has no terminal to write to) and `/`
-    /// as its directory.
-    pub fn start(mut command: Command) -> anyhow::Result<Self> {
+    /// Starts `command`, given `bound` in milliseconds as its last argument, as the helper
+    /// and waits until it is ready. The helper gets a pipe for its input and output, the
+    /// editor's error output (for the line that says what it did) and `/` as its
+    /// directory.
+    pub fn start(mut command: Command, bound: Duration) -> anyhow::Result<Self> {
         let mut child = command
+            .arg(bound.as_millis().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .current_dir("/")
             .spawn()
             .with_context(|| format!("cannot run {:?}", command.get_program()))?;
@@ -106,6 +124,13 @@ impl Watcher {
                 watcher.stop();
                 Err(error)
             }
+        }
+    }
+
+    /// Tells the helper the trial ends within `bound` from now, unless the editor is stuck.
+    pub fn until(&mut self, bound: Duration) {
+        if let Some(input) = &mut self.input {
+            let _ = writeln!(input, "{UNTIL}{}", bound.as_millis()).and_then(|()| input.flush());
         }
     }
 
@@ -151,32 +176,117 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// What the helper reaches the display and the lid with.
+impl Outcome {
+    /// What the helper did, in a line.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Done => "the editor ended the trial; nothing to do".to_owned(),
+            Self::LeftToHolder => "another crabrandr process holds the apply lock; it settles \
+                                   the trial"
+                .to_owned(),
+            Self::NothingLeft | Self::Recovered(RecoveryReport { record: None, .. }) => {
+                "no trial was left to take back".to_owned()
+            }
+            Self::Recovered(RecoveryReport {
+                record: Some(record),
+                ..
+            }) => match record {
+                RecordOutcome::Reapplied(Ok(())) => {
+                    "took the trial back: the layout from before is applied again".to_owned()
+                }
+                RecordOutcome::Reapplied(Err(error)) => {
+                    format!("could not apply the layout from before again: {error}")
+                }
+                RecordOutcome::PreviousShown => {
+                    "the layout from before is shown; the trial's record is removed".to_owned()
+                }
+                RecordOutcome::TargetShown => "the trial's layout got through".to_owned(),
+                RecordOutcome::Unreadable(why) => {
+                    format!("the trial's record could not be read and was removed: {why}")
+                }
+            },
+            Self::Failed(why) => format!("could not take the trial back: {why}"),
+        }
+    }
+}
+
+/// What the helper reaches the display and the lid with, and how it ends an editor that
+/// let the bound pass ([`editor_killer`] but in tests).
 pub struct Reach<'a> {
     pub connect: &'a dyn Fn() -> anyhow::Result<Box<dyn DisplayBackend>>,
     pub lid: &'a dyn Fn() -> Option<LidReading>,
+    pub stop_editor: &'a dyn Fn(),
+}
+
+/// Kills the editor: the process that started the helper, as it is when this is called.
+/// The returned function does nothing once the helper has another parent, as when the
+/// editor is gone already.
+pub fn editor_killer() -> impl Fn() {
+    let editor = rustix::process::getppid();
+    move || {
+        let Some(editor) = editor.filter(|pid| !pid.is_init()) else {
+            return;
+        };
+        if rustix::process::getppid() == Some(editor) {
+            let _ = writeln!(
+                io::stderr(),
+                "crabrandr-gui {COMMAND}: the editor did not end its trial in time (stopped or \
+                 stuck); killing it to take the trial back"
+            );
+            let _ = rustix::process::kill_process(editor, rustix::process::Signal::KILL);
+        }
+    }
 }
 
 /// The helper: see the [module docs](self). Opens the lock file and writes [`READY`] on
-/// `ready`, then reads `input` to its end; `grace` is [`GRACE`] but in tests.
+/// `ready`, then reads `input` to its end, killing the editor once `bound` (or a shorter
+/// one the input gives) has passed; `grace` is [`GRACE`] but in tests.
 pub fn run(
     store_root: &Path,
     state_dir: &Path,
     reach: &Reach<'_>,
-    input: impl BufRead,
+    input: impl Read + Send + 'static,
     mut ready: impl Write,
+    bound: Duration,
     grace: Duration,
 ) -> io::Result<Outcome> {
     let lock = apply_lock::open(state_dir)?;
+    let (line, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for read in BufReader::new(input).lines() {
+            // A read error is the editor gone as much as the end of the input is.
+            let Ok(read) = read else { break };
+            if line.send(read).is_err() {
+                break;
+            }
+        }
+    });
     writeln!(ready, "{READY}")?;
     ready.flush()?;
     drop(ready);
-    for line in input.lines() {
-        // A read error is the editor gone as much as the end of the input is.
-        match line {
+    let mut stop_at = Some(Instant::now() + bound);
+    loop {
+        let read = match stop_at {
+            Some(at) => lines.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => lines.recv().map_err(mpsc::RecvTimeoutError::from),
+        };
+        match read {
             Ok(line) if line == DONE => return Ok(Outcome::Done),
-            Ok(_) => {}
-            Err(_) => break,
+            Ok(line) => {
+                let shorter = line
+                    .strip_prefix(UNTIL)
+                    .and_then(|millis| millis.parse().ok())
+                    .map(|millis| Instant::now() + Duration::from_millis(millis));
+                if let (Some(at), Some(shorter)) = (stop_at, shorter) {
+                    stop_at = Some(at.min(shorter));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Stuck, or stopped: its input ends when it is gone.
+                (reach.stop_editor)();
+                stop_at = None;
+            }
         }
     }
     let until = Instant::now() + grace;
@@ -205,13 +315,18 @@ pub fn run(
     })
 }
 
-/// `crabrandr-gui watch-trial STORE_ROOT STATE_DIR`: leaves the caller's session, then
-/// [`run`]s on standard input and output. The exit code says whether the recovery, if one
-/// ran, failed; nobody reads it, as the editor may be gone.
+/// `crabrandr-gui watch-trial STORE_ROOT STATE_DIR BOUND_MS`: takes its own process name
+/// and leaves the caller's session, then [`run`]s on standard input and output, and says
+/// what it did in a line on its error output. The exit code says whether the recovery, if
+/// one ran, failed; nobody reads it, as the editor may be gone.
 pub fn main(args: &[OsString], reach: &Reach<'_>) -> ExitCode {
-    let [store_root, state_dir] = args else {
+    let [store_root, state_dir, bound] = args else {
         return ExitCode::from(2);
     };
+    let Some(bound) = bound.to_str().and_then(|bound| bound.parse().ok()) else {
+        return ExitCode::from(2);
+    };
+    let _ = rustix::thread::set_name(&std::ffi::CString::new(PROCESS_NAME).expect("no NUL"));
     // Not in the terminal's or the editor's process group any more: what ends them does
     // not end the helper. It is no group leader yet, as a fresh child.
     let _ = rustix::process::setsid();
@@ -219,10 +334,17 @@ pub fn main(args: &[OsString], reach: &Reach<'_>) -> ExitCode {
         Path::new(store_root),
         Path::new(state_dir),
         reach,
-        io::stdin().lock(),
+        io::stdin(),
         io::stdout().lock(),
+        Duration::from_millis(bound),
         GRACE,
     );
+    let said = match &outcome {
+        Ok(outcome) => outcome.describe(),
+        Err(error) => format!("could not watch the trial: {error}"),
+    };
+    // Its terminal may be gone: nothing to do about a line that cannot be written.
+    let _ = writeln!(io::stderr(), "crabrandr-gui {COMMAND}: {said}");
     match outcome {
         Ok(Outcome::Failed(_)) | Err(_) => ExitCode::FAILURE,
         Ok(_) => ExitCode::SUCCESS,

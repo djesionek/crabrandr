@@ -217,9 +217,53 @@ struct Worker {
     events: Vec<Event>,
     /// Told of every apply, for the window manager task (R-WM-2).
     link: WmLink,
+    /// The [`apply_lock`] of `state_dir`, once taken; held until the daemon exits.
+    apply_lock: Option<std::fs::File>,
+    state_dir: PathBuf,
 }
 
 impl Worker {
+    /// Takes the [`apply_lock`] unless it is held already, waiting while another process
+    /// holds it, until `stopping`: `false` then. A lock that cannot be taken for another
+    /// reason is logged, and the daemon goes on without it (SPEC §7 case 11).
+    fn take_apply_lock(&mut self, stopping: &AtomicBool) -> bool {
+        if self.apply_lock.is_some() {
+            return true;
+        }
+        let mut waiting = false;
+        loop {
+            match apply_lock::try_take(&self.state_dir) {
+                Ok(Some(file)) => {
+                    if waiting {
+                        tracing::info!("the other process is done; going on");
+                    }
+                    self.apply_lock = Some(file);
+                    return true;
+                }
+                Ok(None) if !waiting => {
+                    waiting = true;
+                    tracing::info!(
+                        "another crabrandr process applies a layout or runs a trial (an editor \
+                         without the daemon, say); waiting until it is done"
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %apply_lock::path(&self.state_dir).display(),
+                        "cannot take the apply lock; going on without it"
+                    );
+                    return true;
+                }
+            }
+            if stopping.load(Ordering::SeqCst) {
+                return false;
+            }
+            std::thread::sleep(LOCK_RETRY);
+        }
+    }
+
     /// Makes sure there is a connection: when there is none, connects and runs the
     /// recovery before anything else. The error is for the client.
     fn ensure_backend(&mut self) -> Result<(), String> {
@@ -783,9 +827,6 @@ pub struct Applies {
     /// The hooks the engine was built with, and where it reads profiles from, likewise.
     hooks: Arc<HooksConfig>,
     store_root: Arc<Path>,
-    /// The [`apply_lock`] of `state_dir`, once taken; held until the last handle goes.
-    apply_lock: Arc<Mutex<Option<std::fs::File>>>,
-    state_dir: Arc<Path>,
 }
 
 impl Applies {
@@ -805,8 +846,9 @@ impl Applies {
         let link = WmLink::new(pause.clone());
         let hooks = Arc::new(config.hooks.clone());
         let store_root = Arc::from(config.store_root.as_path());
-        let state_dir = Arc::from(config.state_dir.as_path());
         let worker = Worker {
+            state_dir: config.state_dir.clone(),
+            apply_lock: None,
             engine: Engine::configured(
                 config.store_root,
                 config.state_dir,
@@ -843,8 +885,6 @@ impl Applies {
             queued: Arc::default(),
             hooks,
             store_root,
-            apply_lock: Arc::default(),
-            state_dir,
         }
     }
 
@@ -897,59 +937,27 @@ impl Applies {
     /// Connects to the display if there is no connection, running the recovery first.
     /// Returns whether there is a connection now.
     pub async fn reconnect(&self) -> bool {
-        self.take_apply_lock().await;
+        let stopping = self.stopping.clone();
         let (connected, _) = self
-            .run(|worker| match worker.ensure_backend() {
-                Ok(()) => (true, Outcome::answer_none()),
-                Err(error) => {
-                    tracing::error!(%error, "no display; requests to apply fail until it is back");
-                    (false, Outcome::answer_none())
+            .run(move |worker| {
+                // Under the engine's mutex, so that a stop that comes meanwhile waits for
+                // this as for any engine call, and finds it running.
+                if !worker.take_apply_lock(&stopping) {
+                    return (false, Outcome::answer_none());
+                }
+                match worker.ensure_backend() {
+                    Ok(()) => (true, Outcome::answer_none()),
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            "no display; requests to apply fail until it is back"
+                        );
+                        (false, Outcome::answer_none())
+                    }
                 }
             })
             .await;
         connected
-    }
-
-    /// Takes the [`apply_lock`] unless it is held already, waiting while another process
-    /// holds it, or until the daemon stops. A lock that cannot be taken for another reason
-    /// is logged, and tried again at the next connection.
-    async fn take_apply_lock(&self) {
-        let mut waiting = false;
-        loop {
-            if self.apply_lock.lock().unwrap().is_some() || self.stopping.load(Ordering::SeqCst) {
-                return;
-            }
-            let dir = self.state_dir.clone();
-            let taken = tokio::task::spawn_blocking(move || apply_lock::try_take(&dir))
-                .await
-                .expect("taking the lock panicked");
-            match taken {
-                Ok(Some(file)) => {
-                    if waiting {
-                        tracing::info!("the other process is done; going on");
-                    }
-                    *self.apply_lock.lock().unwrap() = Some(file);
-                    return;
-                }
-                Ok(None) if !waiting => {
-                    waiting = true;
-                    tracing::info!(
-                        "another crabrandr process applies a layout or runs a trial (an editor \
-                         without the daemon, say); waiting until it is done"
-                    );
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        path = %apply_lock::path(&self.state_dir).display(),
-                        "cannot take the apply lock; going on without it"
-                    );
-                    return;
-                }
-            }
-            tokio::time::sleep(LOCK_RETRY).await;
-        }
     }
 
     /// The longest a request to apply that arrives now may take to be answered (R-DMN-7):

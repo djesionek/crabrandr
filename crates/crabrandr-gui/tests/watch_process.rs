@@ -22,9 +22,13 @@
 //!
 //! It needs `Xvfb`, refuses to run with `DISPLAY` or `WAYLAND_DISPLAY` set, and gives
 //! every process an empty environment with home, XDG directories and D-Bus addresses in a
-//! private directory. Xvfb has one output whose layout cannot change, so the trial there
-//! puts on screen the layout already shown: the test sees the helper, once the editor is
-//! killed, settle the trial's record against the real server and leave the screen lit.
+//! private directory. Xvfb accepts RandR changes but ignores them: its one output's layout
+//! never changes, so no take-back can be seen on its screen. The trial there puts on
+//! screen the layout already shown; the test then changes the layout from before in the
+//! trial's record (the output made primary), so that once the editor is killed the helper
+//! finds neither layout of the record shown and must apply the layout from before again
+//! on the real server. It asserts that the helper said it did, and that the record is
+//! gone.
 
 use std::{
     fs,
@@ -48,7 +52,7 @@ use crabrandr_core::{
         Connection, ConnectorName, Mode, Output, OutputConfig, OutputSettings, Position,
         ResolvedLayout,
     },
-    recovery::JOURNAL_FILE,
+    recovery::{ApplyJournal, JOURNAL_FILE},
 };
 use crabrandr_gui::{
     editor::{self, Editor},
@@ -63,6 +67,8 @@ use iced::futures::StreamExt;
 const ROLE: &str = "CRABRANDR_WATCH_TEST_ROLE";
 /// Set for an editor that keeps the layout before it is killed.
 const CONFIRM: &str = "CRABRANDR_WATCH_TEST_CONFIRM";
+/// The bound, in milliseconds, the helper uses instead of the editor's.
+const BOUND: &str = "CRABRANDR_WATCH_TEST_BOUND";
 /// Longest a test waits for anything. Only a hang guard.
 const HANG: Duration = Duration::from_secs(30);
 
@@ -77,7 +83,7 @@ fn main() -> ExitCode {
 }
 
 fn tests() -> ExitCode {
-    let tests: [(&str, fn()); 3] = [
+    let tests: [(&str, fn()); 4] = [
         (
             "a_trial_of_an_editor_killed_outright_is_taken_back",
             a_trial_of_an_editor_killed_outright_is_taken_back,
@@ -89,6 +95,10 @@ fn tests() -> ExitCode {
         (
             "a_layout_kept_before_the_editor_is_killed_stays",
             a_layout_kept_before_the_editor_is_killed_stays,
+        ),
+        (
+            "a_stopped_editor_is_killed_once_the_bound_has_passed_and_its_trial_taken_back",
+            a_stopped_editor_is_killed_once_the_bound_has_passed_and_its_trial_taken_back,
         ),
     ];
     // As the test harness takes them: a name filter, and `--ignored`.
@@ -301,15 +311,19 @@ fn say(line: &str) {
     out.flush().unwrap();
 }
 
-/// The helper, as `crabrandr-gui watch-trial` runs it, on the file display. Notes its exit
-/// in `helper.log`.
+/// The helper, as `crabrandr-gui watch-trial` runs it, on the file display, with the bound
+/// the editor gave unless `BOUND` replaces it. Notes its exit in `helper.log`.
 fn helper_role(dir: &Path) -> ExitCode {
     let connect = connect_to(dir);
+    let bound = std::env::var_os(BOUND)
+        .or_else(|| std::env::args_os().nth(2))
+        .expect("the editor gives a bound");
     let code = watch::main(
-        &[dir.join("config").into(), dir.join("state").into()],
+        &[dir.join("config").into(), dir.join("state").into(), bound],
         &watch::Reach {
             connect: &connect,
             lid: &|| None,
+            stop_editor: &watch::editor_killer(),
         },
     );
     let mut log = fs::OpenOptions::new()
@@ -345,8 +359,7 @@ impl Scene {
     /// Starts the editor on the file display, in a process group of its own with
     /// `own_group`, and waits until it says `until`.
     fn start_editor(&mut self, confirm: bool, own_group: bool, until: &str) {
-        let mut command = private_command(&self.dir, std::env::current_exe().unwrap());
-        command.env(ROLE, "editor").arg(&self.dir);
+        let mut command = self.editor_command();
         if confirm {
             command.env(CONFIRM, "1");
         }
@@ -356,9 +369,22 @@ impl Scene {
         self.start(command, until);
     }
 
-    /// Starts `command` as the editor and waits until it says `until`.
+    /// The editor on the file display.
+    fn editor_command(&self) -> Command {
+        let mut command = private_command(&self.dir, std::env::current_exe().unwrap());
+        command.env(ROLE, "editor").arg(&self.dir);
+        command
+    }
+
+    /// Starts `command` as the editor and waits until it says `until`. Its error output,
+    /// which its helper shares, goes to `stderr` in the directory.
     fn start(&mut self, mut command: Command, until: &str) {
-        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let stderr = fs::File::create(self.dir.join("stderr")).unwrap();
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         self.editor = Some(child);
         let until = until.to_owned();
@@ -394,6 +420,35 @@ impl Scene {
         self.dir.join("state").join(JOURNAL_FILE).exists()
     }
 
+    /// What the editor and its helper wrote on their error output.
+    fn stderr(&self) -> String {
+        fs::read_to_string(self.dir.join("stderr")).unwrap()
+    }
+
+    /// The names of the editor's children: its helper's.
+    fn children_names(&self) -> Vec<String> {
+        let parent = self.editor_pid().to_string();
+        let mut names = Vec::new();
+        for entry in fs::read_dir("/proc").unwrap().map_while(Result::ok) {
+            // Gone meanwhile, or no process: not one of them.
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // `pid (name) state ppid ...`; the name may hold anything but ends at the last
+            // `)`.
+            let Some((name, rest)) = stat
+                .split_once(" (")
+                .and_then(|(_, rest)| rest.rsplit_once(") "))
+            else {
+                continue;
+            };
+            if rest.split(' ').nth(1) == Some(parent.as_str()) {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
     /// Waits until the helper has exited, and returns what it noted.
     fn helper_exit(&self) -> String {
         let until = Instant::now() + HANG;
@@ -423,6 +478,8 @@ fn a_trial_of_an_editor_killed_outright_is_taken_back() {
     scene.start_editor(false, false, "started");
     assert_eq!(scene.shown_at(), 100);
     assert!(scene.record_left());
+    // So that `pkill crabrandr-gui` or `killall crabrandr-gui` leaves it alone.
+    assert_eq!(scene.children_names(), [watch::PROCESS_NAME]);
 
     scene.kill_editor();
 
@@ -444,6 +501,47 @@ fn killing_the_editor_with_its_process_group_does_not_kill_the_helper() {
     assert_eq!(scene.helper_exit(), succeeded());
     assert_eq!(scene.shown_at(), 0);
     assert!(!scene.record_left());
+}
+
+fn a_stopped_editor_is_killed_once_the_bound_has_passed_and_its_trial_taken_back() {
+    let mut scene = Scene::new("stop");
+    let mut editor = scene.editor_command();
+    // The editor's own bound is minutes; the test's stands for it having passed.
+    editor.env(BOUND, "4000");
+    scene.start(editor, "started");
+    assert_eq!(scene.shown_at(), 100);
+
+    // As Ctrl-Z in its terminal stops it, only harder: it cannot be caught.
+    let pid = rustix::process::Pid::from_raw(scene.editor_pid()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::STOP).unwrap();
+
+    let mut editor = scene.editor.take().unwrap();
+    let until = Instant::now() + HANG;
+    let status = loop {
+        if let Some(status) = editor.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = editor.kill();
+            let _ = editor.wait();
+            panic!("the helper did not kill the stopped editor");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(9),
+        "killed by its helper"
+    );
+    assert_eq!(scene.helper_exit(), succeeded());
+    assert_eq!(scene.shown_at(), 0, "the layout from before is back");
+    assert!(!scene.record_left());
+    let said = scene.stderr();
+    assert!(said.contains("did not end its trial in time"), "{said}");
+    assert!(
+        said.contains("the layout from before is applied again"),
+        "{said}"
+    );
 }
 
 fn a_layout_kept_before_the_editor_is_killed_stays() {
@@ -551,6 +649,16 @@ fn under_xvfb_a_trial_of_an_editor_killed_outright_is_settled_by_its_helper() {
         .arg(&scene.dir);
     scene.start(editor, "started");
     assert!(scene.record_left(), "the trial is on");
+    // Xvfb cannot show another layout: the record says the one before differed, so that
+    // the layout shown is neither and the helper has to apply the one before again.
+    let journal = ApplyJournal::new(scene.dir.join("state"));
+    let mut record = journal.read().unwrap().expect("the trial's record");
+    for config in record.previous.outputs.values_mut() {
+        if let OutputConfig::Enabled(settings) = config {
+            settings.primary = !settings.primary;
+        }
+    }
+    journal.write(&record).unwrap();
 
     scene.kill_editor();
 
@@ -562,5 +670,21 @@ fn under_xvfb_a_trial_of_an_editor_killed_outright_is_settled_by_its_helper() {
         );
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(screen(), before, "the layout from before is shown");
+    let until = Instant::now() + HANG;
+    let said = loop {
+        let said = scene.stderr();
+        if said.contains("crabrandr-gui watch-trial:") || Instant::now() >= until {
+            break said;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        said.contains(
+            "crabrandr-gui watch-trial: took the trial back: the layout from before is applied \
+             again"
+        ),
+        "{said}"
+    );
+    // Xvfb ignored the apply: its screen is as it was, and lit.
+    assert_eq!(screen(), before);
 }

@@ -59,6 +59,7 @@ fn watch_trial(args: &[OsString]) -> ExitCode {
         &watch::Reach {
             connect: &connect,
             lid: &lid,
+            stop_editor: &watch::editor_killer(),
         },
     )
 }

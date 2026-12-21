@@ -26,7 +26,9 @@
 //! trial starts. For a process killed outright, a helper process ([`watch`](crate::watch))
 //! is started before anything is applied, and nothing is applied if it cannot be: once
 //! the process is gone it takes the trial back, the window says so while the trial runs
-//! ([`NO_DAEMON_NOTE`]). If the helper cannot reach the display, the engine's record of
+//! ([`NO_DAEMON_NOTE`]). The helper is told how long the trial may take at most
+//! ([`helper_bound`], then the time left once it runs); a process stopped or stuck past
+//! that is killed by the helper, which then takes the trial back all the same. If the helper cannot reach the display, the engine's record of
 //! the trial stays and the next apply or daemon start takes it back (SPEC §7 case 11), as
 //! after a take-back that loses the connection to the display ([`Ended::RevertPending`]).
 //! A take-back that fails is judged as the daemon judges it: when the recovery the engine
@@ -50,7 +52,7 @@ use crabrandr::{
         ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport,
         RevertReason, SystemClock, TrialEnd,
     },
-    protocol::{ApplyFailure, Event, Rollback, TrialOutcome},
+    protocol::{ApplyFailure, Event, PAUSE_WAIT, Rollback, TrialOutcome},
 };
 use crabrandr_core::{
     backend::{ApplyError, BackendError},
@@ -514,9 +516,10 @@ struct Guard {
 }
 
 impl Guard {
-    /// Takes the lock and starts the helper; `None`, after saying why, when either fails:
-    /// nothing may be applied then.
-    fn take(session: &Session, out: &Out) -> Option<Self> {
+    /// Takes the lock and starts the helper, which kills this process should a trial of
+    /// `timeout` not end within [`helper_bound`]; `None`, after saying why, when either
+    /// fails: nothing may be applied then.
+    fn take(session: &Session, timeout: Duration, out: &Out) -> Option<Self> {
         let refused = |message: String| {
             send(
                 out,
@@ -539,7 +542,7 @@ impl Guard {
         };
         match (session.watcher)()
             .map_err(anyhow::Error::from)
-            .and_then(Watcher::start)
+            .and_then(|command| Watcher::start(command, helper_bound(session, timeout)))
         {
             Ok(watcher) => Some(Self {
                 watcher: Some(watcher),
@@ -555,6 +558,15 @@ impl Guard {
         }
     }
 
+    /// The trial runs until `deadline`: the helper is told to wait no longer than that and
+    /// a take-back.
+    fn until(&mut self, session: &Session, deadline: Instant) {
+        if let Some(watcher) = &mut self.watcher {
+            let left = deadline.saturating_duration_since(Instant::now());
+            watcher.until(left.saturating_add(longest_apply(session)));
+        }
+    }
+
     /// The trial has ended, or never started: the helper exits, the lock is let go.
     fn done(mut self) {
         if let Some(watcher) = self.watcher.take() {
@@ -563,8 +575,22 @@ impl Guard {
     }
 }
 
+/// The longest one apply of the engine may take: its hooks ([`client::hook_wait`]) and
+/// [`PAUSE_WAIT`] for the rest, as a client allows for an apply of the daemon.
+fn longest_apply(session: &Session) -> Duration {
+    client::hook_wait(&session.hooks, &session.store_root).saturating_add(PAUSE_WAIT)
+}
+
+/// How long the helper waits for a trial of `timeout` to end before it takes this process
+/// for stuck or stopped and kills it (R-GUI-6): the trial and the three applies around it
+/// (the recovery before, the trial's own and its take-back).
+pub(crate) fn helper_bound(session: &Session, timeout: Duration) -> Duration {
+    timeout.saturating_add(longest_apply(session).saturating_mul(3))
+}
+
 fn in_process(session: &Session, source: LayoutSource, timeout_secs: u32, out: &Out) {
-    let mut guard = Guard::take(session, out);
+    let timeout = Duration::from_secs(timeout_secs.into());
+    let mut guard = Guard::take(session, timeout, out);
     if guard.is_none() {
         return;
     }
@@ -621,6 +647,9 @@ fn in_process_guarded(
         Ok(started) => started.deadline,
         Err(error) => return refused(Failure::of_engine(&error)),
     };
+    if let Some(guard) = guard.as_mut() {
+        guard.until(session, deadline);
+    }
     let mut warnings = warnings;
     warnings.push(NO_DAEMON_NOTE.to_owned());
     let (commands, received) = mpsc::channel();

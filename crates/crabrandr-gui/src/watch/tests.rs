@@ -64,21 +64,129 @@ fn watch_with(
     input: &str,
     grace: Duration,
 ) -> (Outcome, String) {
+    let stop = || panic!("an editor that ended its input was to be killed");
+    watch_input(
+        h,
+        connect,
+        &stop,
+        Cursor::new(input.as_bytes().to_vec()),
+        HANG,
+        grace,
+    )
+}
+
+fn watch_input(
+    h: &Harness,
+    connect: &dyn Fn() -> anyhow::Result<Box<dyn DisplayBackend>>,
+    stop_editor: &dyn Fn(),
+    input: impl Read + Send + 'static,
+    bound: Duration,
+    grace: Duration,
+) -> (Outcome, String) {
     let mut said = Vec::new();
     let reach = Reach {
         connect,
         lid: &|| None,
+        stop_editor,
     };
     let outcome = run(
         &h.session.store_root,
         &h.session.state_dir,
         &reach,
-        Cursor::new(input.as_bytes()),
+        input,
         &mut said,
+        bound,
         grace,
     )
     .unwrap();
     (outcome, String::from_utf8(said).unwrap())
+}
+
+/// An editor that is stopped: its input stays open, with `lines` in it, until the helper
+/// kills it (or, so that a helper that never does fails the test, [`HANG`] has passed).
+/// Returns the input and the killer, which counts its calls.
+fn stopped_editor(
+    lines: &str,
+) -> (
+    io::PipeReader,
+    impl Fn() + use<>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let (reader, mut writer) = io::pipe().unwrap();
+    writer.write_all(lines.as_bytes()).unwrap();
+    let writer = std::sync::Arc::new(std::sync::Mutex::new(Some(writer)));
+    let guard = writer.clone();
+    thread::spawn(move || {
+        thread::sleep(HANG);
+        guard.lock().unwrap().take();
+    });
+    let kills = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = kills.clone();
+    let kill = move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Its input ends with it.
+        writer.lock().unwrap().take();
+    };
+    (reader, kill, kills)
+}
+
+#[test]
+fn a_stopped_editor_is_killed_once_the_bound_has_passed_and_its_trial_taken_back() {
+    let h = harness();
+    drop(trial(&h));
+    let display = h.display.clone();
+    let connect = move || Ok(Box::new(display.backend()) as Box<dyn DisplayBackend>);
+    let (input, kill, kills) = stopped_editor("");
+    let started = Instant::now();
+    let (outcome, _) = watch_input(
+        &h,
+        &connect,
+        &kill,
+        input,
+        Duration::from_millis(300),
+        GRACE,
+    );
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(matches!(outcome, Outcome::Recovered(_)), "{outcome:?}");
+    assert_eq!(shown_at(&h), 0);
+    assert!(!record_left(&h));
+}
+
+#[test]
+fn a_bound_from_the_editor_shortens_the_wait_but_never_lengthens_it() {
+    let h = harness();
+    for (bound, lines) in [
+        (HANG, "until 100\n"),
+        (Duration::from_millis(100), "until 600000\n"),
+    ] {
+        let (input, kill, kills) = stopped_editor(lines);
+        let started = Instant::now();
+        let (outcome, _) = watch_input(&h, &unreachable, &kill, input, bound, GRACE);
+        assert!(started.elapsed() < HANG / 2, "{lines}");
+        assert_eq!(
+            kills.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{lines}"
+        );
+        assert!(matches!(outcome, Outcome::NothingLeft), "{outcome:?}");
+    }
+}
+
+#[test]
+fn the_bound_is_no_reason_to_kill_an_editor_that_said_done() {
+    let h = harness();
+    let (input, kill, kills) = stopped_editor("done\n");
+    let (outcome, _) = watch_input(
+        &h,
+        &unreachable,
+        &kill,
+        input,
+        Duration::from_millis(100),
+        GRACE,
+    );
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+    assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 fn unreachable() -> anyhow::Result<Box<dyn DisplayBackend>> {
@@ -171,13 +279,15 @@ fn a_display_out_of_reach_leaves_the_record_for_the_next_start() {
     assert_eq!(shown_at(&h), 0);
 }
 
-/// A helper that writes what it reads to `heard`, then `end` once its input has ended.
+/// A helper that writes the bound it was given (`bound N`) and what it reads to `heard`,
+/// then `end` once its input has ended.
 pub(crate) fn recording(heard: &std::path::Path) -> Command {
     let mut command = Command::new("sh");
     command.args([
         "-c",
+        // The bound, the last argument, is the script's `$0`.
         &format!(
-            "echo '{READY}' && cat > '{0}' && echo end >> '{0}'",
+            "echo \"bound $0\" > '{0}' && echo '{READY}' && cat >> '{0}' && echo end >> '{0}'",
             heard.display()
         ),
     ]);
@@ -204,24 +314,26 @@ fn heard_file(dir: &TempDir) -> PathBuf {
 fn a_helper_told_done_reads_done() {
     let dir = TempDir::new();
     let heard = heard_file(&dir);
-    Watcher::start(recording(&heard)).unwrap().finish();
-    assert_eq!(wait_for_end(&heard), "done\nend\n");
+    let mut watcher = Watcher::start(recording(&heard), Duration::from_millis(1500)).unwrap();
+    watcher.until(Duration::from_millis(700));
+    watcher.finish();
+    assert_eq!(wait_for_end(&heard), "bound 1500\nuntil 700\ndone\nend\n");
 }
 
 #[test]
 fn a_helper_dropped_unfinished_reads_only_the_end_of_its_input() {
     let dir = TempDir::new();
     let heard = heard_file(&dir);
-    drop(Watcher::start(recording(&heard)).unwrap());
-    assert_eq!(wait_for_end(&heard), "end\n");
+    drop(Watcher::start(recording(&heard), Duration::from_millis(1500)).unwrap());
+    assert_eq!(wait_for_end(&heard), "bound 1500\nend\n");
 }
 
 #[test]
 fn a_helper_that_cannot_run_or_never_gets_ready_is_an_error() {
-    let missing = Watcher::start(Command::new("/nonexistent/crabrandr-helper"));
+    let missing = Watcher::start(Command::new("/nonexistent/crabrandr-helper"), HANG);
     assert!(missing.is_err());
     let mut quits = Command::new("sh");
     quits.args(["-c", "echo not ready"]);
-    let error = Watcher::start(quits).err().unwrap();
+    let error = Watcher::start(quits, HANG).err().unwrap();
     assert!(error.to_string().contains("before it was ready"), "{error}");
 }

@@ -549,7 +549,11 @@ fn a_daemon_leaves_a_trial_alone_while_another_process_holds_the_apply_lock() {
     in_virtual_time(async {
         let config = display_config(dir.path(), &display);
         let start = tokio::spawn(async move { Daemon::start_with(config).await.applies });
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        // The wait runs on the blocking pool, under the engine's mutex, in real time: so
+        // does this.
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(1)))
+            .await
+            .unwrap();
         assert!(!start.is_finished(), "the daemon waits for the lock");
         assert!(
             shows(&display, &extended_resolved()),

@@ -186,6 +186,7 @@ async fn in_process_nothing_is_applied_without_a_helper() {
     assert!(h.display.applied().is_empty() && !journal_left(&h));
 
     // One that ends before it is ready is no helper either.
+    assert!(lock_comes_free(&h));
     let mut updates = start_watched(
         &h,
         Box::new(|| {
@@ -200,6 +201,25 @@ async fn in_process_nothing_is_applied_without_a_helper() {
         "{failure:?}"
     );
     assert!(h.display.applied().is_empty() && !journal_left(&h));
+}
+
+/// Whether the apply lock of `h` can be taken within a second. A trial lets go of it at
+/// once, but a process another test forks meanwhile shares the lock until it runs its
+/// program.
+fn lock_comes_free(h: &Harness) -> bool {
+    let until = Instant::now() + Duration::from_secs(1);
+    loop {
+        if apply_lock::try_take(&h.session.state_dir)
+            .unwrap()
+            .is_some()
+        {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[tokio::test]
@@ -234,12 +254,18 @@ async fn in_process_the_lock_is_held_and_the_helper_told_once_the_trial_ends() {
     );
     assert_eq!(control.confirm(), Ok(Vec::new()));
     assert_eq!(ended(next(&mut updates).await), Ended::Confirmed);
-    assert!(
-        apply_lock::try_take(&h.session.state_dir)
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(crate::watch::tests::wait_for_end(&heard), "done\nend\n");
+    assert!(lock_comes_free(&h));
+    // Told how long the trial of 15 s may take at most, then, once it ran, how long from
+    // then on: never longer than the time left and one apply.
+    let heard = crate::watch::tests::wait_for_end(&heard);
+    let lines: Vec<&str> = heard.lines().collect();
+    let session = session_of(&h);
+    let bound = helper_bound(&session, Duration::from_secs(15));
+    assert_eq!(lines[0], format!("bound {}", bound.as_millis()));
+    let until: u128 = lines[1].strip_prefix("until ").unwrap().parse().unwrap();
+    let longest = (Duration::from_secs(15) + longest_apply(&session)).as_millis();
+    assert!(until <= longest && until > longest - 5_000, "{until}");
+    assert_eq!(lines[2..], ["done", "end"]);
     assert_eq!(shown_at(&h), 100);
 }
 

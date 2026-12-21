@@ -76,3 +76,7 @@ jobs:
       # Ignored by default, as it needs the programs above.
       - name: Integration test
         run: cargo test -p crabrandr --test xvfb_i3 -- --include-ignored
+
+      # The editor's helper takes back the trial of a killed editor on a real X server.
+      - name: Editor trial helper under Xvfb
+        run: cargo test -p crabrandr-gui --test watch_process -- --include-ignored

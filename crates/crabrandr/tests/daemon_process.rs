@@ -349,6 +349,25 @@ fn running_out_of_file_descriptors_does_not_stop_the_daemon() {
 }
 
 #[test]
+fn a_stop_while_the_daemon_waits_for_the_apply_lock_ends_that_wait() {
+    let tmp = TempDir::new();
+    // An editor's trial without the daemon, say.
+    let state_dir = home_in(&tmp.0).join("crabrandr");
+    let lock = crabrandr::apply_lock::try_take(&state_dir)
+        .unwrap()
+        .expect("nobody holds it");
+    let daemon = Process::spawn(&tmp.0);
+    daemon.wait_for_log("waiting until it is done");
+
+    daemon.terminate();
+
+    // The wait is an engine call like any other: the stop waits for it, and it gives up.
+    daemon.wait_for_log("waiting for the running apply");
+    assert!(daemon.wait().success());
+    drop(lock);
+}
+
+#[test]
 fn a_second_signal_ends_the_wait_for_an_apply_that_hangs() {
     let tmp = TempDir::new();
     // An X server that never answers: the connection is made by the listener's backlog,
