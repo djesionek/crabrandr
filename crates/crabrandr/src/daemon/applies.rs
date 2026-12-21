@@ -534,7 +534,8 @@ pub enum AutoApplyError {
 /// What an apply the daemon starts by itself applies ([`Applies::apply_automatic`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Automatic {
-    /// The profile that matches the setup on screen, unless the setup is the one with the
+    /// The profile that matches the setup on screen, or the preset for an unknown setup
+    /// (R-DMN-2), unless the setup is the one with the
     /// fingerprint `unchanged_from`: see [`Engine::apply_matching_gated`]. Never saved.
     Matching { unchanged_from: Option<Fingerprint> },
     /// A layout given by the caller.
@@ -817,9 +818,11 @@ impl Applies {
                 if let Some(setup) = setup.as_ref().filter(|_| looked) {
                     let end = match &result {
                         Err(EngineError::NotStarted) => LookEnd::Refused,
-                        Ok(Matched::AlreadyShown { .. } | Matched::Unknown { .. }) => {
-                            LookEnd::Settled
-                        }
+                        Ok(
+                            Matched::AlreadyShown { .. }
+                            | Matched::PresetShown { .. }
+                            | Matched::Unknown { .. },
+                        ) => LookEnd::Settled,
                         _ => LookEnd::Other,
                     };
                     pause.looked(&setup.fingerprint.to_string(), end);

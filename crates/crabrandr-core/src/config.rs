@@ -5,13 +5,15 @@ use std::{fs, io, path::Path};
 
 use toml_edit::{DocumentMut, Item, Table, Value};
 
+use crate::preset::Preset;
+
 /// What to do when the connected setup matches no profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnUnknownSetup {
     /// Show the chooser.
     Chooser,
-    /// Apply the named preset.
-    Preset(String),
+    /// Apply the preset.
+    Preset(Preset),
     /// Leave the layout alone.
     Nothing,
 }
@@ -235,7 +237,9 @@ fn set_strings(
 }
 
 fn parse_on_unknown(item: &Item) -> Result<OnUnknownSetup, ConfigError> {
-    const EXPECTED: &str = "\"chooser\", \"nothing\" or \"preset:<name>\"";
+    const EXPECTED: &str = "\"chooser\", \"nothing\" or \"preset:<name>\" with <name> one of \
+                            extend-right, extend-left, extend-above, mirror, external-only, \
+                            internal-only";
     let s = item
         .as_str()
         .ok_or_else(|| invalid("", "on_unknown_setup", EXPECTED, item))?;
@@ -243,8 +247,11 @@ fn parse_on_unknown(item: &Item) -> Result<OnUnknownSetup, ConfigError> {
         "chooser" => Ok(OnUnknownSetup::Chooser),
         "nothing" => Ok(OnUnknownSetup::Nothing),
         _ => match s.strip_prefix("preset:") {
-            Some(name) if !name.is_empty() => Ok(OnUnknownSetup::Preset(name.to_owned())),
-            _ => Err(invalid("", "on_unknown_setup", EXPECTED, item)),
+            Some(name) => name
+                .parse()
+                .map(OnUnknownSetup::Preset)
+                .map_err(|_| invalid("", "on_unknown_setup", EXPECTED, item)),
+            None => Err(invalid("", "on_unknown_setup", EXPECTED, item)),
         },
     }
 }
@@ -310,7 +317,14 @@ mod tests {
                 .on_unknown_setup
         };
         assert_eq!(p("nothing"), OnUnknownSetup::Nothing);
-        assert_eq!(p("preset:mirror"), OnUnknownSetup::Preset("mirror".into()));
+        for preset in Preset::ALL {
+            assert_eq!(
+                p(&format!("preset:{preset}")),
+                OnUnknownSetup::Preset(preset)
+            );
+            // The error message names every preset.
+            assert!(err("on_unknown_setup = 1").contains(preset.name()));
+        }
     }
 
     fn err(text: &str) -> String {
@@ -325,8 +339,10 @@ mod tests {
                 && e.contains("\"chooser\", \"nothing\" or \"preset:<name>\""),
             "{e}"
         );
-        let e = err("on_unknown_setup = \"preset:\"");
-        assert!(e.contains("preset:<name>"), "{e}");
+        for bad in ["preset:", "preset:mirrored"] {
+            let e = err(&format!("on_unknown_setup = \"{bad}\""));
+            assert!(e.contains("preset:<name>"), "{e}");
+        }
         let e = err("debounce_ms = -5");
         assert!(
             e.contains("`debounce_ms`") && e.contains("non-negative integer"),

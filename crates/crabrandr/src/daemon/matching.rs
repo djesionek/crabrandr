@@ -1,5 +1,5 @@
-//! The match-and-apply loop (R-DMN-1, R-DMN-3, R-DMN-5): the daemon applies the profile
-//! of the setup on screen, at start and whenever the setup changes.
+//! The match-and-apply loop (R-DMN-1, R-DMN-2, R-DMN-3, R-DMN-5): the daemon applies the
+//! profile of the setup on screen, at start and whenever the setup changes.
 //!
 //! The loop subscribes to the display's changes, then looks at the setup at once: a change
 //! before the subscription is in what it sees, one after is reported. Change events are
@@ -40,13 +40,16 @@
 //! during the hooks would let through. A look the pause refused is not lost: on `resume`
 //! the loop looks once more, whatever the setup is then. What the user settled on while
 //! paused wins, though: an apply the user asked for (`apply`, a confirmed trial), or a later
-//! look that found the profile's layout shown or no profile, forgets the refused look, and
+//! look that found the layout to apply shown or nothing to apply, forgets the refused look, and
 //! so does a refused look at the setup the user had when pausing. A later setup change is
 //! owed again. The pause state ([`PauseState`](super::PauseState)) keeps this, and keeps the
 //! settled setup in its file, so a daemon restarted while paused owes its first look only
 //! when the setup differs. If nothing is owed, resuming applies nothing.
 //!
-//! A setup no profile matches gets nothing here (R-DMN-2 is M2-08's).
+//! A setup no profile matches gets the preset of `on_unknown_setup = "preset:<name>"`,
+//! through the same checks as a profile, and nothing otherwise (R-DMN-2). The preset is not
+//! saved, so the setup stays unknown; what keeps it from being applied over and over is
+//! what holds for a profile: nothing while the setup is unchanged or the layout is shown.
 //!
 //! The loop hears the daemon's events (`trial_ended`, `resumed`) through the event hub.
 //! When it falls behind there and is dropped, it subscribes again and looks once, as a
@@ -72,7 +75,7 @@ use tokio::{
 };
 
 use super::{Applies, AutoApplyError, Automatic, Events};
-use crate::engine::{EngineError, Matched};
+use crate::engine::{EngineError, Matched, NoLayout};
 
 /// The loop's name on the event hub.
 const LISTENER: &str = "match-and-apply";
@@ -365,23 +368,25 @@ impl MatchLoop {
         }
         let after = match &attempt.result {
             Ok(Matched::Applied { profile, .. }) => {
-                tracing::info!(?profile, "applied the profile of the setup");
+                match profile {
+                    Some(profile) => tracing::info!(%profile, "applied the profile of the setup"),
+                    None => tracing::info!("no profile for this setup; applied the preset"),
+                }
                 After::Done
             }
             Ok(Matched::AlreadyShown { profile }) => {
                 tracing::info!(%profile, "the profile of the setup is on screen already");
                 After::Done
             }
-            Ok(Matched::Unknown { unreadable }) => {
-                if unreadable.is_empty() {
-                    tracing::info!("no profile for this setup; nothing applied");
-                } else {
-                    tracing::warn!(
-                        ?unreadable,
-                        "no profile for this setup, and some profiles cannot be read; \
-                         nothing applied"
-                    );
-                }
+            Ok(Matched::PresetShown { preset }) => {
+                tracing::info!(%preset, "no profile; the preset's layout is on screen already");
+                After::Done
+            }
+            Ok(Matched::Unknown {
+                unreadable,
+                fallback,
+            }) => {
+                log_unknown(unreadable, fallback);
                 After::Done
             }
             Ok(Matched::SameSetup) => After::Done,
@@ -389,6 +394,10 @@ impl MatchLoop {
                 // `last` is the setup before the change, so the change, once settled,
                 // leads to another look however the display reports it.
                 tracing::info!(%profile, "the setup changed before its profile was applied");
+                After::Done
+            }
+            Ok(Matched::SetupChangedBeforePreset { preset }) => {
+                tracing::info!(%preset, "the setup changed before the preset was applied");
                 After::Done
             }
             Err(AutoApplyError::Engine(EngineError::TrialInProgress)) => After::StillDue,
@@ -411,6 +420,27 @@ impl MatchLoop {
             let _ = looks.send(attempt.result);
         }
         after
+    }
+}
+
+/// The one line about a setup without a profile that nothing is applied to.
+fn log_unknown(unreadable: &[String], fallback: &NoLayout) {
+    let why = match fallback {
+        NoLayout::Nothing => String::new(),
+        NoLayout::NoChooser => " (the daemon cannot open the chooser)".to_owned(),
+        NoLayout::PresetRefused { preset, error } => {
+            format!(" (the preset `{preset}` cannot be used: {error})")
+        }
+    };
+    if !unreadable.is_empty() {
+        tracing::warn!(
+            ?unreadable,
+            "no profile for this setup, and some profiles cannot be read; nothing applied{why}"
+        );
+    } else if matches!(fallback, NoLayout::PresetRefused { .. }) {
+        tracing::warn!("no profile for this setup; nothing applied{why}");
+    } else {
+        tracing::info!("no profile for this setup; nothing applied{why}");
     }
 }
 
