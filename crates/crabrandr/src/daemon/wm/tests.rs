@@ -776,6 +776,92 @@ fn another_profile_preferred_without_an_apply_is_restored_not_overwritten() {
     });
 }
 
+/// The daemon tracking the docked profile, and a second profile of the setup that sorts
+/// after it, with `2` on the panel in its snapshot.
+async fn with_a_second_profile(wm: &Wm) -> Daemon {
+    wm.show(&DOCKED, docked_state());
+    let daemon = Daemon::start(wm.connector()).await;
+    quiet().await;
+    let store = ProfileStore::new(daemon.dir.path().join("config"));
+    let mut profile = store.profiles().load(&daemon.docked).unwrap().value;
+    profile.name = "zz-other".to_owned();
+    store.profiles().create(profile).unwrap();
+    let snapshots = SnapshotStore::new(daemon.dir.path().join("state"));
+    let mut snapshot = snapshots.load(&daemon.docked).unwrap().unwrap().snapshot;
+    for workspace in &mut snapshot.workspaces {
+        workspace.monitor = MonitorId::Internal;
+    }
+    snapshots
+        .save("zz-other", &mut StoredSnapshot::new(snapshot))
+        .unwrap();
+    daemon
+}
+
+#[test]
+fn deleting_the_profile_on_screen_moves_and_records_nothing_until_a_display_change() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = with_a_second_profile(&wm).await;
+        let store = ProfileStore::new(daemon.dir.path().join("config"));
+        let snapshots = SnapshotStore::new(daemon.dir.path().join("state"));
+        crabrandr_core::manage::delete_profile(&store, &snapshots, &daemon.docked).unwrap();
+
+        for _ in 0..2 {
+            wm.emit(WmEvent::WorkspacesChanged);
+            quiet().await;
+            assert_eq!(wm.commands(), []);
+            assert_eq!(
+                daemon.recorded_for("zz-other", "2"),
+                Some(MonitorId::Internal)
+            );
+        }
+
+        // A later change of the display restores the other profile as usual.
+        daemon.display.disconnect(&ConnectorName::new(DOCK));
+        wm.show(&UNDOCKED, evacuated_state());
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        daemon.display.connect(monitor(false));
+        wm.show(&DOCKED, docked_state());
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        let expected = WmCommand::MoveWorkspaceToOutput {
+            workspace: "2".to_owned(),
+            output: ConnectorName::new(PANEL),
+        };
+        assert!(wm.commands().contains(&expected), "{:?}", wm.commands());
+    });
+}
+
+#[test]
+fn renaming_the_profile_on_screen_moves_nothing_and_goes_on_recording() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        let store = ProfileStore::new(daemon.dir.path().join("config"));
+        let snapshots = SnapshotStore::new(daemon.dir.path().join("state"));
+        crabrandr_core::manage::rename_profile(&store, &snapshots, &daemon.docked, "renamed")
+            .unwrap();
+
+        let mut state = docked_state();
+        state.workspaces.push(workspace("9", DOCK, false, false));
+        // Arranged after the rename: the old snapshot must not undo it.
+        state.workspaces[0].output = ConnectorName::new(DOCK);
+        state.workspaces[0].visible = false;
+        state.workspaces.push(workspace("8", PANEL, true, false));
+        wm.show(&DOCKED, state);
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        assert_eq!(wm.commands(), []);
+        assert_eq!(
+            daemon.recorded_for("renamed", "9"),
+            Some(external_monitor())
+        );
+    });
+}
+
 #[test]
 fn nothing_is_restored_before_the_first_look_at_the_setup() {
     in_virtual_time(async {

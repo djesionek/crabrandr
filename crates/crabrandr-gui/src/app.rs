@@ -175,6 +175,8 @@ pub struct App {
     /// The list of profiles is shown in place of the editor.
     listing: bool,
     profiles: profiles::Panel,
+    /// What the trial asked for last is of, if it was applied from the list.
+    keeping: Option<profiles::Entry>,
 }
 
 impl App {
@@ -197,6 +199,7 @@ impl App {
             closing: false,
             listing: false,
             profiles: profiles::Panel::default(),
+            keeping: None,
         }
     }
 
@@ -265,6 +268,7 @@ impl App {
 
     fn begin_trial(&mut self) {
         self.trial = Trial::Starting;
+        self.keeping = None;
         self.outcome.clear();
         self.dialog = None;
     }
@@ -280,6 +284,7 @@ impl App {
             profiles::Effect::Change(change) => Effect::Change(change),
             profiles::Effect::Apply(entry) => {
                 self.begin_trial();
+                self.keeping = Some(entry.clone());
                 Effect::StartSaved {
                     seen: self.editor.monitors().to_vec(),
                     entry,
@@ -340,7 +345,13 @@ impl App {
                 if let Some(ask) = asked {
                     return Effect::Ask(ask, control);
                 }
-                return Effect::Nothing;
+                // The lid may have changed since the list was read, and with it what
+                // keeping saves over.
+                return if self.keeping.is_some() {
+                    Effect::List
+                } else {
+                    Effect::Nothing
+                };
             }
             Update::Ended(ended) => {
                 self.trial = Trial::None;
@@ -571,6 +582,11 @@ impl App {
     /// The text under the canvas.
     pub fn notes(&self) -> Vec<String> {
         let mut notes: Vec<String> = self.unread.iter().cloned().collect();
+        if let (Trial::Running { .. }, Some(entry)) = (&self.trial, &self.keeping)
+            && let Some(note) = self.profiles.keep_note(entry)
+        {
+            notes.push(format!("Before you choose: {note}."));
+        }
         notes.extend(self.outcome.iter().cloned());
         notes.extend(self.editor.notes());
         notes

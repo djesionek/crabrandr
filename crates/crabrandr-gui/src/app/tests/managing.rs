@@ -400,6 +400,61 @@ async fn a_profile_applied_from_the_list_is_tried_and_when_kept_chosen_not_rewri
 }
 
 #[tokio::test]
+async fn what_keeping_another_setups_profile_replaces_is_said_before_apply_and_keep() {
+    let mut w = Window::new().await;
+    w.add("desk", w.setup(), 0);
+    w.add("travel", Fingerprint::new("elsewhere"), 100);
+    w.open().await;
+
+    let entry = Entry::Profile("travel".to_owned());
+    let said = "keeping it replaces the profile `desk`";
+    assert_eq!(w.app.profiles().keep_note(&entry), Some(said));
+    assert_eq!(
+        w.app.profiles().keep_note(&Entry::Layout("any".to_owned())),
+        Some(said)
+    );
+    // One of this setup is only chosen.
+    let own = Entry::Profile("desk".to_owned());
+    assert_eq!(w.app.profiles().keep_note(&own), None);
+
+    let effect = w.app.update(Message::Profiles(List::Apply(entry)));
+    let task = perform(effect, &w.session);
+    let mut updates = iced_runtime::task::into_stream(task).unwrap();
+    let Some(Action::Output(started)) = updates.next().await else {
+        panic!("no answer to the trial");
+    };
+    let effect = w.app.update(started);
+    w.run(effect).await;
+    let line = format!("Before you choose: {said}.");
+    assert!(w.app.notes().contains(&line), "{:?}", w.app.notes());
+
+    w.send(Message::Ask(Ask::Keep)).await;
+    let Some(Action::Output(ended)) = updates.next().await else {
+        panic!("no end of the trial");
+    };
+    w.send(ended).await;
+    assert!(!w.app.notes().contains(&line), "{:?}", w.app.notes());
+    let desk = w.store().profiles().load("desk").unwrap().value;
+    assert_eq!(desk.layout, w.layout_at(100), "what was announced happened");
+}
+
+#[tokio::test]
+async fn the_question_about_a_profile_that_is_gone_is_dropped() {
+    let mut w = Window::new().await;
+    w.add("desk", w.setup(), 0);
+    w.add("work", w.setup(), 100);
+    w.open().await;
+    w.list(List::Delete("work".to_owned())).await;
+    assert!(w.app.profiles().prompt().is_some());
+
+    w.store().profiles().delete("work").unwrap();
+    let listing = crate::profiles::list(w.session()).map_err(|e| e.to_string());
+    w.send(Message::Listed(listing)).await;
+
+    assert_eq!(w.app.profiles().prompt(), None);
+}
+
+#[tokio::test]
 async fn a_profile_applied_from_the_list_and_taken_back_changes_nothing() {
     let mut w = Window::new().await;
     w.add("desk", w.setup(), 0);

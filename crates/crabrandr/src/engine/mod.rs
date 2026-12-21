@@ -39,6 +39,7 @@ mod migrate;
 pub use migrate::{ExportError, ImportError, Imported, ImportedAs, UnmatchedReason};
 
 use std::{
+    collections::BTreeSet,
     path::Path,
     time::{Duration, Instant},
 };
@@ -367,6 +368,9 @@ pub struct ActiveProfile {
     pub setup: Setup,
     /// The profile's layout.
     pub layout: Layout,
+    /// The names of all profiles that could be read, to tell a choice of another profile
+    /// from one that is gone.
+    pub saved: BTreeSet<String>,
 }
 
 /// A problem with the record of an apply under way (the [`ApplyJournal`]) that the engine
@@ -688,6 +692,11 @@ impl Engine {
             fingerprint: setup.fingerprint.clone(),
             setup: setup.setup.clone(),
             layout: profile.layout.clone(),
+            saved: listing
+                .items
+                .iter()
+                .map(|stored| stored.value.name.clone())
+                .collect(),
         }))
     }
 

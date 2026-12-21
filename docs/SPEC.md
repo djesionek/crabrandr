@@ -358,7 +358,10 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   (corrupt, or written by another version) is handled as follows: renaming moves the
   file as it is, deleting removes it, and duplicating fails without creating the copy's
   snapshot. An operation that would replace the snapshot of an
-  existing profile of the target name fails instead.
+  existing profile of the target name fails instead. A snapshot under a name that no
+  profile has, as after a rename by hand, is never removed or given to a new owner of the
+  name: renaming or duplicating to that name sets it aside under a file name that no
+  profile reads, and says so.
 
 ### 4.5 Presets and chooser
 
@@ -398,14 +401,21 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - **R-GUI-4** Profile management: list, rename, delete, duplicate, apply; show which
   profile matches the current setup. The profile marked is the one the setup uses
   (R-PROF-9); other profiles of the setup are named as such. Rename, duplicate and delete
-  change files only, never the screen, and take the snapshot along (R-WM-7). A name that a
-  profile already has is refused. Renaming or duplicating never changes which profile a
-  setup uses: when no choice was recorded and the first by name would change, the profile
-  used before is recorded as the choice. Delete asks first and, for the profile a setup
-  uses, says which one it uses now. Apply is a trial (R-GUI-3) of the saved profile by
-  name, so a confirmed one is remembered and not rewritten (R-PROF-9). Unbound layouts
-  (R-MIG-3) are listed and can be applied the same way; a confirmed one is saved for the
-  setup (R-PROF-7).
+  change files only, never the screen or the windows, and take the snapshot along
+  (R-WM-7). A name that a profile already has is refused. Renaming or duplicating never
+  changes which profile a setup uses: when no choice was recorded and the first by name
+  would change, the profile used before is recorded as the choice. A recorded choice that
+  cannot be followed is never replaced, so a new name that it holds, or with which the
+  setup would use another profile, is refused. Delete asks first and, for the profile a
+  setup uses, says which one it uses now. A running daemon restores nothing when the
+  profile it restored last is deleted or renamed: it records the profile that takes its
+  place at once if that has no snapshot or the same one, and otherwise records nothing
+  until the display changes or a layout is applied, which restores that snapshot. Apply is
+  a trial (R-GUI-3) of the saved profile by name. A confirmed profile of the connected
+  setup is remembered and not rewritten (R-PROF-9). A confirmed profile of another setup,
+  and a confirmed unbound layout (R-MIG-3), is saved for the connected setup (R-PROF-7),
+  replacing the layout of the profile that setup uses; the list says which before Apply,
+  and the window says it again beside Keep.
 - **R-GUI-5** Import an ARandR script as layout; export the current layout as ARandR script.
 - **R-GUI-6** Works without the daemon running (direct apply through the backend).
   Without the daemon a trial (R-GUI-3) runs in the editor's own process, which keeps its

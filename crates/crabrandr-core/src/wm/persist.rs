@@ -6,7 +6,9 @@
 //! `snapshots/<profile>.toml` holds the [`WmSnapshot`] of the profile of that name, so a
 //! snapshot outlives the daemon and follows its profile: [`SnapshotStore::rename`],
 //! [`SnapshotStore::delete`] and [`SnapshotStore::duplicate`] do to a snapshot what the
-//! profile store did to its profile. The caller makes both calls.
+//! profile store did to its profile. The caller makes both calls. A snapshot that belongs
+//! to no profile when its name is taken is kept, moved out of the way by
+//! [`SnapshotStore::set_aside`].
 //!
 //! The file starts with `version`. Only the fields of [`WmSnapshot`] are written, as they
 //! are recorded (R-WM-1): window titles are not among them. A file that cannot be read,
@@ -189,6 +191,27 @@ impl SnapshotStore {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(io_error(&path, e)),
+        }
+    }
+
+    /// Moves the snapshot of `profile` to a file no profile name reads, so that it is
+    /// kept although its name is taken. Returns that file, if there was a snapshot.
+    pub fn set_aside(&self, profile: &str) -> Result<Option<PathBuf>, SnapshotError> {
+        let path = self.path_of(profile)?;
+        if !is_present(&path)? {
+            return Ok(None);
+        }
+        let mut n = 1u32;
+        loop {
+            let aside = self.dir.join(format!("{profile}.{EXTENSION}.aside-{n}"));
+            if !is_present(&aside)? {
+                match rename_no_replace(&path, &aside) {
+                    Ok(()) => return Ok(Some(aside)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(io_error(&path, e)),
+                }
+            }
+            n += 1;
         }
     }
 

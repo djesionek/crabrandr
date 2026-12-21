@@ -12,6 +12,12 @@
 //! reached, while a trial runs or its revert is pending (the trial's layout is not yet the
 //! user's choice), or when no profile matches.
 //!
+//! When the profile restored last is gone, as after a delete or a rename, and the setup is
+//! the same, nothing is moved (R-GUI-4). The profile that takes its place is recorded at
+//! once if it has no snapshot or the same one, as after a rename. Otherwise its snapshot is
+//! left alone and nothing is recorded until the display changes or a layout is applied,
+//! which restores it.
+//!
 //! # What it hears
 //!
 //! - The window manager's events, over its subscription.
@@ -46,7 +52,7 @@ use crabrandr_core::{
     config::RestoreConfig,
     model::Fingerprint,
     wm::{
-        CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmState,
+        CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmSnapshot, WmState,
         WmSubscription,
         persist::{SnapshotStore, StoredSnapshot},
         restore::plan_restore,
@@ -187,6 +193,11 @@ pub struct WmLoop {
     reported_store: bool,
     /// The profile and setup the last restore was for.
     restored: Option<(String, Fingerprint)>,
+    /// The snapshot of that profile as last read or recorded.
+    last: Option<WmSnapshot>,
+    /// The setup, and the time of the last display change, for which nothing is restored or
+    /// recorded as the profile restored last is gone.
+    held: Option<(Fingerprint, Option<Instant>)>,
     /// Something happened since the last snapshot update.
     dirty: bool,
 }
@@ -209,6 +220,8 @@ impl WmLoop {
             reported: false,
             reported_store: false,
             restored: None,
+            last: None,
+            held: None,
             dirty: false,
         }
     }
@@ -256,7 +269,23 @@ impl WmLoop {
                 return self.retry_at;
             }
         }
+        let shown = (
+            profile.fingerprint.clone(),
+            self.link.settled_at(Duration::ZERO),
+        );
         if self.link.tracker().is_tracking() {
+            if let Some((name, setup)) = &self.restored
+                && *setup == profile.fingerprint
+                && *name != profile.name
+                && !profile.saved.contains(name)
+            {
+                if !self.may_take_over(&profile.name) {
+                    self.link.tracker().on_setup_change();
+                    self.held = Some(shown);
+                    return None;
+                }
+                self.restored = Some((profile.name.clone(), profile.fingerprint.clone()));
+            }
             // A change the display has not reported, such as a lid that closed, or another
             // profile preferred for this setup.
             if !self
@@ -269,7 +298,10 @@ impl WmLoop {
                 self.dirty = false;
                 return self.record(&profile).await;
             }
+        } else if self.held.as_ref() == Some(&shown) {
+            return None;
         }
+        self.held = None;
         // The match-and-apply loop may be about to apply; it wakes this task after.
         if !self.link.has_looked() {
             return None;
@@ -282,6 +314,19 @@ impl WmLoop {
             return Some(at);
         }
         self.restore(&profile).await
+    }
+
+    /// Whether `profile` may be recorded in place of one that is gone, without a restore:
+    /// its snapshot holds nothing, or what the other one's held.
+    fn may_take_over(&mut self, profile: &str) -> bool {
+        match self.store.load(profile) {
+            Ok(None) => true,
+            Ok(Some(stored)) => self.last.as_ref() == Some(&stored.snapshot),
+            Err(error) => {
+                self.report_store(&error);
+                false
+            }
+        }
     }
 
     /// Takes in one item of the window manager's subscription.
@@ -454,6 +499,7 @@ impl WmLoop {
         let Some(stored) = self.load(&profile.name) else {
             return Ok(Vec::new());
         };
+        self.last = Some(stored.snapshot.clone());
         let state: WmState = self.ask(|wm| wm.state()).await.ok_or_else(cut_off)?;
         let commands: Vec<WmCommand> = plan_restore(
             &stored.snapshot,
@@ -535,6 +581,7 @@ impl WmLoop {
                 tracing::debug!(?reason, "not recording the workspaces");
             }
         }
+        self.last = Some(stored.snapshot);
         // Suspended by what the barrier brought in: go on to the restore. Changed by it:
         // what was read may be old, so read again.
         (self.dirty || !self.link.tracker().is_tracking()).then(Instant::now)

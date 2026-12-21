@@ -46,6 +46,9 @@ pub struct Listing {
     pub profiles: Vec<Row>,
     /// The unbound layouts (R-MIG-3), sorted by name.
     pub layouts: Vec<String>,
+    /// What keeping a trial of a layout, or of another setup's profile, saves over
+    /// (R-PROF-7). `None` when it saves nothing, or that cannot be told.
+    pub on_keep: Option<String>,
     /// Files that cannot be read, and why no profile is marked, one line each.
     pub notices: Vec<String>,
 }
@@ -99,9 +102,26 @@ pub fn list(session: &Session) -> anyhow::Result<Listing> {
         }
     };
     let mut used = None;
+    let mut on_keep = None;
     if let Some(fingerprint) = &fingerprint {
         let found = store.match_setup(profiles.items.iter().map(|s| &s.value), fingerprint);
         used = found.profile.map(|profile| profile.name.clone());
+        // As the engine saves: not beside a file it cannot read, nor when a choice that
+        // cannot be followed leaves several profiles it could have been.
+        let of_setup = profiles
+            .items
+            .iter()
+            .filter(|s| &s.value.fingerprint == fingerprint)
+            .count();
+        let saves = session.settings.auto_save
+            && profiles.problems.is_empty()
+            && (found.fallback.is_none() || of_setup <= 1);
+        if saves {
+            on_keep = Some(match &used {
+                Some(used) => format!("keeping it replaces the profile `{used}`"),
+                None => "keeping it saves it as a new profile".to_owned(),
+            });
+        }
         notices.extend(found.fallback.map(|fallback| fallback.to_string()));
     }
     Ok(Listing {
@@ -119,6 +139,7 @@ pub fn list(session: &Session) -> anyhow::Result<Listing> {
             .into_iter()
             .map(|stored| stored.value.name)
             .collect(),
+        on_keep,
         notices,
     })
 }
@@ -211,6 +232,23 @@ impl Panel {
 
     pub fn notes(&self) -> &[String] {
         &self.notes
+    }
+
+    /// What keeping a trial of `entry` saves over, unless it is a profile of the setup
+    /// connected, which is only chosen (R-PROF-9).
+    pub fn keep_note(&self, entry: &Entry) -> Option<&str> {
+        let Some(Ok(listing)) = &self.listing else {
+            return None;
+        };
+        if let Entry::Profile(name) = entry
+            && listing
+                .profiles
+                .iter()
+                .any(|r| &r.name == name && r.this_setup)
+        {
+            return None;
+        }
+        listing.on_keep.as_deref()
     }
 
     /// Starts the view anew, before it is read again.
@@ -320,8 +358,12 @@ impl Panel {
         }
         for profile in &listing.profiles {
             let name = &profile.name;
+            let label = match self.keep_note(&Entry::Profile(name.clone())) {
+                Some(note) => format!("{} ({note})", profile.label()),
+                None => profile.label(),
+            };
             let entry = row![
-                text(profile.label()).width(Length::Fill),
+                text(label).width(Length::Fill),
                 press("Apply", Message::Apply(Entry::Profile(name.clone()))),
                 press("Rename", Message::Rename(name.clone())),
                 press("Duplicate", Message::Duplicate(name.clone())),
@@ -334,7 +376,10 @@ impl Panel {
             }
         }
         if !listing.layouts.is_empty() {
-            list = list.push(text("Layouts not bound to a setup"));
+            list = list.push(text(match &listing.on_keep {
+                Some(note) => format!("Layouts not bound to a setup ({note})"),
+                None => "Layouts not bound to a setup".to_owned(),
+            }));
         }
         for name in &listing.layouts {
             list = list.push(
@@ -348,6 +393,7 @@ impl Panel {
         let lines = self.notes.iter().chain(&listing.notices);
         column![scrollable(list).height(Length::Fill)]
             .extend(lines.map(|line| text(line.as_str()).into()))
+            .push(text("The marks are as of when the list was last read."))
             .spacing(8)
             .into()
     }
