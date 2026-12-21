@@ -254,8 +254,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   starts no apply, those already queued included, and serves no client: open connections
   are closed, so the client of the running apply gets no answer, and a client that
   connects during the wait is not served (it times out, or sees the connection close; it
-  does not apply by itself). The wait is at most 30 s, hooks included. An apply that has
-  not finished by then, a hanging display or hook say, is abandoned: the daemon logs it
+  does not apply by itself). The wait is at most 30 s, hooks included; a second SIGINT or
+  SIGTERM ends it at once. An apply that has not finished when the wait ends, a hanging
+  display or hook say, is abandoned: the daemon logs it
   and exits. What is left behind: the record of §7 case 11, if the apply had got as far as
   changing the screen, which the next start or CLI apply takes back; the screen as the
   apply left it, possibly partly applied; a layout applied but not yet saved stays unsaved;

@@ -343,7 +343,7 @@ With `--json`, the output is one object, and the script is not printed raw:
 ## `daemon`
 
 `crabrandr daemon [--log-level <level>]` runs the daemon in the foreground until SIGINT or
-SIGTERM and serves the protocol in [PROTOCOL.md](PROTOCOL.md) on
+SIGTERM (a running apply is waited for, up to 30 seconds; a second signal ends the wait) and serves the protocol in [PROTOCOL.md](PROTOCOL.md) on
 `$XDG_RUNTIME_DIR/crabrandr.sock`. It logs to stderr (default level `info`). It exits with 1
 and one line on stderr when `XDG_RUNTIME_DIR` is not an absolute path, when that directory is
 not owned by you or is accessible to group or others (it must be mode 700), or when the socket

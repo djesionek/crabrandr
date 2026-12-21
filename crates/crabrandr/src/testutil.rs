@@ -68,6 +68,8 @@ impl Drop for TempDir {
 pub struct TestDaemon {
     pub events: Events,
     pub pause: PauseState,
+    /// Stands for a second signal to the daemon.
+    pub abandon: Arc<tokio::sync::Notify>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     done: mpsc::Receiver<std::io::Result<()>>,
 }
@@ -130,19 +132,24 @@ impl TestDaemon {
                 let _ = stop_rx.await;
             };
             let ready = |server: &Server| {
-                let _ = ready_tx.send(Ok((server.events(), server.pause_state())));
+                let _ = ready_tx.send(Ok((
+                    server.events(),
+                    server.pause_state(),
+                    server.abandon_handle(),
+                )));
             };
             let result = runtime
                 .block_on(run_server(server, display, matching, shutdown, ready))
                 .map(|stopped| stopped.shut_down(runtime));
             let _ = done_tx.send(result);
         });
-        let (events, pause) = ready_rx
+        let (events, pause, abandon) = ready_rx
             .recv_timeout(HANG_GUARD)
             .expect("the daemon thread did not report within the hang guard")?;
         Ok(Self {
             events,
             pause,
+            abandon,
             stop: Some(stop_tx),
             done: done_rx,
         })

@@ -9,7 +9,8 @@
 //!
 //! On shutdown the daemon starts no further apply, waits up to [`SHUTDOWN_WAIT`] for the
 //! one under way, and only then removes the socket and lets the lock go ([`Stopped`]), so
-//! neither a second daemon nor a CLI apply runs recovery beside it.
+//! neither a second daemon nor a CLI apply runs recovery beside it. A second signal ends the
+//! wait at once.
 //!
 //! No client can stall the loop: every connection has its own task and a bounded queue of
 //! outgoing lines, and a connection whose queue is full is disconnected.
@@ -37,7 +38,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     runtime::Runtime,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
 };
 
 mod applies;
@@ -258,6 +259,8 @@ pub struct Server {
     lock: File,
     /// [`SHUTDOWN_WAIT`], shorter in tests.
     shutdown_wait: Duration,
+    /// Notified by a second signal: abandon the apply under way at once.
+    abandon: Arc<Notify>,
 }
 
 /// What a daemon that stopped serving still holds: its socket and its lock. Keep it until
@@ -363,6 +366,7 @@ impl Server {
             file,
             lock,
             shutdown_wait: SHUTDOWN_WAIT,
+            abandon: Arc::default(),
         })
     }
 
@@ -390,6 +394,12 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn set_shutdown_wait(&mut self, wait: Duration) {
         self.shutdown_wait = wait;
+    }
+
+    /// What to notify to abandon the apply a stopping daemon is waiting for.
+    #[cfg(test)]
+    pub(crate) fn abandon_handle(&self) -> Arc<Notify> {
+        self.abandon.clone()
     }
 
     /// Serves clients until `shutdown` completes, then drops the connections and stops
@@ -434,23 +444,28 @@ impl Server {
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
             }
         }
-        drop(connections);
+        // Waits until every connection is gone, its subscription and writer with it.
+        connections.shutdown().await;
         self.stop().await
     }
 
     /// Stops without serving: no further apply starts, and the one under way gets
-    /// [`SHUTDOWN_WAIT`] to finish. The socket and the lock go to the [`Stopped`] returned.
+    /// [`SHUTDOWN_WAIT`] to finish, less when told to abandon it. The socket and the lock go to the [`Stopped`] returned.
     async fn stop(self) -> io::Result<Stopped> {
         tracing::info!("shutting down");
         let finished = match &self.applies {
-            Some(applies) => applies.stop(self.shutdown_wait).await,
+            Some(applies) => tokio::select! {
+                // An engine that is free needs no abandoning, whatever was signalled.
+                biased;
+                finished = applies.stop(self.shutdown_wait) => finished,
+                () = self.abandon.notified() => false,
+            },
             None => true,
         };
         if !finished {
             tracing::warn!(
-                wait = ?self.shutdown_wait,
                 "an apply has not finished; abandoning it. The next start takes it back \
-                 from its record"
+                 from its record, if it wrote one"
             );
         }
         Ok(Stopped {
@@ -661,6 +676,30 @@ fn enqueue(queue: &mpsc::Sender<Arc<[u8]>>, response: &Response) -> Result<(), E
     })
 }
 
+/// What a connection leaves outside its own task. Dropping it gives that up, also when the
+/// task is dropped on shutdown: the writer would otherwise keep the socket open for as long
+/// as the subscription holds a sender to its queue.
+struct Link {
+    events: Events,
+    subscription: Option<u64>,
+    writer: JoinHandle<()>,
+}
+
+impl Link {
+    fn unsubscribe(&mut self) {
+        if let Some(id) = self.subscription.take() {
+            self.events.unsubscribe(id);
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.unsubscribe();
+        self.writer.abort();
+    }
+}
+
 async fn connection(
     stream: UnixStream,
     shared: Shared,
@@ -672,19 +711,23 @@ async fn connection(
     let (queue, mut outgoing) = mpsc::channel::<Arc<[u8]>>(OUTBOUND_QUEUE);
     let kick = Arc::new(Notify::new());
     // The writer may block on a client that does not read; only this connection waits.
-    let mut writer = tokio::spawn(async move {
+    let writer = tokio::spawn(async move {
         while let Some(line) = outgoing.recv().await {
             if writer.write_all(&line).await.is_err() {
                 break;
             }
         }
     });
+    let mut link = Link {
+        events: shared.events.clone(),
+        subscription: None,
+        writer,
+    };
     // One deadline for the whole connection, from accept to the first good `hello`.
     let hello_deadline = tokio::time::Instant::now() + idle_timeout;
-    let mut subscription = None;
     let mut drain = false;
     tokio::select! {
-        ended = read_requests(reader, &queue, &shared, &kick, hello_deadline, &mut subscription) => {
+        ended = read_requests(reader, &queue, &shared, &kick, hello_deadline, &mut link.subscription) => {
             match ended {
                 // The client closed its sending side, perhaps right after a request: what
                 // is queued for it is still written.
@@ -695,22 +738,20 @@ async fn connection(
             }
         }
         () = kick.notified() => {}
-        _ = &mut writer => {}
+        _ = &mut link.writer => {}
     }
-    if let Some(id) = subscription {
-        shared.events.unsubscribe(id);
-    }
+    link.unsubscribe();
     if drain {
         // With every sender gone the writer ends once the queue is empty.
         drop(queue);
-        if tokio::time::timeout(DRAIN_TIMEOUT, &mut writer)
+        if tokio::time::timeout(DRAIN_TIMEOUT, &mut link.writer)
             .await
             .is_err()
         {
             tracing::debug!("a client that closed its side does not read; giving up on it");
         }
     }
-    writer.abort();
+    drop(link);
     tracing::debug!("client disconnected");
 }
 
@@ -789,20 +830,29 @@ async fn read_requests(
     }
 }
 
-/// Installs the SIGINT and SIGTERM handlers; the future resolves when one arrives.
-fn termination() -> io::Result<impl Future<Output = ()>> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    Ok(async move {
+/// Installs the SIGINT and SIGTERM handlers; the future resolves when one arrives, and one
+/// more after that notifies `abandon`.
+fn termination(abandon: Arc<Notify>) -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+    async fn next(interrupt: &mut Signal, terminate: &mut Signal) {
         tokio::select! {
             _ = interrupt.recv() => tracing::info!("interrupted"),
             _ = terminate.recv() => tracing::info!("terminated"),
         }
+    }
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        next(&mut interrupt, &mut terminate).await;
+        tokio::spawn(async move {
+            next(&mut interrupt, &mut terminate).await;
+            abandon.notify_one();
+        });
     })
 }
 
-/// `crabrandr daemon`: serves on `socket` in the foreground until SIGINT or SIGTERM, applying
+/// `crabrandr daemon`: serves on `socket` in the foreground until SIGINT or SIGTERM (a
+/// second one cuts short the wait for a running apply), applying
 /// layouts to the display `display` connects to, and the profile of each setup it sees
 /// ([`MatchLoop`]).
 pub fn run(socket: &Path, display: DisplayConfig, matching: MatchConfig) -> anyhow::Result<()> {
@@ -810,8 +860,10 @@ pub fn run(socket: &Path, display: DisplayConfig, matching: MatchConfig) -> anyh
         .enable_all()
         .build()?;
     let stopped = runtime.block_on(async {
-        let shutdown = termination()?;
-        let server = Server::bind(socket)?;
+        let abandon = Arc::new(Notify::new());
+        let shutdown = termination(abandon.clone())?;
+        let mut server = Server::bind(socket)?;
+        server.abandon = abandon;
         let stopped = run_server(server, Some(display), Some(matching), shutdown, |_| {}).await?;
         anyhow::Ok(stopped)
     })?;

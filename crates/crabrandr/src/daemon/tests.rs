@@ -1587,6 +1587,58 @@ fn a_stopping_daemon_keeps_its_lock_until_the_running_apply_has_ended() {
 }
 
 #[test]
+fn a_stopping_daemon_closes_a_subscriber_while_the_apply_is_still_running() {
+    let tmp = TempDir::new();
+    let display = laptop_only();
+    let (gate, reached, open) = gate();
+    let config = gated_config(&tmp, &display, gate);
+    let mut daemon = TestDaemon::start_with_display(&tmp.socket(), config).unwrap();
+    let mut subscriber = Raw::connect(&tmp.socket());
+    subscriber.hello();
+    call(&mut subscriber, 2, "subscribe");
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    raw.send_line(&apply_request(2).to_string());
+    reached.recv_timeout(HANG_GUARD).expect("no apply started");
+
+    daemon.begin_stop();
+    // The end of the stream, with no event before it, and none can follow it.
+    assert_eq!(subscriber.recv_raw(), None);
+    assert_eq!(daemon.events.subscribers(), 0);
+    assert!(!daemon.stopped(), "stopped with the apply under way");
+
+    open.send(()).unwrap();
+    daemon.stop();
+}
+
+#[test]
+fn a_second_signal_abandons_the_apply_without_waiting() {
+    let tmp = TempDir::new();
+    let display = laptop_only();
+    let (gate, reached, _open) = gate();
+    let config = gated_config(&tmp, &display, gate);
+    // A wait longer than the hang guard: only the second signal can end it in time.
+    let mut daemon =
+        TestDaemon::start_with_shutdown_wait(&tmp.socket(), config, HANG_GUARD * 10).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    raw.send_line(&apply_request(2).to_string());
+    reached.recv_timeout(HANG_GUARD).expect("no apply started");
+
+    daemon.begin_stop();
+    assert!(raw.recv_raw().is_none());
+    assert!(!daemon.stopped(), "stopped with the apply under way");
+    daemon.abandon.notify_one();
+    daemon.stop();
+    assert!(display.applied().is_empty());
+    assert!(journal(&tmp).exists(), "the abandoned apply has no record");
+    assert!(matches!(
+        TestDaemon::start(&tmp.socket()),
+        Err(StartError::AlreadyRunning(_))
+    ));
+}
+
+#[test]
 fn a_hanging_apply_is_abandoned_and_leaves_its_record_and_the_lock() {
     let tmp = TempDir::new();
     let display = laptop_only();

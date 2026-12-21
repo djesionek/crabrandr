@@ -91,6 +91,15 @@ fn a_second_daemon_is_not_restarted_and_not_reported_as_failed() {
 }
 
 #[test]
+fn unit_gives_a_stopping_daemon_longer_than_it_waits_for_an_apply() {
+    let settings = parse(UNIT);
+    let stop: u64 = value(&settings, "Service", "TimeoutStopSec")
+        .parse()
+        .expect("TimeoutStopSec in seconds");
+    assert!(stop > crabrandr::daemon::SHUTDOWN_WAIT.as_secs(), "{stop}");
+}
+
+#[test]
 fn unit_is_wanted_by_the_graphical_session() {
     let settings = parse(UNIT);
     assert_eq!(
