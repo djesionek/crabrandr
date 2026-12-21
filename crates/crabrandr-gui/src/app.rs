@@ -290,6 +290,21 @@ impl App {
                 let dialog = Dialog::new("Not taken back", vec![line.to_owned(), why]);
                 (line.to_owned(), Some(dialog), true)
             }
+            Ended::RevertPending(why) => {
+                let line = "The connection to the display was lost while taking the layout \
+                            back: what the screen shows is unknown.";
+                let dialog = Dialog::new(
+                    "Not taken back",
+                    vec![
+                        line.to_owned(),
+                        why,
+                        "The layout from before is restored at the next apply or when the \
+                         crabrandr daemon starts."
+                            .to_owned(),
+                    ],
+                );
+                (line.to_owned(), Some(dialog), true)
+            }
             Ended::Unknown => {
                 let line = "The daemon ended the trial in a way this version does not know: \
                             whether the layout was kept or taken back is unknown.";
@@ -302,7 +317,7 @@ impl App {
                 let dialog = Dialog::new(
                     "Trial lost",
                     vec![
-                        format!("The connection to the daemon failed during the trial: {why}"),
+                        format!("The trial could not be followed to its end: {why}"),
                         line.to_owned(),
                         status.to_owned(),
                     ],
@@ -310,11 +325,28 @@ impl App {
                 (line.to_owned(), Some(dialog), true)
             }
         };
+        // What a running trial needed saying does not outlast it.
+        self.outcome.retain(|note| note != trial::NO_DAEMON_NOTE);
         self.outcome.push(line);
-        if dialog.is_some() {
-            self.dialog = dialog;
+        if let Some(dialog) = dialog {
+            self.show(dialog);
         }
         reload
+    }
+
+    /// Opens `dialog`, or adds its lines to the one open: the answer to a request and the
+    /// end of the trial may come in either order, and neither may hide the other.
+    fn show(&mut self, dialog: Dialog) {
+        match &mut self.dialog {
+            Some(open) => {
+                for line in dialog.lines {
+                    if !open.lines.contains(&line) {
+                        open.lines.push(line);
+                    }
+                }
+            }
+            None => self.dialog = Some(dialog),
+        }
     }
 
     fn ask(&mut self, ask: Ask) -> Effect {
@@ -339,7 +371,7 @@ impl App {
                     Ask::Keep => "Not kept",
                     Ask::TakeBack => "Not taken back",
                 };
-                self.dialog = Some(Dialog::new(title, failure.lines()));
+                self.show(Dialog::new(title, failure.lines()));
             }
         }
         // A request that failed while the trial goes on can be made again.

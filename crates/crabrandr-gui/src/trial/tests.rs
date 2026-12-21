@@ -130,7 +130,10 @@ async fn in_process_taking_back_brings_the_layout_before_back() {
     let h = quiet();
     let mut updates = start_on(&h);
     let (control, _, timeout_secs, warnings) = started(next(&mut updates).await);
-    assert_eq!((timeout_secs, warnings), (15, Vec::<String>::new()));
+    assert_eq!(
+        (timeout_secs, warnings),
+        (15, vec![NO_DAEMON_NOTE.to_owned()])
+    );
     assert_eq!(shown_at(&h), 100);
 
     assert_eq!(control.revert(), Ok(Vec::new()));
@@ -214,6 +217,87 @@ async fn in_process_a_revert_that_fails_is_never_reported_as_taken_back() {
         other => panic!("{other:?}"),
     }
     assert_eq!(shown_at(&h), 100);
+}
+
+#[tokio::test]
+async fn in_process_a_revert_that_loses_the_display_leaves_the_screen_unknown() {
+    let h = quiet();
+    let mut updates = start_on(&h);
+    let (control, ..) = started(next(&mut updates).await);
+    h.display
+        .drop_connection_at(Step::on(ConnectorName::new("DP-1"), ApplyStep::Configure));
+
+    let lines = control.revert().unwrap_err().lines();
+
+    assert_eq!(
+        lines[1..],
+        [
+            "Output: unknown",
+            "Step: unknown",
+            "The connection to the display was lost: what the screen shows is unknown.",
+        ]
+    );
+    // Not "still shown": nobody knows, and the record stays for the next recovery.
+    assert!(matches!(
+        ended(next(&mut updates).await),
+        Ended::RevertPending(_)
+    ));
+    let record = h
+        .session
+        .state_dir
+        .join(crabrandr_core::recovery::JOURNAL_FILE);
+    assert!(record.exists(), "the record of the trial is gone");
+}
+
+#[test]
+fn only_a_refused_layout_is_said_to_have_failed_before_the_first_step() {
+    let failure = |rollback| {
+        Failure {
+            message: "no".to_owned(),
+            detail: Some(ApplyFailure {
+                rollback,
+                ..ApplyFailure::REFUSED
+            }),
+        }
+        .lines()
+    };
+    assert_eq!(
+        failure(Rollback::NotNeeded)[1..3],
+        [
+            "Output: none, the failure belongs to no single output",
+            "Step: none, the layout was refused before the first step",
+        ]
+    );
+    for rollback in [Rollback::Unknown, Rollback::Failed, Rollback::Succeeded] {
+        assert_eq!(
+            failure(rollback)[1..3],
+            ["Output: unknown", "Step: unknown"],
+            "{rollback:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_trial_whose_thread_panics_still_ends() {
+    let h = quiet();
+    let mut session = session_of(&h);
+    let (seen, layout) = edited(&session);
+    // The monitors are read again first; the apply's own connection panics.
+    let display = h.display.clone();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    session.connect = Box::new(move || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            panic!("a bug in the backend");
+        }
+        Ok(Box::new(display.backend()))
+    });
+    let mut updates = Box::pin(start(Arc::new(session), seen, layout));
+
+    assert_eq!(
+        ended(next(&mut updates).await),
+        Ended::Lost(STOPPED.to_owned())
+    );
+    assert_eq!(shown_at(&h), 0);
 }
 
 #[tokio::test]

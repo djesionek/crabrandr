@@ -22,9 +22,12 @@
 //! hangs. Dropping the last [`Control`], as unwinding after a panic does, takes the trial
 //! back and waits for that. A process killed outright leaves the engine's record of the
 //! trial, and the next apply in this process or the next daemon start takes it back
-//! (SPEC §7 case 11).
+//! (SPEC §7 case 11); the window says so while the trial runs ([`NO_DAEMON_NOTE`]). So
+//! does a take-back that loses the connection to the display ([`Ended::RevertPending`]).
+//! A panic on the trial's thread ends the stream with [`Ended::Lost`].
 
 use std::{
+    panic::{self, AssertUnwindSafe},
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -37,7 +40,10 @@ use crabrandr::{
     },
     protocol::{ApplyFailure, Event, Rollback, Target, TrialOutcome},
 };
-use crabrandr_core::model::Layout;
+use crabrandr_core::{
+    backend::{ApplyError, BackendError},
+    model::Layout,
+};
 use iced::futures::{Stream, channel::mpsc as stream};
 
 use crate::{
@@ -51,6 +57,13 @@ pub const MAX_TIMEOUT_SECS: u32 = 180;
 /// How long the connection that follows a trial waits for the daemon's next event. A
 /// revert may stay pending while the display cannot be reached, so this is long.
 const WATCH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Why a trial ended as [`Ended::Lost`] when its thread panicked.
+const STOPPED: &str = "the trial stopped unexpectedly";
+
+/// Shown while a trial runs in this process (R-GUI-6).
+pub const NO_DAEMON_NOTE: &str = "No daemon runs: if this window is killed, the layout stays \
+                                  until crabrandr runs again.";
 
 /// Why something was not done, as the dialog shows it (R-Q-6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,13 +114,22 @@ impl Failure {
     pub fn lines(&self) -> Vec<String> {
         let mut lines = vec![self.message.clone()];
         if let Some(detail) = &self.detail {
+            // Only a layout refused before anything changed failed before the first step;
+            // after a lost connection where it failed is not known.
+            let refused = detail.rollback == Rollback::NotNeeded;
             lines.push(match &detail.output {
                 Some(output) => format!("Output: {output}"),
-                None => "Output: none, the failure belongs to no single output".to_owned(),
+                None if refused => {
+                    "Output: none, the failure belongs to no single output".to_owned()
+                }
+                None => "Output: unknown".to_owned(),
             });
             lines.push(match &detail.step {
                 Some(step) => format!("Step: {step}"),
-                None => "Step: none, the layout was refused before the first step".to_owned(),
+                None if refused => {
+                    "Step: none, the layout was refused before the first step".to_owned()
+                }
+                None => "Step: unknown".to_owned(),
             });
             lines.push(
                 match detail.rollback {
@@ -141,9 +163,15 @@ pub enum Ended {
     TimedOut,
     /// It was to be taken back, but its layout is still shown, unsaved; why.
     RevertFailed(String),
+    /// In this process: the connection to the display was lost while the layout was being
+    /// taken back, so what the screen shows is unknown; why. The engine's record of the
+    /// trial stays, and the next apply in this process or the next daemon start takes it
+    /// back (SPEC §7 case 11).
+    RevertPending(String),
     /// The daemon ended the trial with an outcome this build does not know.
     Unknown,
-    /// The connection that followed the trial failed before it ended; why.
+    /// The trial could not be followed to its end: the connection that followed it
+    /// failed, or the thread that ran it stopped; why.
     Lost(String),
 }
 
@@ -316,7 +344,13 @@ pub fn start(
     layout: Layout,
 ) -> impl Stream<Item = Update> + Send + 'static {
     let (out, updates) = stream::unbounded();
-    thread::spawn(move || run(&session, &seen, layout, &out));
+    thread::spawn(move || {
+        // A panic here must still end the trial for the window, or it waits for ever.
+        let ran = panic::catch_unwind(AssertUnwindSafe(|| run(&session, &seen, layout, &out)));
+        if ran.is_err() {
+            send(&out, Update::Ended(Ended::Lost(STOPPED.to_owned())));
+        }
+    });
     updates
 }
 
@@ -458,6 +492,8 @@ fn in_process(session: &Session, layout: Layout, timeout_secs: u32, out: &Out) {
         Ok(started) => started.deadline,
         Err(error) => return refused(Failure::of_engine(&error)),
     };
+    let mut warnings = warnings;
+    warnings.push(NO_DAEMON_NOTE.to_owned());
     let (commands, received) = mpsc::channel();
     let (done, finished) = mpsc::channel::<()>();
     send(
@@ -529,6 +565,16 @@ fn settle(result: Result<TrialEnd, EngineError>, over: bool) -> (Answer, Option<
         Err(error @ EngineError::Save(_)) => {
             (Err(Failure::of_engine(&error)), Some(Ended::Confirmed))
         }
+        // The screen is unknown and the record stays for the next recovery.
+        Err(
+            error @ EngineError::Apply {
+                error: ApplyError::Backend(BackendError::ConnectionLost(_)),
+                ..
+            },
+        ) if over => (
+            Err(Failure::of_engine(&error)),
+            Some(Ended::RevertPending(error_message(&error))),
+        ),
         Err(error) if over => (
             Err(Failure::of_engine(&error)),
             Some(Ended::RevertFailed(error_message(&error))),

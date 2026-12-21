@@ -136,6 +136,24 @@ fn the_countdown_is_the_one_of_the_trial() {
 }
 
 #[test]
+fn without_a_daemon_the_window_says_a_kill_leaves_the_layout_while_the_trial_runs() {
+    let note = crate::trial::NO_DAEMON_NOTE.to_owned();
+    let mut app = loaded();
+    app.update(Message::Apply);
+    app.update(Message::Trial(Update::Started {
+        control: Control::ended(),
+        deadline: Instant::now() + Duration::from_secs(15),
+        timeout_secs: 15,
+        warnings: vec![note.clone()],
+    }));
+    assert!(app.notes().contains(&note), "{:?}", app.notes());
+
+    app.update(Message::Trial(Update::Ended(Ended::Reverted)));
+
+    assert!(!app.notes().contains(&note), "{:?}", app.notes());
+}
+
+#[test]
 fn escape_takes_the_trial_back_at_once_and_only_once() {
     let mut app = loaded();
     running(&mut app, Instant::now() + Duration::from_secs(15));
@@ -286,8 +304,13 @@ fn an_end_other_than_taken_back_is_never_shown_as_one() {
         (
             Ended::Lost("the daemon closed the connection".to_owned()),
             "Trial lost",
-            "The connection to the daemon failed during the trial: the daemon closed the \
-             connection",
+            "The trial could not be followed to its end: the daemon closed the connection",
+        ),
+        (
+            Ended::RevertPending("the connection to the display was lost".to_owned()),
+            "Not taken back",
+            "The connection to the display was lost while taking the layout back: what the \
+             screen shows is unknown.",
         ),
     ] {
         let (notes, dialog, reload, _) = after(ended.clone());
@@ -303,7 +326,49 @@ fn an_end_other_than_taken_back_is_never_shown_as_one() {
         ] {
             assert!(!said.contains(claim), "{ended:?} said {said:?}");
         }
+        // Lost on the way back: nobody knows what the screen shows.
+        if matches!(ended, Ended::RevertPending(_)) {
+            assert!(!said.contains("still shown"), "{said:?}");
+        }
         assert!(reload, "{ended:?}");
+    }
+}
+
+#[test]
+fn the_answer_and_the_end_of_a_trial_never_hide_each_other() {
+    let failure = Failure {
+        message: "step 'configure' failed on DP-1: gone".to_owned(),
+        detail: Some(ApplyFailure {
+            output: Some("DP-1".to_owned()),
+            step: Some("configure".to_owned()),
+            rollback: Rollback::Failed,
+        }),
+    };
+    let answered = Message::Answered(Ask::TakeBack, Err(failure.clone()));
+    let ended = || {
+        Message::Trial(Update::Ended(Ended::RevertFailed(
+            "DP-1 is gone".to_owned(),
+        )))
+    };
+    for answer_first in [true, false] {
+        let mut app = loaded();
+        running(&mut app, Instant::now() + Duration::from_secs(15));
+        app.update(Message::Ask(Ask::TakeBack));
+        if answer_first {
+            app.update(answered.clone());
+            app.update(ended());
+        } else {
+            app.update(ended());
+            app.update(answered.clone());
+        }
+
+        let lines = &app.dialog().unwrap().lines;
+        for line in failure.lines().iter().chain([&"DP-1 is gone".to_owned()]) {
+            assert!(
+                lines.contains(line),
+                "{answer_first}: {line:?} lost: {lines:?}"
+            );
+        }
     }
 }
 
