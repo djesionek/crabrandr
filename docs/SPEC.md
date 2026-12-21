@@ -108,7 +108,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   offered by the panel at hand (R-PROF-8), its preferred mode is used when a saved profile is
   applied; an unbound layout, a preset or the editor's layout gets no such replacement. The
   profile is not changed, also where it is saved again, and the user is told: a warning of
-  the apply or the confirmed trial, and a line in the log. In the preferred mode's size
+  the apply or the confirmed trial, a line in the log, and for the daemon's own apply a
+  desktop notification. In the preferred mode's size
   (after rotation and scale) the outputs wholly right of the panel move by the difference in
   width and those wholly below it by the difference in height. If that would add an overlap,
   part outputs that shared an edge or mirrored each other, or change the space between

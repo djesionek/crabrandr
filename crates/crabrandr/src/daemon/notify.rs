@@ -7,6 +7,9 @@
 //! could not be taken back. What a client asked for is answered to the client, and an
 //! unreachable display is only logged.
 //!
+//! One thing that is no failure is told too: an automatic apply that used the internal
+//! panel's preferred mode in place of the profile's (R-PROF-1), every time.
+//!
 //! Each cause is told once: the same failure of the same profile on the same setup again is
 //! not, until that setup has got its layout, by the daemon or by a client. A notice that
 //! surely was not shown does not count as told.
@@ -33,7 +36,7 @@ use zbus::{Connection, Variant, connection};
 use super::applies::connection_lost;
 use crate::{
     client::error_message,
-    engine::{EngineError, MatchAttempt, Matched, NoLayout},
+    engine::{EngineError, MatchAttempt, Matched, NoLayout, RecordProblem},
     protocol::ApplyFailure,
 };
 
@@ -136,6 +139,18 @@ impl Notices {
             .and_then(|seen| seen.profile.as_deref())
             .or(named);
         let mut told = lock(&inner.told);
+
+        if let Ok(Matched::Applied { applied, .. }) = &attempt.result {
+            for problem in &applied.problems {
+                if let RecordProblem::PanelMode(message) = problem {
+                    inner.send(Notice {
+                        summary: "Another panel mode was used".to_owned(),
+                        body: message.clone(),
+                        cause: None,
+                    });
+                }
+            }
+        }
 
         if let Some(error) = &attempt.unavailable {
             let notice = not_applied(profile, error_message(error));
