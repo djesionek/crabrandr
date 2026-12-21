@@ -248,17 +248,32 @@ impl Session {
         }
     }
 
+    /// Runs `program` to the end, within [`HANG_GUARD`]; it is killed and the test fails
+    /// when it takes longer.
     fn run(&self, program: &str, args: &[&str]) {
-        let output = command(&self.tmp.0, program)
+        let mut child = command(&self.tmp.0, program)
             .args(args)
             .env("DISPLAY", &self.display)
-            .output()
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap_or_else(|error| panic!("cannot run {program}: {error}"));
-        assert!(
-            output.status.success(),
-            "{program} {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let deadline = Instant::now() + HANG_GUARD;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{program} {args:?} did not finish within {HANG_GUARD:?}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+        }
+        assert!(status.success(), "{program} {args:?}: {stderr}");
     }
 
     fn i3_command(&mut self, command: &str) {
@@ -457,6 +472,17 @@ fn an_output_change_is_followed_by_a_restore() {
     wait_for("the snapshot after the restore", &before, || {
         session.snapshot()
     });
+
+    // The snapshot above equals what it was before the restore, so it proves nothing by
+    // itself. A move after the restore has to be recorded: the snapshot changes.
+    session.i3_command(&format!("[id={first}] move container to workspace 3"));
+    let moved = session.arrangement();
+    assert_ne!(moved, before);
+    wait_for(
+        "the snapshot to record a move after the restore",
+        &moved,
+        || session.snapshot(),
+    );
 }
 
 #[test]

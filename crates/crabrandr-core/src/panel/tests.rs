@@ -324,3 +324,50 @@ fn a_preferred_mode_the_panel_does_not_offer_is_not_used() {
     assert_eq!(use_preferred_modes(&[panel], &mut target), Ok(Vec::new()));
     assert_eq!(target, stored);
 }
+
+#[test]
+fn every_output_beyond_an_edge_moves_when_that_keeps_the_arrangement() {
+    // DP-2 is right of the panel but in another row, so it could stay; nothing ties it to
+    // an output that stays, so it moves with the rest (first rule).
+    for (panel, right) in [(mode(2560, 1600), 2560), (mode(1366, 768), 1366)] {
+        let fitted = fit(
+            panel,
+            &[
+                ("DP-2", at(1920, 0, 1920, 1080)),
+                ("eDP-1", at(0, 1080, 1920, 1080)),
+            ],
+        );
+        assert_eq!(
+            fitted,
+            Ok(positions(&[("DP-2", right, 0), ("eDP-1", 0, 1080)]))
+        );
+    }
+}
+
+#[test]
+fn only_outputs_level_with_the_panel_move_along_both_axes_as_a_last_resort() {
+    // DP-2 stays next to DP-1 above the panel, and DP-4 stays under DP-3 beside it, so
+    // neither axis can move every output: only DP-5, level with the panel's row, moves.
+    let fitted = fit(
+        mode(2560, 1600),
+        &[
+            ("DP-1", at(0, 0, 1920, 1080)),
+            ("DP-2", at(1920, 0, 1920, 1080)),
+            ("DP-3", at(-1920, 1080, 1920, 1080)),
+            ("DP-4", at(-1920, 2160, 1920, 1080)),
+            ("DP-5", at(1920, 1080, 1920, 1080)),
+            ("eDP-1", at(0, 1080, 1920, 1080)),
+        ],
+    );
+    assert_eq!(
+        fitted,
+        Ok(positions(&[
+            ("DP-1", 0, 0),
+            ("DP-2", 1920, 0),
+            ("DP-3", -1920, 1080),
+            ("DP-4", -1920, 2160),
+            ("DP-5", 2560, 1080),
+            ("eDP-1", 0, 1080),
+        ]))
+    );
+}

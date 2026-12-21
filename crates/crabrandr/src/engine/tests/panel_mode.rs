@@ -170,6 +170,12 @@ fn a_trial_is_compared_and_reverted_as_resolved_and_warns_when_confirmed() {
     let before = f.profiles();
     let started = f.trial(desk()).unwrap();
     assert_eq!(started.layout, extended_resolved());
+    // The replaced mode is reported when the trial starts, not only when it is confirmed.
+    let [replaced] = &started.panel_modes[..] else {
+        panic!("{:?}", started.panel_modes);
+    };
+    assert_eq!(replaced.output.as_str(), "eDP-1");
+    assert_eq!(replaced.stored, mode(2560, 1440).into());
     let record = ApplyJournal::new(f.dir.path().join("state"))
         .read()
         .unwrap()

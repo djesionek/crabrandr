@@ -73,7 +73,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Ignored by default, as it needs the programs above.
+      # Ignored by default, as it needs the programs above. `--include-ignored`, not
+      # `--ignored`: the latter would pass with zero tests if the attribute were removed.
       - name: Integration test
         run: cargo test -p crabrandr --test xvfb_i3 -- --include-ignored
 
