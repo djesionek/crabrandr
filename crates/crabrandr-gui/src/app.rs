@@ -19,7 +19,8 @@
 //!
 //! The Profiles button shows the saved profiles ([`profiles`]) in place of the editor.
 //! Applying one from there is a trial as above, for the monitors the editor shows. The
-//! list is read when it is opened, after each change to it and after each trial.
+//! list is read when it is opened, after each change to it and after a trial that may have
+//! changed it.
 //!
 //! [`App::update`] decides what a message does and answers with an [`Effect`]; nothing else
 //! applies anything.
@@ -344,13 +345,12 @@ impl App {
             Update::Ended(ended) => {
                 self.trial = Trial::None;
                 let reload = self.ended(ended);
-                if !self.closing {
+                if !self.closing && reload {
                     // A kept trial may have saved a profile or changed which one is used.
-                    return match (reload, self.listing) {
-                        (true, true) => Effect::ReloadAll,
-                        (true, false) => Effect::Reload,
-                        (false, true) => Effect::List,
-                        (false, false) => Effect::Nothing,
+                    return if self.listing {
+                        Effect::ReloadAll
+                    } else {
+                        Effect::Reload
                     };
                 }
             }
