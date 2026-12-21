@@ -11,6 +11,8 @@
 //!
 //! # When it looks
 //!
+//! A lid change ([`watch_lid`](super::watch_lid)) is debounced with the display's changes.
+//!
 //! - At start, and after every new subscription (a lost connection was restored): whatever
 //!   the setup is, its profile is applied unless shown.
 //! - After a settled burst that holds a monitor plugged in or out: likewise, as the monitor
@@ -84,7 +86,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::{Applies, AutoApplyError, Automatic, Events};
+use super::{Applies, AutoApplyError, Automatic, Events, LidChanges, lid};
 use crate::engine::{EngineError, Matched, NoLayout};
 
 /// The loop's name on the event hub.
@@ -104,6 +106,8 @@ const FORWARD_CHECK: Duration = Duration::from_millis(250);
 pub struct MatchConfig {
     /// The quiet period that ends a burst of changes (`debounce_ms`).
     pub debounce: Duration,
+    /// The lid's changes ([`watch_lid`](super::watch_lid)); `None` when it is not watched.
+    pub lid: Option<LidChanges>,
 }
 
 /// One item of the display's changes: an event, or the error that ends them.
@@ -357,6 +361,12 @@ impl MatchLoop {
                         break;
                     }
                 },
+                () = lid::changed(&mut self.config.lid) => {
+                    // A setup change like any other (R-PROF-3): the look compares
+                    // fingerprints, which now hold the new lid state.
+                    self.applies.wm().setup_changed();
+                    debouncer.event(Instant::now().into_std());
+                }
                 () = sleep_until(deadline), if deadline.is_some() => {
                     if debouncer.poll(Instant::now().into_std()) {
                         let settled = if plugged { Due::Always } else { Due::IfSetupChanged };

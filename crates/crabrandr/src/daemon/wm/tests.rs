@@ -310,7 +310,10 @@ impl Daemon {
         });
         let pause = PauseState::in_memory(events.clone());
         let applies = Applies::start(config, events.clone(), pause.clone()).await;
-        let matching = MatchConfig { debounce: DEBOUNCE };
+        let matching = MatchConfig {
+            debounce: DEBOUNCE,
+            lid: None,
+        };
         let (looks, _) = mpsc::unbounded_channel();
         tokio::spawn(
             MatchLoop::new(applies.clone(), events.clone(), matching)

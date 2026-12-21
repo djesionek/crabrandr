@@ -127,7 +127,11 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   `lid_aware = false`. When the lid state cannot be read (no logind), it is treated as
   "no lid", so the fingerprint uses `none`; tools report the lid as `unknown`.
   Lid state is not RandR data; it is read from logind, and a lid change counts as a setup
-  change even when no RandR event accompanies it.
+  change even when no RandR event accompanies it. The daemon hears of it from logind's
+  change signal, debounced like a RandR event (R-X11-4), and does not poll. logind sends
+  that signal from systemd 256 on: with an older one, a lid change that comes with no RandR
+  event is seen only at the next look at the setup. With `lid_aware = false` the lid is not
+  watched.
 - **R-PROF-4** A profile stores its layout by monitor identity, not connector name, and is
   resolved to connector names when applied.
 - **R-PROF-5** Profiles are TOML files in `$XDG_CONFIG_HOME/crabrandr/profiles/`, one per
