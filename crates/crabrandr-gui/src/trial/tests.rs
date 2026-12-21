@@ -880,8 +880,11 @@ async fn through_the_daemon_a_lost_connection_is_not_taken_for_an_end() {
 
     daemon.drop_subscribers();
 
-    let end = ended(next(&mut updates).await);
-    assert!(matches!(end, Ended::Lost(_)), "{end:?}");
+    match ended(next(&mut updates).await) {
+        // What a daemon that stopped does with the trial is said (R-DMN-8).
+        Ended::Lost(why) => assert!(why.ends_with(DAEMON_GONE), "{why}"),
+        end => panic!("{end:?}"),
+    }
 }
 
 #[test]

@@ -67,6 +67,11 @@ const WATCH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Why a trial ended as [`Ended::Lost`] when its thread panicked.
 const STOPPED: &str = "the trial stopped unexpectedly";
 
+/// Said when the daemon's events stop during a trial: what a daemon that stopped did with
+/// it (R-DMN-8, SPEC §7 case 11).
+const DAEMON_GONE: &str = "if the daemon stopped, it takes back a trial that was not kept, \
+                           before it exits or else at its next start";
+
 /// Shown while a trial runs in this process (R-GUI-6).
 pub const NO_DAEMON_NOTE: &str = "No daemon runs: if this window is killed, the layout stays \
                                   until crabrandr runs again.";
@@ -470,7 +475,7 @@ fn wait_for_end(watcher: &mut Client) -> Ended {
                 };
             }
             Ok(_) => {}
-            Err(error) => return Ended::Lost(format!("{error:#}")),
+            Err(error) => return Ended::Lost(format!("{error:#}; {DAEMON_GONE}")),
         }
     }
 }
