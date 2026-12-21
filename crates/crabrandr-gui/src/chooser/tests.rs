@@ -1,0 +1,846 @@
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use crabrandr::protocol::{Call, Target};
+use crabrandr_core::store::match_profile;
+use crabrandr_core::{
+    backend::fake::FakeDisplay,
+    model::{
+        Connection, ConnectorName, Fingerprint, Layout, Mode, Output, OutputConfig, OutputSettings,
+        Position, Profile,
+    },
+};
+use iced::{Color, Font, Pixels, Rectangle, futures::StreamExt, keyboard::Modifiers, mouse};
+use iced_core::{
+    layout::Limits,
+    renderer::{Headless, Style},
+    widget::Tree,
+};
+use iced_futures::{boxed_stream, subscription};
+use iced_runtime::Action;
+
+use super::*;
+use crate::session::tests::{Harness, TempDir, fake_daemon, harness};
+
+const HD: Mode = Mode {
+    width: 1920,
+    height: 1080,
+    refresh: None,
+    interlaced: false,
+};
+
+fn output(connector: &str, x: i32) -> Output {
+    Output {
+        connector: ConnectorName::new(connector),
+        connection: Connection::Connected,
+        modes: vec![HD],
+        preferred_mode: Some(HD),
+        current: OutputConfig::Enabled(OutputSettings {
+            mode: HD.into(),
+            position: Position { x, y: 0 },
+            rotation: Default::default(),
+            reflection: Default::default(),
+            scale: Default::default(),
+            primary: x == 0,
+        }),
+        edid: None,
+    }
+}
+
+/// A panel and a monitor, mirrored, on a fake display.
+struct Docked {
+    harness: Harness,
+    display: FakeDisplay,
+}
+
+fn docked() -> Docked {
+    let mut harness = harness();
+    let display = FakeDisplay::new([output("eDP-1", 0), output("DP-1", 0)]);
+    let backend = display.clone();
+    harness.session.connect = Box::new(move || Ok(Box::new(backend.backend())));
+    Docked { harness, display }
+}
+
+impl Docked {
+    /// Saves a profile called `name` for the connected setup, or for another one.
+    fn profile(&self, name: &str, this_setup: bool) {
+        self.profile_of(name, this_setup, Preset::ExtendRight);
+    }
+
+    fn profile_of(&self, name: &str, this_setup: bool, preset: Preset) {
+        let current = current(&self.harness.session).unwrap();
+        let fingerprint = if this_setup {
+            current.fingerprint.fingerprint.clone()
+        } else {
+            Fingerprint::new("0".repeat(64))
+        };
+        let layout = generate(preset, &current.preset_monitors(), None).unwrap();
+        let profile = Profile {
+            name: name.to_owned(),
+            fingerprint,
+            layout,
+            hooks: Default::default(),
+        };
+        ProfileStore::new(&self.harness.session.store_root)
+            .profiles()
+            .create(profile)
+            .unwrap();
+    }
+}
+
+/// The names of the saved profiles and their layouts.
+fn saved(root: &Path) -> Vec<(String, Layout)> {
+    ProfileStore::new(root)
+        .profiles()
+        .list()
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|stored| (stored.value.name, stored.value.layout))
+        .collect()
+}
+
+fn presets(list: &[Preset]) -> impl Iterator<Item = Item> + '_ {
+    list.iter().copied().map(Item::Preset)
+}
+
+fn expected(profiles: &[&str]) -> Vec<Item> {
+    profiles
+        .iter()
+        .map(|name| Item::Profile((*name).to_owned()))
+        .chain(presets(&Preset::ALL))
+        .chain([Item::Editor])
+        .collect()
+}
+
+#[test]
+fn without_a_matching_profile_the_presets_and_the_editor_are_listed() {
+    let d = docked();
+    d.profile("elsewhere", false);
+    let choices = choices(&d.harness.session).unwrap();
+    assert_eq!(choices.items, expected(&[]));
+    assert!(choices.notices.is_empty());
+}
+
+#[test]
+fn a_matching_profile_comes_first() {
+    let d = docked();
+    d.profile("desk", true);
+    d.profile("elsewhere", false);
+    assert_eq!(
+        choices(&d.harness.session).unwrap().items,
+        expected(&["desk"])
+    );
+}
+
+#[test]
+fn several_matching_profiles_are_listed_by_name() {
+    let d = docked();
+    d.profile("work", true);
+    d.profile("desk", true);
+    d.profile("elsewhere", false);
+    assert_eq!(
+        choices(&d.harness.session).unwrap().items,
+        expected(&["desk", "work"])
+    );
+}
+
+#[test]
+fn presets_that_do_not_apply_to_the_setup_are_left_out() {
+    let mut h = harness();
+    let display = FakeDisplay::new([output("eDP-1", 0)]);
+    h.session.connect = Box::new(move || Ok(Box::new(display.backend())));
+    let items = choices(&h.session).unwrap().items;
+    assert!(!items.contains(&Item::Preset(Preset::ExternalOnly)));
+    assert!(items.contains(&Item::Preset(Preset::InternalOnly)));
+}
+
+#[test]
+fn an_unreadable_profile_file_is_named() {
+    let d = docked();
+    d.profile("desk", true);
+    let dir = d.harness.session.store_root.join("profiles");
+    std::fs::write(dir.join("broken.toml"), "name = ").unwrap();
+    let choices = choices(&d.harness.session).unwrap();
+    assert_eq!(choices.items, expected(&["desk"]));
+    assert_eq!(
+        choices.notices,
+        ["cannot read the profile file broken.toml"]
+    );
+}
+
+#[test]
+fn listing_applies_and_saves_nothing() {
+    let d = docked();
+    choices(&d.harness.session).unwrap();
+    assert!(d.display.applied().is_empty());
+    assert!(saved(&d.harness.session.store_root).is_empty());
+}
+
+fn listed(items: &[Item]) -> Chooser {
+    let mut chooser = Chooser::default();
+    chooser.update(Message::Listed(Ok(Choices {
+        items: items.to_vec(),
+        notices: Vec::new(),
+    })));
+    chooser
+}
+
+fn three() -> Chooser {
+    listed(&[
+        Item::Profile("desk".to_owned()),
+        Item::Preset(Preset::Mirror),
+        Item::Editor,
+    ])
+}
+
+fn press(chooser: &mut Chooser, key: Key) -> Effect {
+    chooser.update(Message::Key(key))
+}
+
+#[test]
+fn arrows_move_the_selection_and_wrap_around() {
+    let mut chooser = three();
+    for (key, index) in [
+        (Key::Down, 1),
+        (Key::Down, 2),
+        (Key::Down, 0),
+        (Key::Up, 2),
+        (Key::Up, 1),
+    ] {
+        assert_eq!(press(&mut chooser, key), Effect::Nothing);
+        assert_eq!(chooser.selected(), Some(&chooser.items()[index]), "{key:?}");
+    }
+}
+
+#[test]
+fn a_number_selects_its_entry_without_applying() {
+    let mut chooser = three();
+    for (number, index) in [(3, 2), (1, 0), (2, 1), (4, 1), (9, 1), (0, 1)] {
+        assert_eq!(press(&mut chooser, Key::Number(number)), Effect::Nothing);
+        assert_eq!(
+            chooser.selected(),
+            Some(&chooser.items()[index]),
+            "{number}"
+        );
+    }
+}
+
+#[test]
+fn enter_takes_the_selected_entry_once() {
+    let mut chooser = three();
+    assert_eq!(
+        press(&mut chooser, Key::Enter),
+        Effect::Apply(Item::Profile("desk".to_owned()))
+    );
+    for key in [Key::Enter, Key::Down, Key::Number(3), Key::Escape] {
+        assert_eq!(press(&mut chooser, key), Effect::Nothing, "{key:?}");
+    }
+    assert_eq!(chooser.update(Message::CloseRequested), Effect::Nothing);
+
+    let mut chooser = three();
+    press(&mut chooser, Key::Number(2));
+    assert_eq!(
+        press(&mut chooser, Key::Enter),
+        Effect::Apply(Item::Preset(Preset::Mirror))
+    );
+
+    let mut chooser = three();
+    press(&mut chooser, Key::Up);
+    assert_eq!(press(&mut chooser, Key::Enter), Effect::OpenEditor);
+}
+
+#[test]
+fn escape_and_closing_close_before_and_after_the_list_arrives() {
+    for mut chooser in [Chooser::default(), three()] {
+        assert_eq!(press(&mut chooser, Key::Escape), Effect::Close);
+        assert_eq!(chooser.update(Message::CloseRequested), Effect::Close);
+    }
+    let mut chooser = Chooser::default();
+    for key in [Key::Enter, Key::Up, Key::Down, Key::Number(1)] {
+        assert_eq!(press(&mut chooser, key), Effect::Nothing, "{key:?}");
+    }
+}
+
+fn arrive(chooser: &mut Chooser) {
+    let items = three().items;
+    chooser.update(Message::Listed(Ok(Choices {
+        items,
+        notices: Vec::new(),
+    })));
+}
+
+#[test]
+fn a_number_typed_while_listing_is_selected_when_the_list_arrives() {
+    let mut chooser = Chooser::default();
+    for key in [Key::Number(3), Key::Number(2), Key::Enter] {
+        assert_eq!(press(&mut chooser, key), Effect::Nothing, "{key:?}");
+    }
+    arrive(&mut chooser);
+    assert_eq!(
+        press(&mut chooser, Key::Enter),
+        Effect::Apply(Item::Preset(Preset::Mirror))
+    );
+}
+
+#[test]
+fn keys_typed_while_listing_are_replayed_in_order_when_the_list_arrives() {
+    let desk = Effect::Apply(Item::Profile("desk".to_owned()));
+    let mirror = Effect::Apply(Item::Preset(Preset::Mirror));
+    for (keys, effect) in [
+        (&[Key::Down][..], mirror.clone()),
+        (&[Key::Up], Effect::OpenEditor),
+        (&[Key::Number(2), Key::Down], Effect::OpenEditor),
+        (&[Key::Down, Key::Down, Key::Up], mirror.clone()),
+        (&[Key::Down, Key::Number(1)], desk.clone()),
+        // Enter is not kept.
+        (&[Key::Down, Key::Enter], mirror),
+        (&[Key::Enter], desk),
+    ] {
+        let mut chooser = Chooser::default();
+        for &key in keys {
+            assert_eq!(press(&mut chooser, key), Effect::Nothing, "{keys:?}");
+        }
+        arrive(&mut chooser);
+        assert_eq!(press(&mut chooser, Key::Enter), effect, "{keys:?}");
+    }
+
+    let mut chooser = Chooser::default();
+    press(&mut chooser, Key::Down);
+    press(&mut chooser, Key::Number(9));
+    arrive(&mut chooser);
+    assert_eq!(press(&mut chooser, Key::Enter), Effect::Nothing);
+}
+
+#[test]
+fn a_number_typed_while_listing_without_an_entry_selects_nothing() {
+    for (key, index) in [(Key::Down, 0), (Key::Up, 2), (Key::Number(2), 1)] {
+        let mut chooser = Chooser::default();
+        press(&mut chooser, Key::Number(4));
+        arrive(&mut chooser);
+        assert_eq!(chooser.selected(), None);
+        assert!(!chooser.screen().lines().iter().any(|l| l.contains('▶')));
+        assert_eq!(press(&mut chooser, Key::Enter), Effect::Nothing);
+        // A number without an entry changes nothing here either.
+        press(&mut chooser, Key::Number(9));
+        assert_eq!(press(&mut chooser, Key::Enter), Effect::Nothing);
+
+        press(&mut chooser, key);
+        assert_eq!(chooser.selected(), Some(&chooser.items()[index]), "{key:?}");
+    }
+}
+
+/// Where the lines of head and foot end up, laid out as in the window but without one.
+fn fixed_lines(chooser: &Chooser) -> Vec<Rectangle> {
+    let window = window_settings().size;
+    let renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let mut view = chooser.view();
+    let mut tree = Tree::new(view.as_widget());
+    let limits = Limits::new(Size::ZERO, window);
+    let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let column = &node.children()[0];
+    let screen = chooser.screen();
+    let lines = column.children();
+    assert_eq!(lines.len(), screen.head.len() + 1 + screen.foot.len());
+    let offset = iced::Vector::new(column.bounds().x, column.bounds().y);
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != screen.head.len())
+        .map(|(_, line)| line.bounds() + offset)
+        .collect()
+}
+
+fn assert_in_view(chooser: &Chooser) {
+    let window = window_settings().size;
+    let lines = fixed_lines(chooser);
+    let height = lines[0].height;
+    for line in lines {
+        assert_eq!(line.height, height, "a line wraps or is squeezed");
+        assert!(line.y + line.height <= window.height, "{line:?}");
+    }
+}
+
+#[test]
+fn long_messages_leave_the_rows_and_the_key_hint_in_the_window() {
+    let long = "cannot apply the layout: ".repeat(200);
+    let items: Vec<Item> = (0..14)
+        .map(|n| Item::Profile(format!("{n} {}", "long name ".repeat(20))))
+        .collect();
+    let mut chooser = Chooser::default();
+    chooser.update(Message::Listed(Ok(Choices {
+        items,
+        notices: vec![long.clone(); 30],
+    })));
+    press(&mut chooser, Key::Up);
+    press(&mut chooser, Key::Enter);
+    assert_eq!(chooser.screen().head.len(), ROWS + 1);
+    assert_in_view(&chooser);
+    chooser.update(Message::Applied(Err(long.clone())));
+    assert_eq!(chooser.screen().head.len(), ROWS);
+    assert_in_view(&chooser);
+
+    press(&mut chooser, Key::Enter);
+    chooser.update(Message::Applied(Ok(outcome(&[long.as_str(); 30]))));
+    assert_eq!(chooser.screen().foot, ["Press Enter or Escape to close."]);
+    assert_in_view(&chooser);
+}
+
+/// The pixels of the window's content, drawn without a window: one row of RGBA after
+/// another.
+fn pixels(chooser: &Chooser) -> Vec<u8> {
+    let window = window_settings().size;
+    let mut renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let mut view = chooser.view();
+    let mut tree = Tree::new(view.as_widget());
+    let limits = Limits::new(Size::ZERO, window);
+    let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    view.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &Theme::Light,
+        &Style {
+            text_color: Color::BLACK,
+        },
+        iced_core::Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &Rectangle::with_size(window),
+    );
+    let size = iced::Size::new(window.width as u32, window.height as u32);
+    renderer.screenshot(size, 1.0, Color::WHITE)
+}
+
+#[test]
+fn long_messages_are_not_drawn_over_the_key_hint() {
+    let warned = |warnings: &[&str]| {
+        let mut chooser = three();
+        press(&mut chooser, Key::Enter);
+        chooser.update(Message::Applied(Ok(outcome(warnings))));
+        chooser
+    };
+    let short = warned(&["a hook failed"]);
+    // One warning which wraps into far more lines than there is room for.
+    let long = warned(&["|gypsy| ".repeat(2000).as_str()]);
+    // From the lower edge of the room for the messages down to the window's.
+    let hint = fixed_lines(&long).pop().unwrap();
+    let row = window_settings().size.width as usize * 4;
+    let below = (hint.y - 5.0).ceil() as usize * row;
+
+    let (short, long) = (pixels(&short), pixels(&long));
+
+    assert!(short[..below] != long[..below], "no text was drawn");
+    assert!(short[below..] == long[below..]);
+}
+
+fn outcome(warnings: &[&str]) -> ApplyOutcome {
+    ApplyOutcome {
+        fingerprint: String::new(),
+        saved: crabrandr::engine::SaveResult::Off,
+        warnings: warnings.iter().map(|w| (*w).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn an_apply_closes_the_popup_unless_there_is_something_to_read() {
+    let mut chooser = three();
+    press(&mut chooser, Key::Enter);
+    assert_eq!(
+        chooser.update(Message::Applied(Ok(outcome(&[])))),
+        Effect::Close
+    );
+
+    for key in [Key::Enter, Key::Escape] {
+        let mut chooser = three();
+        press(&mut chooser, Key::Enter);
+        let message = Message::Applied(Ok(outcome(&["a hook failed"])));
+        assert_eq!(chooser.update(message), Effect::Nothing);
+        assert!(
+            chooser
+                .screen()
+                .lines()
+                .contains(&"a hook failed".to_owned())
+        );
+        assert_eq!(press(&mut chooser, key), Effect::Close, "{key:?}");
+    }
+}
+
+#[test]
+fn a_failed_choice_is_shown_and_another_can_be_made() {
+    for failure in [
+        Message::Applied(Err("no such mode".to_owned())),
+        Message::EditorStarted(Err("no such mode".to_owned())),
+    ] {
+        let mut chooser = three();
+        press(&mut chooser, Key::Enter);
+        assert_eq!(chooser.update(failure), Effect::Nothing);
+        assert_eq!(chooser.screen().body, ["no such mode"]);
+        press(&mut chooser, Key::Down);
+        assert_eq!(
+            press(&mut chooser, Key::Enter),
+            Effect::Apply(Item::Preset(Preset::Mirror))
+        );
+        assert!(
+            !chooser
+                .screen()
+                .lines()
+                .contains(&"no such mode".to_owned())
+        );
+    }
+}
+
+#[test]
+fn a_long_list_scrolls_with_the_selection() {
+    let items: Vec<Item> = (0..14).map(|n| Item::Profile(format!("p{n:02}"))).collect();
+    let mut chooser = listed(&items);
+    assert_eq!(chooser.screen().lines().len(), ROWS);
+    assert_eq!(chooser.screen().lines()[0], "▶ 1  Profile: p00");
+
+    press(&mut chooser, Key::Up);
+    let lines = chooser.screen().lines();
+    assert_eq!(lines.len(), ROWS);
+    assert_eq!(lines[0], "  5  Profile: p04");
+    assert_eq!(lines[ROWS - 1], "▶    Profile: p13");
+}
+
+fn pressed(
+    key: Pressed,
+    modified_key: Pressed,
+    modifiers: Modifiers,
+    repeat: bool,
+) -> keyboard::Event {
+    keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat,
+    }
+}
+
+fn plain(key: Pressed) -> keyboard::Event {
+    pressed(key.clone(), key, Modifiers::empty(), false)
+}
+
+fn character(c: &str) -> Pressed {
+    Pressed::Character(c.into())
+}
+
+#[test]
+fn keyboard_events_become_the_choosers_keys() {
+    for (named, key) in [
+        (Named::ArrowUp, Some(Key::Up)),
+        (Named::ArrowDown, Some(Key::Down)),
+        (Named::Enter, Some(Key::Enter)),
+        (Named::Escape, Some(Key::Escape)),
+        (Named::Tab, None),
+    ] {
+        assert_eq!(key_of(plain(Pressed::Named(named))), key, "{named:?}");
+    }
+    assert_eq!(key_of(plain(character("1"))), Some(Key::Number(1)));
+    assert_eq!(key_of(plain(character("9"))), Some(Key::Number(9)));
+    assert_eq!(key_of(plain(character("0"))), None);
+    assert_eq!(key_of(plain(character("q"))), None);
+    // A layout whose top row types the digit with Shift, with and without it.
+    let shifted = pressed(character("&"), character("1"), Modifiers::SHIFT, false);
+    assert_eq!(key_of(shifted), Some(Key::Number(1)));
+    let with_shift = pressed(character("1"), character("!"), Modifiers::SHIFT, false);
+    assert_eq!(key_of(with_shift), Some(Key::Number(1)));
+    for modifiers in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
+        let enter = Pressed::Named(Named::Enter);
+        assert_eq!(
+            key_of(pressed(enter.clone(), enter, modifiers, false)),
+            None
+        );
+    }
+    let held = |named| {
+        let key = Pressed::Named(named);
+        key_of(pressed(key.clone(), key, Modifiers::empty(), true))
+    };
+    assert_eq!(held(Named::Enter), None);
+    assert_eq!(held(Named::ArrowDown), Some(Key::Down));
+}
+
+/// The popup as iced would run it, on the fake display, counting the editor's starts.
+fn program(
+    d: Docked,
+    starts: &Arc<AtomicUsize>,
+) -> (
+    Application<impl Program<State = Chooser, Message = Message, Theme = Theme>>,
+    FakeDisplay,
+    TempDir,
+) {
+    let Docked { harness, display } = d;
+    let Harness { dir, session, .. } = harness;
+    let starts = starts.clone();
+    let editor: Editor = Arc::new(move || {
+        starts.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    });
+    (application(Ok(Arc::new(session)), editor), display, dir)
+}
+
+/// Runs `task` and everything that follows from it, as the runtime would; whether the
+/// program asked to exit.
+async fn drive<P>(program: &P, chooser: &mut Chooser, task: Task<Message>) -> bool
+where
+    P: Program<State = Chooser, Message = Message, Theme = Theme>,
+{
+    let mut tasks = vec![task];
+    let mut exited = false;
+    while let Some(task) = tasks.pop() {
+        let Some(mut actions) = iced_runtime::task::into_stream(task) else {
+            continue;
+        };
+        while let Some(action) = actions.next().await {
+            match action {
+                Action::System(iced_runtime::system::Action::GetTheme(reply)) => {
+                    reply.send(Appearance::Dark).unwrap();
+                }
+                Action::Output(message) => tasks.push(Program::update(program, chooser, message)),
+                Action::Exit => exited = true,
+                _ => panic!("unexpected action"),
+            }
+        }
+    }
+    exited
+}
+
+/// What the runtime does with an event: the subscription turns it into messages.
+async fn messages<P>(program: &P, chooser: &Chooser, event: iced::Event) -> Vec<Message>
+where
+    P: Program<State = Chooser, Message = Message, Theme = Theme>,
+{
+    let mut messages = Vec::new();
+    for recipe in subscription::into_recipes(Program::subscription(program, chooser)) {
+        let event = subscription::Event::Interaction {
+            window: window::Id::unique(),
+            event: event.clone(),
+            status: iced::event::Status::Ignored,
+        };
+        let events = boxed_stream(iced::futures::stream::iter([event]));
+        messages.extend(recipe.stream(events).collect::<Vec<_>>().await);
+    }
+    messages
+}
+
+/// Sends a window event through the program; whether it asked to exit.
+async fn send<P>(program: &P, chooser: &mut Chooser, event: iced::Event) -> bool
+where
+    P: Program<State = Chooser, Message = Message, Theme = Theme>,
+{
+    let mut exited = false;
+    for message in messages(program, chooser, event).await {
+        let task = Program::update(program, chooser, message);
+        exited |= drive(program, chooser, task).await;
+    }
+    exited
+}
+
+fn key_event(named: Named) -> iced::Event {
+    iced::Event::Keyboard(plain(Pressed::Named(named)))
+}
+
+fn number_event(number: usize) -> iced::Event {
+    iced::Event::Keyboard(plain(character(&number.to_string())))
+}
+
+#[tokio::test]
+async fn cancelling_applies_saves_and_starts_nothing() {
+    for cancel in [
+        key_event(Named::Escape),
+        iced::Event::Window(window::Event::CloseRequested),
+    ] {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let d = docked();
+        d.profile("desk", true);
+        let root = d.harness.session.store_root.clone();
+        let before = saved(&root);
+        let (program, display, _dir) = program(d, &starts);
+        let (mut chooser, boot) = Program::boot(&program);
+        assert!(!drive(&program, &mut chooser, boot).await);
+        assert_eq!(chooser.items(), expected(&["desk"]));
+        send(&program, &mut chooser, key_event(Named::ArrowDown)).await;
+
+        assert!(
+            send(&program, &mut chooser, cancel.clone()).await,
+            "{cancel:?}"
+        );
+
+        assert!(display.applied().is_empty());
+        assert_eq!(saved(&root), before);
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_chosen_preset_is_applied_and_saved_as_the_setups_profile() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let d = docked();
+    let root = d.harness.session.store_root.clone();
+    let (program, display, _dir) = program(d, &starts);
+    let (mut chooser, boot) = Program::boot(&program);
+    drive(&program, &mut chooser, boot).await;
+    assert_eq!(
+        Program::theme(&program, &chooser, window::Id::unique()),
+        Some(Theme::Dark)
+    );
+
+    // Two keystrokes: without a profile, "2" is extend left.
+    assert!(!send(&program, &mut chooser, number_event(2)).await);
+    assert!(send(&program, &mut chooser, key_event(Named::Enter)).await);
+
+    let applied = display.applied();
+    assert_eq!(applied.len(), 1);
+    let at = |connector: &str| match applied[0].outputs[&ConnectorName::new(connector)] {
+        OutputConfig::Enabled(settings) => settings.position.x,
+        OutputConfig::Disabled => panic!("{connector} is off"),
+    };
+    // Extend left: the panel is rightmost.
+    assert_eq!((at("eDP-1"), at("DP-1")), (1920, 0));
+    assert_eq!(saved(&root).len(), 1);
+}
+
+#[tokio::test]
+async fn a_chosen_profile_is_applied_and_stays_the_setups_profile() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let d = docked();
+    d.profile("desk", true);
+    let root = d.harness.session.store_root.clone();
+    let before = saved(&root);
+    let (program, display, _dir) = program(d, &starts);
+    let (mut chooser, boot) = Program::boot(&program);
+    drive(&program, &mut chooser, boot).await;
+
+    assert!(send(&program, &mut chooser, key_event(Named::Enter)).await);
+
+    assert_eq!(display.applied().len(), 1);
+    assert_eq!(saved(&root), before);
+}
+
+/// Pins today's behaviour, which is not settled: the engine does not remember a choice
+/// between several profiles of one setup. Change this test with that decision.
+#[tokio::test]
+async fn provisional_second_matching_profile_is_applied_but_the_first_stays_the_match() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let d = docked();
+    d.profile_of("desk", true, Preset::ExtendRight);
+    d.profile_of("work", true, Preset::ExtendLeft);
+    let root = d.harness.session.store_root.clone();
+    let before = saved(&root);
+    let fingerprint = current(&d.harness.session).unwrap().fingerprint.fingerprint;
+    let (program, display, _dir) = program(d, &starts);
+    let (mut chooser, boot) = Program::boot(&program);
+    drive(&program, &mut chooser, boot).await;
+
+    send(&program, &mut chooser, number_event(2)).await;
+    assert!(send(&program, &mut chooser, key_event(Named::Enter)).await);
+
+    let applied = display.applied();
+    assert_eq!(applied.len(), 1);
+    // The layout of "work", extend left, not "desk"'s: the panel is rightmost.
+    assert!(matches!(
+        applied[0].outputs[&ConnectorName::new("eDP-1")],
+        OutputConfig::Enabled(settings) if settings.position.x == 1920
+    ));
+    assert_eq!(saved(&root), before);
+    let profiles = ProfileStore::new(&root).profiles().list().unwrap().items;
+    let matched = match_profile(profiles.iter().map(|stored| &stored.value), &fingerprint);
+    assert_eq!(matched.map(|profile| profile.name.as_str()), Some("desk"));
+}
+
+#[tokio::test]
+async fn open_editor_starts_the_editor_and_applies_nothing() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let d = docked();
+    let root = d.harness.session.store_root.clone();
+    let (program, display, _dir) = program(d, &starts);
+    let (mut chooser, boot) = Program::boot(&program);
+    drive(&program, &mut chooser, boot).await;
+
+    send(&program, &mut chooser, key_event(Named::ArrowUp)).await;
+    assert!(send(&program, &mut chooser, key_event(Named::Enter)).await);
+
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    assert!(display.applied().is_empty());
+    assert!(saved(&root).is_empty());
+}
+
+#[tokio::test]
+async fn with_a_daemon_the_choice_goes_to_it_with_saving_asked_for() {
+    let d = docked();
+    let session = &d.harness.session;
+    let calls = fake_daemon(session.socket.as_deref().unwrap(), None);
+
+    apply(session, &Item::Preset(Preset::Mirror)).unwrap();
+
+    assert!(
+        matches!(
+            calls.lock().unwrap().last(),
+            Some(Call::Apply(params))
+                if params.save && matches!(params.target, Target::Layout { .. })
+        ),
+        "{calls:?}"
+    );
+    assert!(d.display.applied().is_empty());
+}
+
+#[test]
+fn a_preset_is_made_from_the_monitors_connected_when_it_is_chosen() {
+    let d = docked();
+    let listed = choices(&d.harness.session).unwrap();
+    assert!(listed.items.contains(&Item::Preset(Preset::ExternalOnly)));
+    // The monitor is gone before the choice is made.
+    let mut h = harness();
+    let display = FakeDisplay::new([output("eDP-1", 0)]);
+    let backend = display.clone();
+    h.session.connect = Box::new(move || Ok(Box::new(backend.backend())));
+
+    let error = apply(&h.session, &Item::Preset(Preset::ExternalOnly)).unwrap_err();
+
+    assert!(format!("{error:#}").contains("external-only"), "{error:#}");
+    assert!(display.applied().is_empty());
+}
+
+#[tokio::test]
+async fn without_a_session_the_reason_and_the_editor_are_shown() {
+    let program = application(
+        Err("cannot load config.toml".to_owned()),
+        Arc::new(|| Ok(())),
+    );
+    let (mut chooser, boot) = Program::boot(&program);
+    drive(&program, &mut chooser, boot).await;
+    assert_eq!(chooser.items(), [Item::Editor]);
+    assert_eq!(chooser.screen().body, ["cannot load config.toml"]);
+}
+
+#[test]
+fn the_window_is_one_i3_floats_and_centres() {
+    let program = application(Err("no session".to_owned()), Arc::new(|| Ok(())));
+    let settings = Program::window(&program).expect("a window");
+    // A fixed size floats the window.
+    assert!(!settings.resizable);
+    assert_eq!(settings.min_size, Some(settings.size));
+    assert_eq!(settings.max_size, Some(settings.size));
+    // No position of its own: i3 centres it.
+    assert!(matches!(settings.position, window::Position::Default));
+    assert!(!settings.platform_specific.override_redirect);
+    assert_eq!(
+        settings.platform_specific.application_id,
+        "crabrandr-chooser"
+    );
+    // Closing is decided by the chooser.
+    assert!(!settings.exit_on_close_request);
+    assert_eq!(
+        Program::title(&program, &Chooser::default(), window::Id::unique()),
+        "crabrandr chooser"
+    );
+}

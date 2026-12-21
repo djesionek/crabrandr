@@ -64,10 +64,7 @@ impl App {
     }
 
     pub fn theme(&self) -> Theme {
-        match self.appearance {
-            Appearance::Dark => Theme::Dark,
-            Appearance::Light | Appearance::None => Theme::Light,
-        }
+        theme_of(self.appearance)
     }
 
     /// The line the window shows. The daemon is looked for once, so the line says when:
@@ -94,6 +91,14 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         system::theme_changes().map(Message::AppearanceChanged)
+    }
+}
+
+/// The theme for the system's preference; light without one.
+pub(crate) fn theme_of(appearance: Appearance) -> Theme {
+    match appearance {
+        Appearance::Dark => Theme::Dark,
+        Appearance::Light | Appearance::None => Theme::Light,
     }
 }
 

@@ -6,6 +6,7 @@ use crabrandr_core::{
     identity::{MonitorIdentity, identify},
     lid::LidReading,
     model::{Connection, ConnectorName, Fingerprint, Mode, MonitorId, OutputConfig, Profile},
+    preset::PresetMonitor,
     store::{Stored, match_profile},
 };
 
@@ -44,6 +45,19 @@ pub struct Current {
 }
 
 impl Current {
+    /// The connected monitors as the presets see them (R-CHO-1).
+    pub fn preset_monitors(&self) -> Vec<PresetMonitor> {
+        self.monitors
+            .iter()
+            .map(|connected| PresetMonitor {
+                internal: connected.connector.is_internal(),
+                monitor: connected.monitor.clone(),
+                modes: connected.modes.clone(),
+                preferred_mode: connected.preferred_mode,
+            })
+            .collect()
+    }
+
     pub fn read(
         backend: &dyn DisplayBackend,
         lid: Option<LidReading>,
