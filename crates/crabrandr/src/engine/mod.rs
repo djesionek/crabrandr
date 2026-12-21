@@ -734,8 +734,8 @@ impl Engine {
     /// Applies the profile that matches the setup on screen, or, when none does, what
     /// [`Settings::on_unknown_setup`] says (a preset, R-DMN-2), as the daemon does by
     /// itself on start and on a setup change (R-DMN-1), without saving it. It applies
-    /// nothing, and runs no hook, when no profile matches and no preset can be used, when the setup is the one with the
-    /// fingerprint `unchanged_from` (a layout change, not a setup change), when the
+    /// nothing, and runs no hook, when no profile matches and no preset can be used, when the setup's fingerprint is one of
+    /// `unchanged_from` (a layout change, not a setup change, or a setup to keep), when the
     /// layout to apply is already on screen (R-DMN-3), or when `held_back` says the daemon
     /// is paused ([`EngineError::NotStarted`], R-DMN-5). The `pre_apply` hooks may change
     /// the setup: if the fingerprint is not the same afterwards, nothing is applied either
@@ -751,7 +751,7 @@ impl Engine {
         &mut self,
         backend: &mut dyn DisplayBackend,
         lid: Option<LidReading>,
-        unchanged_from: Option<&Fingerprint>,
+        unchanged_from: &[Fingerprint],
         held_back: impl Fn() -> bool,
         gate: impl FnOnce() -> Option<G>,
     ) -> MatchAttempt {
@@ -770,7 +770,7 @@ impl Engine {
         &mut self,
         backend: &mut dyn DisplayBackend,
         lid: Option<LidReading>,
-        unchanged_from: Option<&Fingerprint>,
+        unchanged_from: &[Fingerprint],
         held_back: impl Fn() -> bool,
         gate: impl FnOnce() -> Option<G>,
         attempt: &mut MatchAttempt,
@@ -801,7 +801,7 @@ impl Engine {
             connectors,
             profile: profile.clone(),
         });
-        if unchanged_from == Some(&fingerprint) {
+        if unchanged_from.contains(&fingerprint) {
             return Ok(Matched::SameSetup);
         }
         let listing = listing.map_err(EngineError::Source)?;

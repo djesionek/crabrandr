@@ -99,7 +99,7 @@ use tokio::{
 };
 
 use super::{
-    Events, LookEnd, PauseState,
+    Events, LookEnd, PauseState, Resumed,
     link::{Watched, WmLink},
 };
 use crate::{
@@ -683,9 +683,9 @@ pub enum AutoApplyError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Automatic {
     /// The profile that matches the setup on screen, or the preset for an unknown setup
-    /// (R-DMN-2), unless the setup is the one with the
-    /// fingerprint `unchanged_from`: see [`Engine::apply_matching_gated`]. Never saved.
-    Matching { unchanged_from: Option<Fingerprint> },
+    /// (R-DMN-2), unless the setup's fingerprint is one of
+    /// `unchanged_from`: see [`Engine::apply_matching_gated`]. Never saved.
+    Matching { unchanged_from: Vec<Fingerprint> },
     /// A layout given by the caller.
     Layout { source: LayoutSource, save: bool },
 }
@@ -881,10 +881,9 @@ impl Applies {
         self.pause.is_paused()
     }
 
-    /// Whether a look the pause refused is owed now that the daemon is active; see
-    /// [`PauseState::take_owed`].
-    pub fn take_owed(&self) -> bool {
-        self.pause.take_owed()
+    /// What a resume left to do; see [`PauseState::take_resumed`].
+    pub fn take_resumed(&self) -> Option<Resumed> {
+        self.pause.take_resumed()
     }
 
     /// Whether the revert now pending or failed is one a `revert` asked for before the
@@ -1000,7 +999,7 @@ impl Applies {
                     Automatic::Matching { unchanged_from } => engine.apply_matching_gated(
                         backend,
                         lid,
-                        unchanged_from.as_ref(),
+                        &unchanged_from,
                         || pause.is_paused(),
                         || pause.permit(),
                     ),

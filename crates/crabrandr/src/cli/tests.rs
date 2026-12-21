@@ -834,6 +834,27 @@ fn pause_and_resume_drive_the_daemon_and_status_shows_it() {
 }
 
 #[test]
+fn a_pause_in_force_is_not_reported_as_failed() {
+    let sockets = crate::testutil::TempDir::new();
+    let daemon = crate::testutil::TestDaemon::start(&sockets.socket()).unwrap();
+    let file = sockets.socket().with_extension("paused");
+    let tmp = TempDir::new();
+    let run =
+        |args: &[&str]| run_cli_with_socket(args, &desk(), &tmp.0, OPEN, Some(&sockets.socket()));
+
+    run(&["pause"]).0.unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("keep"), "mine").unwrap();
+    daemon.pause.chosen(Some(&"a".repeat(64)));
+    let line = error_line(&run(&["pause"]).0.unwrap_err());
+    assert!(line.contains("the pause took effect"), "{line}");
+    assert!(line.contains("paused, but cannot save"), "{line}");
+    assert!(!line.contains("cannot pause"), "{line}");
+    daemon.stop();
+}
+
+#[test]
 fn pause_without_a_daemon_fails_with_one_line() {
     let sockets = crate::testutil::TempDir::new();
     let tmp = TempDir::new();

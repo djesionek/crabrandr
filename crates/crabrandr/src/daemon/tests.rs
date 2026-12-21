@@ -1219,6 +1219,118 @@ fn a_failed_save_names_the_path_and_leaves_no_temporary_file() {
     daemon.stop();
 }
 
+/// Puts a non-empty directory where the pause file is, so that writing it fails.
+fn block_pause_file(path: &std::path::Path) {
+    fs::remove_file(path).unwrap();
+    fs::create_dir(path).unwrap();
+    fs::write(path.join("keep"), "mine").unwrap();
+}
+
+#[test]
+fn a_pause_gives_both_a_stuck_apply_and_a_failed_update_of_the_file() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("crabrandr.paused");
+    virtual_runtime().block_on(async {
+        let state = PauseState::new(Events::default(), Some(path.clone()));
+        let _stuck = state.permit().unwrap();
+        let pausing = tokio::spawn({
+            let state = state.clone();
+            async move { state.pause(Duration::from_secs(30)).await }
+        });
+        tokio::task::yield_now().await;
+        block_pause_file(&path);
+        state.chosen(Some(&"a".repeat(64)));
+        let result = pausing.await.unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(PauseError::NotKept {
+                    apply_running: true,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    });
+}
+
+#[test]
+fn a_setup_shown_already_is_not_owed_until_another_setup_is_held_back() {
+    let state = PauseState::in_memory(Events::default());
+    let [panel, docked, other] = ["a", "b", "c"].map(|digit| digit.repeat(64));
+    state.looked(&panel, LookEnd::Settled);
+    virtual_runtime().block_on(async { state.pause(Duration::ZERO).await.unwrap() });
+    state.looked(&docked, LookEnd::Settled);
+    // The same setup again, changed by hand.
+    state.looked(&docked, LookEnd::Refused);
+    state.resume().unwrap();
+    assert!(!state.take_resumed().unwrap().owed);
+
+    virtual_runtime().block_on(async { state.pause(Duration::ZERO).await.unwrap() });
+    state.looked(&other, LookEnd::Settled);
+    state.looked(&panel, LookEnd::Refused);
+    state.looked(&other, LookEnd::Refused);
+    state.resume().unwrap();
+    assert!(state.take_resumed().unwrap().owed);
+}
+
+#[test]
+fn a_failed_update_of_the_pause_file_is_told_to_the_next_pause() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("crabrandr.paused");
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    assert!(call(&mut raw, 2, "pause")["result"].is_object());
+    block_pause_file(&path);
+    // An apply of the user's while paused changes what the file is to keep.
+    let setup = "a".repeat(64);
+    daemon.pause.chosen(Some(&setup));
+
+    let answer = call(&mut raw, 3, "pause");
+    assert_eq!(error_code(&answer), "internal");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("paused, but cannot save"), "{message}");
+    assert!(message.contains(path.to_str().unwrap()), "{message}");
+    assert!(
+        message.contains("remove that path if it is not a file"),
+        "{message}"
+    );
+    assert!(status_paused(&mut raw, 4), "the pause stays");
+
+    // With the way clear, pausing again writes what was not saved.
+    fs::remove_dir_all(&path).unwrap();
+    assert!(call(&mut raw, 5, "pause")["result"].is_object());
+    let kept = fs::read_to_string(&path).unwrap();
+    assert_eq!(kept.lines().nth(2), Some(setup.as_str()));
+    daemon.stop();
+}
+
+#[test]
+fn a_pause_waiting_for_an_apply_is_told_when_the_file_cannot_be_updated() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("crabrandr.paused");
+    let daemon = TestDaemon::start(&tmp.socket()).unwrap();
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.hello();
+    let permit = daemon.pause.permit().unwrap();
+    raw.send_line(&json!({"id": 2, "method": "pause"}).to_string());
+    let start = std::time::Instant::now();
+    while !daemon.pause.is_paused() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    block_pause_file(&path);
+    daemon.pause.chosen(Some(&"a".repeat(64)));
+    drop(permit);
+
+    let answer = raw.recv().unwrap();
+    assert_eq!(error_code(&answer), "internal");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("paused, but cannot save"), "{message}");
+    daemon.stop();
+}
+
 #[test]
 fn concurrent_pauses_and_resumes_leave_every_subscriber_with_the_final_state() {
     const CLIENTS: usize = 6;
