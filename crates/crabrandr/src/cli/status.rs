@@ -52,6 +52,10 @@ struct DaemonJson {
     /// Only while the last trial could not be taken back and nothing was applied since: why.
     #[serde(skip_serializing_if = "Option::is_none")]
     revert_failed: Option<String>,
+    /// Only when true: what `revert_pending` or `revert_failed` is about was asked for by a
+    /// `revert` before the trial's deadline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revert_asked: Option<bool>,
 }
 
 /// What asking the daemon came to: its state, none running, or why it could not be asked.
@@ -71,6 +75,9 @@ impl From<&DaemonReport> for DaemonJson {
                 .as_ref()
                 .and_then(|d| d.status.revert_pending.then_some(true)),
             revert_failed: daemon.as_ref().and_then(|d| d.status.revert_failed.clone()),
+            revert_asked: daemon
+                .as_ref()
+                .and_then(|d| d.status.revert_asked.then_some(true)),
         }
     }
 }
@@ -220,10 +227,16 @@ pub(super) fn daemon_line(daemon: &DaemonReport) -> String {
                 None => "active".to_owned(),
             },
             match &d.status.revert_failed {
+                _ if d.status.revert_pending && d.status.revert_asked => {
+                    ", trial revert pending".to_owned()
+                }
                 _ if d.status.revert_pending => {
                     ", trial apply timed out, revert pending".to_owned()
                 }
                 _ if d.status.trial => ", trial apply pending".to_owned(),
+                Some(why) if d.status.revert_asked => {
+                    format!(", trial not taken back ({why})")
+                }
                 Some(why) => format!(", trial apply timed out, not taken back ({why})"),
                 None => String::new(),
             },

@@ -451,7 +451,7 @@ fn journal_does_not_block_on_what_is_not_a_file() {
     let fifo = dir.0.join("fifo");
     rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RWXU).unwrap();
 
-    let check = |what: &str| {
+    let check = |what: &str, ends: &str| {
         // In a thread of its own: a read that blocks fails the test instead of hanging it.
         let (sender, receiver) = std::sync::mpsc::channel();
         let reader = journal.clone();
@@ -461,26 +461,35 @@ fn journal_does_not_block_on_what_is_not_a_file() {
             .unwrap_or_else(|_| panic!("reading {what} blocked"))
             .unwrap_err();
         assert!(matches!(error, JournalError::Io { .. }), "{what}: {error}");
-        assert!(
-            error.to_string().ends_with(": not a file"),
-            "{what}: {error}"
-        );
+        assert!(error.to_string().ends_with(ends), "{what}: {error}");
     };
 
     fs::rename(&fifo, journal.path()).unwrap();
-    check("a FIFO");
+    check("a FIFO", ": not a file");
 
     fs::rename(journal.path(), &fifo).unwrap();
     std::os::unix::fs::symlink(&fifo, journal.path()).unwrap();
-    check("a link to a FIFO");
+    check("a link to a FIFO", ": not a file");
 
     fs::remove_file(journal.path()).unwrap();
     fs::create_dir(journal.path()).unwrap();
-    check("a directory");
+    check("a directory", ": it is a directory; remove it");
 
     fs::remove_dir(journal.path()).unwrap();
     let _socket = std::os::unix::net::UnixListener::bind(journal.path()).unwrap();
-    check("a socket");
+    check("a socket", ": not a file");
+}
+
+#[test]
+fn a_directory_at_the_record_path_is_said_to_need_removing() {
+    let dir = TempDir::new();
+    let journal = ApplyJournal::new(&dir.0);
+    fs::create_dir_all(journal.path()).unwrap();
+    let told = format!("{}: it is a directory; remove it", journal.path().display());
+    assert_eq!(journal.read().unwrap_err().to_string(), told);
+    let written = journal.write(&record(RecordKind::Apply)).unwrap_err();
+    assert_eq!(written.to_string(), told);
+    assert_eq!(journal.remove().unwrap_err().to_string(), told);
 }
 
 /// Writes a record in a thread of its own: a write that blocks fails the test.

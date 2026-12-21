@@ -66,7 +66,7 @@ the range the daemon speaks. Both are 1 today.
 | Method | Params | Result |
 |---|---|---|
 | `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>"}` |
-| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool, "revert_pending": true (only while a revert is pending), "revert_failed": string (only after a trial that could not be taken back, until something is applied)}` |
+| `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool, "revert_pending": true (only while a revert is pending), "revert_failed": string (only after a trial that could not be taken back, until something is applied), "revert_asked": true (only with `revert_pending` or `revert_failed`, when a `revert` asked for it before the deadline)}` |
 | `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | an apply result (below) |
 | `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}`, the timeout the daemon uses: at least 1. `n` above 180 is refused with `invalid_params` |
 | `confirm` | `{}` | an apply result |
@@ -95,10 +95,12 @@ the message names the limit, and no trial starts. A
 `confirm` that arrives at or after that deadline is too late: the trial is taken back and the
 answer is `invalid_state`. One trial runs at a time, and no other apply runs beside it:
 `apply` and `trial_apply` during a trial, and `confirm` or `revert` without one, fail with
-`invalid_state`. One exception: a `revert` after the trial was taken back because its time was
-up (also once a pending revert went through), with nothing applied since, succeeds, with the
-warning `the trial was already taken back: its time was up`; it applies nothing and sends no
-event. A daemon told to stop during a trial takes it back before it exits, with no event, as
+`invalid_state`. One exception: a `revert` after the trial was already taken back, because its
+time was up or because the daemon finished an earlier `revert` (also once a pending revert went
+through), with nothing applied since, succeeds, with the warning `the trial was already taken
+back: its time was up` or `the trial was already taken back, as asked`; it applies nothing and
+sends no event. A trial the daemon took back before its deadline with no `revert` asking, as
+after a lost connection, is not such a case: a later `revert` fails with `invalid_state`. A daemon told to stop during a trial takes it back before it exits, with no event, as
 its connections are closed by then (SPEC R-DMN-8). The trial is also kept in the apply record
 (SPEC §7 case 11): a daemon that crashes during a trial, or cannot reach the display when it
 stops, takes it back at its next start, before it serves anyone. Applies
@@ -121,7 +123,9 @@ A trial whose time is up while the daemon cannot reach the display, or whose rev
 connection, is *revert pending*: `status` shows `"trial": true, "revert_pending": true`. The
 daemon tries to reach the display every 2 seconds, and each time it can, takes the trial
 back with the recovery of SPEC §7 case 11. Only when that brings the layout before the trial
-back, with an output lit, is the trial over: the daemon sends `trial_ended` with `timed_out`.
+back, with an output lit, is the trial over: the daemon sends `trial_ended` with `timed_out`,
+or `reverted` if a `revert` asked for it before the deadline (`status` then shows
+`"revert_asked": true` while it is pending).
 Otherwise (the record of the trial cannot be read because of an I/O error, the layout before
 was applied again but the screen is left unknown, no output can be lit, a request fails) the
 revert stays pending and the daemon tries again 2 seconds later. A request that reaches the
@@ -130,15 +134,16 @@ methods answer `internal` with what is in the way. While the display cannot be r
 daemon keeps trying without a limit.
 
 A try that shows no later try can take the trial back does not keep the revert pending,
-since every apply would be refused: the record is gone, it is not a file, its path runs
-through a file, it holds no record crabrandr can use, or the layout before was applied
-again, failed, and the record was dropped. Nor does a record that stayed unreadable
-because of an I/O error for a minute from the first try that could not read it (time, not
-tries: a burst of requests does not shorten it); it is left where it is. The trial then
-ends as one whose revert failed (SPEC R-DMN-7): unsaved, its layout still on screen, with the
-zero-outputs check of SPEC §7 case 7 run. The daemon sends `trial_ended` with
-`revert_failed` and a `message` that says why (and what the check switched on), and accepts
-applies again.
+since every apply would be refused: the layout before was applied again, failed, and the
+record was dropped. A record that is gone, is not a file, is behind a path that runs through
+a file or holds no record crabrandr can use does not end the trial: the daemon keeps a copy
+of the layout before until the trial is over, and takes the trial back from it. A record
+that stayed unreadable because of an I/O error for a minute from the first try that could
+not read it (time, not tries: a burst of requests does not shorten it), does not keep the
+revert pending either; it is left where it is. The trial then ends as one whose revert
+failed (SPEC R-DMN-7): unsaved, its layout still on screen, with the zero-outputs check of
+SPEC §7 case 7 run. The daemon sends `trial_ended` with `revert_failed` and a `message` that
+says why (and what the check switched on), and accepts applies again.
 
 A revert that fails while the display can be reached (on `revert`, at the deadline, or on a
 `confirm` that came too late) ends the trial the same way: the request, if any, answers

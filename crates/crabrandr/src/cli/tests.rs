@@ -630,7 +630,7 @@ fn status_reports_a_running_daemon() {
 
 #[test]
 fn the_daemon_line_says_how_the_last_trial_stands() {
-    let line = |trial, revert_pending, revert_failed: Option<&str>| {
+    let asked_line = |trial, revert_pending, revert_failed: Option<&str>, revert_asked| {
         status::daemon_line(&Ok(Some(crate::client::RunningDaemon {
             version: "1".into(),
             status: crate::protocol::StatusResult {
@@ -640,9 +640,19 @@ fn the_daemon_line_says_how_the_last_trial_stands() {
                 trial,
                 revert_pending,
                 revert_failed: revert_failed.map(Into::into),
+                revert_asked,
             },
         })))
     };
+    let line = |trial, pending, failed| asked_line(trial, pending, failed, false);
+    assert_eq!(
+        asked_line(true, true, None, true),
+        "Daemon: running (version 1), active, trial revert pending"
+    );
+    assert_eq!(
+        asked_line(false, false, Some("no such mode"), true),
+        "Daemon: running (version 1), active, trial not taken back (no such mode)"
+    );
     assert_eq!(
         line(false, false, None),
         "Daemon: running (version 1), active"
@@ -695,6 +705,7 @@ fn status_shows_a_trial_the_daemon_could_not_take_back() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["daemon"]["revert_failed"], why.as_str(), "{v}");
     assert_eq!(v["daemon"]["trial"], false, "{v}");
+    assert_eq!(v["daemon"]["revert_asked"], true, "{v}");
     assert_documented_subset(&v["daemon"], "## `status`", 3);
     daemon.stop();
 }
