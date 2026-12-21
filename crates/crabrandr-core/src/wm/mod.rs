@@ -180,6 +180,9 @@ pub enum WmEvent {
     Exiting,
     /// Events may have been missed, for example after a reconnect: query the state again.
     Resync,
+    /// The mark asked for with [`WmIntegration::barrier`], with its token: every event the
+    /// window manager sent before the call has been delivered.
+    Barrier(u64),
 }
 
 /// Why the window manager could not be queried or commanded.
@@ -264,6 +267,11 @@ pub trait WmIntegration {
     /// the result has one [`CommandOutcome`] per command, in the same order. `Err` means
     /// the window manager could not be reached, and says nothing about which commands ran.
     fn execute(&mut self, commands: &[WmCommand]) -> Result<Vec<CommandOutcome>, WmError>;
+
+    /// Asks the window manager to announce [`WmEvent::Barrier`] with the returned token on
+    /// every subscription, after the events it has sent so far. The snapshot tracker needs
+    /// it: see [`SnapshotTracker`](snapshot::SnapshotTracker#reading-the-state).
+    fn barrier(&mut self) -> Result<u64, WmError>;
 
     /// Starts delivering events. The subscription owns its connection and thread and stops
     /// them when dropped; a lost connection arrives as an `Err` item, and the channel

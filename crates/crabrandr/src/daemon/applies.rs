@@ -93,13 +93,16 @@ use tokio::{
     task::AbortHandle,
 };
 
-use super::{Events, LookEnd, PauseState};
+use super::{
+    Events, LookEnd, PauseState,
+    link::{Watched, WmLink},
+};
 use crate::{
     client::error_message,
     engine::{
-        ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT, MatchAttempt,
-        Matched, RecordOutcome, RecordProblem, RecoveryReport, SaveResult, SeenSetup, Settings,
-        TrialEnd,
+        ActiveProfile, ApplyRequest, Clock, Engine, EngineError, LayoutSource, MIN_CONFIRM_TIMEOUT,
+        MatchAttempt, Matched, RecordOutcome, RecordProblem, RecoveryReport, SaveResult, SeenSetup,
+        Settings, TrialEnd,
     },
     hooks::ProcessRunner,
     protocol::{
@@ -187,6 +190,8 @@ struct Worker {
     /// Events from reconnecting (a trial taken back by the recovery), for the call that
     /// reconnected to publish.
     events: Vec<Event>,
+    /// Told of every apply, for the window manager task (R-WM-2).
+    link: WmLink,
 }
 
 impl Worker {
@@ -196,8 +201,12 @@ impl Worker {
         if self.backend.is_some() {
             return Ok(());
         }
-        let mut backend =
+        let backend =
             (self.connect)().map_err(|error| format!("cannot reach the display: {error}"))?;
+        let mut backend: Box<dyn DisplayBackend> = Box::new(Watched {
+            backend,
+            link: self.link.clone(),
+        });
         let lid = (self.lid)();
         let trial = self.engine.trial_deadline();
         let recovered = self.engine.recover(&mut *backend, lid);
@@ -608,6 +617,7 @@ pub struct Applies {
     setup: Arc<Mutex<Option<SetupStatus>>>,
     /// Set by [`stop`](Self::stop): no further engine call starts.
     stopping: Arc<AtomicBool>,
+    link: WmLink,
 }
 
 impl Applies {
@@ -624,6 +634,7 @@ impl Applies {
     /// needs to [`stop`](Self::stop) while the first connection and recovery run.
     pub(super) fn new(config: DisplayConfig, events: Events, pause: PauseState) -> Self {
         let clock = RuntimeClock::new();
+        let link = WmLink::default();
         let worker = Worker {
             engine: Engine::configured(
                 config.store_root,
@@ -644,6 +655,7 @@ impl Applies {
             revert_failed: None,
             unread_since: None,
             events: Vec::new(),
+            link: link.clone(),
         };
         Self {
             worker: Arc::new(AsyncMutex::new(worker)),
@@ -651,6 +663,7 @@ impl Applies {
             events,
             pause,
             setup: Arc::default(),
+            link,
             stopping: Arc::default(),
         }
     }
@@ -933,6 +946,33 @@ impl Applies {
             })
             .await;
         result
+    }
+
+    /// What the daemon shares with its window manager task.
+    pub(super) fn wm(&self) -> &WmLink {
+        &self.link
+    }
+
+    /// The profile of the setup on screen; `None` while the display cannot be reached, a
+    /// trial runs or its revert is pending, or no profile matches.
+    pub(super) async fn active_profile(&self) -> Option<ActiveProfile> {
+        let (active, _) = self
+            .run(|worker| {
+                if worker.revert_pending || worker.backend.is_none() {
+                    return (None, Outcome::answer_none());
+                }
+                let lid = (worker.lid)();
+                let (engine, backend) = worker.parts();
+                let result = engine.active_profile(backend, lid);
+                worker.check_connection(&result);
+                let active = result.unwrap_or_else(|error| {
+                    tracing::debug!(%error, "cannot tell which profile is active");
+                    None
+                });
+                (active, Outcome::answer_none())
+            })
+            .await;
+        active
     }
 
     /// The setup the daemon's last look at the display saw, for `status`; `None` before

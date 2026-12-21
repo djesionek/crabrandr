@@ -112,6 +112,14 @@ fn events() {
         }
     );
 
-    let e = Event::parse(0x8000_0007, b"{}").unwrap();
-    assert_eq!(e, Event::Other { kind: 7 });
+    let e = Event::parse(0x8000_0007, br#"{"first":false,"payload":"x"}"#).unwrap();
+    assert_eq!(
+        e,
+        Event::Tick {
+            payload: "x".into()
+        }
+    );
+
+    let e = Event::parse(0x8000_0009, b"{}").unwrap();
+    assert_eq!(e, Event::Other { kind: 9 });
 }

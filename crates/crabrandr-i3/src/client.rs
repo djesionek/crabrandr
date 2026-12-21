@@ -16,6 +16,7 @@ pub(crate) const GET_WORKSPACES: u32 = 1;
 pub(crate) const SUBSCRIBE: u32 = 2;
 pub(crate) const GET_OUTPUTS: u32 = 3;
 pub(crate) const GET_TREE: u32 = 4;
+pub(crate) const SEND_TICK: u32 = 10;
 
 /// Finds the i3 socket: `$I3SOCK`, else the output of `i3 --get-socketpath`.
 pub fn socket_path() -> Result<PathBuf> {
@@ -146,6 +147,20 @@ impl Client {
     pub fn run_command(&mut self, command: &str) -> Result<Vec<CommandOutcome>> {
         let body = self.request(RUN_COMMAND, command.as_bytes(), false)?;
         Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// `SEND_TICK`: i3 sends a tick event carrying `payload` to every subscriber, after the
+    /// events it sent before. Not retried: a tick lost with the connection is not awaited.
+    pub fn send_tick(&mut self, payload: &str) -> Result<()> {
+        let body = self.request(SEND_TICK, payload.as_bytes(), false)?;
+        let reply: SuccessReply = serde_json::from_slice(&body)?;
+        if reply.success {
+            Ok(())
+        } else {
+            Err(Error::Rejected(
+                reply.error.unwrap_or_else(|| "send_tick failed".into()),
+            ))
+        }
     }
 
     /// `GET_TREE`: the root container with all descendants.

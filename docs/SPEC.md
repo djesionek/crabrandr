@@ -278,7 +278,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 
 State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
-- **R-WM-1** While a profile is active, the daemon follows i3 workspace and window events
+- **R-WM-1** While a profile is active (the saved profile that matches the setup on screen;
+  none while a trial runs or its revert is pending), the daemon follows i3 workspace and window events
   and keeps a snapshot: for each workspace its name, the monitor it is on, whether it is
   visible and whether it is focused; for each window its i3 container id, X11 window id,
   class, instance and the workspace it is on.
