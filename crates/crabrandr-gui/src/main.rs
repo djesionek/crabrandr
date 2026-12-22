@@ -39,7 +39,9 @@ fn main() -> ExitCode {
     // R-GUI-7: the toolkit's own scale, which can come from RandR's millimetres, is pinned
     // to 1 and the chosen one is applied on top of it.
     if let Some(error) = scale::pin_toolkit_scale() {
-        eprintln!("crabrandr-gui: cannot pin the toolkit's scale: {error}");
+        // Going on would multiply the toolkit's own scale with the chosen one.
+        eprintln!("crabrandr-gui: cannot start with the toolkit's scale pinned: {error}");
+        return ExitCode::FAILURE;
     }
     let config_scale = session.as_ref().ok().and_then(|session| session.gui_scale);
     let factor = scale::current(cli_scale, config_scale);

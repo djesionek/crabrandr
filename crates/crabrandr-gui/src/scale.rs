@@ -6,7 +6,8 @@
 //! the window is on, which are often wrong for a laptop panel and follow every layout
 //! change. Here the choice is made in one place, by [`choose`], from what the user said and
 //! `Xft.dpi`, never from millimetres, and the toolkit's own scale is pinned to 1
-//! ([`needs_pinning`]), so that the two do not multiply.
+//! ([`needs_pinning`]), so that the two do not multiply. A scale that a desktop sets only
+//! through XSETTINGS, not `Xft.dpi`, is therefore not followed.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -78,9 +79,19 @@ pub fn split_option(args: &[OsString]) -> Result<(Option<f64>, &[OsString]), Str
 /// `Xft.dpi` in the text of the `RESOURCE_MANAGER` property, where `xrdb` puts it and
 /// desktops set it for scaled screens.
 pub fn xft_dpi(resources: &str) -> Option<f64> {
+    // As in X resource semantics, the last line for a key wins.
     resources
         .lines()
-        .find_map(|line| line.strip_prefix("Xft.dpi:")?.trim().parse().ok())
+        .filter_map(|line| line.strip_prefix("Xft.dpi:"))
+        .next_back()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The DPI the tray menu is drawn for: 96 times the scale of [`choose`].
+pub fn menu_dpi(cli: Option<f64>, config: Option<f64>, resources: &str) -> f32 {
+    (choose(cli, config, xft_dpi(resources)) * BASE_DPI) as f32
 }
 
 /// The `RESOURCE_MANAGER` text of the default screen's root window; `None` when the display
@@ -114,22 +125,28 @@ pub fn needs_pinning(variable: Option<&OsStr>) -> bool {
     variable != Some(OsStr::new("1"))
 }
 
-/// Starts this program again with winit's scale pinned to 1, as the environment cannot be
-/// changed from inside the process (no `unsafe`, R-Q-5). Returns only when that failed.
-pub fn pin_toolkit_scale() -> Option<std::io::Error> {
-    if !needs_pinning(std::env::var_os(WINIT_SCALE).as_deref()) {
+/// The command that starts this program again with winit's scale pinned to 1; `None` when
+/// that is done already. It runs `/proc/self/exe`, which stays valid when the file was
+/// replaced by an upgrade (`current_exe()` would then end in " (deleted)").
+pub fn pinned_command(
+    variable: Option<&OsStr>,
+    args: impl IntoIterator<Item = OsString>,
+) -> Option<Command> {
+    if !needs_pinning(variable) {
         return None;
     }
-    let program = match std::env::current_exe() {
-        Ok(program) => program,
-        Err(error) => return Some(error),
-    };
-    Some(
-        Command::new(program)
-            .args(std::env::args_os().skip(1))
-            .env(WINIT_SCALE, "1")
-            .exec(),
-    )
+    let mut command = Command::new("/proc/self/exe");
+    command.args(args).env(WINIT_SCALE, "1");
+    Some(command)
+}
+
+/// Starts this program again with winit's scale pinned to 1, as the environment cannot be
+/// changed from inside the process (no `unsafe`, R-Q-5). Returns only when that failed:
+/// the caller must not go on, or the toolkit's scale and the chosen one would multiply.
+pub fn pin_toolkit_scale() -> Option<std::io::Error> {
+    let variable = std::env::var_os(WINIT_SCALE);
+    let mut command = pinned_command(variable.as_deref(), std::env::args_os().skip(1))?;
+    Some(command.exec())
 }
 
 #[cfg(test)]

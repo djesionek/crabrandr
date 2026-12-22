@@ -555,7 +555,12 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   which changes with the layout (the toolkit, winit, does derive it from the output when
   `Xft.dpi` is unset: that made the GUI too large on a laptop panel, #220). The toolkit's own
   scale is pinned to 1 (`WINIT_X11_SCALE_FACTOR`, set by `crabrandr-gui` starting itself
-  again, whatever the environment says) so that it does not multiply with this one. The
+  again, whatever the environment says; when that restart fails, the program does not start,
+  so that the two scales never multiply) so that it does not multiply with this one. Only
+  `Xft.dpi` is read, the last line of it winning; a scale that a desktop sets only through
+  XSETTINGS is not followed (winit would have), and gives 1 (reading XSETTINGS is a possible
+  follow-up). At the largest scale, 4, a window can exceed a small screen: a known limit.
+  The chooser's editor gets the chooser's scale. The
   daemon starts the chooser and the tray without options. A chooser started with `--scale`
   starts the editor with the same.
 - **R-GUI-6** Works without the daemon running (direct apply through the backend).

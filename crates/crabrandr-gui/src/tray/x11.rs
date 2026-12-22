@@ -188,7 +188,7 @@ fn intern(x: &RustConnection, name: &str) -> anyhow::Result<u32> {
     Ok(x.intern_atom(false, name.as_bytes())?.reply()?.atom)
 }
 
-/// The DPI the menu is drawn for: 96 times the scale of R-GUI-7, the same as the windows'.
+/// The DPI the menu is drawn for (R-GUI-7), the same scale as the windows'.
 fn menu_dpi(
     x: &RustConnection,
     root: Window,
@@ -205,8 +205,11 @@ fn menu_dpi(
             1 << 16,
         )?
         .reply()?;
-    let text = String::from_utf8_lossy(&resources.value);
-    Ok((scale::choose(cli, config, scale::xft_dpi(&text)) * 96.0) as f32)
+    Ok(scale::menu_dpi(
+        cli,
+        config,
+        &String::from_utf8_lossy(&resources.value),
+    ))
 }
 
 impl Tray {

@@ -468,11 +468,17 @@ fn first_row(selected: usize, len: usize) -> usize {
 /// it gets an ordinary window, and the popup can close.
 pub type Editor = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+/// The editor's command: at the scale of the popup, the one the user may have asked for on
+/// the command line.
+fn editor_command(program: std::path::PathBuf, scale: f64) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.arg(format!("--scale={scale}"));
+    command
+}
+
 fn start_editor(scale: f64) -> Result<(), String> {
     let start = || -> std::io::Result<()> {
-        // At the scale of the popup, the one the user may have asked for on the command line.
-        std::process::Command::new(std::env::current_exe()?)
-            .arg(format!("--scale={scale}"))
+        editor_command(std::env::current_exe()?, scale)
             .stdin(Stdio::null())
             .spawn()?;
         Ok(())

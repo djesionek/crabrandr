@@ -232,6 +232,9 @@ reports is never used: it is often wrong for a laptop panel. To change the size,
 `crabrandr-gui --scale 1.25` (also `--scale 1.25 chooser` and `--scale 1.25 tray`); the
 option wins over the file, the file over `Xft.dpi`. The daemon starts the chooser and the
 tray without options, so for them the file is what counts. `WINIT_X11_SCALE_FACTOR` is ignored.
+Only `Xft.dpi` is read (the last line of it wins); a scale that your desktop sets only through
+XSETTINGS (for example with `xsettingsd`) is not followed and gives 1: set `gui_scale` then.
+At scale 4 a window can be larger than a small screen.
 
 ### Hooks
 

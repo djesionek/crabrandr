@@ -82,3 +82,38 @@ fn the_toolkit_is_pinned_unless_it_is_pinned_already() {
     assert!(needs_pinning(Some(OsStr::new("randr"))));
     assert!(!needs_pinning(Some(OsStr::new("1"))));
 }
+
+#[test]
+fn the_last_xft_dpi_line_wins() {
+    assert_eq!(xft_dpi("Xft.dpi:\t96\nXft.dpi:\t192\n"), Some(192.0));
+    assert_eq!(xft_dpi("Xft.dpi: 120\nXft.antialias: 1\n"), Some(120.0));
+    assert_eq!(xft_dpi("Xft.antialias: 1\n"), None);
+}
+
+#[test]
+fn the_menu_is_drawn_at_96_times_the_scale() {
+    assert_eq!(menu_dpi(None, None, "Xft.dpi:\t144\n"), 144.0);
+    assert_eq!(menu_dpi(None, None, ""), 96.0);
+    assert_eq!(menu_dpi(None, Some(2.0), "Xft.dpi:\t144\n"), 192.0);
+    assert_eq!(menu_dpi(Some(1.5), Some(2.0), "Xft.dpi:\t144\n"), 144.0);
+}
+
+#[test]
+fn the_restart_pins_winit_and_keeps_the_arguments() {
+    let command = pinned_command(Some(OsStr::new("randr")), args(&["--scale=2", "tray"]))
+        .expect("not pinned yet");
+    assert_eq!(command.get_program(), "/proc/self/exe");
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        ["--scale=2", "tray"]
+    );
+    let pinned: Vec<_> = command
+        .get_envs()
+        .filter(|(name, _)| *name == "WINIT_X11_SCALE_FACTOR")
+        .collect();
+    assert_eq!(
+        pinned,
+        [(OsStr::new("WINIT_X11_SCALE_FACTOR"), Some(OsStr::new("1")))]
+    );
+    assert!(pinned_command(Some(OsStr::new("1")), args(&[])).is_none());
+}

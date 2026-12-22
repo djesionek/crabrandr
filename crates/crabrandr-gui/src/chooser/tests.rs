@@ -966,3 +966,9 @@ fn the_window_is_one_i3_floats_and_centres() {
         "crabrandr chooser"
     );
 }
+
+#[test]
+fn the_editor_is_started_at_the_scale_of_the_popup() {
+    let command = editor_command("crabrandr-gui".into(), 1.5);
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["--scale=1.5"]);
+}
