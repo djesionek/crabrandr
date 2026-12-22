@@ -147,6 +147,8 @@ pub struct Panel {
     replace: bool,
     /// An import or export is under way.
     working: bool,
+    /// The paths of the import or export asked for, which what is said about it may name.
+    asked: Vec<PathBuf>,
     notes: Vec<String>,
     failure: Option<(&'static str, String)>,
 }
@@ -162,6 +164,7 @@ impl Panel {
             name: String::new(),
             replace: false,
             working: false,
+            asked: Vec::new(),
             notes: Vec::new(),
             failure: None,
         }
@@ -178,6 +181,11 @@ impl Panel {
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    /// The folder as the dialog names it.
+    pub fn folder_shown(&self) -> String {
+        shown(self.home.as_deref(), &self.folder)
     }
 
     pub fn listing(&self) -> Option<&Result<Listing, String>> {
@@ -245,7 +253,8 @@ impl Panel {
             Message::Browsed(folder, items) => {
                 // Not of a folder left in the meantime.
                 if folder == self.folder {
-                    self.items = Some(items);
+                    let home = self.home.as_deref();
+                    self.items = Some(items.map_err(|why| named(home, &why, &folder)));
                 }
             }
             Message::Done(outcome) => self.done(outcome),
@@ -314,11 +323,15 @@ impl Panel {
         self.working = true;
         self.notes.clear();
         match kind {
-            Kind::Import => Effect::Import {
-                script: self.file(),
-                name: Some(self.name.clone()).filter(|name| !name.is_empty()),
-                replace: self.replace,
-            },
+            Kind::Import => {
+                let script = self.file();
+                self.asked = vec![script.clone()];
+                Effect::Import {
+                    script,
+                    name: Some(self.name.clone()).filter(|name| !name.is_empty()),
+                    replace: self.replace,
+                }
+            }
             Kind::Export => {
                 let mut file = self.file();
                 // ARandR lists only `*.sh` files when it opens a layout.
@@ -329,6 +342,13 @@ impl Panel {
                     .home
                     .as_ref()
                     .is_some_and(|home| file.parent() == Some(home.join(ARANDR_FOLDER).as_path()));
+                // The file first: the folder is a part of its path.
+                let folder = file.parent().filter(|_| make_folder);
+                self.asked = [Some(file.as_path()), folder]
+                    .into_iter()
+                    .flatten()
+                    .map(Path::to_owned)
+                    .collect();
                 Effect::Export { file, make_folder }
             }
         }
@@ -338,14 +358,21 @@ impl Panel {
         self.working = false;
         // Replacing is asked for anew each time, after a failure too.
         self.replace = false;
+        let home = self.home.as_deref();
+        let asked = &self.asked;
+        let short = |line: &str| {
+            asked
+                .iter()
+                .fold(line.to_owned(), |line, path| named(home, &line, path))
+        };
         match outcome {
-            Ok(lines) => self.notes = lines,
+            Ok(lines) => self.notes = lines.iter().map(|line| short(line)).collect(),
             Err(failed) => {
                 let title = match self.kind {
                     Some(Kind::Export) => "Not exported",
                     _ => "Not imported",
                 };
-                self.failure = Some((title, failed.why));
+                self.failure = Some((title, short(&failed.why)));
                 self.notes = failed.warnings;
             }
         }
@@ -402,7 +429,7 @@ impl Panel {
                 .size(style::BODY)
         };
         let folder = row![
-            text(format!("Folder: {}", self.folder.display()))
+            text(format!("Folder: {}", self.folder_shown()))
                 .size(style::BODY)
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill),
@@ -466,6 +493,25 @@ impl Panel {
 
 /// The room around a button's label.
 const BUTTON: [f32; 2] = [6.0, 12.0];
+
+/// `path` as the dialog names it: the home directory, and what is in it, start with `~`.
+fn shown(home: Option<&Path>, path: &Path) -> String {
+    // Not the root, which every path starts with.
+    let rest = home
+        .filter(|home| home.parent().is_some())
+        .and_then(|home| path.strip_prefix(home).ok());
+    match rest {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// `text`, which is about `path`, with that path as [`shown`] names it. Where a path ends
+/// in free text cannot be told, so no other path is touched.
+fn named(home: Option<&Path>, text: &str, path: &Path) -> String {
+    text.replace(&path.display().to_string(), &shown(home, path))
+}
 
 /// Whether `typed` can be the name of a new script: not a folder, and not only `.sh` or
 /// spaces.
@@ -628,5 +674,38 @@ pub fn perform(effect: Effect, session: &Arc<Session>) -> Task<Message> {
             }),
             done,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_home_directory_itself_is_written_as_a_tilde() {
+        let home = Some(Path::new("/h/ann"));
+        let short = |path| shown(home, Path::new(path));
+        assert_eq!(short("/h/ann"), "~");
+        assert_eq!(short("/h/ann/a.sh"), "~/a.sh");
+        assert_eq!(short("/h/ann/my files (old)"), "~/my files (old)");
+        for other in [
+            "/h/anna/a.sh",
+            "/h/ann.old/a.sh",
+            "/h/ann copy",
+            "/h/ann copy/a.sh",
+            "/h/ann (old)",
+            "/h/ann,v/x",
+            "/h/ann. old/x",
+            "/srv/a b /h/ann",
+            "/mnt/h/ann/a.sh",
+            "h/ann",
+        ] {
+            assert_eq!(short(other), other);
+        }
+        let root = Some(Path::new("/"));
+        assert_eq!(shown(root, Path::new("/h/ann")), "/h/ann");
+        assert_eq!(shown(None, Path::new("/h/ann")), "/h/ann");
+        let slashed = Some(Path::new("/h/ann/"));
+        assert_eq!(shown(slashed, Path::new("/h/ann/a")), "~/a");
     }
 }

@@ -487,7 +487,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   Enter applies, Escape closes without changes. A pick made once the setup is no longer the
   one the list was read for applies nothing and says so; the window stays open. Each row has
   its number key, its name (cut where it is too long) and, for a profile or preset, a small
-  drawing of the arrangement it results in. The window is as large as its content; errors,
+  drawing of the arrangement it results in, in which the internal panel (R-PROF-8) has a fill
+  of its own, which a larger output at the same place does not hide. The window is as large as its content; errors,
   notices and warnings beyond their room scroll. At most 10 rows are shown, and a longer list
   scrolls with the selection; on a short screen fewer are shown, so that there stays room for
   a message which arrives later, and the scale is lowered only where three rows and that
@@ -532,10 +533,12 @@ The bars always stay in view; the middle gives way. In a window narrower than 60
 daemon's state, import and export are below each other and scroll; "Save as new profile…" opens
 at the top of them and is scrolled to. Light and dark follow the system; without a preference it
 is light. Text has a contrast of at least 4.5:1 in both. Colours, spacing and text sizes are in
-one module (`crabrandr-gui`, `style`), which every window uses.
+one module (`crabrandr-gui`, `style`), which every window uses. For window manager rules, the
+`WM_CLASS` (instance and class) of the editor is `crabrandr-editor`, of the chooser
+`crabrandr-chooser` and of the tray icon and its menu `crabrandr-tray`.
 
 The list of profiles has one panel for each profile and layout: the one the setup uses is
-marked, Apply is in the accent colour and Delete is set apart from the other buttons. The
+marked and only its Apply is in the accent colour; Delete is set apart from the other buttons. The
 script dialog and the message boxes are made of the same panels, buttons and spacing.
 
 - **R-GUI-1** Canvas showing all outputs to scale; drag to position, with snapping to edges
@@ -591,7 +594,10 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   on screen, not edits that were not applied; replacing the profile's layout is a box to
   tick for each import; an existing file is never overwritten. The window has its own file
   dialog, which starts in `~/.screenlayout`, lists folders and `*.sh` files and takes a
-  typed path. Export adds `.sh` to a name without it, and creates `~/.screenlayout` when
+  typed path. The dialog writes the home directory as `~` in the folder shown, and in what it
+  says was done or failed in the path of the script or file asked for (and of its folder).
+  Any other path there is written in full: where a path ends in a message cannot be told, and
+  a folder beside the home directory must not be named as one in it. Export adds `.sh` to a name without it, and creates `~/.screenlayout` when
   writing there. Parser warnings are listed after an import. The window imports regular
   files only, not pipes or devices (the `import` command still reads them). It exports only
   to a path that ends in a file name: one that is `~`, ends in `/`, or whose last part is

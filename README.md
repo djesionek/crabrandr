@@ -186,6 +186,16 @@ comes back after `confirm_timeout_s` (15 seconds). **Profiles…** lists, applie
 duplicates and deletes profiles. **Import script…** and **Export script…** do what the
 `import` and `export` commands do. The editor works with or without the daemon.
 
+### i3 window rules
+
+The windows set a `WM_CLASS` (class and instance are the same) for i3 to match:
+`crabrandr-editor` for the editor, `crabrandr-chooser` for the chooser and
+`crabrandr-tray` for the tray icon. For example, to keep the editor floating:
+
+```
+for_window [class="crabrandr-editor"] floating enable
+```
+
 ## The tray icon
 
 With `tray = true` (the default) the daemon starts `crabrandr-gui tray`, an icon for

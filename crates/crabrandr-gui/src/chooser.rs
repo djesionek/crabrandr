@@ -26,7 +26,7 @@ use std::{
 use anyhow::Context;
 use crabrandr::{cli::Current, client::ApplyOutcome, engine::LayoutSource};
 use crabrandr_core::{
-    model::{Fingerprint, Layout},
+    model::{Fingerprint, Layout, MonitorId},
     preset::{Preset, generate, generate_all},
     store::ProfileStore,
 };
@@ -105,20 +105,32 @@ impl Item {
 }
 
 /// What a layout covers: the part of the screen of each enabled output.
-pub type Drawing = Vec<Rect>;
+pub type Drawing = Vec<Drawn>;
 
-fn drawing(layout: &Layout) -> Drawing {
+/// One output of a [`Drawing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drawn {
+    pub area: Rect,
+    /// It is the laptop's built-in panel (R-PROF-8), which the drawing fills differently.
+    pub internal: bool,
+}
+
+/// The drawing of `layout`, in which the monitors of `panels` are built-in panels.
+fn drawing(layout: &Layout, panels: &[MonitorId]) -> Drawing {
     layout
         .outputs
-        .values()
-        .filter_map(|config| config.settings())
-        .map(|settings| {
+        .iter()
+        .filter_map(|(monitor, config)| Some((monitor, config.settings()?)))
+        .map(|(monitor, settings)| {
             let (w, h) = settings.footprint();
-            Rect {
-                x: settings.position.x.into(),
-                y: settings.position.y.into(),
-                w,
-                h,
+            Drawn {
+                area: Rect {
+                    x: settings.position.x.into(),
+                    y: settings.position.y.into(),
+                    w,
+                    h,
+                },
+                internal: panels.contains(monitor),
             }
         })
         .collect()
@@ -163,19 +175,25 @@ pub fn choices(session: &Session) -> anyhow::Result<Choices> {
         .collect();
     // Enter takes the first entry: it must not undo the user's choice.
     matching.sort_by_key(|profile| Some(profile.name.as_str()) != preferred);
+    let monitors = current.preset_monitors();
+    let panels: Vec<MonitorId> = monitors
+        .iter()
+        .filter(|monitor| monitor.internal)
+        .map(|monitor| monitor.monitor.clone())
+        .collect();
     let (mut items, mut drawings): (Vec<Item>, Vec<Drawing>) = matching
         .into_iter()
         .map(|profile| {
             (
                 Item::Profile(profile.name.clone()),
-                drawing(&profile.layout),
+                drawing(&profile.layout, &panels),
             )
         })
         .unzip();
-    for (preset, layout) in generate_all(&current.preset_monitors(), (session.lid)()) {
+    for (preset, layout) in generate_all(&monitors, (session.lid)()) {
         if let Ok(layout) = layout {
             items.push(Item::Preset(preset));
-            drawings.push(drawing(&layout));
+            drawings.push(drawing(&layout, &panels));
         }
     }
     items.push(Item::Editor);
@@ -307,7 +325,7 @@ struct Entry<'a> {
     number: Option<usize>,
     label: String,
     selected: bool,
-    drawing: &'a [Rect],
+    drawing: &'a [Drawn],
 }
 
 /// The text of the window, from top to bottom.
@@ -672,14 +690,16 @@ fn row_of<'a>(entry: Entry<'a>, busy: bool) -> Element<'a, Message> {
 
 /// The small drawing of an arrangement.
 struct Tiles<'a> {
-    drawing: &'a [Rect],
+    drawing: &'a [Drawn],
     selected: bool,
 }
 
 /// The outputs of `drawing` in a room of `size`, as large as fits, in the middle. One that
 /// covers the same as another before it, as in a mirror, is drawn a little inside it, so
-/// that both are seen.
-fn tiles(drawing: &[Rect], size: Size) -> Vec<iced::Rectangle> {
+/// that both are seen. They come in the order to paint them in, the larger ones first, so
+/// that none hides another which it covers.
+fn tiles(drawn: &[Drawn], size: Size) -> Vec<(iced::Rectangle, Drawn)> {
+    let drawing: Vec<Rect> = drawn.iter().map(|drawn| drawn.area).collect();
     let x = drawing.iter().map(|r| r.x).min().unwrap_or(0);
     let y = drawing.iter().map(|r| r.y).min().unwrap_or(0);
     let across = drawing.iter().map(|r| r.right() - x).max().unwrap_or(1) as f32;
@@ -687,20 +707,24 @@ fn tiles(drawing: &[Rect], size: Size) -> Vec<iced::Rectangle> {
     let scale = ((size.width - 2.0) / across.max(1.0)).min((size.height - 2.0) / down.max(1.0));
     let left = (size.width - across * scale) / 2.0;
     let top = (size.height - down * scale) / 2.0;
-    drawing
+    let mut tiles: Vec<_> = drawing
         .iter()
         .enumerate()
         .map(|(i, r)| {
             let below = drawing[..i].iter().filter(|other| *other == r).count();
             let inset = 3.5 * below as f32;
-            iced::Rectangle {
+            let tile = iced::Rectangle {
                 x: left + (r.x - x) as f32 * scale + inset,
                 y: top + (r.y - y) as f32 * scale + inset,
                 width: (r.w as f32 * scale - 2.0 * inset).max(1.0),
                 height: (r.h as f32 * scale - 2.0 * inset).max(1.0),
-            }
+            };
+            (tile, drawn[i])
         })
-        .collect()
+        .collect();
+    // Stable, so that of equal ones the inset one stays on top.
+    tiles.sort_by_key(|(_, drawn)| std::cmp::Reverse(drawn.area.w * drawn.area.h));
+    tiles
 }
 
 impl canvas::Program<Message> for Tiles<'_> {
@@ -715,13 +739,9 @@ impl canvas::Program<Message> for Tiles<'_> {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let colors = style::of(theme);
-        let (fill, line) = if self.selected {
-            (colors.accent_hover, colors.on_accent)
-        } else {
-            (colors.output, colors.output_line)
-        };
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        for tile in tiles(self.drawing, bounds.size()) {
+        for (tile, drawn) in tiles(self.drawing, bounds.size()) {
+            let (fill, line) = colors.tile(self.selected, drawn.internal);
             let path = canvas::Path::rounded_rectangle(tile.position(), tile.size(), 2.0.into());
             frame.fill(&path, fill);
             frame.stroke(

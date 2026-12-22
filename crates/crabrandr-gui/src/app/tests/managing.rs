@@ -651,14 +651,42 @@ async fn the_buttons_of_the_window_reach_the_list() {
 }
 
 #[tokio::test]
-async fn in_the_list_apply_stands_out_and_delete_is_apart_at_every_size() {
+async fn in_the_list_only_the_profile_in_use_has_an_apply_that_stands_out() {
+    let mut w = Window::new().await;
+    // Listed by name: another setup's, the one in use, one more of this setup, a layout.
+    w.add("a-elsewhere", Fingerprint::new("elsewhere"), 100);
+    w.add("desk", w.setup(), 0);
+    w.add("work", w.setup(), 0);
+    w.store()
+        .layouts()
+        .create(UnboundLayout {
+            name: "script".to_owned(),
+            layout: w.layout_at(0),
+        })
+        .unwrap();
+    w.record("desk");
+    w.open().await;
+    assert_eq!(w.marked(), ["desk"]);
+
+    let normal = super::arrangement::fill_of(&w.app, "Rename");
+    let fills: Vec<[u8; 3]> = Shown::of(&w.app, WINDOW)
+        .texts
+        .iter()
+        .filter(|(text, _)| text == "Apply")
+        .map(|(_, at)| super::arrangement::fill_left_of(&w.app, *at))
+        .collect();
+    assert_eq!(fills.len(), 4);
+    assert_ne!(fills[1], normal);
+    assert_eq!([fills[0], fills[2], fills[3]], [normal; 3]);
+}
+
+#[tokio::test]
+async fn in_the_list_delete_is_apart_at_every_size() {
     let mut w = Window::new().await;
     w.add("desk", w.setup(), 0);
     let long = "a-profile-with-a-very-long-name-".repeat(4);
     w.add(&long, Fingerprint::new("elsewhere"), 100);
     w.open().await;
-    let fill = |label| super::arrangement::fill_of(&w.app, label);
-    assert_ne!(fill("Rename"), fill("Apply"));
     for size in [
         WINDOW,
         iced::Size::new(640.0, 480.0),

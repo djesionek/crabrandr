@@ -1010,8 +1010,8 @@ fn the_popup_is_not_larger_than_its_screen() {
 }
 
 /// Where the outputs of a drawing lie against each other: their left edges and widths.
-fn across(drawing: &[Rect]) -> Vec<(i64, i64)> {
-    drawing.iter().map(|r| (r.x, r.w)).collect()
+fn across(drawing: &[Drawn]) -> Vec<(i64, i64)> {
+    drawing.iter().map(|d| (d.area.x, d.area.w)).collect()
 }
 
 #[test]
@@ -1035,6 +1035,74 @@ fn every_entry_has_the_drawing_of_what_it_results_in() {
 }
 
 #[test]
+fn the_drawings_tell_the_internal_panel_from_the_other_outputs() {
+    let d = docked();
+    d.profile("desk", true);
+    let choices = choices(&d.harness.session).unwrap();
+    let panels = |item: Item| {
+        let at = choices.items.iter().position(|i| *i == item).unwrap();
+        let mut drawing = choices.drawings[at].clone();
+        drawing.sort_by_key(|drawn| drawn.area.x);
+        drawing
+            .iter()
+            .map(|drawn| drawn.internal)
+            .collect::<Vec<_>>()
+    };
+    // The panel is eDP-1: left of the monitor when that is extended to the right.
+    assert_eq!(panels(Item::Profile("desk".to_owned())), [true, false]);
+    assert_eq!(panels(Item::Preset(Preset::ExtendRight)), [true, false]);
+    assert_eq!(panels(Item::Preset(Preset::ExtendLeft)), [false, true]);
+    assert_eq!(panels(Item::Preset(Preset::InternalOnly)), [true]);
+    assert_eq!(panels(Item::Preset(Preset::ExternalOnly)), [false]);
+}
+
+/// The colour in the middle of the drawing of the row at `index`, as the window shows it.
+fn drawing_colour(chooser: &Chooser, index: usize) -> [u8; 3] {
+    let window = chooser.size();
+    let row = fixed_lines(chooser)[index];
+    let right = row.x + row.width - style::GAP;
+    let at = (
+        (right - TILES.width / 2.0) as usize,
+        row.center_y() as usize,
+    );
+    let pixels = pixels(chooser);
+    let at = (at.1 * window.width as usize + at.0) * 4;
+    [pixels[at], pixels[at + 1], pixels[at + 2]]
+}
+
+#[test]
+fn the_internal_panel_has_its_own_fill_also_in_the_selected_row() {
+    // One output in the drawing, over its whole middle.
+    let listed = |internal| {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let mut chooser = Chooser::default();
+        chooser.update(Message::Listed(Ok(Choices {
+            items: vec![Item::Preset(Preset::Mirror), Item::Editor],
+            drawings: vec![vec![Drawn { area, internal }], Vec::new()],
+            notices: Vec::new(),
+            setup: Fingerprint::new("0".repeat(64)),
+        })));
+        chooser
+    };
+    let (mut panel, mut external) = (listed(true), listed(false));
+    // The row of the drawing selected, then another one.
+    for selected in [0, 1] {
+        panel.selected = Some(selected);
+        external.selected = Some(selected);
+        assert_ne!(
+            drawing_colour(&panel, 0),
+            drawing_colour(&external, 0),
+            "with row {selected} selected"
+        );
+    }
+}
+
+#[test]
 fn a_drawing_fits_its_room_and_shows_both_outputs_of_a_mirror() {
     let rect = |x, y, w, h| Rect { x, y, w, h };
     for drawing in [
@@ -1042,16 +1110,40 @@ fn a_drawing_fits_its_room_and_shows_both_outputs_of_a_mirror() {
         vec![rect(0, 0, 1080, 1920), rect(0, 1920, 1080, 1920)],
         vec![rect(0, 0, 1920, 1080); 2],
     ] {
+        let drawing: Vec<Drawn> = drawing
+            .into_iter()
+            .map(|area| Drawn {
+                area,
+                internal: false,
+            })
+            .collect();
         let tiles = tiles(&drawing, TILES);
         assert_eq!(tiles.len(), 2);
-        for tile in &tiles {
+        for (tile, _) in &tiles {
             assert!(tile.x >= 0.0 && tile.y >= 0.0, "{tile:?}");
             assert!(tile.x + tile.width <= TILES.width, "{tile:?}");
             assert!(tile.y + tile.height <= TILES.height, "{tile:?}");
         }
-        assert_ne!(tiles[0], tiles[1], "{drawing:?}");
+        assert_ne!(tiles[0].0, tiles[1].0, "{drawing:?}");
     }
     assert!(tiles(&[], TILES).is_empty());
+}
+
+#[test]
+fn a_panel_covered_by_a_larger_output_is_painted_after_it() {
+    let drawn = |w, h, internal| Drawn {
+        area: Rect { x: 0, y: 0, w, h },
+        internal,
+    };
+    let panel = drawn(1366, 768, true);
+    let monitor = drawn(1920, 1080, false);
+    for drawing in [[panel, monitor], [monitor, panel]] {
+        let order: Vec<Drawn> = tiles(&drawing, TILES)
+            .into_iter()
+            .map(|(_, drawn)| drawn)
+            .collect();
+        assert_eq!(order, [monitor, panel]);
+    }
 }
 
 #[test]
