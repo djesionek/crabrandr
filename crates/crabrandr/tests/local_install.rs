@@ -1233,7 +1233,7 @@ fn shellcheck_is_clean() {
     }
 }
 
-/// Lines that set up monitors: each must be named.
+/// Lines that run one of the programs: each must be named.
 const MONITOR_LINES: [&str; 16] = [
     "exec_always --no-startup-id xrandr --output DP-1 --primary",
     "exec --no-startup-id autorandr --change",
@@ -1254,7 +1254,7 @@ const MONITOR_LINES: [&str; 16] = [
 ];
 
 /// Lines that do not: none may be named.
-const OTHER_LINES: [&str; 13] = [
+const OTHER_LINES: [&str; 14] = [
     "# exec_always xrandr --auto",
     "   \t# exec --no-startup-id autorandr -c",
     "exec --no-startup-id xrandr-applet",
@@ -1263,12 +1263,16 @@ const OTHER_LINES: [&str; 13] = [
     "exec_always --no-startup-id feh --bg-fill ~/.screenlayout.png",
     "exec cat ~/.screenlayout/desk.sh",
     "exec picom # xrandr",
+    "exec picom # ; xrandr",
     "bindsym $mod+x exec xrandr --auto",
     "set $screens xrandr --output DP-1",
     "set $layout ~/.screenlayout/desk.sh",
     "for_window [class=\"xrandr\"] floating enable",
     "exec_always --no-startup-id autorandr-launcher",
 ];
+
+/// The heading above the named lines.
+const NAMED: &str = "run xrandr, autorandr or a screen layout script:";
 
 fn assert_named(text: &str, config: &Path, number: usize, line: &str) {
     let named = format!("    {}:{number}: {}\n", config.display(), line.trim_start());
@@ -1286,7 +1290,7 @@ fn install_names_the_i3_lines_that_set_up_monitors_and_changes_none() {
         let dry: [&[&str]; 2] = [&["install", "--dry-run"], &["install", "--i3", "--dry-run"]];
         for args in dry {
             let text = home.run(args);
-            assert!(text.contains("set up monitors"), "{text}");
+            assert!(text.contains(NAMED), "{text}");
             assert_eq!(home.snapshot(), before);
         }
         for args in [&["install"][..], &["install", "--i3"]] {
@@ -1307,6 +1311,32 @@ fn install_names_the_i3_lines_that_set_up_monitors_and_changes_none() {
 }
 
 #[test]
+fn lines_that_change_nothing_are_not_said_to_set_up_monitors() {
+    let home = Home::new("monitor queries");
+    let lines = [
+        "exec xrandr --query | grep primary",
+        "exec xrandr --listmonitors",
+        "exec autorandr --list",
+        "exec command -v xrandr",
+        "exec xrandr --dpi 96",
+    ];
+    home.write(I3, &lines.join("\n"));
+    let text = home.run(&["install"]);
+    assert!(text.contains(NAMED), "{text}");
+    for (index, line) in lines.iter().enumerate() {
+        assert_named(&text, &home.path(I3), index + 1, line);
+    }
+    // What the lines do, and the advice to remove them, hold only for those that set up outputs.
+    assert!(!text.contains("set up monitors"), "{text}");
+    assert!(
+        text.contains("Those that set up outputs then undo"),
+        "{text}"
+    );
+    assert!(text.contains("remove or comment out those."), "{text}");
+    assert!(!text.contains("remove them"), "{text}");
+}
+
+#[test]
 fn a_config_without_such_a_line_gets_no_warning() {
     for (name, config) in [
         ("no config", None),
@@ -1319,7 +1349,7 @@ fn a_config_without_such_a_line_gets_no_warning() {
         }
         for args in [&["install"][..], &["install", "--i3"], &["install", "--i3"]] {
             let text = home.run(args);
-            assert!(!text.contains("set up monitors"), "{name}: {text}");
+            assert!(!text.contains(NAMED), "{name}: {text}");
             assert!(!text.contains("ot check"), "{name}: {text}");
         }
     }

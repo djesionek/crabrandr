@@ -462,8 +462,11 @@ The sign is this line in the daemon's log right after a reload:
 config still sets up the monitors, typically `exec_always` with `xrandr`, `autorandr` or a
 script in `~/.screenlayout/`. i3 runs it again on every reload, and with `auto_save` the
 daemon then saves its layout over your profile. Remove the line or comment it out, also in
-files the config includes, then set the layout once more. `dist/local.sh install` names such
-lines of the config, but does not look into included files.
+files the config includes, then set the layout once more. `dist/local.sh install` names the
+lines of the config that run one of these; some of them may only ask and can stay. It does not
+look into included files, and does not see a command run through a wrapper script elsewhere,
+after `cd` into `~/.screenlayout` (`cd ~/.screenlayout && ./desk.sh`), with `env -u` or
+`exec -a`, behind a leading redirection, or inside a quoted `"$(...)"`.
 
 ## Limitations
 

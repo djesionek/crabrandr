@@ -627,7 +627,8 @@ monitor_lines() { # config
         }' <"$1"
 }
 
-# Says which lines of the i3 config undo what crabrandr sets up. Changes none of them.
+# Says which lines of the i3 config may undo what crabrandr sets up: not every command that
+# runs xrandr sets something, so what they do is put as a condition. Changes none of them.
 warn_monitor_lines() {
     cfg=$(i3_config)
     [ -n "$cfg" ] || return 0
@@ -637,11 +638,11 @@ warn_monitor_lines() {
     fi
     monitor_lines "$cfg" >"$work/monitors"
     if [ -n "$(sed -n '/^run/p' "$work/monitors")" ]; then
-        say "These lines of the i3 config set up monitors:"
+        say "These lines of the i3 config run xrandr, autorandr or a screen layout script:"
         sed -n 's/^run./    /p' "$work/monitors"
-        say "i3 runs them by itself (exec_always again on every reload), so they undo the layout" \
-            "or primary output set in crabrandr, and with auto_save the daemon then saves theirs" \
-            "as the profile; remove them or comment them out."
+        say "i3 runs them by itself (exec_always again on every reload). Those that set up" \
+            "outputs then undo the layout or primary output set in crabrandr, and with auto_save" \
+            "the daemon saves theirs as the profile; remove or comment out those."
     fi
     if [ -n "$(sed -n '/^include/p' "$work/monitors")" ]; then
         say "Not checked for such lines: the files that these lines include."
