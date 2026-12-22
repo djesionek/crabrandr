@@ -35,8 +35,8 @@ the things ARandR users bolt on with scripts today:
 | Layouts made by hand while paused (was Q7) | Never saved, neither while paused nor on `resume`: pause means "hands off" (R-DMN-5, §7 case 10). |
 | Tray on StatusNotifier-only hosts (was Q8) | Not in 0.1: no StatusNotifierItem support and no dependency for it (R-TRAY-2). |
 | A change settled during a trial (was Q9) | After a trial that ended by a revert, pause then `resume` applies the profile of the setup connected now (R-DMN-5). |
-| A monitor replugged within the debounce while paused (was Q10) | `resume` restores nothing (R-DMN-5). |
-| Disconnected outputs while paused (was Q11) | Pause means pause: the output stays as it is, and `resume` cleans up (R-DMN-5, §7 case 12). |
+| A monitor replugged within the debounce while paused (was Q10) | `resume` restores nothing for a monitor with nothing to do (R-DMN-5). |
+| Disconnected outputs while paused (was Q11) | Pause means pause: the output stays as it is, and `resume` cleans up, unless what is shown changed meanwhile (R-DMN-5, §7 case 12). |
 | Chooser form (was Q2) | An own iced window in v1. A `crabrandr chooser --dmenu` mode for rofi/dmenu is a later item. |
 | Language | English for spec, docs, issues |
 | License | `MIT OR Apache-2.0`. Clean reimplementation: no code is taken from ARandR (GPL-3) or autorandr (GPL-3). |
@@ -258,7 +258,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   one by the rules of §7 case 7, also while paused, for known and unknown setups alike, and
   changes nothing else (no profile or preset, no hooks, no windows moved). Switching off an
   output left enabled though disconnected (§7 case 12) is not part of the exception: while
-  paused the output stays as it is, and `resume` cleans up. An apply the user asks for
+  paused the output stays as it is, and `resume` cleans up, unless what is shown changed
+  meanwhile (§7 case 12). An apply the user asks for
   through the daemon (apply, trial apply, confirm, revert from the CLI or GUI) is carried out
   while paused, and a running trial is
   still reverted when its time is up. Pause takes effect for every automatic apply that has
@@ -289,10 +290,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   layout made by hand. An apply that was held back is looked at `debounce_ms` after
   `resume`, so that a change made just before it has settled; a change not yet settled at
   `resume` that ends on a setup the user keeps leads to no apply. A change that settled
-  while a trial ran was not looked at then: after a trial that ended by a revert, the look
-  that waited for its end is what `resume` runs if the daemon was paused before it was made,
-  and pause then `resume` applies the profile of the setup connected now, over the reverted
-  layout. A monitor with nothing to do that is unplugged and plugged again within the
+  while a trial ran was not looked at then: after a trial that ended by a revert, a look
+  waits for its end. A pause made before that look holds it, and `resume` runs it: the
+  profile of the connected setup is applied over the reverted layout. A monitor with nothing to do that is unplugged and plugged again within the
   debounce while paused gets nothing back on `resume`. All applies, automatic or asked for,
   run one at a time.
   Paused means hands off the windows too (R-WM): the daemon moves none for a change seen
@@ -923,10 +923,13 @@ else is rejected with an error naming the key.
     nothing shown has changed since it was noted, and it is not the setup the user paused on;
     when `resume` owes a look (an apply the pause held back), that look does it, should it
     not put the wanted layout on screen. What the user does by hand while paused wins: a
-    look at another setup, or a change of what an output shows (`xrandr`, or an `apply` or
-    trial, which switch such outputs off themselves), drops what was noted, and `resume`
-    moves nothing and sets no primary output. A change made by hand before the daemon's look
-    at the undocked setup is part of what it notes. An output the user keeps on while it
+    change of what an output shows (`xrandr`, or an `apply` or trial, which switch such
+    outputs off themselves) drops what was noted, and `resume` moves nothing and sets no
+    primary output. A change undone again before the daemon's next look does not count. A
+    look at another setup notes that setup anew, by the same rules, a layout made by hand
+    included: `resume` then switches off its disconnected outputs and moves the others to
+    0,0. A change made by hand before the daemon's look at the undocked setup is likewise
+    part of what it notes. An output the user keeps on while it
     reads as disconnected (a projector whose detection is broken, say) is switched off at
     the next look at a changed setup that gets no layout.
 ## 8. Open questions

@@ -30,9 +30,9 @@ const NUDGE_RETRY_FIRST: Duration = Duration::from_millis(100);
 
 /// Tells the lid reader that the watcher's source has just opened, so the reader opens its
 /// own at the next read instead of up to [`RETRY_MAX`] later: the loop, told of a change, must
-/// not read the lid as unknown. It holds until a read has succeeded, however many fail
-/// first; the tries to connect it brings forward back off, so a logind that never answers
-/// this reader is not asked at every read. Clones share it.
+/// not read the lid as unknown. It holds until a read has opened the source, however many
+/// reads fail first; the tries to connect it brings forward back off, so a logind that never
+/// answers this reader is not asked at every read. Clones share it.
 #[derive(Clone, Debug, Default)]
 pub struct LidNudge(Arc<AtomicBool>);
 
@@ -159,16 +159,14 @@ fn lid_reader_every<S: LidSource + Send + 'static>(
         {
             source = connect().ok();
             tried = Instant::now();
-            if source.is_none() && nudge.is_set() {
+            // Sticky: a try that fails does not use up the nudge.
+            if source.is_some() {
+                nudge.clear();
+            } else if nudge.is_set() {
                 nudged_wait = (nudged_wait * 2).clamp(NUDGE_RETRY_FIRST, RETRY_MAX);
             }
         }
-        let reading = source.as_ref().and_then(|source| source.current().ok());
-        // Sticky: a read that fails does not use up the nudge.
-        if reading.is_some() {
-            nudge.clear();
-        }
-        reading
+        source.as_ref().and_then(|source| source.current().ok())
     })
 }
 
@@ -258,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nudge_holds_until_a_try_has_opened_the_source() {
+    fn a_nudge_holds_until_a_read_has_opened_the_source() {
         let calls = Arc::new(AtomicUsize::new(0));
         let nudge = LidNudge::default();
         // Fails at start and at the first nudged read.
@@ -272,34 +270,6 @@ mod tests {
             "the nudge was not used up by the failed read"
         );
         assert_eq!(calls.load(SeqCst), 3);
-        assert!(!nudge.is_set());
-    }
-
-    /// A source whose first reading fails.
-    struct Flaky(Arc<AtomicUsize>);
-
-    impl LidSource for Flaky {
-        fn current(&self) -> Result<LidReading, LidError> {
-            match self.0.fetch_add(1, SeqCst) {
-                0 => Err(LidError::Unavailable("not yet".to_owned())),
-                _ => Ok(OPEN),
-            }
-        }
-
-        fn wait_for_change(&mut self) -> Result<LidReading, LidError> {
-            Err(LidError::Stopped)
-        }
-    }
-
-    #[test]
-    fn a_nudge_holds_until_a_read_succeeds() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let nudge = LidNudge::default();
-        let mut read = lid_reader(move || Ok(Flaky(reads.clone())), nudge.clone());
-        nudge.set();
-        assert_eq!(read(), None, "the source is open, its reading fails");
-        assert!(nudge.is_set());
-        assert_eq!(read(), Some(OPEN));
         assert!(!nudge.is_set());
     }
 
