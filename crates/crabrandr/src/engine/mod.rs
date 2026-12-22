@@ -393,8 +393,11 @@ pub struct ActiveProfile {
     pub saved: BTreeSet<String>,
     /// The profile recorded as chosen for this setup, whether or not it is there.
     pub chosen: Option<String>,
-    /// How often the user has chosen a profile for this setup.
-    pub times_chosen: i64,
+    /// How often the user has chosen a profile for this setup; `None` when the file of
+    /// choices cannot be read.
+    pub times_chosen: Option<i64>,
+    /// That count when `chosen` was last recorded without a choice of the user's.
+    pub kept_at: i64,
 }
 
 /// A problem with the record of an apply under way (the [`ApplyJournal`]) that the engine
@@ -763,6 +766,7 @@ impl Engine {
             layout: profile.layout.clone(),
             chosen: self.store.choice(&setup.fingerprint),
             times_chosen: self.store.times_chosen(&setup.fingerprint),
+            kept_at: self.store.kept_at(&setup.fingerprint),
             saved: listing
                 .items
                 .iter()

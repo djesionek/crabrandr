@@ -1914,7 +1914,7 @@ fn save_current_as_adds_a_profile_beside_the_setups_and_chooses_it_once() {
         f.engine.profile_for(&f.fingerprint()).as_deref(),
         Some("home")
     );
-    assert_eq!(f.store().times_chosen(&f.fingerprint()), 1);
+    assert_eq!(f.store().times_chosen(&f.fingerprint()), Some(1));
     assert!(f.display.applied().is_empty());
 }
 

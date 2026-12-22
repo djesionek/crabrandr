@@ -185,14 +185,17 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   and neither do the daemon's own applies. The choices are kept in
   `$XDG_CONFIG_HOME/crabrandr/preferred.toml`, human-editable, as a `[setups]` table of
   `"<fingerprint>" = "<profile name>"`, beside a `[times_chosen]` count of the choices per
-  setup, which a running daemon reads (R-GUI-4). Renaming a profile through crabrandr moves the
-  choice with it, deleting one drops it. If the preferred profile is gone, unreadable or no
-  longer of this setup (also after renaming its file by hand), or the file cannot be read
-  (a link to a missing file or an entry that is not a name count as that), the first
-  profile of the setup by name is used; `status` warns and the daemon logs it once. That
-  fallback is used to apply, never to save over (R-PROF-7). A choice file that cannot be
-  read is never overwritten; the apply warns that the choice was not remembered. The
-  chooser lists the setup's profile first, so that it is the preselected one.
+  setup, which a running daemon reads (R-GUI-4). Where crabrandr records a name itself, as no
+  choice of the user's (a rename or duplicate that would else change the profile used, a layout
+  saved by the daemon), it notes the count it did so at in a `[kept_at]` table: only a count
+  above it makes that name the user's choice. Renaming a profile through crabrandr moves the choice
+  with it, deleting one drops it. A comment on a line crabrandr rewrites is kept. If the preferred
+  profile is gone, unreadable or no longer of this setup (also after renaming its file by hand), or
+  the file cannot be read (a link to a missing file or an entry that is not a name count as that),
+  the first profile of the setup by name is used; `status` warns and the daemon logs it once. That
+  fallback is used to apply, never to save over (R-PROF-7). A choice file that cannot be read is
+  never overwritten; the apply warns that the choice was not remembered. The chooser lists the
+  setup's profile first, so that it is the preselected one.
 
 ### 4.3 Daemon
 
@@ -292,9 +295,12 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   `resume` that ends on a setup the user keeps leads to no apply. A change that settled
   while a trial ran was not looked at then: after a trial that ended by a revert, a look
   waits for its end. A pause made before that look holds it, and `resume` runs it: the
-  profile of the connected setup is applied over the reverted layout. A monitor with nothing to do that is unplugged and plugged again within the
-  debounce while paused gets nothing back on `resume`. All applies, automatic or asked for,
-  run one at a time.
+  profile of the connected setup is applied over the reverted layout. A monitor with nothing
+  to do that is unplugged and plugged again within the debounce while paused gets nothing
+  back on `resume`. On `resume` the daemon takes the layout on screen as known (§7 case 10).
+  That takes a moment, longer while an apply the user asked for is running, and a change made
+  by hand in between is taken as known too: it is not saved. All applies, automatic or asked
+  for, run one at a time.
   Paused means hands off the windows too (R-WM): the daemon moves none for a change seen
   while paused, neither after the debounce nor later on `resume`, and it drops a restore
   that comes due or is cut off while paused. Nor does it record what is on screen then:
@@ -509,11 +515,11 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
 - *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has none;
   whether a daemon runs (looked for every 2 s while the window is open; every apply looks
-  again); the Profiles button. The name is read with the monitors and again after whatever the window did
-  that may change it. A profile changed by another program shows once the monitors change. When
-  the name cannot be read, the reason is among the messages. The button is off while a trial
-  starts or runs, as nothing in the list can be used then; a trial started from the list leaves
-  the list open.
+  again); the Profiles button. The name is read with the monitors and again after whatever the
+  window did that may change it. A profile changed by another program shows once the monitors
+  change. When the name cannot be read, the reason is among the messages. The button is off while a
+  trial starts or runs, as nothing in the list can be used then; a trial started from the list
+  leaves the list open.
 - *Canvas,* with the free room, on a grid of dots. Above it one button per connected output,
   those that are off too, selects it. The selected output has a border and tint in the accent
   colour (blue), the primary one a "Primary" mark inside it, smaller or left out where there
@@ -578,17 +584,18 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   across an i3 restart or reconnect too; the daemon logs it, and the notes of a delete say
   it. It also ends when the user chooses or saves the profile that took the place: its
   snapshot is then kept aside, what is on screen is recorded, and nothing moves. A rename or
-  duplicate is no such choice. A daemon that already holds recording and may move no windows
-  (paused, R-DMN-5) leaves the snapshot where it is; the choice takes effect once it may. A
-  snapshot kept aside
-  is `snapshots/<profile>.toml.aside-<n>` in the state directory; renamed back to
-  `<profile>.toml` it is read again. A rename
-  or duplicate that fails after setting a snapshot aside says where it is. Apply is
-  a trial (R-GUI-3) of the saved profile by name. A confirmed profile of the connected
-  setup is remembered and not rewritten (R-PROF-9). A confirmed profile of another setup,
-  and a confirmed unbound layout (R-MIG-3), is saved for the connected setup (R-PROF-7),
-  replacing the layout of the profile that setup uses; the list says which before Apply,
-  and the window says it again beside Keep.
+  duplicate is no such choice, also after a choice the daemon had not seen. While the choice file
+  cannot be read the daemon counts nothing, and goes by the count it saw last; if it has seen none,
+  the first it reads is where it starts from, so a choice made before that ends nothing and has to
+  be made again. A daemon that already holds recording and may move no windows (paused, R-DMN-5)
+  leaves the snapshot where it is; the choice takes effect once it may. A snapshot kept aside is
+  `snapshots/<profile>.toml.aside-<n>` in the state directory; renamed back to `<profile>.toml` it
+  is read again. A rename or duplicate that fails after setting a snapshot aside says where it is.
+  Apply is a trial (R-GUI-3) of the saved profile by name. A confirmed profile of the connected
+  setup is remembered and not rewritten (R-PROF-9). A confirmed profile of another setup, and a
+  confirmed unbound layout (R-MIG-3), is saved for the connected setup (R-PROF-7), replacing the
+  layout of the profile that setup uses; the list says which before Apply, and the window says it
+  again beside Keep.
 - **R-GUI-5** Import an ARandR script as layout; export the current layout as ARandR script.
   Both do what `import` and `export` do (R-MIG-1 to R-MIG-3): the current layout is the one
   on screen, not edits that were not applied; replacing the profile's layout is a box to
@@ -623,8 +630,8 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   first, less 8 pixels across and 48 down for the window manager's frame. The editor, 1024
   by 768 logical pixels where there is room, becomes smaller, down to 640 by 480; only
   where even that does not fit at the chosen scale is its scale lowered. The chooser, whose
-  size is that of its content, is drawn at a lower scale. The tray menu scrolls (R-TRAY-1). A monitor that
-  cannot be read leaves size and scale as asked.
+  size is that of its content, is drawn at a lower scale. The tray menu scrolls (R-TRAY-1). A
+  monitor that cannot be read leaves size and scale as asked.
   The chooser's editor gets the chooser's scale. The
   daemon starts the chooser and the tray without options. A chooser started with `--scale`
   starts the editor with the same.
@@ -932,7 +939,9 @@ else is rejected with an error naming the key.
     showing a mode it does not offer, and a change seen while paused (R-DMN-5). A change
     seen during a trial is looked at once the trial is over. Any other layout made outside
     that is not saved (`auto_save = false` included) is not looked at again; the next
-    change is.
+    change is. So a change that could not be saved (a profile file that cannot be read, a
+    preferred profile that cannot be followed, a failed write) is not retried: removing the
+    cause saves nothing by itself; change the layout again or run `crabrandr save`.
 11. crabrandr dies during an apply (killed, crashed, or the connection to the display
     system is lost) → the screen may show part of the new layout, possibly with no output
     lit, and the display system cannot tell. Before every apply crabrandr writes a small

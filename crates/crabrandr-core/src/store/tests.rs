@@ -864,10 +864,10 @@ fn the_chosen_profile_matches_and_no_profile_file_is_written() {
 fn every_choice_is_counted_also_one_that_changes_no_name() {
     let (tmp, store) = two_for_one_setup();
     let setup = Fingerprint::new("fp");
-    assert_eq!(store.times_chosen(&setup), 0);
+    assert_eq!(store.times_chosen(&setup), Some(0));
     store.choose(&setup, "work").unwrap();
     store.choose(&setup, "work").unwrap();
-    assert_eq!(store.times_chosen(&setup), 2);
+    assert_eq!(store.times_chosen(&setup), Some(2));
 
     // Not a table of counts: left as it is.
     let other = "times_chosen = \"mine\"\n";
@@ -892,6 +892,63 @@ fn the_choice_survives_a_rewrite_of_the_profile_and_keeps_hand_written_comments(
     let text = fs::read_to_string(tmp.0.join(PREFERRED_FILE)).unwrap();
     assert!(text.starts_with("# mine\n"), "{text}");
     assert!(text.contains("x = \"y\""), "{text}");
+}
+
+#[test]
+fn rewriting_a_line_of_the_choices_keeps_its_comment() {
+    let (tmp, store) = two_for_one_setup();
+    let setup = Fingerprint::new("fp");
+    let path = tmp.0.join(PREFERRED_FILE);
+    fs::write(
+        &path,
+        "[setups]\nfp = \"desk\" # at home\n\n[times_chosen]\nfp = 1 # counted\n",
+    )
+    .unwrap();
+    store.choose(&setup, "work").unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("fp = \"work\" # at home\n"), "{text}");
+    assert!(text.contains("fp = 2 # counted\n"), "{text}");
+
+    store.profiles().rename("work", "office").unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("fp = \"office\" # at home\n"), "{text}");
+}
+
+#[test]
+fn a_name_recorded_without_a_choice_keeps_the_count_it_was_recorded_at() {
+    let (tmp, store) = two_for_one_setup();
+    let setup = Fingerprint::new("fp");
+    // Nothing counted yet: nothing to mark.
+    store.keep_choice(&setup, "desk").unwrap();
+    let text = fs::read_to_string(tmp.0.join(PREFERRED_FILE)).unwrap();
+    assert_eq!(text, "[setups]\nfp = \"desk\"\n");
+
+    store.choose(&setup, "work").unwrap();
+    store.choose(&setup, "work").unwrap();
+    // The name in use already: nothing is recorded.
+    store.keep_choice(&setup, "work").unwrap();
+    assert_eq!(store.kept_at(&setup), 0);
+    store.keep_choice(&setup, "desk").unwrap();
+    assert_eq!(store.kept_at(&setup), 2);
+    assert_eq!(store.times_chosen(&setup), Some(2));
+}
+
+#[test]
+fn a_choice_counts_also_after_the_counts_were_removed_by_hand() {
+    let (tmp, store) = two_for_one_setup();
+    let setup = Fingerprint::new("fp");
+    fs::write(tmp.0.join(PREFERRED_FILE), "[kept_at]\nfp = 7\n").unwrap();
+    store.choose(&setup, "work").unwrap();
+    assert!(store.times_chosen(&setup).unwrap() > store.kept_at(&setup));
+}
+
+#[test]
+fn an_unreadable_file_of_choices_has_no_count() {
+    let (tmp, store) = two_for_one_setup();
+    let setup = Fingerprint::new("fp");
+    assert_eq!(store.times_chosen(&setup), Some(0));
+    fs::write(tmp.0.join(PREFERRED_FILE), "[").unwrap();
+    assert_eq!(store.times_chosen(&setup), None);
 }
 
 #[test]
