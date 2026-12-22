@@ -657,6 +657,8 @@ async fn in_the_list_apply_stands_out_and_delete_is_apart_at_every_size() {
     let long = "a-profile-with-a-very-long-name-".repeat(4);
     w.add(&long, Fingerprint::new("elsewhere"), 100);
     w.open().await;
+    let fill = |label| super::arrangement::fill_of(&w.app, label);
+    assert_ne!(fill("Rename"), fill("Apply"));
     for size in [
         WINDOW,
         iced::Size::new(640.0, 480.0),

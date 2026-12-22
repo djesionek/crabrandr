@@ -436,7 +436,7 @@ async fn the_bar_names_the_profile_the_setup_uses() {
 }
 
 /// The colour of a button, taken left of its label.
-fn fill_of(app: &App, label: &str) -> [u8; 3] {
+pub(super) fn fill_of(app: &App, label: &str) -> [u8; 3] {
     let size = WINDOW;
     let at = Shown::of(app, size).text(label);
     let mut renderer = renderer();
