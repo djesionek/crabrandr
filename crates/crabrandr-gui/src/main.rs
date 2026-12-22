@@ -40,7 +40,7 @@ fn main() -> ExitCode {
     // to 1 and the chosen one is applied on top of it.
     if let Some(error) = scale::pin_toolkit_scale() {
         // Going on would multiply the toolkit's own scale with the chosen one.
-        eprintln!("crabrandr-gui: cannot start with the toolkit's scale pinned: {error}");
+        eprintln!("crabrandr-gui: {}", scale::pin_failure(&error));
         return ExitCode::FAILURE;
     }
     let config_scale = session.as_ref().ok().and_then(|session| session.gui_scale);

@@ -117,3 +117,10 @@ fn the_restart_pins_winit_and_keeps_the_arguments() {
     );
     assert!(pinned_command(Some(OsStr::new("1")), args(&[])).is_none());
 }
+
+#[test]
+fn a_failed_restart_names_proc() {
+    let said = pin_failure(&std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert!(said.contains("is /proc mounted?"), "{said}");
+    assert!(said.contains("entity not found"), "{said}");
+}

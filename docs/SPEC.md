@@ -627,8 +627,8 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   again, whatever the environment says; when that restart fails, the program does not start,
   so that the two scales never multiply) so that it does not multiply with this one. Only
   `Xft.dpi` is read, the last line of it winning; a scale that a desktop sets only through
-  XSETTINGS is not followed (winit would have), and gives 1 (reading XSETTINGS is a possible
-  follow-up). No window is larger than the screen it opens on: the monitor of the focused
+  XSETTINGS is not followed (winit would have), and gives 1: it is not read in 0.1, and
+  `gui_scale` or `--scale` set the scale there. No window is larger than the screen it opens on: the monitor of the focused
   window (i3 opens new windows on its output), else the one under the pointer, else the
   first, less 8 pixels across and 48 down for the window manager's frame. The editor, 1024
   by 768 logical pixels where there is room, becomes smaller, down to 640 by 480; only
@@ -759,7 +759,10 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   wheel and the arrow keys; after a turn of the wheel only the row under the pointer is
   selected, so that Return never picks a row moved out of sight.
 - **R-TRAY-2** The tray is optional and can be disabled in the config. 0.1 has no
-  StatusNotifierItem support: a host that accepts only that shows no icon.
+  StatusNotifierItem support: a host that accepts only that shows no icon. No test covers how
+  the icon and menu look on a real bar; to be checked there: a transparent bar, a scaled and a
+  multi-monitor one, trays other than i3bar, a compositor that starts after the tray, and the
+  icon's proportions at 16, 22 and 24 pixels.
 - **R-TRAY-3** The icon is two monitors side by side, drawn by hand on the pixel grid for
   16, 22, 24 and 32 pixels, not one bitmap scaled. The size is the largest of the four that
   fits the icon window the bar gives (its height, or its width when that is less; 16 when

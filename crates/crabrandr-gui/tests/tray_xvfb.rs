@@ -661,6 +661,51 @@ fn no_window_is_larger_than_the_screen_it_opens_on() {
     }
 }
 
+/// The editor and the popup start again with the toolkit's scale pinned to 1 (R-GUI-7),
+/// and their windows have the class that i3 rules match.
+#[test]
+#[ignore = "needs Xvfb"]
+fn the_windows_are_pinned_to_scale_1_and_have_a_class() {
+    for (name, args, class) in [
+        ("pin-editor", &[][..], "crabrandr-editor"),
+        ("pin-chooser", &["chooser"][..], "crabrandr-chooser"),
+    ] {
+        let session = Session::start(name);
+        session.config("");
+        let program = session.spawn(env!("CARGO_BIN_EXE_crabrandr-gui"), args, "gui.log");
+        let window = wait_until("the window", || {
+            let tree = session.x.query_tree(session.root).unwrap().reply().unwrap();
+            tree.children
+                .into_iter()
+                .filter_map(|window| session.seen(window, session.root))
+                .find(|w| w.mapped)
+        });
+        let property = session
+            .x
+            .get_property(
+                false,
+                window.window,
+                xproto::AtomEnum::WM_CLASS,
+                xproto::AtomEnum::STRING,
+                0,
+                64,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        let classes: Vec<_> = property.value.split(|&b| b == 0).collect();
+        assert!(classes.contains(&class.as_bytes()), "{name}: {classes:?}");
+        // The environment the program was last started with.
+        let environment = fs::read(format!("/proc/{}/environ", program.child.id())).unwrap();
+        assert!(
+            environment
+                .split(|&b| b == 0)
+                .any(|variable| variable == b"WINIT_X11_SCALE_FACTOR=1"),
+            "{name}: the scale is not pinned"
+        );
+    }
+}
+
 /// The pixels of the icon as the screen shows them, as `0xrrggbb`.
 fn shown(session: &Session, icon: &Seen) -> Vec<u32> {
     let image = session

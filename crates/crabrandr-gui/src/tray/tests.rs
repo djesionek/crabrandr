@@ -809,9 +809,14 @@ fn a_window_under_16_pixels_keeps_every_outer_stroke_of_both_monitors() {
 fn a_narrow_or_low_window_keeps_the_stand_stem_above_the_feet() {
     // The drawing is 10 rows: the stem is the row above the feet.
     for (width, height) in [
-        (14, 10),
-        (13, 10),
+        (7, 10),
+        (8, 10),
+        (9, 10),
+        (10, 10),
+        (11, 10),
         (12, 10),
+        (13, 10),
+        (14, 10),
         (15, 10),
         (16, 9),
         (16, 7),
