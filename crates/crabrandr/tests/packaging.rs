@@ -15,12 +15,25 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    // A run that stopped half way may have left files behind.
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+/// A directory of this run's own, removed when the test ends, failed or not. A second test
+/// run in the same target directory must not find its files here, nor remove these.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("packaging-{name}-{}", std::process::id()));
+        // A killed run that had the same process id may have left files behind.
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn files(dir: &Path, base: &Path, into: &mut BTreeSet<String>) {
@@ -37,8 +50,8 @@ fn files(dir: &Path, base: &Path, into: &mut BTreeSet<String>) {
 
 #[test]
 fn the_pkgbuild_installs_binaries_unit_desktop_entry_and_man_pages() {
-    let dir = scratch("pkgbuild");
-    let (src, pkg) = (dir.join("src"), dir.join("pkg"));
+    let dir = Scratch::new("pkgbuild");
+    let (src, pkg) = (dir.0.join("src"), dir.0.join("pkg"));
     let tree = src.join(format!("crabrandr-{}", env!("CARGO_PKG_VERSION")));
     fs::create_dir_all(tree.join("target/release")).unwrap();
     for shared in ["dist", "docs", "README.md", "LICENSE-MIT", "LICENSE-APACHE"] {
@@ -106,7 +119,8 @@ fn the_pkgbuild_has_the_workspace_version() {
 
 /// Runs the script in a tree with these two versions.
 fn check_version(name: &str, version: &str, pkgver: &str, tag: &str) -> Output {
-    let dir = scratch(name);
+    let scratch = Scratch::new(name);
+    let dir = &scratch.0;
     fs::create_dir_all(dir.join("dist/release")).unwrap();
     fs::create_dir_all(dir.join("dist/aur")).unwrap();
     let script = dir.join("dist/release/check-version.sh");
