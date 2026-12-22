@@ -35,9 +35,9 @@ fn a_change_is_read_again_and_said_without_a_dialog() {
 
     assert!(matches!(
         app.update(Message::Follow(follow::Event::Changed)),
-        Effect::Reread
+        Effect::Reread(_)
     ));
-    let effect = app.update(Message::Reread(Ok(undocked())));
+    let effect = app.update(Message::Reread(app.rereads, Ok(undocked())));
 
     assert!(matches!(effect, Effect::Nothing), "{effect:?}");
     assert_eq!(app.editor().monitors(), undocked());
@@ -56,7 +56,7 @@ fn a_change_of_settings_alone_says_nothing() {
     let mut now = vec![monitor("eDP-1", 0), monitor("DP-1", 1920)];
     now[1].config = OutputConfig::Disabled;
 
-    app.update(Message::Reread(Ok(now.clone())));
+    app.update(Message::Reread(app.rereads, Ok(now.clone())));
 
     assert_eq!(app.editor().monitors(), now);
     assert!(
@@ -67,12 +67,12 @@ fn a_change_of_settings_alone_says_nothing() {
 }
 
 #[test]
-fn edits_are_kept_where_the_output_stays_and_dropped_where_it_went_and_said() {
+fn edits_are_kept_where_the_output_stays_and_set_aside_where_it_went_and_said() {
     let mut app = docked();
     turn(&mut app, 0);
     turn(&mut app, 1);
 
-    app.update(Message::Reread(Ok(undocked())));
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
 
     let config = app.editor().monitors()[0].config;
     assert_eq!(config.settings().unwrap().rotation, Rotation::Left);
@@ -84,12 +84,17 @@ fn edits_are_kept_where_the_output_stays_and_dropped_where_it_went_and_said() {
     assert!(
         said(
             &app,
-            "Your edits of DP-1 are dropped: it is no longer connected"
+            "Your edits of DP-1 are set aside: it is no longer connected"
         ),
         "{:?}",
         app.notes()
     );
-    assert!(!said(&app, "None of your edits"));
+    // Whole lines, without runs of spaces from the source's line breaks.
+    assert!(
+        app.notes().iter().all(|n| !n.contains("  ")),
+        "{:?}",
+        app.notes()
+    );
 }
 
 #[test]
@@ -97,24 +102,27 @@ fn edits_none_of_which_can_be_kept_are_said_so_and_come_back_with_the_monitor() 
     let mut app = docked();
     turn(&mut app, 1);
 
-    app.update(Message::Reread(Ok(undocked())));
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
 
     assert!(
-        said(&app, "None of your edits could be kept."),
+        said(
+            &app,
+            "Your edits of DP-1 are set aside: it is no longer connected"
+        ),
         "{:?}",
         app.notes()
     );
     assert!(said(&app, "They come back if it is connected again"));
 
-    app.update(Message::Reread(Ok(vec![
-        monitor("eDP-1", 0),
-        monitor("DP-1", 1920),
-    ])));
+    app.update(Message::Reread(
+        app.rereads,
+        Ok(vec![monitor("eDP-1", 0), monitor("DP-1", 1920)]),
+    ));
     let config = app.editor().monitors()[1].config;
     assert_eq!(config.settings().unwrap().rotation, Rotation::Left);
     assert!(said(
         &app,
-        "Your edits of DP-1, set aside when it went, are back"
+        "Your edits of DP-1, set aside earlier, are back"
     ));
 }
 
@@ -122,7 +130,7 @@ fn edits_none_of_which_can_be_kept_are_said_so_and_come_back_with_the_monitor() 
 fn an_apply_after_a_change_is_for_the_monitors_connected_now() {
     let mut app = docked();
     turn(&mut app, 0);
-    app.update(Message::Reread(Ok(undocked())));
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
 
     match app.update(Message::Apply) {
         Effect::Start { seen, layout } => {
@@ -155,7 +163,7 @@ fn a_change_during_a_trial_leaves_the_trial_and_its_layout_alone() {
     app.update(Message::Tick(Instant::now()));
     let line = app.trial_line();
 
-    let effect = app.update(Message::Reread(Ok(undocked())));
+    let effect = app.update(Message::Reread(app.rereads, Ok(undocked())));
 
     assert!(matches!(effect, Effect::Nothing), "{effect:?}");
     assert!(
@@ -163,8 +171,17 @@ fn a_change_during_a_trial_leaves_the_trial_and_its_layout_alone() {
     );
     assert_eq!(app.trial_line(), line);
     assert_eq!(app.editor().monitors(), edited);
-    assert!(said(&app, "gone: DP-1"), "{:?}", app.notes());
-    assert!(said(&app, "The trial goes on"));
+    assert!(
+        said(&app, "during the trial (gone: DP-1)"),
+        "{:?}",
+        app.notes()
+    );
+    assert!(said(&app, "still shows the layout on trial"));
+    assert!(
+        !said(&app, "shows those connected now"),
+        "{:?}",
+        app.notes()
+    );
     // Nothing is said of how it ends before that is reported.
     for word in ["taken back", "Taken back", "reverted", "kept", "Kept"] {
         assert!(!said(&app, word), "{word}: {:?}", app.notes());
@@ -187,12 +204,12 @@ fn after_a_trial_during_which_the_monitors_changed_they_are_read_again() {
             timeout_secs: 15,
             warnings: Vec::new(),
         }));
-        app.update(Message::Reread(Ok(undocked())));
+        app.update(Message::Reread(app.rereads, Ok(undocked())));
 
         let effect = app.update(Message::Trial(Update::Ended(ended.clone())));
 
         match expected {
-            "reread" => assert!(matches!(effect, Effect::Reread), "{ended:?}: {effect:?}"),
+            "reread" => assert!(matches!(effect, Effect::Reread(_)), "{ended:?}: {effect:?}"),
             _ => assert!(matches!(effect, Effect::Reload), "{ended:?}: {effect:?}"),
         }
         // Without a change, a layout taken back leaves the edits as they are.
@@ -268,7 +285,7 @@ fn save_as_new_profile_asks_for_a_name_and_saves_what_the_engine_is_asked() {
     app.update(Message::Saved(Ok(saving::Outcome::Asks("desk".to_owned()))));
     // The monitors change: the question is asked again for the new setup.
     app.update(Message::Save(saving::Message::Replace(true)));
-    app.update(Message::Reread(Ok(undocked())));
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
     assert_eq!(app.saving().asks(), None);
 }
 
@@ -305,6 +322,11 @@ async fn the_window_follows_the_display_it_shows() {
         next().await,
         Message::Follow(follow::Event::Following)
     ));
+    // Whatever changed before the subscription.
+    assert!(matches!(
+        next().await,
+        Message::Follow(follow::Event::Changed)
+    ));
 
     display.connect(Output {
         connector: ConnectorName::new("HDMI-1"),
@@ -327,4 +349,212 @@ fn the_button_beside_apply_opens_the_question() {
     // The controls under the panel; the button comes after Export.
     click(&mut app, &[4, 4]);
     assert!(app.saving().is_open());
+}
+
+/// `m` at `x`: the same monitor elsewhere.
+fn at(mut m: Monitor, x: i32) -> Monitor {
+    if let OutputConfig::Enabled(settings) = &mut m.config {
+        settings.position.x = x;
+    }
+    m
+}
+
+fn primary(mut m: Monitor) -> Monitor {
+    if let OutputConfig::Enabled(settings) = &mut m.config {
+        settings.primary = true;
+    }
+    m
+}
+
+/// The owner's case (#219): docked with the monitor left and primary, undocked, the
+/// daemon's layout applied, docked again, all without an edit: the editor shows each time
+/// what is on screen and never claims edits.
+#[test]
+fn without_edits_every_change_shows_what_is_on_screen_and_claims_no_edit() {
+    let mut app = started();
+    let panel = monitor("eDP-1", 1920);
+    let dock = primary(monitor("DP-1", 0));
+    app.update(Message::Loaded(Ok(vec![panel.clone(), dock.clone()])));
+
+    // The monitor is gone; the panel is still where it was.
+    app.update(Message::Reread(app.rereads, Ok(vec![panel.clone()])));
+    assert_eq!(app.editor().monitors(), std::slice::from_ref(&panel));
+    assert!(!app.editor().has_edits());
+    // The daemon applies the profile of the panel alone.
+    let alone = primary(at(panel.clone(), 0));
+    app.update(Message::Reread(app.rereads, Ok(vec![alone.clone()])));
+    assert_eq!(app.editor().monitors(), std::slice::from_ref(&alone));
+    assert!(!app.editor().has_edits());
+    // Docked again, the daemon's docked layout is shown.
+    let docked = vec![panel.clone(), dock.clone()];
+    app.update(Message::Reread(app.rereads, Ok(vec![alone, dock])));
+    app.update(Message::Reread(app.rereads, Ok(docked.clone())));
+
+    assert_eq!(app.editor().monitors(), docked);
+    assert!(!app.editor().has_edits());
+    assert!(app.editor().carried().is_empty());
+    assert!(!said(&app, "Your edits"), "{:?}", app.notes());
+}
+
+/// Undocked, a layout applied and kept for the panel alone, docked again: the edits of the
+/// monitor set aside when it went come back, as promised.
+#[test]
+fn edits_set_aside_survive_a_layout_kept_meanwhile() {
+    let mut app = docked();
+    turn(&mut app, 1);
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
+    app.update(Message::Apply);
+    app.update(Message::Trial(Update::Started {
+        control: Control::ended(),
+        deadline: Instant::now() + Duration::from_secs(15),
+        timeout_secs: 15,
+        warnings: Vec::new(),
+    }));
+    let effect = app.update(Message::Trial(Update::Ended(Ended::Confirmed)));
+    assert!(matches!(effect, Effect::Reload), "{effect:?}");
+    app.update(Message::Loaded(Ok(undocked())));
+    assert_eq!(app.editor().aside().count(), 1);
+
+    app.update(Message::Reread(
+        app.rereads,
+        Ok(vec![monitor("eDP-1", 0), monitor("DP-1", 1920)]),
+    ));
+
+    let config = app.editor().monitors()[1].config;
+    assert_eq!(config.settings().unwrap().rotation, Rotation::Left);
+    assert!(
+        said(&app, "Your edits of DP-1, set aside earlier, are back"),
+        "{:?}",
+        app.notes()
+    );
+}
+
+/// The monitor switched off in the editor, then the panel switched off by another program:
+/// the edit would leave no output on, so it is dropped, and that is said although the
+/// setup did not change.
+#[test]
+fn an_edit_dropped_on_a_change_of_settings_alone_is_said() {
+    let mut app = docked();
+    app.update(Message::Setting(Edit::Select(1)));
+    app.update(Message::Setting(Edit::Enabled(false)));
+    let mut now = vec![monitor("eDP-1", 0), monitor("DP-1", 1920)];
+    now[0].config = OutputConfig::Disabled;
+
+    app.update(Message::Reread(app.rereads, Ok(now.clone())));
+
+    assert_eq!(app.editor().monitors(), now);
+    assert!(
+        said(
+            &app,
+            "Your edits of DP-1 are dropped: kept, they would leave no output on"
+        ),
+        "{:?}",
+        app.notes()
+    );
+}
+
+fn on_trial(app: &mut App) {
+    app.update(Message::Apply);
+    app.update(Message::Trial(Update::Started {
+        control: Control::ended(),
+        deadline: Instant::now() + Duration::from_secs(15),
+        timeout_secs: 15,
+        warnings: Vec::new(),
+    }));
+}
+
+/// A monitor that goes and comes back during a trial: nothing is said of it once it is
+/// back, nor after the trial.
+#[test]
+fn what_is_said_during_a_trial_follows_the_monitors_and_ends_with_it() {
+    let mut app = docked();
+    on_trial(&mut app);
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
+    assert!(said(&app, "during the trial"), "{:?}", app.notes());
+
+    app.update(Message::Reread(
+        app.rereads,
+        Ok(vec![monitor("eDP-1", 0), monitor("DP-1", 1920)]),
+    ));
+    assert!(!said(&app, "during the trial"), "{:?}", app.notes());
+    assert!(!said(&app, "gone"), "{:?}", app.notes());
+
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
+    let effect = app.update(Message::Trial(Update::Ended(Ended::Reverted(Vec::new()))));
+    assert!(!said(&app, "during the trial"), "{:?}", app.notes());
+    assert!(matches!(effect, Effect::Reread(_)), "{effect:?}");
+}
+
+/// Kept while the monitors changed: the trial's notice goes with it, and what changed is
+/// said once the monitors are read anew.
+#[test]
+fn a_trial_kept_while_the_monitors_changed_says_the_change_after_it() {
+    let mut app = docked();
+    on_trial(&mut app);
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
+
+    app.update(Message::Trial(Update::Ended(Ended::Confirmed)));
+    assert!(!said(&app, "during the trial"), "{:?}", app.notes());
+    app.update(Message::Loaded(Ok(undocked())));
+
+    assert!(
+        said(&app, "The connected monitors changed (gone: DP-1)"),
+        "{:?}",
+        app.notes()
+    );
+    assert!(!app.editor().has_edits());
+}
+
+#[test]
+fn a_reading_before_the_first_is_the_first_and_says_no_change() {
+    let mut app = started();
+    let docked = vec![monitor("eDP-1", 0), monitor("DP-1", 1920)];
+
+    app.update(Message::Reread(app.rereads, Ok(docked.clone())));
+    // The first reading, late.
+    app.update(Message::Loaded(Ok(docked.clone())));
+
+    assert_eq!(app.editor().monitors(), docked);
+    assert!(!said(&app, "changed"), "{:?}", app.notes());
+}
+
+#[test]
+fn only_the_last_reading_asked_for_counts() {
+    let mut app = docked();
+    let Effect::Reread(first) = app.update(Message::Follow(follow::Event::Changed)) else {
+        panic!("not read again");
+    };
+    let Effect::Reread(second) = app.update(Message::Follow(follow::Event::Changed)) else {
+        panic!("not read again");
+    };
+    app.update(Message::Reread(second, Ok(undocked())));
+
+    // The older reading arrives last.
+    app.update(Message::Reread(
+        first,
+        Ok(vec![monitor("eDP-1", 0), monitor("DP-1", 1920)]),
+    ));
+
+    assert_eq!(app.editor().monitors(), undocked());
+}
+
+#[test]
+fn closing_waits_for_a_save_under_way() {
+    let mut app = docked();
+    app.update(Message::Save(saving::Message::Open));
+    app.update(Message::Save(saving::Message::Name("home".to_owned())));
+    assert!(matches!(
+        app.update(Message::Save(saving::Message::Accept)),
+        Effect::Save(_)
+    ));
+
+    assert!(matches!(
+        app.update(Message::CloseRequested),
+        Effect::Nothing
+    ));
+    let effect = app.update(Message::Saved(Ok(saving::Outcome::Saved(vec![
+        "Saved.".to_owned(),
+    ]))));
+
+    assert!(matches!(effect, Effect::Exit), "{effect:?}");
 }

@@ -10,9 +10,10 @@
 //! [`SETTLE`] without another event (at most [`SETTLE_AT_MOST`] after the first). What
 //! changed is not said here: the window reads the monitors again.
 //!
-//! When the events cannot be had, or stop, that is reported and they are subscribed to
-//! again after [`RETRY`]; once they come again, a change is reported, as one may have been
-//! missed meanwhile.
+//! Each time the events are subscribed to, a change is reported at once, as one may have
+//! been missed: at the start, between the window's first reading and the subscription;
+//! after a failure, while nothing was followed. When the events cannot be had, or stop,
+//! that is reported and they are subscribed to again after [`RETRY`].
 
 use std::{
     sync::{Arc, mpsc::RecvTimeoutError},
@@ -101,15 +102,16 @@ fn send(out: &Out, event: Event) -> bool {
 }
 
 fn run(session: &Session, out: &Out, retry: Duration) {
-    let mut failed = false;
     loop {
         let why = match subscribe(session) {
             Ok(receiver) => {
                 if !send(out, Event::Following) {
                     return;
                 }
-                // Whatever changed while nothing was followed.
-                if failed && !send(out, Event::Changed) {
+                // Whatever changed while nothing was followed: before the first
+                // subscription, since the window read the monitors; after a failure, since
+                // the events stopped.
+                if !send(out, Event::Changed) {
                     return;
                 }
                 match deliver(&receiver, out) {
@@ -119,7 +121,6 @@ fn run(session: &Session, out: &Out, retry: Duration) {
             }
             Err(why) => why,
         };
-        failed = true;
         if !send(out, Event::Failed(why)) || !pause(out, retry) {
             return;
         }

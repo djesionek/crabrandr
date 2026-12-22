@@ -31,12 +31,14 @@
 //! # A change of the monitors (R-GUI-8)
 //!
 //! The window follows the display's change events ([`follow`]) and reads the monitors
-//! again after each burst of them. Edits not applied are kept where they still fit
-//! ([`Editor::follow`]); what changed and what became of the edits is said under the
-//! canvas, without a dialog. While a trial is asked for or runs, nothing of it or of the
-//! editor changes: the change is said, and the monitors are read again once the trial has
-//! ended, which is said only as the daemon or the engine reports it. "Save as new
-//! profile…" ([`saving`]) saves the layout on screen for the monitors connected now.
+//! again after each burst of them; only the reading asked for last counts. Edits not
+//! applied are kept where they still fit, or set aside until they do ([`Editor::follow`]);
+//! what changed and what became of the edits is said under the canvas, without a dialog.
+//! While a trial is asked for or runs, nothing of it or of the editor changes: the change is
+//! said as one during the trial, that is taken back when the trial ends, and the monitors
+//! are read again then; how the trial ended is said only as the daemon or the engine
+//! reports it. "Save as new profile…" ([`saving`]) saves the layout on screen as a new
+//! profile for the monitors connected now.
 //!
 //! [`App::update`] decides what a message does and answers with an [`Effect`]; nothing else
 //! applies anything.
@@ -121,8 +123,9 @@ pub enum Message {
     Scripts(scripts::Message),
     /// What the display's change events say (R-GUI-8).
     Follow(follow::Event),
-    /// The monitors, read again after a change.
-    Reread(Result<Vec<Monitor>, String>),
+    /// The monitors, read again after a change, by the number of the [`Effect::Reread`]
+    /// that asked: only the answer to the last one asked counts.
+    Reread(u64, Result<Vec<Monitor>, String>),
     /// A button or field of "Save as new profile…".
     Save(saving::Message),
     /// The answer to [`saving::save`].
@@ -155,8 +158,9 @@ pub enum Effect {
     Ask(Ask, Arc<Control>),
     /// Read the monitors again.
     Reload,
-    /// Read the monitors again, keeping the edits where they fit (R-GUI-8).
-    Reread,
+    /// Read the monitors again, keeping the edits where they fit (R-GUI-8); the number
+    /// goes back with the answer.
+    Reread(u64),
     /// Save the layout on screen as a profile (R-GUI-8).
     Save(saving::Request),
     /// Close the window.
@@ -230,9 +234,18 @@ pub struct App {
     unfollowed: Option<String>,
     /// What the last change of the monitors was, and what became of the edits.
     notice: Vec<String>,
+    /// What changed of the monitors while a trial was asked for or runs; gone once it ends.
+    trial_notice: Vec<String>,
     /// The monitors changed while a trial was asked for or ran: they are read again once
     /// it has ended.
     moved_in_trial: bool,
+    /// The monitors changed during a trial that was kept: what changed is said once they
+    /// are read anew.
+    tell_after_load: bool,
+    /// The monitors were read once: before that, a re-read is the first reading.
+    loaded: bool,
+    /// The number of the last [`Effect::Reread`] asked for.
+    rereads: u64,
     /// "Save as new profile…".
     saving: saving::Panel,
 }
@@ -270,7 +283,11 @@ impl App {
             follow: session.as_ref().ok().map(|s| follow::Source(Arc::clone(s))),
             unfollowed: None,
             notice: Vec::new(),
+            trial_notice: Vec::new(),
             moved_in_trial: false,
+            tell_after_load: false,
+            loaded: false,
+            rereads: 0,
             saving: saving::Panel::default(),
         }
     }
@@ -280,10 +297,7 @@ impl App {
             Message::Probed(Ok(mode)) => self.connection = Connection::Ready(mode),
             Message::Probed(Err(error)) => self.connection = Connection::Failed(error),
             Message::AppearanceChanged(appearance) => self.appearance = appearance,
-            Message::Loaded(Ok(monitors)) => {
-                self.unread = None;
-                self.editor.load(monitors);
-            }
+            Message::Loaded(Ok(monitors)) => self.loaded(monitors),
             Message::Loaded(Err(error)) => self.unread = Some(error),
             // The layout on trial is what the editor shows: it stays as it is.
             Message::Canvas(_) | Message::Setting(_) if self.busy() => {}
@@ -330,9 +344,11 @@ impl App {
             }
             Message::Follow(follow::Event::Following) => self.unfollowed = None,
             Message::Follow(follow::Event::Failed(why)) => self.unfollowed = Some(why),
-            Message::Follow(follow::Event::Changed) => return Effect::Reread,
-            Message::Reread(Err(error)) => self.unread = Some(error),
-            Message::Reread(Ok(monitors)) => return self.reread(monitors),
+            Message::Follow(follow::Event::Changed) => return self.reread_effect(),
+            // A later reading is on its way.
+            Message::Reread(number, _) if number != self.rereads => {}
+            Message::Reread(_, Err(error)) => self.unread = Some(error),
+            Message::Reread(_, Ok(monitors)) => return self.reread(monitors),
             Message::Save(message) => {
                 let free = !self.busy() && !self.closing;
                 if let Some(request) = self.saving.update(message, free) {
@@ -353,30 +369,68 @@ impl App {
         Effect::Nothing
     }
 
+    /// Asks for the monitors to be read again.
+    fn reread_effect(&mut self) -> Effect {
+        self.rereads += 1;
+        Effect::Reread(self.rereads)
+    }
+
+    /// The monitors read anew, after a trial or at the start: edits not applied are
+    /// dropped, those set aside kept (R-GUI-8).
+    fn loaded(&mut self, monitors: Vec<Monitor>) {
+        self.unread = None;
+        let before = self.loaded.then(|| self.editor.monitors().to_vec());
+        self.loaded = true;
+        let mut followed = self.editor.load(monitors);
+        if std::mem::take(&mut self.tell_after_load)
+            && let Some(before) = before
+        {
+            let between = Followed::between(&before, self.editor.monitors());
+            followed.setup_changed = between.setup_changed;
+            followed.came = between.came;
+            followed.went = between.went;
+            followed.changed = between.changed;
+        }
+        if followed.is_news() {
+            self.after_change(&followed);
+        }
+    }
+
     /// The monitors read again after the display changed (R-GUI-8).
     fn reread(&mut self, monitors: Vec<Monitor>) -> Effect {
         self.unread = None;
+        if !self.loaded {
+            // Before the first reading arrived: this is the first.
+            self.loaded(monitors);
+            return Effect::Nothing;
+        }
         if self.busy() {
             // The trial and the layout it shows stay as they are; how it ends is said only
             // as it is reported.
             if trial::setup_changed(self.editor.monitors(), &monitors) {
                 self.moved_in_trial = true;
                 let followed = Followed::between(self.editor.monitors(), &monitors);
-                self.notice = vec![
-                    changed_line(&followed),
-                    "The trial goes on: what becomes of it is said once the daemon or this                      window reports it. The monitors are read again once it has ended."
-                        .to_owned(),
-                ];
+                self.trial_notice = vec![format!(
+                    "The connected monitors changed during the trial{}. The editor still shows \
+                     the layout on trial, made for the monitors before; it shows those \
+                     connected then once the trial has ended.",
+                    change_parts(&followed)
+                        .map(|parts| format!(" ({parts})"))
+                        .unwrap_or_default()
+                )];
+            } else {
+                // Back as they were when the trial began.
+                self.trial_notice.clear();
             }
             return Effect::Nothing;
         }
         let followed = self.editor.follow(monitors);
-        if !followed.setup_changed {
+        if !followed.is_news() {
             return Effect::Nothing;
         }
         self.after_change(&followed);
         // The marks were of the setup from before.
-        if self.listing && !self.closing {
+        if followed.setup_changed && self.listing && !self.closing {
             Effect::List
         } else {
             Effect::Nothing
@@ -385,8 +439,16 @@ impl App {
 
     /// Says what changed and what became of the edits.
     fn after_change(&mut self, followed: &Followed) {
-        self.saving.setup_changed();
+        if followed.setup_changed {
+            self.saving.setup_changed();
+        }
         self.notice = change_notice(followed);
+    }
+
+    /// The trial has ended or never started: what was said of it is over.
+    fn trial_over(&mut self) {
+        self.trial = Trial::None;
+        self.trial_notice.clear();
     }
 
     /// Whether a trial is asked for or runs.
@@ -471,7 +533,7 @@ impl App {
     fn trial_update(&mut self, update: Update) -> Effect {
         match update {
             Update::SetupChanged(monitors) => {
-                self.trial = Trial::None;
+                self.trial_over();
                 self.moved_in_trial = false;
                 // The window stays, for this to be read.
                 self.keep_open();
@@ -494,7 +556,7 @@ impl App {
                 }
             }
             Update::Refused(failure) => {
-                self.trial = Trial::None;
+                self.trial_over();
                 let moved = std::mem::take(&mut self.moved_in_trial);
                 // Even a layout refused unchanged is to be read before the window goes.
                 self.keep_open();
@@ -512,7 +574,7 @@ impl App {
                     };
                 }
                 if moved {
-                    return Effect::Reread;
+                    return self.reread_effect();
                 }
             }
             Update::Started {
@@ -553,7 +615,7 @@ impl App {
                         ..
                     }
                 );
-                self.trial = Trial::None;
+                self.trial_over();
                 // Anything but kept or taken back is to be read before the window goes.
                 if !matches!(
                     ended,
@@ -573,6 +635,7 @@ impl App {
                     return Effect::Nothing;
                 }
                 if !self.closing && reload {
+                    self.tell_after_load = moved;
                     // A kept trial may have saved a profile or changed which one is used.
                     return if self.listing {
                         Effect::ReloadAll
@@ -582,7 +645,7 @@ impl App {
                 }
                 // Taken back while the monitors changed: the edits are kept where they fit.
                 if !self.closing && moved {
-                    return Effect::Reread;
+                    return self.reread_effect();
                 }
             }
         }
@@ -905,6 +968,7 @@ impl App {
                 follow::RETRY.as_secs()
             )
         }));
+        notes.extend(self.trial_notice.iter().cloned());
         notes.extend(self.notice.iter().cloned());
         if let (Trial::Running { .. }, Some(entry)) = (&self.trial, &self.keeping)
             && let Some(note) = self.profiles.keep_note(entry)
@@ -1020,8 +1084,9 @@ impl App {
     }
 }
 
-/// The line that says how the monitors changed.
-fn changed_line(followed: &Followed) -> String {
+/// How the monitors changed, as "gone: …; new: …"; `None` when no monitor came, went or
+/// changed by itself.
+fn change_parts(followed: &Followed) -> Option<String> {
     let mut parts = Vec::new();
     for (list, what) in [
         (&followed.went, "gone"),
@@ -1032,13 +1097,16 @@ fn changed_line(followed: &Followed) -> String {
             parts.push(format!("{what}: {}", names(list)));
         }
     }
-    if parts.is_empty() {
-        "The connected monitors changed. The editor shows those connected now.".to_owned()
-    } else {
-        format!(
-            "The connected monitors changed ({}). The editor shows those connected now.",
-            parts.join("; ")
-        )
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// The line that says how the monitors changed.
+fn changed_line(followed: &Followed) -> String {
+    match change_parts(followed) {
+        None => "The connected monitors changed. The editor shows those connected now.".to_owned(),
+        Some(parts) => format!(
+            "The connected monitors changed ({parts}). The editor shows those connected now."
+        ),
     }
 }
 
@@ -1049,9 +1117,13 @@ fn names(list: &[ConnectorName]) -> String {
         .join(", ")
 }
 
-/// What the window says after the monitors changed (R-GUI-8).
+/// What the window says after the monitors changed, or edits not applied were kept, came
+/// back, wait or went (R-GUI-8).
 fn change_notice(followed: &Followed) -> Vec<String> {
-    let mut lines = vec![changed_line(followed)];
+    let mut lines = Vec::new();
+    if followed.setup_changed {
+        lines.push(changed_line(followed));
+    }
     if !followed.kept.is_empty() {
         lines.push(format!(
             "Your edits of {} are kept, marked and not applied.",
@@ -1060,8 +1132,15 @@ fn change_notice(followed: &Followed) -> Vec<String> {
     }
     if !followed.restored.is_empty() {
         lines.push(format!(
-            "Your edits of {}, set aside when it went, are back, marked and not applied.",
+            "Your edits of {}, set aside earlier, are back, marked and not applied.",
             names(&followed.restored)
+        ));
+    }
+    if !followed.waiting.is_empty() {
+        lines.push(format!(
+            "Your edits of {} stay set aside: they do not fit the monitor as it is connected \
+             now. They come back once it offers what it did, while this window is open.",
+            names(&followed.waiting)
         ));
     }
     let dropped = |why: Dropped| -> Vec<ConnectorName> {
@@ -1075,29 +1154,31 @@ fn change_notice(followed: &Followed) -> Vec<String> {
     for (why, line) in [
         (
             Dropped::Gone,
-            "it is no longer connected. They come back if it is connected again while this              window is open.",
+            "are set aside: it is no longer connected. They come back if it is connected \
+             again, on any connector, while this window is open.",
         ),
         (
             Dropped::Changed,
-            "it offers other modes or settings now, or is on another connector.",
+            "are set aside: it offers other modes or settings now. They come back once it \
+             offers what it did, while this window is open.",
         ),
-        (Dropped::NothingOn, "kept, they would leave no output on."),
+        (
+            Dropped::NothingOn,
+            "are dropped: kept, they would leave no output on.",
+        ),
     ] {
         let outputs = dropped(why);
         if !outputs.is_empty() {
-            lines.push(format!(
-                "Your edits of {} are dropped: {line}",
-                names(&outputs)
-            ));
+            lines.push(format!("Your edits of {} {line}", names(&outputs)));
         }
     }
-    if !followed.dropped.is_empty() && followed.kept.is_empty() && followed.restored.is_empty() {
-        lines.push("None of your edits could be kept.".to_owned());
+    if followed.setup_changed {
+        lines.push(
+            "\"Save as new profile…\" saves what is on screen as a new profile for the \
+             monitors connected now."
+                .to_owned(),
+        );
     }
-    lines.push(
-        "\"Save as new profile…\" saves what is on screen for the monitors connected now."
-            .to_owned(),
-    );
     lines
 }
 
@@ -1217,9 +1298,11 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
             ),
             Err(error) => Task::done(Message::Trial(Update::Refused(Failure::plain(error)))),
         },
-        Effect::Reread => match session {
+        Effect::Reread(number) => match session {
             Ok(session) => {
-                Task::perform(blocking(Arc::clone(session), editor::read), Message::Reread)
+                Task::perform(blocking(Arc::clone(session), editor::read), move |read| {
+                    Message::Reread(number, read)
+                })
             }
             Err(_) => Task::none(),
         },

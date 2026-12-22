@@ -96,7 +96,7 @@ fn the_edits_of_a_monitor_that_went_come_back_with_it() {
 }
 
 #[test]
-fn edits_of_an_output_that_offers_other_modes_now_are_dropped() {
+fn edits_of_an_output_that_offers_other_modes_now_are_set_aside() {
     let mut editor = two();
     edit(&mut editor, "DP-1", turned);
     let mut other = on("DP-1", 1920, 0);
@@ -116,6 +116,7 @@ fn edits_of_an_output_that_offers_other_modes_now_are_dropped() {
     );
     assert_eq!(config_of(&editor, "DP-1"), &other.config);
     assert!(!editor.has_edits());
+    assert_eq!(editor.aside().count(), 1);
 }
 
 #[test]
@@ -193,4 +194,97 @@ fn the_selected_output_stays_selected_where_it_is_still_connected() {
         editor.monitors()[editor.selected].connector.as_str(),
         "DP-2"
     );
+}
+
+/// The same monitor on another connector: its edits are its own, wherever it is plugged in.
+#[test]
+fn edits_set_aside_come_back_with_the_monitor_on_another_connector() {
+    let mut editor = two();
+    edit(&mut editor, "DP-1", turned);
+    editor.follow(vec![on("eDP-1", 0, 0)]);
+    let mut moved = on("DP-3", 1920, 0);
+    moved.monitor = on("DP-1", 0, 0).monitor;
+
+    let followed = editor.follow(vec![on("eDP-1", 0, 0), moved]);
+
+    assert_eq!(names(&followed.restored), ["DP-3"]);
+    assert_eq!(
+        config_of(&editor, "DP-3").settings().unwrap().rotation,
+        Rotation::Left
+    );
+    assert_eq!(editor.carried(), [&ConnectorName::new("DP-3")]);
+    assert_eq!(editor.aside().count(), 0);
+}
+
+/// A monitor that comes back first without its modes and complete a moment later: the
+/// edits wait, are said to, and come back once it is complete.
+#[test]
+fn edits_set_aside_wait_for_the_monitor_to_offer_what_it_did() {
+    let mode = Mode {
+        width: 1920,
+        height: 1080,
+        refresh: None,
+        interlaced: false,
+    };
+    let complete = |mut m: Monitor| {
+        m.modes = vec![mode];
+        m.preferred_mode = Some(mode);
+        m
+    };
+    let mut editor = editor([complete(on("eDP-1", 0, 0)), complete(on("DP-1", 1920, 0))]);
+    edit(&mut editor, "DP-1", turned);
+    editor.follow(vec![complete(on("eDP-1", 0, 0))]);
+
+    let followed = editor.follow(vec![complete(on("eDP-1", 0, 0)), on("DP-1", 1920, 0)]);
+
+    assert!(followed.restored.is_empty());
+    assert_eq!(names(&followed.waiting), ["DP-1"]);
+    assert!(followed.is_news());
+    assert!(!editor.has_edits());
+    assert_eq!(editor.aside().count(), 1);
+
+    let followed = editor.follow(vec![
+        complete(on("eDP-1", 0, 0)),
+        complete(on("DP-1", 1920, 0)),
+    ]);
+
+    assert_eq!(names(&followed.restored), ["DP-1"]);
+    assert!(followed.waiting.is_empty());
+    assert_eq!(
+        config_of(&editor, "DP-1").settings().unwrap().rotation,
+        Rotation::Left
+    );
+}
+
+/// Read anew, as after a layout was applied: edits set aside stay set aside, and come back
+/// with the monitor.
+#[test]
+fn a_new_reading_keeps_the_edits_set_aside() {
+    let mut editor = two();
+    edit(&mut editor, "DP-1", turned);
+    editor.follow(vec![on("eDP-1", 0, 0)]);
+
+    let followed = editor.load(vec![on("eDP-1", 0, 0)]);
+    assert!(!followed.is_news());
+    assert_eq!(editor.aside().count(), 1);
+
+    let followed = editor.follow(vec![on("eDP-1", 0, 0), on("DP-1", 1920, 0)]);
+    assert_eq!(names(&followed.restored), ["DP-1"]);
+}
+
+/// Without edits nothing is moved: after an undock the panel stays where the display shows
+/// it, off 0,0 and all, and no edit is claimed.
+#[test]
+fn without_edits_a_layout_off_the_origin_is_shown_as_it_is() {
+    let mut editor = editor([on("DP-1", 0, 0), on("eDP-1", 1920, 0)]);
+
+    let followed = editor.follow(vec![on("eDP-1", 1920, 0)]);
+
+    assert_eq!(positions(&editor), [(1920, 0)]);
+    assert!(!editor.has_edits());
+    assert!(followed.kept.is_empty() && followed.restored.is_empty());
+
+    let followed = editor.follow(vec![on("DP-1", 0, 0), on("eDP-1", 1920, 0)]);
+    assert!(followed.kept.is_empty() && followed.restored.is_empty());
+    assert!(!editor.has_edits());
 }

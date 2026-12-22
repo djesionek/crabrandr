@@ -133,7 +133,9 @@ pub struct Followed {
     pub kept: Vec<ConnectorName>,
     /// Outputs whose edits set aside earlier are back, as the monitor is.
     pub restored: Vec<ConnectorName>,
-    /// Outputs whose edits are dropped, and why.
+    /// Outputs connected now whose edits stay set aside, as they do not fit it as it is.
+    pub waiting: Vec<ConnectorName>,
+    /// Outputs whose edits are set aside or dropped, and why.
     pub dropped: Vec<(ConnectorName, Dropped)>,
 }
 
@@ -175,10 +177,31 @@ impl Followed {
 pub enum Dropped {
     /// The monitor is gone; its edits are set aside in case it comes back.
     Gone,
-    /// It offers other modes or capabilities now, or is on another connector.
+    /// It offers other modes or capabilities now; its edits are set aside in case it
+    /// offers what it did again.
     Changed,
-    /// Kept, the edits would leave no output on (R-X11-5).
+    /// Kept, the edits would leave no output on (R-X11-5); they are dropped.
     NothingOn,
+}
+
+impl Followed {
+    /// Whether there is anything to tell: the setup changed, or edits were kept, came
+    /// back, wait or went.
+    pub fn is_news(&self) -> bool {
+        self.setup_changed
+            || !self.restored.is_empty()
+            || !self.waiting.is_empty()
+            || !self.dropped.is_empty()
+    }
+}
+
+/// Whether the edits made of `edited` fit `now`: the same monitor offering the same, on
+/// whichever connector.
+fn fits(now: &Monitor, edited: &Monitor) -> bool {
+    now.monitor == edited.monitor
+        && now.modes == edited.modes
+        && now.preferred_mode == edited.preferred_mode
+        && now.capabilities == edited.capabilities
 }
 
 /// Whether `a` and `b` are the same monitor offering the same, on the same connector.
@@ -219,84 +242,112 @@ fn position(x: i64, y: i64) -> Position {
 
 impl Editor {
     /// Takes the monitors as read from the display, ending any drag. Edits not applied are
-    /// dropped, those set aside included.
-    pub fn load(&mut self, monitors: Vec<Monitor>) {
+    /// dropped; those set aside for monitors not connected are not, as nothing applied
+    /// touched them (R-GUI-8): should such a monitor be among `monitors`, they are back,
+    /// as after [`Editor::follow`].
+    pub fn load(&mut self, monitors: Vec<Monitor>) -> Followed {
         self.read = monitors.clone();
         self.monitors = monitors;
         self.drag = None;
         self.selected = 0;
         self.carried.clear();
-        self.aside.clear();
+        self.follow(self.read.clone())
     }
 
     /// Takes the monitors as read from the display again, keeping the edits not applied
-    /// where they still fit (R-GUI-8):
+    /// where they still fit (R-GUI-8). A monitor is known by its identity, whichever
+    /// connector it is on now:
     ///
-    /// - an output still connected, offering the same, keeps its edits;
-    /// - an output that offers something else now loses them;
-    /// - the edits of an output that is gone are set aside, and come back if the same
-    ///   monitor, offering the same, is connected again before the next [`Editor::load`];
-    /// - edits that would leave no output on are all dropped.
+    /// - a monitor still connected, offering the same, keeps its edits;
+    /// - the edits of a monitor that is gone, or offers other modes or capabilities now, are
+    ///   set aside, and come back once it is connected offering what it did, however long
+    ///   that takes while the window is open; until then they wait, and are named as
+    ///   waiting whenever the monitor is connected without fitting them;
+    /// - kept edits that would leave no output on are dropped; edits that would come back
+    ///   so stay aside.
     ///
-    /// Kept edits are marked on the canvas once the setup changed. Should the edits leave
+    /// Without edits kept or back, the editor shows exactly what was read. Kept edits are
+    /// marked on the canvas once the setup changed, edits back always. Should they leave
     /// the layout off 0,0, it is moved back there, as after a drag.
     pub fn follow(&mut self, now: Vec<Monitor>) -> Followed {
         let mut followed = Followed::between(&self.read, &now);
 
         let selected = self.monitors.get(self.selected).map(|m| m.monitor.clone());
         let mut next = now.clone();
-        let mut carried = Vec::new();
+        let mut kept = Vec::new();
+        let mut set_aside = Vec::new();
         for (edited, was) in self.monitors.iter().zip(&self.read) {
             if edited.config == was.config {
                 continue;
             }
             match next.iter_mut().find(|m| m.monitor == edited.monitor) {
-                Some(m) if same_offer(m, edited) => {
+                Some(m) if fits(m, edited) => {
                     if m.config != edited.config {
                         m.config = edited.config;
-                        carried.push(m.monitor.clone());
+                        kept.push(m.monitor.clone());
                         followed.kept.push(m.connector.clone());
                     }
                 }
-                Some(m) => followed
-                    .dropped
-                    .push((m.connector.clone(), Dropped::Changed)),
-                None => {
-                    followed
-                        .dropped
-                        .push((edited.connector.clone(), Dropped::Gone));
+                found => {
+                    let why = if found.is_some() {
+                        Dropped::Changed
+                    } else {
+                        Dropped::Gone
+                    };
+                    followed.dropped.push((edited.connector.clone(), why));
+                    set_aside.push(edited.monitor.clone());
                     self.aside.retain(|a| a.monitor != edited.monitor);
                     self.aside.push(edited.clone());
                 }
             }
         }
         let mut restored = Vec::new();
+        let mut waiting = Vec::new();
         self.aside.retain(|set| {
+            if set_aside.contains(&set.monitor) {
+                return true;
+            }
             let Some(m) = next.iter_mut().find(|m| m.monitor == set.monitor) else {
                 return true;
             };
-            if same_offer(m, set) && m.config != set.config && !carried.contains(&m.monitor) {
+            if kept.contains(&m.monitor) {
+                // Edited again since it came back: those edits are the newer ones.
+                return false;
+            }
+            if !fits(m, set) {
+                waiting.push(m.connector.clone());
+                return true;
+            }
+            if m.config != set.config {
                 m.config = set.config;
-                restored.push(m.monitor.clone());
-                followed.restored.push(m.connector.clone());
+                restored.push(set.clone());
             }
             false
         });
-        carried.extend(restored);
         if !next.iter().any(|m| m.config.is_enabled()) {
             for m in &mut next {
-                if carried.contains(&m.monitor) {
-                    let read = now.iter().find(|r| r.monitor == m.monitor);
+                let read = now.iter().find(|r| r.monitor == m.monitor);
+                if kept.contains(&m.monitor) {
                     m.config = read.map_or(m.config, |r| r.config);
                     followed
                         .dropped
                         .push((m.connector.clone(), Dropped::NothingOn));
+                } else if let Some(set) = restored.iter().find(|r| r.monitor == m.monitor) {
+                    m.config = read.map_or(m.config, |r| r.config);
+                    self.aside.push(set.clone());
+                    waiting.push(m.connector.clone());
                 }
             }
             followed.kept.clear();
-            followed.restored.clear();
-            carried.clear();
+            kept.clear();
+            restored.clear();
         }
+        followed.restored = restored
+            .iter()
+            .filter_map(|set| next.iter().find(|m| m.monitor == set.monitor))
+            .map(|m| m.connector.clone())
+            .collect();
+        followed.waiting = waiting;
 
         self.read = now;
         self.monitors = next;
@@ -304,13 +355,15 @@ impl Editor {
         self.selected = selected
             .and_then(|id| self.monitors.iter().position(|m| m.monitor == id))
             .unwrap_or(0);
-        if followed.setup_changed {
-            self.carried
-                .retain(|id| self.read.iter().any(|m| &m.monitor == id));
-            for id in carried {
-                if !self.carried.contains(&id) {
-                    self.carried.push(id);
-                }
+        self.carried
+            .retain(|id| self.read.iter().any(|m| &m.monitor == id));
+        let marked = restored
+            .into_iter()
+            .map(|set| set.monitor)
+            .chain(kept.iter().filter(|_| followed.setup_changed).cloned());
+        for id in marked {
+            if !self.carried.contains(&id) {
+                self.carried.push(id);
             }
         }
         let carried = std::mem::take(&mut self.carried);
@@ -318,11 +371,20 @@ impl Editor {
             .into_iter()
             .filter(|id| self.is_edited(id))
             .collect();
-        let (_, rects) = self.placed();
-        if !rects.is_empty() && origin(&rects) != (0, 0) {
-            self.normalize();
+        // Only edits move the layout: without them it is what the display showed.
+        if !followed.kept.is_empty() || !followed.restored.is_empty() {
+            let (_, rects) = self.placed();
+            if !rects.is_empty() && origin(&rects) != (0, 0) {
+                self.normalize();
+            }
         }
         followed
+    }
+
+    /// The monitors whose edits are set aside, until each is connected offering what it
+    /// did.
+    pub fn aside(&self) -> impl Iterator<Item = &ConnectorName> {
+        self.aside.iter().map(|m| &m.connector)
     }
 
     /// Whether the monitor's settings differ from what the display showed when last read.

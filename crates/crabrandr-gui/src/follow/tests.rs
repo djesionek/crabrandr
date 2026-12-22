@@ -46,6 +46,8 @@ async fn a_monitor_plugged_in_and_out_is_reported_once_per_burst() {
     let display = h.display.clone();
     let mut events = Box::pin(changes(Arc::new(h.session)));
     assert_eq!(next(&mut events).await, Event::Following);
+    // What changed before the subscription is read.
+    assert_eq!(next(&mut events).await, Event::Changed);
     assert!(quiet(&mut events).await);
 
     display.connect(hdmi());
@@ -97,6 +99,7 @@ async fn lost_events_are_said_and_followed_again() {
         Duration::from_millis(50),
     ));
     assert_eq!(next(&mut events).await, Event::Following);
+    assert_eq!(next(&mut events).await, Event::Changed);
 
     display.drop_connection();
 
@@ -124,4 +127,55 @@ fn every_window_has_one_subscription() {
 
 fn follow_source() -> Source {
     Source(Arc::new(harness().session))
+}
+
+/// A display whose events are the ones handed in, once.
+struct Handed(Arc<std::sync::Mutex<Option<EventReceiver>>>);
+
+impl crabrandr_core::backend::DisplayBackend for Handed {
+    fn query(&self) -> Result<Vec<Output>, crabrandr_core::backend::BackendError> {
+        Ok(Vec::new())
+    }
+
+    fn capabilities(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<ConnectorName, crabrandr_core::model::Capabilities>,
+        crabrandr_core::backend::BackendError,
+    > {
+        Ok(Default::default())
+    }
+
+    fn apply(
+        &mut self,
+        _: &crabrandr_core::model::ResolvedLayout,
+    ) -> Result<(), crabrandr_core::backend::ApplyError> {
+        panic!("nothing is applied here")
+    }
+
+    fn subscribe(&self) -> Result<EventReceiver, crabrandr_core::backend::BackendError> {
+        Ok(self.0.lock().unwrap().take().expect("subscribed once"))
+    }
+}
+
+/// With no event at all, the thread still notices within [`CHECK`] that the window has
+/// gone, and lets go of the display's events.
+#[tokio::test]
+async fn the_thread_ends_with_the_window_while_nothing_happens() {
+    let mut h = harness();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handed = Arc::new(std::sync::Mutex::new(Some(EventReceiver::new(
+        receiver,
+        (),
+    ))));
+    h.session.connect = Box::new(move || Ok(Box::new(Handed(Arc::clone(&handed)))));
+    let mut events = Box::pin(changes(Arc::new(h.session)));
+    assert_eq!(next(&mut events).await, Event::Following);
+    assert_eq!(next(&mut events).await, Event::Changed);
+
+    drop(events);
+    tokio::time::sleep(CHECK * 2 + Duration::from_millis(500)).await;
+
+    let event = crabrandr_core::backend::BackendEvent::Changed(ConnectorName::new("eDP-1"));
+    assert!(sender.send(Ok(event)).is_err(), "the thread still listens");
 }
