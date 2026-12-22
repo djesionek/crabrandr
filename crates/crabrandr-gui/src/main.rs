@@ -46,11 +46,12 @@ fn main() -> ExitCode {
     let config_scale = session.as_ref().ok().and_then(|session| session.gui_scale);
     let factor = scale::current(cli_scale, config_scale);
 
+    // Read beside what follows: the popup's window is sized to the list.
+    let ahead = popup.then(|| chooser::read_ahead(&session));
     let screen = screen::opening();
-    let result = if popup {
-        chooser::run(session, factor, screen)
-    } else {
-        app::run(session, factor, screen)
+    let result = match ahead {
+        Some(ahead) => chooser::run(session, factor, screen, ahead),
+        None => app::run(session, factor, screen),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

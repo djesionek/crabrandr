@@ -630,7 +630,8 @@ impl Editor {
         }
     }
 
-    /// The lines under the canvas: overlaps, gaps and mirrored pairs, then what is off.
+    /// The lines under the canvas: overlaps, gaps and mirrored pairs. What is off is said by
+    /// the outputs' buttons.
     pub fn notes(&self) -> Vec<String> {
         self.messages().into_iter().map(|(_, note)| note).collect()
     }
@@ -639,7 +640,7 @@ impl Editor {
     pub fn messages(&self) -> Vec<(Tone, String)> {
         let (monitors, rects) = self.placed();
         let name = |i: usize| &self.monitors[monitors[i]].connector;
-        let mut notes: Vec<(Tone, String)> = findings(&rects)
+        findings(&rects)
             .into_iter()
             .map(|finding| match finding {
                 Finding::Mirrored(a, b) => {
@@ -668,17 +669,7 @@ impl Editor {
                     )
                 }
             })
-            .collect();
-        let off: Vec<&str> = self
-            .monitors
-            .iter()
-            .filter(|m| !m.config.is_enabled())
-            .map(|m| m.connector.as_str())
-            .collect();
-        if !off.is_empty() {
-            notes.push((Tone::Info, format!("Off: {}", off.join(", "))));
-        }
-        notes
+            .collect()
     }
 
     pub fn view(&self) -> Element<'_, Input> {
@@ -762,28 +753,39 @@ fn rounded(area: Rectangle, radius: f32) -> canvas::Path {
     canvas::Path::rounded_rectangle(area.position(), size, radius.into())
 }
 
-/// Where the "Primary" mark of an output with a label of so many lines goes: its top left
-/// corner, or across its lower edge where there is no room for the mark above the label; lower
-/// still where it would cover the label's last line.
-fn badge(area: Rectangle, lines: usize) -> Rectangle {
-    let (width, height) = (56.0, 18.0);
+/// The "Primary" mark of an output: where it goes and the size of its text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Badge {
+    area: Rectangle,
+    text: f32,
+}
+
+/// The sizes of the mark, the usual one first: width, height, text, and the room to the
+/// output's edges.
+const BADGES: [(f32, f32, f32, f32); 2] = [(56.0, 18.0, 11.0, 8.0), (40.0, 12.0, 8.5, 2.0)];
+
+/// Where the mark of an output with a label of so many lines goes: in its top left corner,
+/// smaller where the usual size does not fit inside the output above the label, and none
+/// where neither does. The label is in the middle, so there is as much room below it.
+fn badge(area: Rectangle, lines: usize) -> Option<Badge> {
     let label = LabelSize::of(area, lines).height;
-    let y = if (area.height - label) / 2.0 >= 8.0 + height {
-        area.y + 8.0
-    } else {
-        (area.y + area.height - height / 2.0).max(area.center_y() + label / 2.0)
-    };
-    let x = if area.width >= width + 16.0 {
-        area.x + 8.0
-    } else {
-        area.x + (area.width - width) / 2.0
-    };
-    Rectangle {
-        x,
-        y,
-        width,
-        height,
-    }
+    let free = (area.height - label) / 2.0;
+    BADGES
+        .into_iter()
+        .find_map(|(width, height, text, margin)| {
+            if area.width < width + 2.0 * margin || free < height + margin {
+                return None;
+            }
+            Some(Badge {
+                area: Rectangle {
+                    x: area.x + margin,
+                    y: area.y + margin,
+                    width,
+                    height,
+                },
+                text,
+            })
+        })
 }
 
 /// The text sizes of a label and the height of all its lines.
@@ -950,16 +952,16 @@ impl canvas::Program<Input> for Canvas<'_> {
         }
         for shape in scene.boxes.iter().filter(|shape| shape.primary) {
             let label = scene.labels.iter().find(|(area, _)| *area == shape.area);
-            let badge = badge(
-                shape.area,
-                label.map_or(0, |(_, text)| text.lines().count()),
-            );
+            let lines = label.map_or(0, |(_, text)| text.lines().count());
+            let Some(Badge { area: badge, text }) = badge(shape.area, lines) else {
+                continue;
+            };
             frame.fill(&rounded(badge, badge.height / 2.0), colors.accent_fill);
             frame.fill_text(canvas::Text {
                 content: "Primary".to_owned(),
                 position: badge.center(),
                 color: colors.on_accent,
-                size: 11.0.into(),
+                size: text.into(),
                 align_x: iced::widget::text::Alignment::Center,
                 align_y: alignment::Vertical::Center,
                 ..canvas::Text::default()

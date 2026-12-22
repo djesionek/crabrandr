@@ -24,10 +24,10 @@ use crabrandr::{
 use crabrandr_core::arandr::ImportWarning;
 use iced::{
     Element, Length, Task,
-    widget::{Column, button, checkbox, column, row, scrollable, text, text_input},
+    widget::{Column, button, checkbox, column, container, row, scrollable, text, text_input},
 };
 
-use crate::{chooser::blocking, session::Session};
+use crate::{chooser::blocking, session::Session, style};
 
 /// The folder in the home directory where ARandR keeps its scripts.
 const ARANDR_FOLDER: &str = ".screenlayout";
@@ -353,7 +353,14 @@ impl Panel {
 
     pub fn view(&self) -> Element<'_, Message> {
         let free = !self.working;
-        let press = |label, message: Message| button(label).on_press_maybe(free.then_some(message));
+        let plain = |label: String| {
+            button(text(label).size(style::BODY))
+                .padding(BUTTON)
+                .style(style::secondary)
+        };
+        let press = |label: &str, message: Message| {
+            plain(label.to_owned()).on_press_maybe(free.then_some(message))
+        };
         let (title, verb, hint) = match self.kind {
             Some(Kind::Export) => (
                 "Export an ARandR script",
@@ -367,68 +374,98 @@ impl Panel {
                 "Stores the script's layout. The screen stays as it is.",
             ),
         };
-        let mut list = Column::new().spacing(4);
+        let note = |line: String| text(line).size(style::SMALL).style(style::muted);
+        let mut list = Column::new().spacing(style::TIGHT).width(Length::Fill);
         match &self.items {
-            None => list = list.push(text("Reading the folder…")),
-            Some(Err(error)) => list = list.push(text(error.as_str())),
+            None => list = list.push(note("Reading the folder…".to_owned())),
+            Some(Err(error)) => list = list.push(text(error.as_str()).size(style::BODY)),
             Some(Ok(listing)) => {
                 for item in listing.items.iter().take(MOST_SHOWN) {
                     list = list.push(match item {
-                        Item::Folder(name) => button(text(format!("{name}/")))
+                        Item::Folder(name) => plain(format!("{name}/"))
                             .on_press_maybe(free.then(|| Message::Folder(name.clone()))),
                         // To export, an existing file cannot be chosen.
-                        Item::Script(name) => button(text(name.clone())).on_press_maybe(
+                        Item::Script(name) => plain(name.clone()).on_press_maybe(
                             (free && self.kind == Some(Kind::Import))
                                 .then(|| Message::Script(name.clone())),
                         ),
                     });
                 }
-                for note in self.list_notes() {
-                    list = list.push(text(note));
+                for line in self.list_notes() {
+                    list = list.push(note(line));
                 }
             }
         }
+        let field = |example, value| {
+            text_input(example, value)
+                .style(style::input)
+                .size(style::BODY)
+        };
+        let folder = row![
+            text(format!("Folder: {}", self.folder.display()))
+                .size(style::BODY)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
+            press("Up", Message::Up),
+        ]
+        .spacing(style::GAP)
+        .align_y(iced::Center);
+        let list = scrollable(container(list).padding(style::GAP))
+            .style(style::scroll)
+            .height(Length::Fill)
+            .width(Length::Fill);
         let mut body = column![
-            text(title).size(20),
-            text(hint),
-            row![
-                text(format!("Folder: {}", self.folder.display())).width(Length::Fill),
-                press("Up", Message::Up),
-            ]
-            .spacing(8),
-            scrollable(list).height(Length::Fill).width(Length::Fill),
-            text_input("file name or path", &self.path)
+            text(title).size(style::TITLE).font(style::BOLD),
+            note(hint.to_owned()),
+            folder,
+            container(list).style(style::panel(false)),
+            field("file name or path", &self.path)
                 .on_input_maybe(free.then_some(Message::Path))
                 .on_submit_maybe(free.then_some(Message::Accept)),
         ]
-        .spacing(8);
+        .spacing(style::GAP);
         if self.kind == Some(Kind::Import) {
             body = body
                 .push(
-                    text_input("name of the layout (default: the file's name)", &self.name)
+                    field("name of the layout (default: the file's name)", &self.name)
                         .on_input_maybe((free && !self.replace).then_some(Message::Name)),
                 )
                 .push(
                     checkbox(self.replace)
                         .label("Replace the layout of this setup's profile")
+                        .text_size(style::BODY)
+                        .style(style::check)
                         .on_toggle_maybe(free.then_some(Message::Replace)),
                 );
         }
         let accept = (free && !self.path.is_empty()).then_some(Message::Accept);
         body = body.push(
             row![
-                button(verb).on_press_maybe(accept),
+                button(text(verb).size(style::BODY).font(style::BOLD))
+                    .padding(BUTTON)
+                    .style(style::primary)
+                    .on_press_maybe(accept),
                 press("Back to the editor", Message::Close),
             ]
-            .spacing(8),
+            .spacing(style::GAP),
         );
         if !self.notes.is_empty() {
-            let lines = self.notes.iter().map(|line| text(line.as_str()).into());
-            body = body.push(scrollable(Column::with_children(lines)).height(Length::Fill));
+            let lines = self
+                .notes
+                .iter()
+                .map(|line| text(line.as_str()).size(style::SMALL).into());
+            body = body.push(
+                scrollable(Column::with_children(lines).spacing(style::TIGHT))
+                    .style(style::scroll)
+                    .height(Length::Fill),
+            );
         }
         body.into()
     }
 }
+
+/// The room around a button's label.
+const BUTTON: [f32; 2] = [6.0, 12.0];
 
 /// Whether `typed` can be the name of a new script: not a folder, and not only `.sh` or
 /// spaces.

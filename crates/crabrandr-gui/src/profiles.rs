@@ -14,10 +14,14 @@ use crabrandr_core::{
 };
 use iced::{
     Element, Length,
-    widget::{Column, button, column, row, scrollable, text, text_input},
+    widget::{Column, Space, button, column, container, row, scrollable, text, text_input},
 };
 
-use crate::{chooser::current, session::Session};
+use crate::{
+    chooser::current,
+    session::Session,
+    style::{self, Tone},
+};
 
 /// One saved profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,11 +34,12 @@ pub struct Row {
 }
 
 impl Row {
-    pub fn label(&self) -> String {
+    /// What is said of its setup.
+    pub fn setup_note(&self) -> Option<&'static str> {
         match (self.used, self.this_setup) {
-            (true, _) => format!("▶ {} (matches the current setup)", self.name),
-            (false, true) => format!("{} (current setup too, not the one used)", self.name),
-            (false, false) => self.name.clone(),
+            (true, _) => Some("matches the current setup"),
+            (false, true) => Some("current setup too, not the one used"),
+            (false, false) => None,
         }
     }
 }
@@ -260,12 +265,11 @@ impl Panel {
         listing.on_keep.as_deref()
     }
 
-    /// The text of a profile's row.
-    pub fn row_text(&self, profile: &Row) -> String {
-        match self.keep_note(&Entry::Profile(profile.name.clone())) {
-            Some(note) => format!("{} ({note})", profile.label()),
-            None => profile.label(),
-        }
+    /// The line under a profile's name, if there is anything to say of it.
+    pub fn row_note(&self, profile: &Row) -> Option<String> {
+        let keep = self.keep_note(&Entry::Profile(profile.name.clone()));
+        let notes: Vec<&str> = profile.setup_note().into_iter().chain(keep).collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
     }
 
     /// Starts the view anew, before it is read again.
@@ -360,56 +364,136 @@ impl Panel {
             .expect("an unused suffix exists")
     }
 
-    /// The list; `free` says that no trial runs, so things can be asked for.
-    pub fn view(&self, free: bool) -> Element<'_, Message> {
+    /// The list; `free` says that no trial runs, so things can be asked for. In a `compact`
+    /// window the buttons of a profile are below its name.
+    pub fn view(&self, free: bool, compact: bool) -> Element<'_, Message> {
         let free = free && !self.working;
-        let press = |label, message: Message| button(label).on_press_maybe(free.then_some(message));
+        let press = move |label, message: Message| {
+            button(text(label).size(style::BODY))
+                .padding(BUTTON)
+                .style(style::secondary)
+                .on_press_maybe(free.then_some(message))
+        };
         let listing = match &self.listing {
-            None => return text("Reading the profiles…").into(),
-            Some(Err(error)) => return text(error.as_str()).into(),
+            None => return text("Reading the profiles…").size(style::BODY).into(),
+            Some(Err(error)) => return text(error.as_str()).size(style::BODY).into(),
             Some(Ok(listing)) => listing,
         };
-        let mut list = Column::new().spacing(8);
+        let mut list = Column::new().spacing(style::GAP);
         if listing.profiles.is_empty() {
-            list = list.push(text("No profile is saved yet."));
+            list = list.push(text("No profile is saved yet.").size(style::BODY));
         }
         for profile in &listing.profiles {
             let name = &profile.name;
-            let entry = row![
-                text(self.row_text(profile)).width(Length::Fill),
-                press("Apply", Message::Apply(Entry::Profile(name.clone()))),
+            let mut title = row![
+                text(name.as_str())
+                    .size(style::TITLE)
+                    .font(style::BOLD)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+            ]
+            .spacing(style::GAP)
+            .align_y(iced::Center);
+            // A long name takes the line, and the mark follows below it.
+            if profile.used {
+                title = title.push(
+                    container(
+                        text("In use")
+                            .size(style::SMALL)
+                            .style(style::mark(Tone::Good)),
+                    )
+                    .padding([1.0, style::GAP])
+                    .style(style::chip(Tone::Good)),
+                );
+            }
+            let mut about = column![title.wrap()].spacing(style::TIGHT);
+            if let Some(note) = self.row_note(profile) {
+                about = about.push(text(note).size(style::SMALL).style(style::muted));
+            }
+            let buttons = row![
+                button(text("Apply").size(style::BODY).font(style::BOLD))
+                    .padding(BUTTON)
+                    .style(style::primary)
+                    .on_press_maybe(free.then(|| Message::Apply(Entry::Profile(name.clone())))),
                 press("Rename", Message::Rename(name.clone())),
                 press("Duplicate", Message::Duplicate(name.clone())),
-                press("Delete", Message::Delete(name.clone())),
+                // Apart from the others.
+                Space::new().width(style::PAD),
+                button(text("Delete").size(style::BODY))
+                    .padding(BUTTON)
+                    .style(style::destructive)
+                    .on_press_maybe(free.then(|| Message::Delete(name.clone()))),
             ]
-            .spacing(8);
-            list = list.push(entry);
+            .spacing(style::GAP)
+            .align_y(iced::Center);
+            let head: Element<'_, Message> = if compact {
+                column![about.width(Length::Fill), buttons.wrap()]
+                    .spacing(style::GAP)
+                    .into()
+            } else {
+                row![about.width(Length::Fill), buttons]
+                    .spacing(style::PAD)
+                    .align_y(iced::Center)
+                    .into()
+            };
+            let mut entry = column![head].spacing(style::GAP);
             if let Some(prompt) = self.prompt.as_ref().filter(|p| p.about() == name) {
-                list = list.push(question(prompt, free));
+                entry = entry.push(question(prompt, free));
             }
+            list = list.push(panel(entry, profile.used));
         }
         if !listing.layouts.is_empty() {
-            list = list.push(text(match &listing.on_keep {
-                Some(note) => format!("Layouts not bound to a setup ({note})"),
-                None => "Layouts not bound to a setup".to_owned(),
-            }));
-        }
-        for name in &listing.layouts {
             list = list.push(
-                row![
-                    text(name.as_str()).width(Length::Fill),
-                    press("Apply", Message::Apply(Entry::Layout(name.clone()))),
-                ]
-                .spacing(8),
+                text(match &listing.on_keep {
+                    Some(note) => format!("Layouts not bound to a setup ({note})"),
+                    None => "Layouts not bound to a setup".to_owned(),
+                })
+                .size(style::SMALL)
+                .style(style::muted),
             );
         }
+        for name in &listing.layouts {
+            let entry = row![
+                text(name.as_str())
+                    .size(style::BODY)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
+                button(text("Apply").size(style::BODY).font(style::BOLD))
+                    .padding(BUTTON)
+                    .style(style::primary)
+                    .on_press_maybe(free.then(|| Message::Apply(Entry::Layout(name.clone())))),
+            ]
+            .spacing(style::PAD)
+            .align_y(iced::Center);
+            list = list.push(panel(entry, false));
+        }
         let lines = self.notes.iter().chain(&listing.notices);
-        column![scrollable(list).height(Length::Fill)]
-            .extend(lines.map(|line| text(line.as_str()).into()))
-            .push(text("The marks are as of when the list was last read."))
-            .spacing(8)
-            .into()
+        column![
+            scrollable(list)
+                .style(style::scroll)
+                .spacing(style::TIGHT)
+                .height(Length::Fill)
+        ]
+        .extend(lines.map(|line| text(line.as_str()).size(style::SMALL).into()))
+        .push(
+            text("The marks are as of when the list was last read.")
+                .size(style::SMALL)
+                .style(style::muted),
+        )
+        .spacing(style::GAP)
+        .into()
     }
+}
+
+/// The room around a button's label.
+const BUTTON: [f32; 2] = [6.0, 12.0];
+
+/// One profile or layout of the list.
+fn panel<'a>(content: impl Into<Element<'a, Message>>, used: bool) -> Element<'a, Message> {
+    container(content)
+        .padding(style::PAD)
+        .width(Length::Fill)
+        .style(style::panel(used))
+        .into()
 }
 
 fn question(prompt: &Prompt, free: bool) -> Element<'_, Message> {
@@ -422,15 +506,35 @@ fn question(prompt: &Prompt, free: bool) -> Element<'_, Message> {
             "Delete it",
         ),
     };
-    let mut line = row![text(ask)].spacing(8);
+    let mut question = column![text(ask).size(style::BODY)].spacing(style::GAP);
+    let mut line = row![].spacing(style::GAP);
     if let Some(name) = name {
         line = line.push(
             text_input("name", name)
+                .style(style::input)
+                .size(style::BODY)
                 .on_input_maybe(free.then_some(Message::Name))
                 .on_submit_maybe(free.then_some(Message::Accept)),
         );
     }
-    line.push(button(accept).on_press_maybe(free.then_some(Message::Accept)))
-        .push(button("Cancel").on_press_maybe(free.then_some(Message::Cancel)))
-        .into()
+    let style = if matches!(prompt, Prompt::Delete(_)) {
+        style::destructive
+    } else {
+        style::primary
+    };
+    line = line
+        .push(
+            button(text(accept).size(style::BODY))
+                .padding(BUTTON)
+                .style(style)
+                .on_press_maybe(free.then_some(Message::Accept)),
+        )
+        .push(
+            button(text("Cancel").size(style::BODY))
+                .padding(BUTTON)
+                .style(style::secondary)
+                .on_press_maybe(free.then_some(Message::Cancel)),
+        );
+    question = question.push(line);
+    question.into()
 }

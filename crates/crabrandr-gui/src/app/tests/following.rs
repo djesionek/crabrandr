@@ -310,10 +310,16 @@ async fn the_window_follows_the_display_it_shows() {
         .collect();
     let mut all = iced::futures::stream::select_all(streams.drain(..));
     let mut next = async || {
-        tokio::time::timeout(Duration::from_secs(10), all.next())
-            .await
-            .expect("nothing within the hang guard")
-            .expect("the subscription ended")
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(10), all.next())
+                .await
+                .expect("nothing within the hang guard")
+                .expect("the subscription ended");
+            // What is said of the daemon comes in between, on its own.
+            if !matches!(message, Message::Probed(_)) {
+                return message;
+            }
+        }
     };
     assert!(matches!(
         next().await,
@@ -693,4 +699,33 @@ fn an_edit_made_before_the_screen_is_read_back_after_keep_is_kept() {
     let config = app.editor().monitors()[1].config;
     assert_eq!(config.settings().unwrap().rotation, Rotation::Left);
     assert!(app.editor().has_edits());
+}
+
+#[tokio::test]
+async fn the_window_says_so_when_a_daemon_starts_while_it_is_open() {
+    let h = harness();
+    let socket = h.session.socket.clone().unwrap();
+    let program = application(Ok(Arc::new(h.session)));
+    let (mut app, _) = program.boot();
+    let mut all = iced::futures::stream::select_all(
+        subscription::into_recipes(Program::subscription(&program, &app))
+            .into_iter()
+            .map(|recipe| recipe.stream(boxed_stream(iced::futures::stream::pending()))),
+    );
+    let mut probed = async || loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), all.next())
+            .await
+            .expect("nothing within the hang guard")
+            .expect("the subscription ended");
+        if matches!(message, Message::Probed(_)) {
+            return message;
+        }
+    };
+    for (daemon, said) in [(false, "No daemon"), (true, "Daemon running")] {
+        if daemon {
+            fake_daemon(&socket, None);
+        }
+        let _ = program.update(&mut app, probed().await);
+        assert!(Shown::of(&app, WINDOW).has(said), "{said}");
+    }
 }

@@ -27,6 +27,7 @@ use crate::{
 
 fn choices(items: Vec<Item>) -> Result<Choices, String> {
     Ok(Choices {
+        drawings: Vec::new(),
         items,
         notices: Vec::new(),
         setup: Fingerprint::new("1".repeat(64)),

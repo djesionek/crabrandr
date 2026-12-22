@@ -2,6 +2,8 @@
 
 use crabrandr_core::store::ProfileStore;
 
+use iced_core::renderer::{Headless, Style};
+
 use super::*;
 use crate::{repaint::tests::Surface, saving, trial::NO_DAEMON_NOTE};
 
@@ -174,7 +176,6 @@ fn every_message_is_shown_with_how_serious_it_is() {
             Tone::Warning,
             "Gap: eDP-1 and DP-1 are 580 pixels apart across",
         ),
-        (Tone::Info, "Off: HDMI-1"),
     ] {
         assert!(
             messages.contains(&(tone, wanted.to_owned())),
@@ -432,4 +433,69 @@ async fn the_bar_names_the_profile_the_setup_uses() {
     let again = app.update(Message::Follow(follow::Event::Changed));
     run(&mut app, perform(again, &session)).await;
     assert_eq!(app.profile_line(), "No profile for this setup");
+}
+
+/// The colour of a button, taken left of its label.
+fn fill_of(app: &App, label: &str) -> [u8; 3] {
+    let size = WINDOW;
+    let at = Shown::of(app, size).text(label);
+    let mut renderer = renderer();
+    let mut window = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
+    // A button knows whether it can be pressed once it has had an event.
+    let _ = window.update(
+        &[iced::Event::Window(window::Event::RedrawRequested(
+            Instant::now(),
+        ))],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut Vec::new(),
+    );
+    window.draw(
+        &mut renderer,
+        &Theme::Light,
+        &Style {
+            text_color: iced::Color::BLACK,
+        },
+        mouse::Cursor::Unavailable,
+    );
+    let pixels = renderer.screenshot(
+        iced::Size::new(size.width as u32, size.height as u32),
+        1.0,
+        iced::Color::WHITE,
+    );
+    let at = (at.center_y() as usize * size.width as usize + (at.x - 5.0) as usize) * 4;
+    [pixels[at], pixels[at + 1], pixels[at + 2]]
+}
+
+#[test]
+fn while_a_trial_runs_keep_is_the_button_that_stands_out() {
+    let mut app = three();
+    let stands_out = fill_of(&app, "Apply");
+    let normal = fill_of(&app, "Profiles…");
+    assert_ne!(stands_out, normal);
+    begin(&mut app);
+    assert_eq!(fill_of(&app, "Keep"), stands_out);
+    assert_ne!(fill_of(&app, "Take back (Esc)"), stands_out);
+}
+
+#[test]
+fn a_dialog_is_a_panel_in_the_window_at_every_size() {
+    let mut app = three();
+    app.show(crate::app::Dialog::new(
+        "Not imported",
+        vec!["the script configures no enabled output".to_owned()],
+    ));
+    for size in sizes() {
+        let shown = Shown::of(&app, size);
+        let panel = shown.part(DIALOG);
+        assert!(panel.width <= DIALOG_WIDTH, "{panel:?} in {size:?}");
+        assert!(
+            panel.x > 0.0 && panel.x + panel.width < size.width,
+            "{size:?}"
+        );
+        in_view(&shown, "Not imported", size);
+        let ok = shown.text("OK");
+        assert!(panel.contains(ok.center()), "{ok:?} in {panel:?}");
+    }
 }

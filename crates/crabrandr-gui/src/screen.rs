@@ -24,7 +24,7 @@ const EDITOR_LEAST: Size = Size::new(640.0, 480.0);
 const FRAME: (u32, u32) = (8, 48);
 
 /// The room a window has on a screen of this size.
-fn room((width, height): (u32, u32)) -> (f32, f32) {
+pub(crate) fn room((width, height): (u32, u32)) -> (f32, f32) {
     let less = |screen: u32, frame: u32| screen.saturating_sub(frame).max(1) as f32;
     (less(width, FRAME.0), less(height, FRAME.1))
 }
