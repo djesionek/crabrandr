@@ -1890,6 +1890,75 @@ fn on_screen_layout() -> Layout {
 }
 
 #[test]
+fn save_current_as_adds_a_profile_beside_the_setups_and_chooses_it_once() {
+    let f = Fixture::new(laptop_only());
+    f.create_profile("desk", f.fingerprint(), panel_only());
+    let desk = std::fs::read(f.dir.path().join("config/profiles/desk.toml")).unwrap();
+    let saved = f
+        .engine
+        .save_current_as(&f.backend.query().unwrap(), OPEN, "home", false)
+        .unwrap();
+    assert_eq!(
+        (saved.result, saved.profile.as_str(), saved.renamed_from),
+        (SaveKind::Created, "home", None)
+    );
+    let mut names: Vec<_> = f.profiles().into_iter().map(|p| p.name).collect();
+    names.sort();
+    assert_eq!(names, ["desk", "home"]);
+    assert_eq!(
+        std::fs::read(f.dir.path().join("config/profiles/desk.toml")).unwrap(),
+        desk,
+        "the other profile is left as it was"
+    );
+    assert_eq!(
+        f.engine.profile_for(&f.fingerprint()).as_deref(),
+        Some("home")
+    );
+    assert_eq!(f.store().times_chosen(&f.fingerprint()), 1);
+    assert!(f.display.applied().is_empty());
+}
+
+#[test]
+fn save_current_as_replaces_only_a_profile_of_the_setup_named_and_agreed_to() {
+    let f = Fixture::new(laptop_only());
+    f.create_profile("desk", f.fingerprint(), panel_only());
+    f.create_profile("other", Fingerprint::new("another setup"), panel_only());
+    let outputs = f.backend.query().unwrap();
+    for (name, replace) in [("desk", false), ("other", false), ("other", true)] {
+        let error = f
+            .engine
+            .save_current_as(&outputs, OPEN, name, replace)
+            .unwrap_err();
+        assert!(
+            matches!(&error, SaveCurrentError::NameTaken(taken) if taken == name),
+            "{error:?}"
+        );
+    }
+    assert_eq!(
+        f.profiles()
+            .iter()
+            .filter(|p| p.layout == panel_only())
+            .count(),
+        2
+    );
+
+    let saved = f
+        .engine
+        .save_current_as(&outputs, OPEN, "desk", true)
+        .unwrap();
+    assert_eq!(saved.result, SaveKind::Replaced);
+    let layout = |name: &str| {
+        f.profiles()
+            .into_iter()
+            .find(|p| p.name == name)
+            .unwrap()
+            .layout
+    };
+    assert_eq!(layout("desk"), on_screen_layout());
+    assert_eq!(layout("other"), panel_only());
+}
+
+#[test]
 fn save_current_creates_a_profile_named_after_the_monitors() {
     let f = Fixture::new(laptop_only());
     let saved = f.save_current(None).unwrap();

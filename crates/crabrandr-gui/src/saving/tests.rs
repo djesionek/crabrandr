@@ -38,7 +38,9 @@ fn the_layout_on_screen_is_saved_as_a_new_profile_of_the_setup() {
     assert_eq!(
         outcome,
         Outcome::Saved(vec![
-            "Saved the layout on screen as the new profile `desk` for this setup.".to_owned()
+            "Saved the layout on screen as the new profile `desk` for this setup; it is the one \
+             used for it now."
+                .to_owned()
         ])
     );
     assert_eq!(names(&h.session), ["desk"]);
@@ -48,39 +50,65 @@ fn the_layout_on_screen_is_saved_as_a_new_profile_of_the_setup() {
     assert!(h.display.applied().is_empty());
 }
 
+/// The owner's case (R-GUI-8): the setup has a profile, and the layout on screen is to be
+/// another one for it.
 #[test]
-fn the_setup_s_profile_is_replaced_only_when_that_one_was_agreed_to() {
+fn a_setup_with_a_profile_gets_a_second_one_and_the_first_stays() {
     let h = harness();
     save(&h.session, "desk", None).unwrap();
-    let before = std::fs::read_dir(h.session.store_root.join("profiles"))
-        .unwrap()
-        .count();
+    let desk = std::fs::read(h.session.store_root.join("profiles/desk.toml")).unwrap();
+
+    let outcome = save(&h.session, "home", None).unwrap();
+
+    assert!(matches!(&outcome, Outcome::Saved(lines) if lines[0].contains("new profile `home`")));
+    let mut all = names(&h.session);
+    all.sort();
+    assert_eq!(all, ["desk", "home"]);
+    assert_eq!(
+        std::fs::read(h.session.store_root.join("profiles/desk.toml")).unwrap(),
+        desk
+    );
+    let listing = crate::profiles::list(&h.session).unwrap();
+    let used: Vec<_> = listing
+        .profiles
+        .iter()
+        .filter(|p| p.used)
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(used, ["home"], "{listing:?}");
+    assert!(h.display.applied().is_empty());
+}
+
+#[test]
+fn a_profile_of_the_setup_with_the_name_is_replaced_only_when_that_one_was_agreed_to() {
+    let h = harness();
+    save(&h.session, "desk", None).unwrap();
+    let before = std::fs::read(h.session.store_root.join("profiles/desk.toml")).unwrap();
 
     for agreed in [None, Some("another")] {
         assert_eq!(
-            save(&h.session, "home", agreed).unwrap(),
+            save(&h.session, "desk", agreed).unwrap(),
             Outcome::Asks("desk".to_owned()),
             "{agreed:?}"
         );
-        assert_eq!(names(&h.session), ["desk"]);
     }
     assert_eq!(
-        std::fs::read_dir(h.session.store_root.join("profiles"))
-            .unwrap()
-            .count(),
+        std::fs::read(h.session.store_root.join("profiles/desk.toml")).unwrap(),
         before
     );
+    // Agreeing to replace `desk` lets no other name through.
+    let saved = save(&h.session, "home", Some("desk")).unwrap();
+    assert!(matches!(&saved, Outcome::Saved(lines) if lines[0].contains("new profile `home`")));
 
-    let outcome = save(&h.session, "home", Some("desk")).unwrap();
+    let outcome = save(&h.session, "desk", Some("desk")).unwrap();
 
-    assert_eq!(
-        outcome,
-        Outcome::Saved(vec![
-            "Renamed profile `desk` to `home`.".to_owned(),
-            "Profile `home` holds the layout on screen already.".to_owned(),
-        ])
+    assert!(
+        matches!(&outcome, Outcome::Saved(lines) if lines[0].contains("`desk` holds")),
+        "{outcome:?}"
     );
-    assert_eq!(names(&h.session), ["home"]);
+    let mut all = names(&h.session);
+    all.sort();
+    assert_eq!(all, ["desk", "home"]);
 }
 
 #[test]
@@ -123,6 +151,12 @@ fn the_panel_asks_and_agrees_for_that_profile_only() {
     assert!(panel.working());
     assert!(!panel.saved(Ok(Outcome::Asks("desk".to_owned()))));
     assert_eq!(panel.asks(), Some("desk"));
+    // Another name: the question was of the name before.
+    panel.update(Message::Name("desk2".to_owned()), true);
+    assert_eq!(panel.asks(), None);
+    panel.update(Message::Name("home".to_owned()), true);
+    panel.update(Message::Accept, true);
+    panel.saved(Ok(Outcome::Asks("desk".to_owned())));
 
     panel.update(Message::Replace(true), true);
     let agreed = panel.update(Message::Accept, true).unwrap();

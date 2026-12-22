@@ -1,12 +1,13 @@
-//! "Save as new profile…" (R-GUI-8): the layout on screen saved as a profile for the
-//! monitors connected now, by the step `crabrandr save <name>` takes
-//! ([`Engine::save_current`], R-PROF-7). It changes no display.
+//! "Save as new profile…" (R-GUI-8): the layout on screen saved as a new profile for the
+//! monitors connected now, beside any the setup has already (R-PROF-9), and recorded as the
+//! one in use for it, as `crabrandr save` records its profile ([`Engine::save_current_as`]).
+//! It changes no display and no other profile.
 //!
-//! The setup is read once, and the same reading is both saved and checked for a profile
-//! of its own: should the setup have one, saving would put the layout into that profile
-//! and give it the new name, so nothing is written until the user has agreed to that for
-//! this very profile ([`save`] with `replace`). Agreeing to replace one profile never
-//! lets another be replaced, such as after the setup changed.
+//! The setup is read once, and the same reading is both checked and saved. A name that a
+//! profile of another setup has is refused. A name that a profile of this setup has is
+//! asked about: nothing is written until the user has agreed to replace that very profile
+//! ([`save`] with `replace`); agreeing to replace one profile never lets another be
+//! replaced, such as after the name or the setup changed.
 
 use std::collections::BTreeMap;
 
@@ -32,13 +33,13 @@ use crate::session::Session;
 pub enum Outcome {
     /// Saved; what to tell the user, one line each.
     Saved(Vec<String>),
-    /// Nothing written: the setup has this profile, which saving would replace and rename.
+    /// Nothing written: a profile of this setup has the name, and saving would replace it.
     Asks(String),
 }
 
-/// Saves the layout on screen as the profile `name` for the setup connected now. When the
-/// setup has a profile already, that is done only if `replace` names it; otherwise
-/// nothing is written and the profile is named back. Blocks.
+/// Saves the layout on screen as the new profile `name` for the setup connected now. When
+/// a profile of the setup has that name already, it is replaced only if `replace` names
+/// it; otherwise nothing is written and it is named back. Blocks.
 pub fn save(session: &Session, name: &str, replace: Option<&str>) -> anyhow::Result<Outcome> {
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "the new profile needs a name");
@@ -48,17 +49,12 @@ pub fn save(session: &Session, name: &str, replace: Option<&str>) -> anyhow::Res
     let current = Current::read(&Read(outputs.clone()), lid, session.settings.lid_aware)?;
     let store = ProfileStore::new(&session.store_root);
     let profiles = store.profiles().list().context("cannot read profiles")?;
-    let used = store
-        .match_setup(
-            profiles.items.iter().map(|s| &s.value),
-            &current.fingerprint.fingerprint,
-        )
-        .profile
-        .map(|profile| profile.name.clone());
-    if let Some(used) = used
-        && replace != Some(used.as_str())
-    {
-        return Ok(Outcome::Asks(used));
+    let of_this_setup = profiles.items.iter().any(|stored| {
+        stored.value.name == name && stored.value.fingerprint == current.fingerprint.fingerprint
+    });
+    let replace = replace == Some(name);
+    if of_this_setup && !replace {
+        return Ok(Outcome::Asks(name.to_owned()));
     }
     let engine = Engine::new(
         &session.store_root,
@@ -66,27 +62,26 @@ pub fn save(session: &Session, name: &str, replace: Option<&str>) -> anyhow::Res
         session.settings.clone(),
         Box::new(SystemClock),
     );
-    let saved = engine.save_current(&outputs, lid, Some(name))?;
+    let saved = engine.save_current_as(&outputs, lid, name, replace)?;
     Ok(Outcome::Saved(lines(&saved)))
 }
 
-/// What the user is told of a save, as `crabrandr save` tells it.
+/// What the user is told of a save.
 fn lines(saved: &SavedCurrent) -> Vec<String> {
     let name = &saved.profile;
-    let mut lines = Vec::new();
-    if let Some(old) = &saved.renamed_from {
-        lines.push(format!("Renamed profile `{old}` to `{name}`."));
-    }
-    lines.push(match saved.result {
-        SaveKind::Created => {
-            format!("Saved the layout on screen as the new profile `{name}` for this setup.")
-        }
+    vec![match saved.result {
+        SaveKind::Created => format!(
+            "Saved the layout on screen as the new profile `{name}` for this setup; it is the \
+             one used for it now."
+        ),
         SaveKind::Replaced => {
             format!("Replaced the layout of profile `{name}` with the one on screen.")
         }
-        SaveKind::Unchanged => format!("Profile `{name}` holds the layout on screen already."),
-    });
-    lines
+        SaveKind::Unchanged => format!(
+            "Profile `{name}` holds the layout on screen already; it is the one used for this \
+             setup now."
+        ),
+    }]
 }
 
 /// The outputs as read once, so that what is checked is what is saved.
@@ -118,14 +113,14 @@ pub enum Message {
     Open,
     /// The name as typed.
     Name(String),
-    /// The box that agrees to replace the setup's profile.
+    /// The box that agrees to replace the profile of this setup that has the name.
     Replace(bool),
     Accept,
     Cancel,
 }
 
 /// What [`Panel::update`] wants done: save under `name`, replacing the profile `replace`
-/// if the setup has that one.
+/// if it is `name` and a profile of the setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub name: String,
@@ -137,7 +132,7 @@ pub struct Request {
 pub struct Panel {
     open: bool,
     name: String,
-    /// The setup's profile, which saving would replace.
+    /// The profile of the setup that has the name, which saving would replace.
     asks: Option<String>,
     /// The user agreed to replace it.
     replace: bool,
@@ -180,7 +175,13 @@ impl Panel {
                 self.open = true;
                 self.notes.clear();
             }
-            Message::Name(name) => self.name = name,
+            Message::Name(name) => {
+                // The agreement was for the profile of the name before.
+                if name.trim() != self.name.trim() {
+                    self.setup_changed();
+                }
+                self.name = name;
+            }
             Message::Replace(replace) => self.replace = replace,
             Message::Cancel => {
                 self.open = false;
@@ -236,8 +237,8 @@ impl Panel {
                 .into();
         }
         column = column.push(text(
-            "Save the layout on screen as a profile for the monitors connected now, as \
-             `crabrandr save` does.",
+            "Save the layout on screen as a new profile for the monitors connected now. Their \
+             other profiles stay as they are; the new one is used for them from now on.",
         ));
         if edits {
             column = column.push(text(
@@ -247,8 +248,8 @@ impl Panel {
         if let Some(profile) = &self.asks {
             column = column
                 .push(text(format!(
-                    "These monitors have the profile `{profile}` already: saving puts the \
-                     layout on screen into it and gives it the name below."
+                    "These monitors have a profile called `{profile}` already: replace its \
+                     layout with the one on screen, or choose another name."
                 )))
                 .push(
                     checkbox(self.replace)

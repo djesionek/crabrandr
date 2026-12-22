@@ -1830,6 +1830,81 @@ impl Engine {
         )
     }
 
+    /// Saves the layout the connected `outputs` show as the new profile `name` for their
+    /// setup, beside any it has already (R-PROF-9, R-GUI-8): no other profile is changed,
+    /// and the new one is recorded as the setup's choice, counted once. A profile called
+    /// `name` is refused with [`SaveCurrentError::NameTaken`], unless `replace` is set and
+    /// it is a profile of this setup: then it alone gets the layout. The displays are not
+    /// touched. Refused as [`save_current`](Self::save_current) is while a record of an
+    /// apply is in place or a profile file cannot be read.
+    pub fn save_current_as(
+        &self,
+        outputs: &[Output],
+        lid: Option<LidReading>,
+        name: &str,
+        replace: bool,
+    ) -> Result<SavedCurrent, SaveCurrentError> {
+        match self.journal.path().try_exists() {
+            Ok(false) => {}
+            Ok(true) => return Err(SaveCurrentError::ApplyRecord),
+            Err(error) => return Err(SaveCurrentError::RecordUnknown(error.to_string())),
+        }
+        let (setup, _) =
+            fingerprint(outputs, lid, self.settings.lid_aware).map_err(SaveCurrentError::Setup)?;
+        let layout = shown_layout(outputs, &setup.setup);
+        if !layout.outputs.values().any(OutputConfig::is_enabled) {
+            return Err(SaveCurrentError::NothingOn);
+        }
+        let profiles = self.store.profiles();
+        let mut listing = profiles.list().map_err(SaveCurrentError::Store)?;
+        if !listing.problems.is_empty() {
+            return Err(SaveCurrentError::Unreadable(
+                listing
+                    .problems
+                    .iter()
+                    .map(|(name, _)| format!("{name}.toml"))
+                    .collect(),
+            ));
+        }
+        let existing = listing
+            .items
+            .iter_mut()
+            .find(|stored| stored.value.name == name);
+        let result = match existing {
+            Some(stored) if replace && stored.value.fingerprint == setup.fingerprint => {
+                if stored.value.layout == layout {
+                    SaveKind::Unchanged
+                } else {
+                    stored.value.layout = layout;
+                    profiles.save(stored).map_err(SaveCurrentError::Store)?;
+                    SaveKind::Replaced
+                }
+            }
+            Some(_) => return Err(SaveCurrentError::NameTaken(name.to_owned())),
+            None => {
+                if profiles.contains(name).map_err(SaveCurrentError::Store)? {
+                    return Err(SaveCurrentError::NameTaken(name.to_owned()));
+                }
+                profiles
+                    .create(Profile {
+                        name: name.to_owned(),
+                        fingerprint: setup.fingerprint.clone(),
+                        layout,
+                        hooks: Hooks::default(),
+                    })
+                    .map_err(SaveCurrentError::Store)?;
+                SaveKind::Created
+            }
+        };
+        self.remember_saved(&setup.fingerprint, name, Saver::User);
+        Ok(SavedCurrent {
+            fingerprint: setup.fingerprint,
+            result,
+            profile: name.to_owned(),
+            renamed_from: None,
+        })
+    }
+
     /// [`save_current`](Self::save_current) of a layout made outside the daemon, which the
     /// daemon saves by itself (SPEC §7 case 10): the saved profile is recorded as the one
     /// in use for the setup, but as no choice of the user's, so nothing is counted in
@@ -1896,19 +1971,7 @@ impl Engine {
         }
         let (setup, identities) =
             fingerprint(outputs, lid, self.settings.lid_aware).map_err(SaveCurrentError::Setup)?;
-        let layout = Layout {
-            outputs: outputs
-                .iter()
-                .filter(|output| output.connection == Connection::Connected)
-                .map(|output| {
-                    let monitor = setup
-                        .setup
-                        .monitor_of(&output.connector)
-                        .expect("every connected output is in the setup");
-                    (monitor.clone(), output.current)
-                })
-                .collect(),
-        };
+        let layout = shown_layout(outputs, &setup.setup);
         if !layout.outputs.values().any(OutputConfig::is_enabled) {
             return Err(SaveCurrentError::NothingOn);
         }
@@ -1989,6 +2052,22 @@ impl Engine {
             profile: to.to_owned(),
             renamed_from: Some(from),
         })
+    }
+}
+
+/// The layout the connected `outputs` show, by the monitors of `setup`.
+fn shown_layout(outputs: &[Output], setup: &Setup) -> Layout {
+    Layout {
+        outputs: outputs
+            .iter()
+            .filter(|output| output.connection == Connection::Connected)
+            .map(|output| {
+                let monitor = setup
+                    .monitor_of(&output.connector)
+                    .expect("every connected output is in the setup");
+                (monitor.clone(), output.current)
+            })
+            .collect(),
     }
 }
 
