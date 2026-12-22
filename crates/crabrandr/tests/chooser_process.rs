@@ -193,6 +193,34 @@ async fn without_a_display_or_a_program_nothing_is_started_and_it_says_why() {
     assert!(why.contains(&missing.display().to_string()), "{why}");
 }
 
+/// Only an end with success is the user's: Escape, a click on close, or a choice.
+#[tokio::test]
+async fn how_a_chooser_ended_is_told() {
+    let dir = TempDir::new("chooser-end-told");
+    for (script, by_user) in [("exit 0", true), ("exit 3", false), ("kill -9 $$", false)] {
+        let mut opened = shell(script.to_owned(), ":0").open().unwrap();
+        let closed = tokio::time::timeout(HANG_GUARD, opened.closed()).await;
+        assert_eq!(closed, Ok(by_user), "{script}");
+    }
+
+    // One closed for the next was not closed by the user.
+    let started = dir.0.join("started");
+    let _kill = KillOnDrop(&started);
+    let chooser = shell(
+        format!(
+            "echo $$ >> '{}'; exec sleep 30 >/dev/null 2>&1",
+            started.display()
+        ),
+        ":0",
+    );
+    let mut first = chooser.open().unwrap();
+    until("the first start", || lines(&started).len() == 1).await;
+    let _second = chooser.open().unwrap();
+    let closed = tokio::time::timeout(HANG_GUARD, first.closed()).await;
+    assert_eq!(closed, Ok(false));
+    until("the second start", || lines(&started).len() == 2).await;
+}
+
 /// The process group of a process that runs.
 fn group(pid: &str) -> String {
     let stat = fs::read_to_string(Path::new("/proc").join(pid).join("stat")).unwrap();

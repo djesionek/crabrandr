@@ -296,8 +296,10 @@ pub struct MatchLoop {
     /// What was last logged about each setup that nothing is applied to, so each is said
     /// once.
     said: HashMap<Fingerprint, (Vec<String>, NoLayout)>,
-    /// Setups that had their chooser.
-    offered: HashSet<Fingerprint>,
+    /// Setups whose chooser the user closed while they were on screen.
+    dismissed: HashSet<Fingerprint>,
+    /// The chooser of the setup last looked at, once that had one.
+    shown: Option<chooser::Shown>,
     /// The chooser a pause or a trial holds back.
     held: Option<chooser::Held>,
     /// Where every look is reported, in tests.
@@ -316,7 +318,8 @@ impl MatchLoop {
             last: None,
             spared: Vec::new(),
             said: HashMap::new(),
-            offered: HashSet::new(),
+            dismissed: HashSet::new(),
+            shown: None,
             held: None,
             looks: None,
             externals: None,
@@ -467,6 +470,12 @@ impl MatchLoop {
                     self.applies.wm().setup_changed();
                     debouncer.event(Instant::now().into_std());
                 }
+                // After the changes: with one waiting too, the chooser may have been closed
+                // when its setup was gone already.
+                by_user = chooser::ended(&mut self.shown) => {
+                    let settled = due.is_none() && debouncer.deadline().is_none();
+                    self.chooser_ended(by_user, settled);
+                }
                 () = sleep_until(deadline), if deadline.is_some() => {
                     if debouncer.poll(Instant::now().into_std()) {
                         let settled = if plugged { Due::Always } else { Due::IfSetupChanged };
@@ -509,7 +518,7 @@ impl MatchLoop {
     /// back for it is not wanted any more.
     fn had_layout(&mut self, setup: &Fingerprint) {
         self.said.remove(setup);
-        self.offered.remove(setup);
+        self.forget_dismissed(setup);
         self.held.take_if(|held| held.setup == *setup);
     }
 
@@ -535,6 +544,7 @@ impl MatchLoop {
             .await;
         if let Some(setup) = attempt.setup {
             self.last = Some(setup);
+            self.chooser_after_look();
         }
         // A setup that got a layout is news again when it next gets none.
         self.forget_laid_out();
@@ -641,7 +651,8 @@ fn log_unknown(unavailable: bool, unreadable: &[String], fallback: &NoLayout, of
             Offer::Opened => " (opened the chooser)",
             Offer::Held => " (the chooser waits for `resume`)",
             Offer::Trial => " (the chooser waits for the trial to end)",
-            _ => " (the daemon cannot open the chooser)",
+            Offer::Had | Offer::Dismissed => "",
+            Offer::None => " (the daemon cannot open the chooser)",
         }
         .to_owned(),
         NoLayout::PresetRefused { preset, error } => {

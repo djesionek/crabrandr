@@ -110,3 +110,54 @@ fn a_window_is_lifted_only_as_far_as_its_growth_needs() {
     // A window that is not on that monitor is left where it is.
     assert_eq!(lifted(monitor, (100.0, 300.0), 900.0), None);
 }
+
+#[test]
+fn with_the_lid_closed_the_chooser_belongs_on_a_monitor_beside_the_panel() {
+    let lit = |x, internal| Monitor {
+        area: monitor(x, 1000),
+        internal,
+    };
+    let panel = lit(0, true);
+    let (left, right) = (lit(1000, false), lit(2000, false));
+    let on = |at: i32| Some((at + 10, 10));
+    let closed = || Some(LidReading::Lid(LidState::Closed));
+    let spot = |monitor: Monitor, move_there| {
+        Some(Spot {
+            monitor: monitor.area,
+            move_there,
+        })
+    };
+    let all = [panel, left, right];
+
+    // The focus on the panel says nothing; the pointer does, else the first is taken.
+    assert_eq!(choose(&all, on(0), on(2000), closed), spot(right, true));
+    assert_eq!(choose(&all, on(0), on(0), closed), spot(left, true));
+    // An empty workspace on the panel can have the focus, which nothing tells.
+    assert_eq!(choose(&all, None, on(1000), closed), spot(left, true));
+    assert_eq!(choose(&all, on(2000), on(0), closed), spot(right, true));
+
+    // The lid is open, there is none, or it is not known: as the window manager does.
+    for lid in [
+        Some(LidReading::Lid(LidState::Open)),
+        Some(LidReading::NoLid),
+        None,
+    ] {
+        assert_eq!(choose(&all, on(0), None, || lid), spot(panel, false));
+    }
+    // Nowhere else to go, or not on the panel anyway: the lid is not even read.
+    let unread = || panic!("the lid was read");
+    assert_eq!(choose(&[panel], on(0), None, unread), spot(panel, false));
+    let external = [left, right];
+    assert_eq!(
+        choose(&external, on(2000), None, unread),
+        spot(right, false)
+    );
+    assert_eq!(choose(&[], None, None, unread), None);
+}
+
+#[test]
+fn a_window_larger_than_its_monitor_starts_at_the_corner() {
+    let monitor = monitor(1366, 800);
+    assert_eq!(centred(monitor, Size::new(300.0, 101.0)), (1616.0, 489.0));
+    assert_eq!(centred(monitor, Size::new(900.0, 2000.0)), (1366.0, 0.0));
+}

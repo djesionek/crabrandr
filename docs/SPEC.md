@@ -208,21 +208,27 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   like a matching profile (pause, trial, global hooks) and is not saved, as the user did not
   choose it (R-PROF-7): the setup stays unknown. A preset that cannot be generated for the
   setup changes nothing. Where no chooser can be opened, `chooser` behaves like `nothing`.
-  The daemon opens the chooser once for each setup while it runs, and again only after that
-  setup got a layout in between, the user's own (an `apply` through the daemon, saved or not,
-  or a confirmed trial) included; a failed apply of the setup's profile counts towards the
-  same once (§7 case 5). It opens none while paused (at `resume` it does, for the setup
-  then on screen, if that has no profile) or during a trial (it does once the trial ended,
-  likewise, or for the setup whose profile had failed). A layout the user gives a setup
-  cancels the chooser held back for it. One
-  chooser of the daemon's is open at a time: opening the next closes the earlier one, which
-  lists another setup. A restarted daemon does not know of a chooser opened before it, which
-  stays open beside the next one. A chooser that ends with a failure (also a `systemd-run`
-  that cannot start it) is logged. It can be opened when the daemon has a `DISPLAY` and finds
-  `crabrandr-gui` beside itself or on `PATH`; the daemon neither waits for it nor closes it
-  when exiting. A daemon that is a systemd user service starts it through
-  `systemd-run --user --scope`, so that stopping or restarting the service does not close
-  it, or the editor opened from it, with unsaved changes; without `systemd-run` it does.
+  The daemon opens at most one chooser from when a setup appears until another setup is on
+  screen, however often it looks; a failed apply of the setup's profile counts towards the same
+  one (§7 case 5). When the setup appears again it opens another, unless the user had answered
+  the earlier one. A chooser is answered only when the user closed it, or chose in it, while its
+  setup was still on screen: one still open when the setup changed, closed only afterwards,
+  killed or crashed (it ended with a failure), or one that could not be started was not. When it
+  ends while a change has not settled, the next look decides: answered if that finds the same
+  setup. An answered setup gets no chooser by itself while the daemon runs until it got a layout
+  in between, the user's own (an `apply` through the daemon, saved or not, or a confirmed trial)
+  included; each time it appears without one, one info line says so and names `crabrandr
+  chooser`. It opens none while paused (at `resume` it does, for the setup then on screen, if
+  that has no profile) or during a trial (it does once the trial ended, likewise, or for the
+  setup whose profile had failed). A layout the user gives a setup cancels the chooser held back
+  for it. One chooser of the daemon's is open at a time: opening the next closes the earlier
+  one, which was made before the setup changed. A restarted daemon does not know of a chooser
+  opened before it, which stays open beside the next one. A chooser that ends with a failure
+  (also a `systemd-run` that cannot start it) is logged. It can be opened when the daemon has a
+  `DISPLAY` and finds `crabrandr-gui` beside itself or on `PATH`; the daemon neither waits for
+  it nor closes it when exiting. A daemon that is a systemd user service starts it through
+  `systemd-run --user --scope`, so that stopping or restarting the service does not close it, or
+  the editor opened from it, with unsaved changes; without `systemd-run` it does.
   While any profile file cannot be read, no preset is applied to a setup no profile matches:
   that file might be the profile for this setup (as in R-PROF-7). When nothing is applied
   the daemon says why, naming the unreadable files, once per setup: a later look at the same
@@ -503,7 +509,13 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   is then resized. A window that would then end below its monitor is moved up. Keys typed
   before the window opens go where the focus still is.
 - **R-CHO-3** The chooser opens on `crabrandr chooser` (to be bound to a key in i3), from
-  the tray icon, and automatically per R-DMN-2.
+  the tray icon, and automatically per R-DMN-2. While the lid is closed and the internal
+  panel (R-PROF-8) is lit beside another monitor, it is not left on the panel, where i3 opens
+  it when that has the focus: once open it moves to the middle of a lit external monitor, the
+  one of the focused window, else the one under the pointer, else the first. It is moved
+  whatever `lid_aware` says. Otherwise, a lid state that cannot be read within 200 ms
+  included, it stays where the window manager puts it, as does a window that the user's
+  window manager rules tile.
 - **R-CHO-4** A layout chosen in the chooser is saved as the profile for the setup
   (R-PROF-7), so the chooser appears once per new setup. A saved profile chosen there is
   not rewritten; it becomes the setup's preferred one (R-PROF-9).
@@ -634,7 +646,8 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   XSETTINGS is not followed (winit would have), and gives 1: it is not read in 0.1, and
   `gui_scale` or `--scale` set the scale there. No window is larger than the screen it opens on: the monitor of the focused
   window (i3 opens new windows on its output), else the one under the pointer, else the
-  first, less 8 pixels across and 48 down for the window manager's frame. The editor, 1024
+  first (for a chooser that moves off the panel, the monitor it moves to, R-CHO-3), less 8
+  pixels across and 48 down for the window manager's frame. The editor, 1024
   by 768 logical pixels where there is room, becomes smaller, down to 640 by 480; only
   where even that does not fit at the chosen scale is its scale lowered. The chooser, whose
   size is that of its content, is drawn at a lower scale. The tray menu scrolls (R-TRAY-1). A
