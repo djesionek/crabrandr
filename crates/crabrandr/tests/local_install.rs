@@ -8,7 +8,7 @@ use std::{
     fs,
     io::Write,
     os::unix::fs::{PermissionsExt, symlink},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
@@ -81,6 +81,7 @@ fn find_tool(name: &str) -> PathBuf {
 struct Home {
     scratch: PathBuf,
     extra: Vec<(&'static str, String)>,
+    unset: Vec<&'static str>,
 }
 
 impl Drop for Home {
@@ -108,6 +109,7 @@ impl Home {
         Self {
             scratch,
             extra: Vec::new(),
+            unset: Vec::new(),
         }
     }
 
@@ -152,20 +154,36 @@ impl Home {
         for (key, value) in &self.extra {
             command.env(key, value);
         }
+        for key in &self.unset {
+            command.env_remove(key);
+        }
         command
     }
 
     /// Fails before the script runs unless it can only find the stand-ins, and every
     /// directory it may write to is inside the scratch directory.
     fn check_isolation(&self, command: &Command) {
+        // Without a HOME of its own the script must not be started at all.
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "HOME" && value.is_some_and(|v| !v.is_empty())),
+            "no HOME"
+        );
         for (key, value) in command.get_envs() {
             let key = key.to_str().unwrap();
-            if key == "PATH" || key == "HOME" || key.ends_with("_HOME") || key.ends_with("_DIR") {
-                let value = Path::new(value.unwrap());
-                // A relative value counts from the working directory, the scratch one.
+            if key == "PATH"
+                || key == "CARGO_INSTALL_ROOT"
+                || key == "HOME"
+                || key.ends_with("_HOME")
+                || key.ends_with("_DIR")
+            {
+                let value = Path::new(value.unwrap_or_default());
+                // A relative value counts from the working directory, the scratch one; an
+                // empty one makes the script take a directory under HOME.
                 assert!(
-                    !value.as_os_str().is_empty()
-                        && (value.starts_with(&self.scratch) || value.is_relative()),
+                    (value.starts_with(&self.scratch) || value.is_relative())
+                        && !value.components().any(|c| c == Component::ParentDir),
                     "{key} leaves the scratch directory"
                 );
             }
@@ -709,6 +727,152 @@ fn a_program_cargo_cannot_uninstall_is_reported() {
     let text = home.run(&["uninstall"]);
     assert!(text.contains("cargo could not uninstall it"), "{text}");
     assert!(home.path(PROGRAM).exists() && !home.path(GUI).exists());
+}
+
+#[test]
+fn uninstall_takes_the_programs_from_every_root_that_install_used() {
+    let mut home = Home::new("two roots");
+    for (key, root) in [("CARGO_HOME", "one"), ("CARGO_INSTALL_ROOT", "two words")] {
+        home.extra = vec![(key, home.path(root).display().to_string())];
+        home.run(&["install"]);
+    }
+    // Neither of the two is what the environment names now.
+    home.extra.clear();
+    home.run(&["uninstall"]);
+    for root in ["one", "two words"] {
+        for program in ["crabrandr", "crabrandr-gui"] {
+            let path = home.path(&format!("{root}/bin/{program}"));
+            assert!(!path.exists(), "{}", path.display());
+        }
+    }
+    assert!(!home.path(".local/share/crabrandr-local").exists());
+}
+
+#[test]
+fn a_root_cargo_could_not_empty_stays_recorded() {
+    let mut home = Home::new("kept root");
+    let other = home.path("other").display().to_string();
+    home.extra = vec![("CARGO_INSTALL_ROOT", other), ("FAIL_CARGO", String::new())];
+    home.run(&["install"]);
+    home.extra[1].1 = "crabrandr".to_owned();
+    home.run(&["uninstall"]);
+    assert!(home.path("other/bin/crabrandr").exists());
+
+    // Without the variable, only the record says where the program is.
+    home.extra.clear();
+    home.run(&["uninstall"]);
+    assert!(!home.path("other/bin/crabrandr").exists());
+    assert!(!home.path(".local").exists(), "{:?}", home.snapshot());
+}
+
+#[test]
+fn the_advice_to_kill_the_daemon_spares_a_unit_of_a_package() {
+    for active in [false, true] {
+        let home = Home::new(&format!("socket {active}"));
+        fs::write(home.scratch.join("run/crabrandr.sock"), "").unwrap();
+        if active {
+            home.set_state("active");
+        }
+        let text = home.run(&["uninstall"]);
+        assert_eq!(text.contains("pkill"), !active, "{text}");
+        assert_eq!(text.contains("was left running"), active, "{text}");
+    }
+}
+
+#[test]
+fn a_percent_sign_is_escaped_in_the_unit() {
+    let mut home = Home::new("percent");
+    home.extra = vec![("CARGO_HOME", home.path("50%h").display().to_string())];
+    home.run(&["install"]);
+    let exec = format!(
+        "ExecStart=\"{}\" daemon",
+        home.path("50%%h/bin/crabrandr").display()
+    );
+    assert!(home.read(UNIT).contains(&exec), "{}", home.read(UNIT));
+}
+
+#[test]
+fn a_path_a_unit_cannot_hold_is_refused_before_anything_is_built() {
+    for (n, bad) in ["a\"b", "a'b", "a\\b", "a$b", "a;b"].iter().enumerate() {
+        let mut home = Home::new(&format!("quote {n}"));
+        home.extra = vec![("CARGO_HOME", home.path(bad).display().to_string())];
+        let (out, text) = home.run_with_input(&["install"], "");
+        assert!(!out.status.success(), "{bad}: {text}");
+        assert!(text.contains("into a systemd unit"), "{bad}: {text}");
+        assert!(home.snapshot().is_empty(), "{bad}");
+        assert!(!home.log().contains("cargo"), "{bad}");
+    }
+}
+
+/// With `HOME` empty or unset the script is not run: only its lines up to the first one that
+/// touches a file, which hold the check.
+#[test]
+fn an_empty_or_unset_home_is_refused() {
+    let script = fs::read_to_string(root().join("dist/local.sh")).unwrap();
+    let (guard, _) = script.split_once("\nsrc=").unwrap();
+    for word in [
+        "mktemp",
+        "mkdir",
+        "rm ",
+        "cp ",
+        "cargo install",
+        "systemctl",
+    ] {
+        assert!(!guard.contains(word), "{word} before the check");
+    }
+    let guard = format!("{guard}\necho reached\n");
+    let home = Home::new("no home");
+    let scratch_home = home.scratch.join("home").display().to_string();
+    for (value, accepted) in [
+        (Some(""), false),
+        (None, false),
+        (Some(scratch_home.as_str()), true),
+    ] {
+        let mut command = home.command("/bin/sh");
+        match value {
+            Some(value) => command.env("HOME", value),
+            None => command.env_remove("HOME"),
+        };
+        let out = command
+            .args(["-c", &guard, "local.sh", "uninstall", "--purge"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), accepted, "{value:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.contains("reached"), accepted, "{value:?}");
+    }
+}
+
+/// Unset and empty both mean the directory under `HOME`, never the root of the file system
+/// or the working directory.
+#[test]
+fn empty_and_unset_directories_fall_back_to_those_under_home() {
+    const KEYS: [&str; 6] = [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        "CARGO_HOME",
+        "CARGO_INSTALL_ROOT",
+    ];
+    for unset in [false, true] {
+        let mut home = Home::new(&format!("fallback {unset}"));
+        if unset {
+            home.unset = KEYS.into();
+        } else {
+            home.extra = KEYS.map(|key| (key, String::new())).into();
+        }
+        user_files(&home);
+        home.run(&["install"]);
+        for file in [UNIT, DESKTOP, PAGE, PROGRAM] {
+            assert!(home.path(file).exists(), "{unset} {file}");
+        }
+        let (out, text) = home.run_with_input(&["uninstall", "--purge"], "y\n");
+        assert!(out.status.success(), "{text}");
+        for file in [UNIT, PROGRAM, ".config/crabrandr", ".local/state/crabrandr"] {
+            assert!(!home.path(file).exists(), "{unset} {file}");
+        }
+    }
 }
 
 #[test]

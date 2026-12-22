@@ -838,6 +838,17 @@ Subcommands of `crabrandr`:
   unbound and the output says how to replace it; `--replace` replaces the profile's layout
   instead (and cannot be combined with `--name`).
 
+### 4.10 Installing from a clone
+
+`dist/local.sh` installs for the user who runs it and uninstalls again (described in the
+README). It never overwrites or removes a file the user made or changed.
+
+- **R-INST-1** `uninstall` removes the programs from every directory that `install` recorded
+  having built into, whatever the environment names at that time; without a record, from the
+  one the environment names. A directory cargo could not empty stays recorded.
+- **R-INST-2** While `crabrandr.service` is still active after `uninstall` (a package's unit,
+  which is not stopped), the script does not advise killing `crabrandr` processes.
+
 ## 5. Configuration
 
 `$XDG_CONFIG_HOME/crabrandr/config.toml`. All keys optional; defaults shown.

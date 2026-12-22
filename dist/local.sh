@@ -481,8 +481,9 @@ remove_programs() {
         [ -e "$program" ] || continue
         step "remove $program with cargo uninstall"
         [ "$dry" = 0 ] || continue
-        if ! have cargo || ! cargo uninstall --root "$root" "$package"; then
+        if ! have cargo || ! cargo uninstall --root "$root" "$package" </dev/null; then
             say "kept $program: cargo could not uninstall it"
+            printf '%s\n' "$root" >>"$work/kept_roots"
         fi
     done
 }
@@ -546,11 +547,15 @@ do_uninstall() {
         fi
     fi
 
-    if [ -f "$record" ]; then
-        installed_root=$(awk -F '\t' '$1 == "root" { print $3 }' "$record")
-        case $installed_root in
-        /*) root=$installed_root ;;
-        esac
+    # Every root that install built into, the latest last; without a record, the one the
+    # environment names.
+    : >"$work/roots"
+    [ ! -f "$record" ] ||
+        awk -F '\t' '$1 == "root" && $3 ~ /^\// { print $3 }' "$record" >"$work/roots"
+    if [ -s "$work/roots" ]; then
+        root=$(tail -n 1 "$work/roots")
+    else
+        printf '%s\n' "$root" >"$work/roots"
     fi
     make_units
 
@@ -589,16 +594,30 @@ do_uninstall() {
             esac
         done <"$work/installed"
     fi
-    remove_programs
+    : >"$work/kept_roots"
+    while IFS= read -r root; do
+        remove_programs
+    done <"$work/roots"
 
     if [ "$dry" = 0 ] && [ -f "$record" ]; then
         # Deepest last in the record, so from the end; only empty directories go.
         awk -F '\t' '$1 == "dir" { dirs[++n] = $3 } END { while (n) print dirs[n--] }' \
             "$record" >"$work/dirs"
+        awk -F '\t' '$1 == "dir" { print $3 }' "$record" >"$work/dirs_down"
         rm -f -- "$record"
+        # A root that still holds a program stays recorded, for the next uninstall.
+        while IFS= read -r kept; do
+            remember root - "$kept"
+        done <"$work/kept_roots"
         while IFS= read -r dir; do
             rmdir -- "$dir" 2>/dev/null || true
         done <"$work/dirs"
+        if [ -s "$work/kept_roots" ]; then
+            while IFS= read -r dir; do
+                [ ! -d "$dir" ] || remember dir - "$dir"
+            done <"$work/dirs_down"
+            say "run uninstall again to remove what cargo kept"
+        fi
     fi
 
     for dir in "$config_dir" "$state_dir"; do
@@ -614,7 +633,12 @@ do_uninstall() {
     done
 
     if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -e "$XDG_RUNTIME_DIR/crabrandr.sock" ] && [ "$dry" = 0 ]; then
-        say "a daemon that was not started through the unit may still run: stop it with pkill -x crabrandr"
+        # pkill would also end the daemon of a unit that is not ours, a package's.
+        if unit_is_running; then
+            say "$unit_name is still active and was not installed by this script: its daemon was left running"
+        else
+            say "a daemon that was not started through the unit may still run: stop it with pkill -x crabrandr"
+        fi
     fi
 }
 

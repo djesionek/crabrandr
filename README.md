@@ -54,7 +54,9 @@ exec --no-startup-id systemctl --user import-environment DISPLAY XAUTHORITY && s
 The daemon then starts with your next i3 login. Without `--i3` the script prints the line
 instead. Run it again to update: a daemon that runs through the unit is restarted, one that
 does not run stays off. `--dry-run` shows what would happen and changes nothing. The editor
-and the chooser load the X11 client libraries and `libxkbcommon-x11` when they start.
+and the chooser load the X11 client libraries and `libxkbcommon-x11` when they start. The
+menu entry runs `crabrandr-gui` by name, so it does not start the editor where the launcher
+does not have `~/.cargo/bin` (or the directory you chose) on its `PATH`.
 
 What the script does when in doubt:
 
@@ -94,8 +96,9 @@ dist/local.sh uninstall
 
 It stops the daemon that runs through the unit (a running trial is taken back first) and
 removes what `install` put there, the i3 block included; the i3 config is copied first and
-the copies stay. It also removes an install made by hand as above, as far as the files are
-unchanged. Your profiles, `config.toml` and state stay, and it says where they are;
+the copies stay. The programs are removed from every directory `install` built into; if cargo
+cannot remove one, it is named and `uninstall` can be run again. It also removes an install
+made by hand as above, as far as the files are unchanged. Your profiles, `config.toml` and state stay, and it says where they are;
 `--purge` removes `~/.config/crabrandr` and `~/.local/state/crabrandr` too (or the ones
 under `XDG_CONFIG_HOME` and `XDG_STATE_HOME`), after a question. A directory that is a link
 is kept. `--dry-run` works here too.
