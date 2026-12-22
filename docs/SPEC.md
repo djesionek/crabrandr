@@ -513,26 +513,29 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
 **Arrangement.** From top to bottom:
 
-- *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has none;
-  whether a daemon runs (looked for every 2 s while the window is open; every apply looks
-  again); the Profiles button. The name is read with the monitors and again after whatever the
-  window did that may change it. A profile changed by another program shows once the monitors
-  change. When the name cannot be read, the reason is among the messages. The button is off while a
-  trial starts or runs, as nothing in the list can be used then; a trial started from the list
-  leaves the list open.
+- *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has
+  none; at the other end, beside the Profiles button, whether a daemon runs, as small, muted
+  text without a background (looked for every 2 s while the window is open; every apply
+  looks again). The name is read with the monitors and again after whatever the window did
+  that may change it. A profile changed by another program shows once the monitors change.
+  When the name cannot be read, the reason is among the messages. The Profiles button is off
+  while a trial starts or runs, as nothing in the list can be used then; a trial started
+  from the list leaves the list open.
 - *Canvas,* with the free room, on a grid of dots. Above it one button per connected output,
-  those that are off too, selects it. The selected output has a border and tint in the accent
-  colour (blue), the primary one a "Primary" mark inside it, smaller or left out where there
-  is no room; overlaps, gaps and the outputs they concern are marked in red. That an output
-  is off is said by its button alone.
+  those that are off too, selects it; right of them are small Undo and Redo buttons, which
+  name their keys under the pointer (R-GUI-9). The selected output has a border and tint in
+  the accent colour (blue), the primary one a "Primary" mark inside it, smaller or left out
+  where there is no room; overlaps, gaps and the outputs they concern are marked in red.
+  That an output is off is said by its button alone.
 - *Sidebar,* right of the canvas: the selected output's name and Enabled switch, then one row
   each for resolution, rate, rotation, reflection, scale and primary. It scrolls.
 - *Messages:* one place, under the canvas, for everything said without a dialog, each marked as
   a note, a warning or an error. It takes room only while there are any, and little of it: more
   of them scroll.
-- *Bottom bar:* import and export at the left, "Save as new profile…" and Apply at the right.
-  Apply is the only button in the accent colour. While a trial runs, its countdown, Keep (in
-  the accent colour) and Take back replace the bar, over the list of profiles too.
+- *Bottom bar:* import and export at the left, Reset (R-GUI-9), "Save as new profile…" and
+  Apply at the right. Apply is the only button in the accent colour. While a trial runs, its
+  countdown, Keep (in the accent colour) and Take back replace the bar, over the list of
+  profiles too.
 
 The bars always stay in view; the middle gives way. In a window narrower than 600 or lower than
 400 logical pixels, such as one tiled small on a scaled screen, the canvas, the settings, the
@@ -732,6 +735,20 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   refused. A name a profile of this setup has replaces that profile's layout only after the
   user ticks a box that agrees to replace that very profile; the agreement is dropped when
   the name or the monitors change, and nothing is ever overwritten without it.
+- **R-GUI-9** Undo, redo and reset (#239). Ctrl+Z takes back the last edit, Ctrl+Shift+Z or
+  Ctrl+Y brings it back; so do the Undo and Redo buttons. The keys are known by the letter
+  they type, not by their place (by place only on a layout without Latin letters). In a text
+  field they belong to the field, and they do nothing while the list, the script dialog or a
+  message box is shown. One drag, from grab to release, is one step, and so is each change in
+  the sidebar; what changes no setting, such as selecting an output, is none. Undo during a
+  drag takes that drag back. An undo or redo selects the output it changed. Reset puts the
+  editor back to the layout on screen. It is active only while there are edits, asks nothing
+  and is one step itself. It never changes the screen; it reads the monitors again, so that a
+  change nobody reported shows too. While a trial is asked for or runs, all three do nothing. A
+  trial that was taken back or refused leaves the edits and the steps as they were. After a
+  layout was kept, or whenever the monitors, what they offer or the layout on screen are not
+  as last read, the steps start anew: no step brings back an output or a mode that is gone.
+  Edits set aside (R-GUI-8) are not touched by any of them.
 
 ### 4.7 Tray
 

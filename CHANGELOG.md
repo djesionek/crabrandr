@@ -27,6 +27,9 @@ is applied.
   is as large as its content. In the editor, Keep is the button that stands out during a trial,
   the "Primary" mark stays inside its output, the daemon's state follows a daemon that starts
   or stops, and the "Off: …" note is gone (R-CHO-2, #231).
+- The editor has undo and redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, and two buttons) and a Reset
+  button that returns to the layout on screen; the daemon's state is small, muted text
+  (R-GUI-9, #239).
 - The GUI's scale follows `Xft.dpi`, else 1, and never the screen's millimetres; `gui_scale` in
   `config.toml` and `crabrandr-gui --scale` override it (R-GUI-7, #220).
 

@@ -380,6 +380,7 @@ impl Editor {
         let Some(config) = self.changed(edit) else {
             return;
         };
+        let state = self.state();
         if edit == Edit::Primary(true) {
             for monitor in &mut self.monitors {
                 if let OutputConfig::Enabled(settings) = &mut monitor.config {
@@ -393,6 +394,7 @@ impl Editor {
         if before != config.settings().map(rect) {
             self.normalize();
         }
+        self.step(state, Some(self.selected));
     }
 
     /// One button per connected output, the disabled ones too: the canvas shows no output
