@@ -301,11 +301,36 @@ make_desktop() {
     esac
 }
 
-# Says what dmenu_run and rofi -show run need: they list the programs on PATH and read no
-# desktop files. Only the PATH of this shell can be seen here.
+# Says what dmenu_run and rofi -show run do with crabrandr-gui: they list the programs on PATH
+# and read no desktop files. Only the PATH of this shell can be seen here.
 path_advice() {
-    case :${PATH:-}: in
-    *:"$root/bin":* | *:"$root/bin/":*) return 0 ;;
+    program=$root/bin/crabrandr-gui
+    on_path=0
+    case $root in
+    *:*) ;; # PATH is split at a :, so this directory cannot be on it.
+    *)
+        case :${PATH:-}: in
+        *:"$root/bin":* | *:"$root/bin/":*) on_path=1 ;;
+        esac
+        ;;
+    esac
+    found=$(command -v crabrandr-gui 2>/dev/null || true)
+    if [ -n "$found" ]; then
+        # The same file by another name, such as a link to it.
+        # shellcheck disable=SC3013 # -ef is in dash, bash and busybox.
+        [ ! "$found" -ef "$program" ] || return 0
+        # A dry run before the first install: what will be found then cannot be told.
+        [ "$on_path" = 0 ] || [ -e "$program" ] || return 0
+        say "dmenu_run and rofi -show run start $found, not $program."
+        return 0
+    fi
+    [ "$on_path" = 0 ] || return 0
+    case $root in
+    *:*)
+        say "$root/bin holds a :, so it cannot be put on PATH, and dmenu_run and rofi -show run"
+        say "do not list crabrandr-gui there."
+        return 0
+        ;;
     esac
     say "$root/bin is not on PATH, so dmenu_run and rofi -show run do not list crabrandr-gui there."
     say "To get it listed, add that directory to PATH for the whole session, before i3 starts"
@@ -572,7 +597,8 @@ do_install() {
     # An unchanged entry of an earlier install, which ran the editor by name, is replaced.
     put "$work/desktop" "$desktop" "$src/dist/desktop/crabrandr.desktop"
     if cmp -s -- "$work/desktop" "$src/dist/desktop/crabrandr.desktop"; then
-        say "the menu entry runs crabrandr-gui by name: a desktop file cannot hold a path with a ="
+        say "a desktop file cannot hold a path with a =, so the entry this script writes runs" \
+            "crabrandr-gui by name and needs $root/bin on the launcher's PATH"
     fi
     for icon in $icons; do
         put "$src/crates/crabrandr-gui/icons/${icon%%:*}" "$icon_dir/${icon#*:}"

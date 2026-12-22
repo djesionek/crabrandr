@@ -857,7 +857,10 @@ README). It never overwrites or removes a file the user made or changed.
   replaced by `install` and removed by `uninstall`.
 - **R-INST-4** When the programs' directory is not on the `PATH` the script runs with,
   `install` says that launchers which list the programs on `PATH` need it, set for the session
-  and not only in a shell's rc file. No shell or session file is edited.
+  and not only in a shell's rc file; for a directory with a `:`, which `PATH` cannot hold, it
+  says that instead. If `crabrandr-gui` on that `PATH` is the installed file (a link to it,
+  say), `install` says nothing; if it is another file, it names the one those launchers start.
+  No shell or session file is edited.
 
 ## 5. Configuration
 

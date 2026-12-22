@@ -507,8 +507,24 @@ fn a_path_with_an_equals_sign_leaves_the_entry_as_shipped() {
     let mut home = Home::new("menu equals");
     home.extra = vec![("CARGO_HOME", home.path("a=b").display().to_string())];
     let text = home.run(&["install"]);
-    assert!(text.contains("runs crabrandr-gui by name"), "{text}");
+    let said = format!(
+        "the entry this script writes runs crabrandr-gui by name and needs {} on the \
+         launcher's PATH",
+        home.path("a=b/bin").display()
+    );
+    assert!(text.contains(&said), "{text}");
     assert_eq!(home.read(DESKTOP), shipped("desktop/crabrandr.desktop"));
+
+    // An entry the user changed stays: nothing is claimed about what it runs.
+    home.write(DESKTOP, "mine\n");
+    let text = home.run(&["install"]);
+    assert!(
+        text.contains("it differs from what was installed"),
+        "{text}"
+    );
+    assert!(text.contains(&said), "{text}");
+    assert!(!text.contains("the menu entry runs"), "{text}");
+    assert_eq!(home.read(DESKTOP), "mine\n");
 }
 
 #[test]
@@ -535,6 +551,64 @@ fn install_says_what_dmenu_run_needs_only_when_the_programs_are_not_on_path() {
         let text = home.run(&["install"]);
         assert!(!text.contains("is not on PATH"), "{entry}: {text}");
     }
+}
+
+#[test]
+fn a_program_found_through_a_link_to_the_installed_one_needs_no_advice() {
+    let mut home = Home::new("linked on path");
+    let links = home.path("links");
+    fs::create_dir_all(&links).unwrap();
+    symlink(home.path(GUI), links.join("crabrandr-gui")).unwrap();
+    let tools = home.scratch.join("path");
+    home.extra = vec![("PATH", format!("{}:{}", tools.display(), links.display()))];
+    let text = home.run(&["install"]);
+    assert!(!text.contains("dmenu_run"), "{text}");
+}
+
+#[test]
+fn another_program_of_the_name_on_path_is_named() {
+    let mut home = Home::new("other on path");
+    home.write("package/crabrandr-gui", "of a package\n");
+    let other = home.path("package/crabrandr-gui");
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    let tools = home.scratch.join("path").display().to_string();
+    let package = home.path("package").display().to_string();
+    let bin = home.path(".cargo/bin").display().to_string();
+    let said = format!(
+        "dmenu_run and rofi -show run start {}, not {}.",
+        other.display(),
+        home.path(GUI).display()
+    );
+
+    // A dry run before anything is installed: off PATH the other one stays the one found, on
+    // PATH the installed one may come first.
+    home.extra = vec![("PATH", format!("{tools}:{package}"))];
+    let text = home.run(&["install", "--dry-run"]);
+    assert!(text.contains(&said), "{text}");
+    home.extra = vec![("PATH", format!("{tools}:{bin}:{package}"))];
+    let text = home.run(&["install", "--dry-run"]);
+    assert!(!text.contains("dmenu_run"), "{text}");
+
+    for (path, named) in [
+        (format!("{tools}:{package}"), true),
+        (format!("{tools}:{package}:{bin}"), true),
+        (format!("{tools}:{bin}:{package}"), false),
+    ] {
+        home.extra = vec![("PATH", path.clone())];
+        let text = home.run(&["install"]);
+        assert_eq!(text.contains(&said), named, "{path}: {text}");
+        assert!(!text.contains("do not list"), "{path}: {text}");
+        assert!(!text.contains("add that directory"), "{path}: {text}");
+    }
+}
+
+#[test]
+fn a_directory_that_cannot_be_on_path_is_not_asked_to_be() {
+    let mut home = Home::new("menu colon");
+    home.extra = vec![("CARGO_HOME", home.path("a:b").display().to_string())];
+    let text = home.run(&["install"]);
+    assert!(text.contains("it cannot be put on PATH"), "{text}");
+    assert!(!text.contains("add that directory"), "{text}");
 }
 
 #[test]

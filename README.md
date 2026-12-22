@@ -64,10 +64,15 @@ Launchers that read desktop files (`rofi -show drun`, `i3-dmenu-desktop`) show t
 whatever their `PATH` is; `dmenu_run` and `rofi -show run` list only the programs on `PATH`.
 If `~/.cargo/bin` (or the directory you chose) is not on it, the script says so: add it for the
 whole session, before i3 starts (in a file your login reads, such as `~/.profile` with many
-login managers), not only in your shell's rc file. The script sees only the `PATH` of the shell
-it runs in, so this applies also if only that shell has the directory. It edits no shell or
-session file. If the directory holds a `=`, which a desktop file cannot express, the menu entry
-runs `crabrandr-gui` by name and needs the `PATH` too.
+login managers), not only in your shell's rc file. If the `PATH` has another `crabrandr-gui`
+that comes first, such as a package's, the script names that one instead: it is the one those two
+start. The script sees only the `PATH` of the shell it runs in, so all this applies also if the
+session's `PATH` differs. It edits no shell or session file.
+
+If the directory holds a `=`, which a desktop file cannot express, the menu entry runs
+`crabrandr-gui` by name and needs the `PATH` too. A directory with a `%` gives an entry that
+follows the specification but that GLib-based launchers reject and hide; `i3-dmenu-desktop`
+starts it. A directory with a `:` cannot be on the `PATH` at all.
 
 What the script does when in doubt:
 
