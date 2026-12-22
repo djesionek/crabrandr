@@ -308,6 +308,10 @@ fn the_steps_start_anew_when_the_ground_changes() {
         editor.undo();
         editor.redo();
         editor.update(Input::Release);
+        // Nor does a click later end the drag from before.
+        let at = on_canvas(&editor, (960.0, 540.0));
+        editor.update(Input::Press { at, canvas: CANVAS });
+        editor.update(Input::Release);
         assert_eq!(editor.monitors, after, "{what}");
         assert!(!editor.can_undo(), "{what}");
     }

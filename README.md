@@ -181,10 +181,12 @@ The number keys and the arrow keys select, Enter applies, Escape closes without 
 
 `crabrandr-gui` shows the outputs to scale. Drag them into place (they snap to each other;
 hold Shift to stop that) and set resolution, rate, rotation, reflection, scale and the
-primary output. **Apply** starts a countdown: unless you keep the new layout, the old one
-comes back after `confirm_timeout_s` (15 seconds). **Profiles…** lists, applies, renames,
-duplicates and deletes profiles. **Import script…** and **Export script…** do what the
-`import` and `export` commands do. The editor works with or without the daemon.
+primary output. Ctrl+Z takes back an edit, Ctrl+Shift+Z or Ctrl+Y brings it back, and
+**Reset** returns to the layout on screen. **Apply** starts a countdown: unless you keep the
+new layout, the old one comes back after `confirm_timeout_s` (15 seconds). **Profiles…**
+lists, applies, renames, duplicates and deletes profiles. **Import script…** and **Export
+script…** do what the `import` and `export` commands do. The editor works with or without
+the daemon.
 
 ### i3 window rules
 
