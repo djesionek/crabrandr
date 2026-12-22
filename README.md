@@ -30,21 +30,79 @@ It follows the system's light or dark preference:
 
 There are no published packages yet. An Arch package is prepared in
 [`dist/aur/PKGBUILD`](dist/aur/PKGBUILD); [releasing](dist/RELEASING.md) lists what is left.
-With a Rust toolchain, from a clone of this repository:
+
+### The short way
+
+With a Rust toolchain, from a clone of this repository, as your own user (never with sudo):
+
+```sh
+dist/local.sh install --i3
+```
+
+It builds both programs with `cargo install --locked` into `~/.cargo/bin` (`CARGO_INSTALL_ROOT`
+or `CARGO_HOME` change that; `install.root` in Cargo's config is not read) and puts the man
+pages, the desktop file and the systemd user unit, with the path of the installed program,
+under your own directories. `--i3` adds the autostart to the i3 config, between two marker
+comments:
+
+```
+# >>> crabrandr >>> added by dist/local.sh
+exec --no-startup-id systemctl --user import-environment DISPLAY XAUTHORITY && systemctl --user start crabrandr.service
+# <<< crabrandr <<<
+```
+
+The daemon then starts with your next i3 login. Without `--i3` the script prints the line
+instead. Run it again to update: a daemon that runs through the unit is restarted, one that
+does not run stays off. `--dry-run` shows what would happen and changes nothing. The editor
+and the chooser load the X11 client libraries and `libxkbcommon-x11` when they start.
+
+What the script does when in doubt:
+
+- A unit, man page or desktop file that you changed, or that is a link, is kept and named.
+  Move it away and run `install` again to get the new one.
+- If a build fails, the programs installed before stay as they were.
+- The i3 config edited is `~/.config/i3/config`, or `~/.i3/config` if only that one exists.
+  It is copied first (`config.crabrandr-backup`), and a link stays a link. With neither
+  file, none is created, as it would replace i3's defaults.
+- The config is left alone if it starts the daemon already (files it includes are not
+  searched), if it is read-only, if it ends in a `\`, or if the marker lines are incomplete
+  or the line between them was changed.
+- The chooser's key binding is not added: [choose a key](#the-chooser) yourself.
+
+### By hand
 
 ```sh
 cargo install --locked --path crates/crabrandr
 cargo install --locked --path crates/crabrandr-gui   # the editor and the chooser
 ```
 
-Both go to `~/.cargo/bin`. The editor and the chooser load the X11 client libraries and
-`libxkbcommon-x11` when they start. The man pages are installed by hand:
+Both go to `~/.cargo/bin`. The man pages are copied:
 
 ```sh
 mkdir -p ~/.local/share/man/man1
 cp dist/man/*.1 ~/.local/share/man/man1/
 man -M ~/.local/share/man crabrandr
 ```
+
+The unit and the i3 line are described under [Starting the daemon](#starting-the-daemon).
+
+## Uninstalling
+
+```sh
+dist/local.sh uninstall
+```
+
+It stops the daemon that runs through the unit (a running trial is taken back first) and
+removes what `install` put there, the i3 block included; the i3 config is copied first and
+the copies stay. It also removes an install made by hand as above, as far as the files are
+unchanged. Your profiles, `config.toml` and state stay, and it says where they are;
+`--purge` removes `~/.config/crabrandr` and `~/.local/state/crabrandr` too (or the ones
+under `XDG_CONFIG_HOME` and `XDG_STATE_HOME`), after a question. A directory that is a link
+is kept. `--dry-run` works here too.
+
+It leaves alone: files you changed, programs installed elsewhere (`/usr/bin`) and their
+daemon, and lines of your own in the i3 config. A daemon started with `exec crabrandr daemon`
+is not stopped; stop it with `pkill -x crabrandr`, or log out.
 
 ## First steps
 
