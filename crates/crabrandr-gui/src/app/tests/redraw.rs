@@ -70,11 +70,40 @@ fn selecting_another_output_leaves_nothing_of_the_old_settings() {
     let mut surface = Surface::new(SIZE);
     surface.present(app.view());
 
-    // The panel's column, its row of outputs: the second, then the first again.
-    for path in [[3, 0, 1], [3, 0, 0]] {
-        click(&mut app, &path);
+    for output in ["DP-2-3", "eDP-1"] {
+        click_text(&mut app, output);
         surface.present(app.view());
         let left = surface.leftovers(app.view());
-        assert_eq!(left, 0, "after selecting {path:?}");
+        assert_eq!(left, 0, "after selecting {output}");
     }
+}
+
+/// The names are drawn over everything in their layer, so without one of its own the canvas
+/// would write them over the settings.
+#[test]
+fn an_output_dragged_past_the_canvas_is_not_drawn_over_the_settings() {
+    let program = application(Err("no session".to_owned()));
+    let (mut app, _) = program.boot();
+    app.update(Message::Loaded(Ok(monitors())));
+    let canvas = canvas_bounds(&app);
+    let sidebar = Shown::of(&app, WINDOW).part(SIDEBAR);
+    let size = (canvas.width.into(), canvas.height.into());
+    let boxes = app.editor().scene(size).boxes;
+    let taken = boxes[0].area.center();
+    let from = (f64::from(taken.x), f64::from(taken.y));
+    app.update(Message::Canvas(Input::Press {
+        at: from,
+        canvas: size,
+    }));
+    let mut surface = Surface::new(SIZE);
+    surface.present(app.view());
+    let before = surface.part(sidebar);
+
+    let over = f64::from(sidebar.center_x() - canvas.x);
+    let snap = false;
+    let at = (over, from.1);
+    app.update(Message::Canvas(Input::Move { at, snap }));
+    surface.present(app.view());
+
+    assert!(surface.part(sidebar) == before, "drawn over the settings");
 }

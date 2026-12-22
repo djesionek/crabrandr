@@ -79,6 +79,16 @@ impl Surface {
         );
     }
 
+    /// The pixels of a part of the window.
+    pub(crate) fn part(&self, area: Rectangle) -> Vec<tiny_skia::PremultipliedColorU8> {
+        let (left, right) = (area.x as u32, (area.x + area.width) as u32);
+        let (top, bottom) = (area.y as u32, (area.y + area.height) as u32);
+        (top..bottom)
+            .flat_map(|y| (left..right).map(move |x| (x, y)))
+            .filter_map(|(x, y)| self.pixels.pixel(x, y))
+            .collect()
+    }
+
     /// How many pixels differ from the same view drawn on an empty buffer.
     pub(crate) fn leftovers<M>(&self, view: Element<'_, M>) -> usize {
         let mut fresh = Surface::new(self.size);

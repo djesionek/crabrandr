@@ -614,8 +614,7 @@ async fn escape_drops_the_question_and_then_leaves_the_list() {
 async fn the_buttons_of_the_window_reach_the_list() {
     let mut w = Window::new().await;
     w.add("desk", w.setup(), 0);
-    // The controls under the settings: Apply, then Profiles.
-    click(&mut w.app, &[4, 1]);
+    click_text(&mut w.app, "Profiles…");
     assert!(w.app.listing());
     w.run(Effect::List).await;
 

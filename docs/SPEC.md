@@ -497,6 +497,32 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
 ### 4.6 Editor (GUI)
 
+**Arrangement.** From top to bottom:
+
+- *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has none;
+  whether a daemon ran at the start (it is looked for once; every apply looks again); the
+  Profiles button. The name is read with the monitors and again after whatever the window did
+  that may change it. A profile changed by another program shows once the monitors change.
+- *Canvas,* with the free room, on a grid of dots. Above it one button per connected output,
+  those that are off too, selects it. The selected output has a border and tint in the accent
+  colour (blue), the primary one a "Primary" mark; overlaps, gaps and the outputs they concern
+  are marked in red.
+- *Sidebar,* right of the canvas: the selected output's name and Enabled switch, then one row
+  each for resolution, rate, rotation, reflection, scale and primary. It scrolls.
+- *Messages:* one place, under the canvas, for everything said without a dialog, each marked as
+  a note, a warning or an error. It takes room only while there are any, and little of it: more
+  of them scroll.
+- *Bottom bar:* import and export at the left, "Save as new profile…" and Apply at the right.
+  Apply is the only button in the accent colour. While a trial runs, its countdown, Keep and
+  Take back replace the bar, over the list of profiles too.
+
+The bars always stay in view; the middle gives way. In a window narrower than 600 or lower than
+400 logical pixels, such as one tiled small on a scaled screen, the canvas, the settings, the
+daemon's state, import and export are below each other and scroll. Light and dark follow the
+system; without a preference it is light. Text has a contrast of at least 4.5:1 in both.
+Colours, spacing and text sizes are in one module (`crabrandr-gui`, `style`), which every window
+is to use.
+
 - **R-GUI-1** Canvas showing all outputs to scale; drag to position, with snapping to edges
   of other outputs.
 - **R-GUI-2** Per output: enable/disable, resolution, refresh rate, rotation, reflection,
@@ -506,7 +532,7 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   kept and listed, but one within 1/65536 of a common factor is shown as that factor. An
   output being enabled gets its preferred mode, right of the others and level with the
   rightmost one. Rates that read alike at two decimals (60.00 Hz) are written with three.
-  An output that cannot be switched on or off says why next to its Enabled box.
+  An output that cannot be switched on or off says why under its Enabled switch.
 - **R-GUI-3** Apply with a confirmation countdown: the new layout is reverted after 15 s
   unless the user confirms. A window asked to close takes a running trial back and closes
   once it has ended. It stays open if the trial ends other than kept or taken back, so

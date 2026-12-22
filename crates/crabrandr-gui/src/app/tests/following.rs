@@ -343,8 +343,7 @@ async fn the_window_follows_the_display_it_shows() {
 #[test]
 fn the_button_beside_apply_opens_the_question() {
     let mut app = docked();
-    // The controls under the panel; the button comes after Export.
-    click(&mut app, &[4, 4]);
+    click_text(&mut app, "Save as new profile…");
     assert!(app.saving().is_open());
 }
 

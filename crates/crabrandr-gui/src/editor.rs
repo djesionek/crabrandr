@@ -15,7 +15,7 @@ use crabrandr_core::model::{
     Capabilities, ConnectorName, Layout, Mode, MonitorId, OutputConfig, OutputSettings, Position,
 };
 use iced::{
-    Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, alignment, keyboard, mouse,
+    Element, Font, Length, Point, Rectangle, Renderer, Size, Theme, alignment, keyboard, mouse,
     widget::{Action, canvas},
 };
 
@@ -28,6 +28,7 @@ pub use settings::{Edit, Resolution};
 use crate::{
     geometry::{Finding, Rect, Viewport, draw_order, findings, footprint, hit, origin, snap},
     session::Session,
+    style::{self, Tone},
 };
 
 /// How close, in canvas pixels, an edge has to come to snap.
@@ -582,6 +583,10 @@ impl Editor {
                 flagged: flagged(i),
                 dragged: self.drag.is_some_and(|drag| drag.monitor == monitors[i]),
                 selected: self.selected == monitors[i],
+                primary: self.monitors[monitors[i]]
+                    .config
+                    .settings()
+                    .is_some_and(|settings| settings.primary),
             })
             .collect();
         // Mirrored outputs cover each other, so they share one label.
@@ -627,18 +632,28 @@ impl Editor {
 
     /// The lines under the canvas: overlaps, gaps and mirrored pairs, then what is off.
     pub fn notes(&self) -> Vec<String> {
+        self.messages().into_iter().map(|(_, note)| note).collect()
+    }
+
+    /// [`Editor::notes`], each with how serious it is.
+    pub fn messages(&self) -> Vec<(Tone, String)> {
         let (monitors, rects) = self.placed();
         let name = |i: usize| &self.monitors[monitors[i]].connector;
-        let mut notes: Vec<String> = findings(&rects)
+        let mut notes: Vec<(Tone, String)> = findings(&rects)
             .into_iter()
             .map(|finding| match finding {
-                Finding::Mirrored(a, b) => format!("Mirrored: {} and {}", name(a), name(b)),
-                Finding::Overlap { a, b, area } => format!(
-                    "Overlap: {} and {} share {}x{} pixels",
-                    name(a),
-                    name(b),
-                    area.w,
-                    area.h
+                Finding::Mirrored(a, b) => {
+                    (Tone::Info, format!("Mirrored: {} and {}", name(a), name(b)))
+                }
+                Finding::Overlap { a, b, area } => (
+                    Tone::Warning,
+                    format!(
+                        "Overlap: {} and {} share {}x{} pixels",
+                        name(a),
+                        name(b),
+                        area.w,
+                        area.h
+                    ),
                 ),
                 Finding::Gap { a, b, apart, .. } => {
                     let how = match apart {
@@ -647,7 +662,10 @@ impl Editor {
                         (0, y) => format!("are {y} pixels apart down"),
                         (x, y) => format!("are {x} pixels apart across and {y} down"),
                     };
-                    format!("Gap: {} and {} {how}", name(a), name(b))
+                    (
+                        Tone::Warning,
+                        format!("Gap: {} and {} {how}", name(a), name(b)),
+                    )
                 }
             })
             .collect();
@@ -658,7 +676,7 @@ impl Editor {
             .map(|m| m.connector.as_str())
             .collect();
         if !off.is_empty() {
-            notes.push(format!("Off: {}", off.join(", ")));
+            notes.push((Tone::Info, format!("Off: {}", off.join(", "))));
         }
         notes
     }
@@ -703,6 +721,7 @@ pub struct Shape {
     pub dragged: bool,
     /// The settings shown are this output's.
     pub selected: bool,
+    pub primary: bool,
 }
 
 /// What the canvas draws, in canvas pixels.
@@ -716,6 +735,82 @@ pub struct Scene {
     pub overlaps: Vec<Rectangle>,
     /// Lines across the empty space between outputs.
     pub gaps: Vec<(Point, Point)>,
+}
+
+/// The side of a dot of the grid, and how far apart they are.
+const DOT: f32 = 1.5;
+const DOTS_APART: f32 = 24.0;
+
+/// Where the dots of the grid lie along a side of this length.
+fn steps(length: f32) -> impl Iterator<Item = f32> {
+    let count = (length / DOTS_APART).ceil().max(0.0) as u16;
+    (0..count).map(|i| (f32::from(i) + 0.5) * DOTS_APART)
+}
+
+fn inset(area: Rectangle, by: f32) -> Rectangle {
+    Rectangle {
+        x: area.x + by,
+        y: area.y + by,
+        width: (area.width - 2.0 * by).max(0.0),
+        height: (area.height - 2.0 * by).max(0.0),
+    }
+}
+
+fn rounded(area: Rectangle, radius: f32) -> canvas::Path {
+    let size = Size::new(area.width, area.height);
+    let radius = radius.min(size.width / 2.0).min(size.height / 2.0);
+    canvas::Path::rounded_rectangle(area.position(), size, radius.into())
+}
+
+/// Where the "Primary" mark of an output goes: its top left corner, or across its lower edge
+/// where it is too low to have room for the mark above its name.
+fn badge(area: Rectangle) -> Rectangle {
+    let (width, height) = (56.0, 18.0);
+    let y = if area.height >= 90.0 {
+        area.y + 8.0
+    } else {
+        area.y + area.height - height / 2.0
+    };
+    let x = if area.width >= width + 16.0 {
+        area.x + 8.0
+    } else {
+        area.x + (area.width - width) / 2.0
+    };
+    Rectangle {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Writes an output's label in the middle of `area`: its first line, the name, in bold and
+/// the others smaller below.
+fn write_label(frame: &mut canvas::Frame, area: Rectangle, content: &str, colors: &style::Palette) {
+    let lines: Vec<&str> = content.lines().collect();
+    let name = (area.height / 6.0).clamp(10.0, 17.0);
+    let small = (name - 3.0).max(10.0);
+    let (first, rest) = (name * 1.35, small * 1.35);
+    let height = first + rest * lines.len().saturating_sub(1) as f32;
+    let mut top = area.center_y() - height / 2.0;
+    for (i, line) in lines.into_iter().enumerate() {
+        let (size, room, color, font) = if i == 0 {
+            (name, first, colors.text, style::BOLD)
+        } else {
+            (small, rest, colors.muted_on_output(), Font::DEFAULT)
+        };
+        frame.fill_text(canvas::Text {
+            content: line.to_owned(),
+            position: Point::new(area.center_x(), top + room / 2.0),
+            color,
+            size: size.into(),
+            font,
+            align_x: iced::widget::text::Alignment::Center,
+            align_y: alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
+        top += room;
+    }
 }
 
 struct Canvas<'a>(&'a Editor);
@@ -774,58 +869,67 @@ impl canvas::Program<Input> for Canvas<'_> {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let scene = self.0.scene((bounds.width.into(), bounds.height.into()));
-        let palette = theme.extended_palette();
+        let colors = style::of(theme);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let outline = |area: Rectangle| {
-            canvas::Path::rectangle(area.position(), Size::new(area.width, area.height))
+        // One path for all dots: a fill for each would slow every frame of a drag.
+        let dots = canvas::Path::new(|path| {
+            for x in steps(bounds.width) {
+                for y in steps(bounds.height) {
+                    path.rectangle(Point::new(x, y), Size::new(DOT, DOT));
+                }
+            }
+        });
+        frame.fill(&dots, colors.grid);
+
+        let stroke = |color, width| {
+            canvas::Stroke::default()
+                .with_color(color)
+                .with_width(width)
         };
         for shape in &scene.boxes {
-            let fill = if shape.dragged {
-                palette.primary.weak
+            let fill = if shape.selected || shape.dragged {
+                colors.tint
             } else {
-                palette.background.weak
+                colors.output
             };
-            let edge = if shape.flagged {
-                palette.danger.base.color
-            } else if shape.selected {
-                palette.primary.strong.color
+            let path = rounded(shape.area, style::RADIUS);
+            frame.fill(&path, fill);
+            if shape.selected {
+                frame.stroke(&path, stroke(colors.accent, 3.0));
+                if shape.flagged {
+                    // Inside the selection's own line: neither hides the other.
+                    let inner = rounded(inset(shape.area, 3.5), style::RADIUS - 2.0);
+                    frame.stroke(&inner, stroke(colors.danger, 2.0));
+                }
+            } else if shape.flagged {
+                frame.stroke(&path, stroke(colors.danger, 2.0));
             } else {
-                palette.background.strongest.color
-            };
-            let path = outline(shape.area);
-            frame.fill(&path, fill.color);
-            frame.stroke(
-                &path,
-                canvas::Stroke::default()
-                    .with_color(edge)
-                    .with_width(if shape.selected { 4.0 } else { 2.0 }),
-            );
-        }
-        let shade = Color {
-            a: 0.45,
-            ..palette.danger.base.color
-        };
-        for &area in &scene.overlaps {
-            frame.fill(&outline(area), shade);
-        }
-        for &(from, to) in &scene.gaps {
-            let danger = palette.danger.base.color;
-            frame.stroke(
-                &canvas::Path::line(from, to),
-                canvas::Stroke::default().with_color(danger).with_width(3.0),
-            );
-            for end in [from, to] {
-                frame.fill(&canvas::Path::circle(end, 4.0), danger);
+                frame.stroke(&path, stroke(colors.output_line, 1.5));
             }
         }
-        // Last, so that no output hides a name.
-        for (area, content) in scene.labels {
-            let size = (area.height / 6.0).clamp(10.0, 16.0);
+        for &area in &scene.overlaps {
+            let path = rounded(area, 0.0);
+            frame.fill(&path, colors.overlap());
+            frame.stroke(&path, stroke(colors.danger, 1.5));
+        }
+        for &(from, to) in &scene.gaps {
+            frame.stroke(&canvas::Path::line(from, to), stroke(colors.danger, 3.0));
+            for end in [from, to] {
+                frame.fill(&canvas::Path::circle(end, 4.0), colors.danger);
+            }
+        }
+        // Last, so that no output hides a name or the mark of the primary one.
+        for (area, content) in &scene.labels {
+            write_label(&mut frame, *area, content, colors);
+        }
+        for shape in scene.boxes.iter().filter(|shape| shape.primary) {
+            let badge = badge(shape.area);
+            frame.fill(&rounded(badge, badge.height / 2.0), colors.accent_fill);
             frame.fill_text(canvas::Text {
-                content,
-                position: area.center(),
-                color: palette.background.base.text,
-                size: size.into(),
+                content: "Primary".to_owned(),
+                position: badge.center(),
+                color: colors.on_accent,
+                size: 11.0.into(),
                 align_x: iced::widget::text::Alignment::Center,
                 align_y: alignment::Vertical::Center,
                 ..canvas::Text::default()

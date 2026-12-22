@@ -40,6 +40,16 @@
 //! reports it. "Save as new profile…" ([`saving`]) saves the layout on screen as a new
 //! profile for the monitors connected now.
 //!
+//! # The arrangement
+//!
+//! From top to bottom: the bar with the profile in use, the daemon's state and the Profiles
+//! button; the canvas with the settings of the selected output beside it; the messages, in
+//! one place under the canvas, which scroll when they are many; and the bar with what can be
+//! done with the layout, which a trial replaces with its countdown, Keep and Take back. The
+//! bars keep their height whatever the window's; the middle gives way. A window too small
+//! for the canvas and the settings side by side ([`compact`]) has them below each other,
+//! scrolling, with the less used buttons after them. Colours and sizes are [`style`]'s.
+//!
 //! [`App::update`] decides what a message does and answers with an [`Effect`]; nothing else
 //! applies anything.
 
@@ -51,11 +61,14 @@ use std::{
 use crabrandr::protocol::Rollback;
 use crabrandr_core::model::ConnectorName;
 use iced::{
-    Application, Element, Length, Program, Subscription, Task, Theme,
+    Application, Element, Length, Program, Size, Subscription, Task, Theme,
     keyboard::{self, Key as Pressed, key::Named},
     system,
     theme::Mode as Appearance,
-    widget::{Column, button, center, column, container, opaque, row, scrollable, stack, text},
+    widget::{
+        Column, Space, button, center, column, container, opaque, responsive, row, scrollable,
+        stack, text,
+    },
     window,
 };
 
@@ -64,6 +77,7 @@ use crate::{
     editor::{self, Dropped, Edit, Editor, Followed, Input, Monitor},
     follow, profiles, repaint, saving, screen, scripts,
     session::{Mode, Session},
+    style::{self, Tone},
     trial::{self, Answer, Control, Ended, Failure, Update},
 };
 
@@ -131,6 +145,9 @@ pub enum Message {
     Save(saving::Message),
     /// The answer to [`saving::save`].
     Saved(Result<saving::Outcome, String>),
+    /// The answer to [`profiles::in_use`], and when it was asked for: an older answer that
+    /// comes later does not count.
+    InUse(Instant, Result<Option<String>, String>),
 }
 
 /// What [`App::update`] wants done.
@@ -209,7 +226,7 @@ pub struct App {
     /// The last time a countdown tick brought.
     now: Instant,
     /// What the last apply led to, one line each.
-    outcome: Vec<String>,
+    outcome: Vec<(Tone, String)>,
     dialog: Option<Dialog>,
     /// The window is to close once no trial runs and no profile is being changed.
     closing: bool,
@@ -245,6 +262,8 @@ pub struct App {
     rereads: u64,
     /// "Save as new profile…".
     saving: saving::Panel,
+    /// The profile the setup uses, and when that was asked for.
+    in_use: Option<(Instant, Result<Option<String>, String>)>,
 }
 
 impl App {
@@ -285,6 +304,7 @@ impl App {
             loaded: false,
             rereads: 0,
             saving: saving::Panel::default(),
+            in_use: None,
         }
     }
 
@@ -361,6 +381,11 @@ impl App {
                 // A new profile, or another name: the list's marks are of before.
                 if saved && self.listing {
                     return Effect::List;
+                }
+            }
+            Message::InUse(asked, used) => {
+                if self.in_use.as_ref().is_none_or(|(last, _)| *last <= asked) {
+                    self.in_use = Some((asked, used));
                 }
             }
         }
@@ -579,7 +604,7 @@ impl App {
                 warnings,
             } => {
                 self.now = Instant::now();
-                self.outcome = warnings;
+                self.outcome = warnings.into_iter().map(started_note).collect();
                 let asked = self.closing.then_some(Ask::TakeBack);
                 self.trial = Trial::Running {
                     control: Arc::clone(&control),
@@ -729,9 +754,15 @@ impl App {
             }
         };
         // What a running trial needed saying does not outlast it.
-        self.outcome.retain(|note| note != trial::NO_DAEMON_NOTE);
-        self.outcome.push(line);
-        self.outcome.extend(warned);
+        self.outcome
+            .retain(|(_, note)| note != trial::NO_DAEMON_NOTE);
+        let tone = if dialog.is_some() {
+            Tone::Error
+        } else {
+            Tone::Info
+        };
+        self.outcome.push((tone, line));
+        self.outcome.extend(warned.into_iter().map(warning));
         if let Some(dialog) = dialog {
             self.show(dialog);
         }
@@ -769,7 +800,7 @@ impl App {
 
     fn answered(&mut self, ask: Ask, answer: Answer) -> Effect {
         match answer {
-            Ok(warnings) => self.outcome.extend(warnings),
+            Ok(warnings) => self.outcome.extend(warnings.into_iter().map(warning)),
             // The trial ended before the request arrived: how it ended is said by its end.
             Err(failure)
                 if ask == Ask::TakeBack
@@ -915,22 +946,30 @@ impl App {
         theme_of(self.appearance)
     }
 
-    /// The line the window shows. The daemon is looked for once, so the line says when:
-    /// one may start or stop later, and every apply looks again.
-    pub fn status_line(&self) -> String {
+    /// What the chip in the top bar says. The daemon is looked for once, so it says when: one
+    /// may start or stop later, and every apply looks again. Why it cannot be told is one of
+    /// the [`App::messages`].
+    pub fn daemon_line(&self) -> (Tone, &'static str) {
         match &self.connection {
-            Connection::Checking => "Looking for the crabrandr daemon…".to_owned(),
-            Connection::Ready(Mode::Daemon) => {
-                "At start, the crabrandr daemon was running.".to_owned()
-            }
-            Connection::Ready(Mode::Direct) => {
-                "At start, no crabrandr daemon was running.".to_owned()
-            }
-            Connection::Failed(error) => error.clone(),
+            Connection::Checking => (Tone::Info, "Looking for the daemon…"),
+            Connection::Ready(Mode::Daemon) => (Tone::Good, "Daemon running at start"),
+            Connection::Ready(Mode::Direct) => (Tone::Info, "No daemon at start"),
+            Connection::Failed(_) => (Tone::Error, "Daemon not known"),
         }
     }
 
-    /// The line next to the Apply button, or the countdown and the buttons of a trial.
+    /// The title of the top bar: the profile the connected setup uses, or that it has none.
+    pub fn profile_line(&self) -> &str {
+        match &self.in_use {
+            Some((_, Ok(Some(name)))) => name,
+            Some((_, Ok(None))) => "No profile for this setup",
+            Some((_, Err(_))) => "Profile not known",
+            None if self.follow.is_none() => "Profile not known",
+            None => "Reading the profiles…",
+        }
+    }
+
+    /// The line beside the buttons of a trial: its countdown, or what is waited for.
     pub fn trial_line(&self) -> String {
         match &self.trial {
             Trial::None => String::new(),
@@ -950,93 +989,45 @@ impl App {
         }
     }
 
-    /// The text under the canvas.
+    /// The texts of the [`App::messages`].
     pub fn notes(&self) -> Vec<String> {
-        let mut notes: Vec<String> = self.unread.iter().cloned().collect();
-        notes.extend(self.unfollowed.iter().map(|why| {
-            format!(
+        self.messages().into_iter().map(|(_, note)| note).collect()
+    }
+
+    /// Everything the window has to say without a dialog, in the order it is shown.
+    pub fn messages(&self) -> Vec<(Tone, String)> {
+        let mut messages = Vec::new();
+        if let Connection::Failed(why) = &self.connection {
+            messages.push((Tone::Error, why.clone()));
+        }
+        messages.extend(self.unread.iter().map(|why| (Tone::Error, why.clone())));
+        // While the question is open, what is said of it is why it was not saved.
+        let tone = if self.saving.is_open() {
+            Tone::Error
+        } else {
+            Tone::Info
+        };
+        messages.extend(self.saving.notes().iter().map(|note| (tone, note.clone())));
+        messages.extend(self.unfollowed.iter().map(|why| {
+            warning(format!(
                 "Changes of the monitors are not followed now ({why}); tried again every {} s.",
                 follow::RETRY.as_secs()
-            )
+            ))
         }));
-        notes.extend(self.trial_notice.iter().cloned());
-        notes.extend(self.notice.iter().cloned());
+        messages.extend(self.trial_notice.iter().cloned().map(warning));
+        messages.extend(self.notice.iter().map(|note| (Tone::Info, note.clone())));
         if let (Trial::Running { .. }, Some(entry)) = (&self.trial, &self.keeping)
             && let Some(note) = self.profiles.keep_note(entry)
         {
-            notes.push(format!("Before you choose: {note}."));
+            messages.push(warning(format!("Before you choose: {note}.")));
         }
-        notes.extend(self.outcome.iter().cloned());
-        notes.extend(self.editor.notes());
-        notes
-    }
-
-    fn controls(&self) -> Element<'_, Message> {
-        let running = |asked: Option<Ask>| {
-            let open = asked.is_none();
-            row![
-                text(self.trial_line()),
-                button("Keep").on_press_maybe(open.then_some(Message::Ask(Ask::Keep))),
-                button("Take back (Esc)")
-                    .on_press_maybe(open.then_some(Message::Ask(Ask::TakeBack))),
-            ]
-            .spacing(8)
-            .into()
-        };
-        match &self.trial {
-            Trial::None => row![
-                button("Apply").on_press_maybe(self.can_apply().then_some(Message::Apply)),
-                button("Profiles…").on_press(Message::ShowProfiles(true)),
-                button("Import script…").on_press(Message::ShowScripts(scripts::Kind::Import)),
-                button("Export script…").on_press(Message::ShowScripts(scripts::Kind::Export)),
-                button("Save as new profile…").on_press_maybe(
-                    (!self.closing).then_some(Message::Save(saving::Message::Open))
-                ),
-            ]
-            .spacing(8)
-            .into(),
-            Trial::Starting => text(self.trial_line()).into(),
-            Trial::Running { asked, .. } => running(*asked),
-        }
+        messages.extend(self.outcome.iter().cloned());
+        messages.extend(self.editor.messages());
+        messages
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let notes: Vec<Element<'_, Message>> = self
-            .notes()
-            .into_iter()
-            .map(|note| text(note).into())
-            .collect();
-        let mut column = if self.scripts.kind().is_some() {
-            column![self.scripts.view().map(Message::Scripts)]
-        } else if self.listing {
-            self.list_view()
-        } else {
-            let column = column![
-                text(self.status_line()),
-                text("Drag an output to move it. Hold Shift to place it without snapping."),
-                self.editor.view().map(Message::Canvas),
-                self.editor.panel().map(Message::Setting),
-                self.controls(),
-            ];
-            // Only while there is something to show, so that the canvas keeps the room.
-            if self.saving.is_open() || !self.saving.notes().is_empty() {
-                column.push(
-                    self.saving
-                        .view(!self.busy() && !self.closing, self.editor.has_edits())
-                        .map(Message::Save),
-                )
-            } else {
-                column
-            }
-        };
-        // Only while there are notes, and no taller than leaves the rest its room: more of
-        // them than that scroll.
-        if !notes.is_empty() {
-            let notes = scrollable(Column::with_children(notes).spacing(8).width(Length::Fill));
-            column = column.push(container(notes).max_height(NOTES));
-        }
-        let column = column.spacing(8);
-        let base = container(column).padding(16).center(Length::Fill);
+        let base = responsive(|size| self.frame(size));
         let view: Element<'_, Message> = match &self.dialog {
             None => base.into(),
             Some(dialog) => {
@@ -1053,15 +1044,276 @@ impl App {
         repaint::whole(view)
     }
 
-    /// The list in place of the editor, under the way back and a running trial.
+    /// Everything but the dialog, in a window of this size.
+    fn frame(&self, size: Size) -> Element<'_, Message> {
+        let compact = compact(size);
+        // The scripts and the list take the place of the editor, under a running trial's
+        // bar and with the same messages.
+        let page = |content| {
+            column![
+                container(content).padding(16).height(Length::Fill),
+                self.notices(size)
+            ]
+            .height(Length::Fill)
+        };
+        let mut frame = if self.scripts.kind().is_some() {
+            page(self.scripts.view().map(Message::Scripts))
+        } else if self.listing {
+            page(self.list_view().into())
+        } else if compact {
+            column![
+                self.top_bar(size),
+                rule_across(),
+                self.stacked(size),
+                self.notices(size),
+            ]
+        } else {
+            let left = column![
+                container(self.outputs()).padding([style::GAP, style::PAD]),
+                container(self.canvas()).height(Length::Fill),
+                container(hint()).padding([style::TIGHT, style::PAD]),
+                self.notices(size),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill);
+            let settings = scrollable(container(self.settings()).padding(style::PAD))
+                .style(style::scroll)
+                .height(Length::Fill);
+            let sidebar = container(settings)
+                .id(SIDEBAR)
+                .style(style::surface)
+                .width(SIDEBAR_WIDTH);
+            column![
+                self.top_bar(size),
+                rule_across(),
+                row![left, rule_down(), sidebar].height(Length::Fill),
+            ]
+        };
+        let editing = self.scripts.kind().is_none() && !self.listing;
+        if editing && self.saving.is_open() && !compact {
+            let question = scrollable(container(self.question()).padding(style::PAD))
+                .style(style::scroll)
+                .width(Length::Fill);
+            frame = frame.push(rule_across()).push(
+                container(question)
+                    .style(style::surface)
+                    .max_height(QUESTION),
+            );
+        }
+        if editing || self.busy() {
+            frame = frame.push(rule_across()).push(self.bottom_bar(size));
+        }
+        container(frame)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// The middle of a [`compact`] window: everything between the bars in one column that
+    /// scrolls.
+    fn stacked(&self, size: Size) -> Element<'_, Message> {
+        let mut parts = column![
+            self.outputs(),
+            container(self.canvas()).height((size.height / 2.0).clamp(120.0, 300.0)),
+            hint(),
+            self.settings(),
+            self.chip(),
+        ]
+        .spacing(style::GAP)
+        .padding(style::PAD);
+        if self.saving.is_open() {
+            // First, where opening it is seen.
+            parts = column![container(self.question()).padding(style::PAD), parts];
+        }
+        if !self.busy() {
+            parts = parts.push(
+                container(row(self.script_buttons()).spacing(style::GAP).wrap())
+                    .padding(style::PAD),
+            );
+        }
+        scrollable(parts)
+            .style(style::scroll)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn canvas(&self) -> Element<'_, Message> {
+        // In a layer of its own, as only that cuts off the name of an output dragged past the
+        // edge: it would be written over what lies beside the canvas.
+        let layered = stack![
+            Space::new().width(Length::Fill).height(Length::Fill),
+            self.editor.view().map(Message::Canvas)
+        ]
+        .clip(true);
+        container(layered).id(CANVAS).into()
+    }
+
+    fn outputs(&self) -> Element<'_, Message> {
+        self.editor.outputs().map(Message::Setting)
+    }
+
+    fn settings(&self) -> Element<'_, Message> {
+        self.editor.settings().map(Message::Setting)
+    }
+
+    /// "Save as new profile…", while it is open.
+    fn question(&self) -> Element<'_, Message> {
+        self.saving
+            .view(!self.busy() && !self.closing, self.editor.has_edits())
+            .map(Message::Save)
+    }
+
+    fn chip(&self) -> Element<'_, Message> {
+        let (tone, state) = self.daemon_line();
+        container(text(state).size(style::SMALL).style(style::mark(tone)))
+            .padding([2, 10])
+            .style(style::chip(tone))
+            .into()
+    }
+
+    fn top_bar(&self, size: Size) -> Element<'_, Message> {
+        let title = text(self.profile_line())
+            .size(style::TITLE)
+            .font(style::BOLD)
+            .wrapping(text::Wrapping::None);
+        // As wide as the name, at most what the rest of the bar leaves: a longer one is cut.
+        let rest = if compact(size) { 130.0 } else { 340.0 };
+        let title = container(title)
+            .max_width((size.width - rest).max(60.0))
+            .clip(true);
+        let mut bar = row![title].spacing(style::PAD).align_y(iced::Center);
+        if !compact(size) {
+            bar = bar.push(self.chip());
+        }
+        bar = bar
+            .push(Space::new().width(Length::Fill))
+            .push(plain("Profiles…").on_press(Message::ShowProfiles(true)));
+        container(bar)
+            .padding([style::GAP, style::PAD])
+            .style(style::surface)
+            .into()
+    }
+
+    /// The one place for messages. Only while there are some, so that the canvas keeps the
+    /// room, and no taller than leaves the canvas its own: more of them scroll.
+    fn notices(&self, size: Size) -> Element<'_, Message> {
+        let messages = self.messages();
+        if messages.is_empty() {
+            return Space::new().into();
+        }
+        let most = if compact(size) || (self.saving.is_open() && size.height < 600.0) {
+            NOTICES_SMALL
+        } else {
+            NOTICES
+        };
+        let messages = messages.into_iter().map(|(tone, message)| {
+            let mark = match tone {
+                Tone::Info | Tone::Good => "i",
+                Tone::Warning | Tone::Error => "!",
+            };
+            container(
+                row![
+                    text(mark)
+                        .size(style::SMALL)
+                        .font(style::BOLD)
+                        .style(style::mark(tone)),
+                    text(message).size(style::SMALL).width(Length::Fill),
+                ]
+                .spacing(style::GAP),
+            )
+            .padding([3.0, style::GAP])
+            .style(style::message(tone))
+            .into()
+        });
+        let list = scrollable(
+            Column::with_children(messages)
+                .spacing(style::TIGHT)
+                .padding([0.0, style::PAD]),
+        )
+        .style(style::scroll)
+        .width(Length::Fill);
+        container(list)
+            .id(MESSAGES)
+            .padding(iced::Padding::ZERO.bottom(style::GAP))
+            .max_height(most)
+            .into()
+    }
+
+    /// What can be done with the layout, or the countdown and the buttons of a trial.
+    fn bottom_bar(&self, size: Size) -> Element<'_, Message> {
+        let bar = match &self.trial {
+            Trial::None => {
+                let save = plain("Save as new profile…").on_press_maybe(
+                    (!self.closing).then_some(Message::Save(saving::Message::Open)),
+                );
+                let apply = button(text("Apply").size(style::BODY).font(style::BOLD))
+                    .padding(BUTTON)
+                    .style(style::primary)
+                    .on_press_maybe(self.can_apply().then_some(Message::Apply));
+                let bar = if compact(size) {
+                    row![]
+                } else {
+                    row(self.script_buttons())
+                };
+                bar.push(Space::new().width(Length::Fill))
+                    .push(save)
+                    .push(apply)
+                    .spacing(style::GAP)
+                    .align_y(iced::Center)
+                    .into()
+            }
+            Trial::Starting => self.trial_text(),
+            Trial::Running { asked, .. } => {
+                let open = asked.is_none();
+                let ask =
+                    |label, ask| plain(label).on_press_maybe(open.then_some(Message::Ask(ask)));
+                let buttons = row![
+                    ask("Keep", Ask::Keep),
+                    ask("Take back (Esc)", Ask::TakeBack)
+                ]
+                .spacing(style::GAP);
+                if compact(size) {
+                    Element::from(column![self.trial_text(), buttons].spacing(style::GAP))
+                } else {
+                    row![container(self.trial_text()).width(Length::Fill), buttons]
+                        .spacing(style::PAD)
+                        .align_y(iced::Center)
+                        .into()
+                }
+            }
+        };
+        container(bar)
+            .id(BOTTOM)
+            .padding([style::GAP + 2.0, style::PAD])
+            .width(Length::Fill)
+            .style(if self.busy() {
+                style::trial
+            } else {
+                style::surface
+            })
+            .into()
+    }
+
+    fn trial_text(&self) -> Element<'_, Message> {
+        container(text(self.trial_line()).size(style::BODY).font(style::BOLD))
+            .padding([style::TIGHT, 0.0])
+            .into()
+    }
+
+    fn script_buttons(&self) -> [Element<'_, Message>; 2] {
+        [
+            ("Import script…", scripts::Kind::Import),
+            ("Export script…", scripts::Kind::Export),
+        ]
+        .map(|(label, kind)| plain(label).on_press(Message::ShowScripts(kind)).into())
+    }
+
+    /// The list in place of the editor, under the way back.
     fn list_view(&self) -> Column<'_, Message> {
         let back = button("Back to the editor").on_press(Message::ShowProfiles(false));
-        let mut column = column![back];
-        if self.busy() {
-            column = column.push(self.controls());
-        }
         let free = !self.busy() && !self.closing;
-        column.push(self.profiles.view(free).map(Message::Profiles))
+        column![back, self.profiles.view(free).map(Message::Profiles)].spacing(8)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1081,6 +1333,70 @@ impl App {
                 None => Subscription::none(),
             },
         ])
+    }
+}
+
+/// The parts of the window that are looked for by name.
+const SIDEBAR: &str = "sidebar";
+const CANVAS: &str = "canvas";
+const MESSAGES: &str = "messages";
+const BOTTOM: &str = "bottom";
+
+const SIDEBAR_WIDTH: f32 = 248.0;
+/// The most room, in logical pixels, the messages take, also in a window with little of it.
+const NOTICES: f32 = 104.0;
+const NOTICES_SMALL: f32 = 48.0;
+/// The same for "Save as new profile…".
+const QUESTION: f32 = 190.0;
+/// The room around a button's label.
+const BUTTON: [f32; 2] = [6.0, 12.0];
+
+/// Whether a window of this size, in logical pixels, is too small for the canvas and the
+/// settings side by side. A window the editor opens itself is not (R-GUI-7); one that is
+/// tiled into a corner of a scaled screen can be.
+fn compact(size: Size) -> bool {
+    size.width < 600.0 || size.height < 400.0
+}
+
+fn plain(label: &str) -> button::Button<'_, Message> {
+    button(text(label).size(style::BODY))
+        .padding(BUTTON)
+        .style(style::secondary)
+}
+
+fn hint<'a>() -> Element<'a, Message> {
+    text("Drag an output to move it. Hold Shift to place it without snapping.")
+        .size(style::SMALL)
+        .style(style::muted)
+        .into()
+}
+
+fn rule_across<'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .style(style::line)
+        .into()
+}
+
+fn rule_down<'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(1)
+        .height(Length::Fill)
+        .style(style::line)
+        .into()
+}
+
+fn warning(note: String) -> (Tone, String) {
+    (Tone::Warning, note)
+}
+
+/// What is said when a trial starts: how it ends without a daemon is no warning.
+fn started_note(note: String) -> (Tone, String) {
+    if note == trial::NO_DAEMON_NOTE {
+        (Tone::Info, note)
+    } else {
+        warning(note)
     }
 }
 
@@ -1226,9 +1542,6 @@ const STILL_SCRIPT: [&str; 2] = [
     "Close the window again to quit now; the file may then be missing or incomplete.",
 ];
 
-/// The most room, in logical pixels, the notes under the canvas take; more of them scroll.
-const NOTES: f32 = 64.0;
-
 /// What the dialog says about the record of a trial that leaves the screen unsure.
 fn record_line(record: trial::Record) -> &'static str {
     match record {
@@ -1287,13 +1600,25 @@ fn boot(session: &Result<Arc<Session>, String>) -> (App, Task<Message>) {
         Ok(session) => Task::batch([
             Task::perform(probe(Arc::clone(session)), Message::Probed),
             Task::perform(blocking(Arc::clone(session), editor::read), Message::Loaded),
+            in_use(session),
         ]),
         Err(_) => Task::none(),
     };
     (App::new(session), Task::batch([appearance, asked]))
 }
 
-/// Carries out what [`App::update`] asked for.
+/// Asks which profile the setup uses, for the top bar.
+fn in_use(session: &Arc<Session>) -> Task<Message> {
+    let session = Arc::clone(session);
+    let read = async move {
+        let asked = Instant::now();
+        (asked, blocking(session, profiles::in_use).await)
+    };
+    Task::perform(read, |(asked, used)| Message::InUse(asked, used))
+}
+
+/// Carries out what [`App::update`] asked for. After whatever may have changed which profile
+/// the setup uses, that is asked for again.
 fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Message> {
     match effect {
         Effect::Nothing => Task::none(),
@@ -1307,9 +1632,15 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
             );
             std::process::exit(1)
         }
-        Effect::Ask(ask, control) => Task::perform(answer(ask, control), move |answer| {
-            Message::Answered(ask, answer)
-        }),
+        Effect::Ask(ask, control) => {
+            let answered = Task::perform(answer(ask, control), move |answer| {
+                Message::Answered(ask, answer)
+            });
+            match session {
+                Ok(session) if ask == Ask::Keep => answered.chain(in_use(session)),
+                _ => answered,
+            }
+        }
         Effect::Start { seen, layout } => match session {
             Ok(session) => Task::run(
                 trial::start(Arc::clone(session), seen, layout),
@@ -1318,11 +1649,12 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
             Err(error) => Task::done(Message::Trial(Update::Refused(Failure::plain(error)))),
         },
         Effect::Reread(number) => match session {
-            Ok(session) => {
+            Ok(session) => Task::batch([
                 Task::perform(blocking(Arc::clone(session), editor::read), move |read| {
                     Message::Reread(number, read)
-                })
-            }
+                }),
+                in_use(session),
+            ]),
             Err(_) => Task::none(),
         },
         Effect::Save(saving::Request { name, replace }) => match session {
@@ -1331,7 +1663,8 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
                     saving::save(session, &name, replace.as_deref())
                 }),
                 Message::Saved,
-            ),
+            )
+            .chain(in_use(session)),
             Err(error) => Task::done(Message::Saved(Err(error.clone()))),
         },
         Effect::StartSaved { seen, entry } => match session {
@@ -1342,7 +1675,15 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
             Err(error) => Task::done(Message::Trial(Update::Refused(Failure::plain(error)))),
         },
         Effect::Scripts(effect) => match session {
-            Ok(session) => scripts::perform(effect, session).map(Message::Scripts),
+            Ok(session) => {
+                let imports = matches!(effect, scripts::Effect::Import { .. });
+                let done = scripts::perform(effect, session).map(Message::Scripts);
+                if imports {
+                    done.chain(in_use(session))
+                } else {
+                    done
+                }
+            }
             // Without a session there is no display and no store to reach.
             Err(error) => Task::done(Message::Scripts(effect.refused(error.clone()))),
         },
@@ -1359,7 +1700,8 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
                     profiles::change(session, &change)
                 }),
                 Message::Changed,
-            ),
+            )
+            .chain(in_use(session)),
             Err(error) => Task::done(Message::Changed(Err(error.clone()))),
         },
         Effect::ReloadAll(number) => Task::batch([
@@ -1401,6 +1743,7 @@ fn application(
     .title("crabrandr")
     .window(window_settings())
     .theme(App::theme)
+    .style(|_, theme| style::window(theme))
     .subscription(App::subscription)
 }
 
@@ -1442,7 +1785,7 @@ mod tests {
         Position, Reflection, RefreshRate, RequestedMode, Rotation, Scale,
     };
     use iced::{Rectangle, futures::StreamExt, mouse, window};
-    use iced_core::{clipboard, layout::Limits, widget::Tree};
+    use iced_core::{clipboard, layout::Limits, widget, widget::Tree};
     use iced_futures::{boxed_stream, subscription};
     use iced_runtime::{
         Action,
@@ -1452,6 +1795,7 @@ mod tests {
     use super::*;
     use crate::session::tests::{fake_daemon, harness};
 
+    mod arrangement;
     mod following;
     mod managing;
     mod redraw;
@@ -1562,14 +1906,98 @@ mod tests {
         iced::Renderer::new(iced::Font::with_name("Fira Sans"), iced::Pixels(16.0))
     }
 
+    /// What a window shows: its texts and its named parts, each with the part of it that can
+    /// be seen, which is empty for what is scrolled away or past the window's edge.
+    #[derive(Default)]
+    struct Shown {
+        texts: Vec<(String, Rectangle)>,
+        parts: Vec<(widget::Id, Rectangle)>,
+        /// What the scrollables around the current widget show, and how far they are
+        /// scrolled.
+        clip: Option<Rectangle>,
+        moved: iced::Vector,
+        entering: Option<(Rectangle, iced::Vector)>,
+    }
+
+    impl Shown {
+        fn of(app: &App, size: iced::Size) -> Self {
+            let mut renderer = renderer();
+            let mut window = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
+            let mut shown = Self {
+                clip: Some(Rectangle::with_size(size)),
+                ..Self::default()
+            };
+            window.operate(&renderer, &mut shown);
+            shown
+        }
+
+        fn seen(&self, bounds: Rectangle) -> Rectangle {
+            self.clip
+                .and_then(|clip| clip.intersection(&(bounds - self.moved)))
+                .unwrap_or_default()
+        }
+
+        fn texts(&self) -> Vec<&str> {
+            self.texts.iter().map(|(text, _)| text.as_str()).collect()
+        }
+
+        fn has(&self, text: &str) -> bool {
+            self.texts().contains(&text)
+        }
+
+        #[track_caller]
+        fn text(&self, wanted: &str) -> Rectangle {
+            self.texts
+                .iter()
+                .find(|(text, _)| text == wanted)
+                .unwrap_or_else(|| panic!("no {wanted:?} in {:?}", self.texts()))
+                .1
+        }
+
+        #[track_caller]
+        fn part(&self, name: &'static str) -> Rectangle {
+            let id = widget::Id::new(name);
+            let found = self.parts.iter().find(|(part, _)| *part == id);
+            found.unwrap_or_else(|| panic!("no part {name}")).1
+        }
+    }
+
+    impl widget::Operation for Shown {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn widget::Operation)) {
+            let before = (self.clip, self.moved);
+            if let Some((bounds, moved)) = self.entering.take() {
+                self.clip = Some(self.seen(bounds));
+                self.moved += moved;
+            }
+            operate(self);
+            (self.clip, self.moved) = before;
+        }
+
+        fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
+            if let Some(id) = id {
+                self.parts.push((id.clone(), self.seen(bounds)));
+            }
+        }
+
+        fn scrollable(
+            &mut self,
+            _: Option<&widget::Id>,
+            bounds: Rectangle,
+            _: Rectangle,
+            translation: iced::Vector,
+            _: &mut dyn widget::operation::Scrollable,
+        ) {
+            self.entering = Some((bounds, translation));
+        }
+
+        fn text(&mut self, _: Option<&widget::Id>, bounds: Rectangle, text: &str) {
+            self.texts.push((text.to_owned(), self.seen(bounds)));
+        }
+    }
+
     /// Where the canvas lies in the window.
     fn canvas_bounds(app: &App) -> Rectangle {
-        let mut view = app.view();
-        let mut tree = Tree::new(view.as_widget());
-        let limits = Limits::new(iced::Size::ZERO, WINDOW);
-        let node = view.as_widget_mut().layout(&mut tree, &renderer(), &limits);
-        // What repaints lies under the view; then the status, the hint and the canvas.
-        node.children()[1].children()[0].children()[2].bounds()
+        Shown::of(app, WINDOW).part(CANVAS)
     }
 
     fn monitor(connector: &str, x: i32) -> Monitor {
@@ -1621,7 +2049,7 @@ mod tests {
         let monitors = vec![monitor("eDP-1", 0), monitor("DP-1", 1920)];
         let _ = program.update(&mut app, Message::Loaded(Ok(monitors.clone())));
         let loaded = app.editor().layout();
-        let (status, notes) = (app.status_line(), app.notes());
+        let (status, notes) = (app.daemon_line(), app.notes());
 
         let bounds = canvas_bounds(&app);
         let size = (bounds.width.into(), bounds.height.into());
@@ -1658,18 +2086,24 @@ mod tests {
         };
         settings.position = Position { x: 0, y: 1080 };
         assert_eq!(app.editor().layout(), expected);
-        assert_eq!((app.status_line(), app.notes()), (status, notes));
+        assert_eq!((app.daemon_line(), app.notes()), (status, notes));
     }
 
-    /// Where a part of the settings lies in the window: `path` leads down from the column
-    /// holding the status, the hint, the canvas and the settings.
+    /// Where a part of the page that takes the editor's place lies in the window: `path`
+    /// leads down from what it holds.
     fn bounds_of(app: &App, path: &[usize]) -> Rectangle {
         let mut view = app.view();
         let mut tree = Tree::new(view.as_widget());
         let limits = Limits::new(iced::Size::ZERO, WINDOW);
         let node = view.as_widget_mut().layout(&mut tree, &renderer(), &limits);
-        let mut node = &node.children()[1].children()[0];
+        // What repaints lies under the view; then the arrangement for this size, the frame,
+        // its column, the page and what it holds.
+        let mut node = &node.children()[1];
         let mut origin = node.bounds().position() - iced::Point::ORIGIN;
+        for child in [0; 4] {
+            node = &node.children()[child];
+            origin += node.bounds().position() - iced::Point::ORIGIN;
+        }
         for &child in path {
             node = &node.children()[child];
             origin += node.bounds().position() - iced::Point::ORIGIN;
@@ -1700,7 +2134,38 @@ mod tests {
     }
 
     fn click(app: &mut App, path: &[usize]) {
-        let at = bounds_of(app, path).center();
+        click_at(app, bounds_of(app, path).center());
+    }
+
+    /// Clicks the text, or what has it as its label.
+    #[track_caller]
+    fn click_text(app: &mut App, label: &str) {
+        let at = Shown::of(app, WINDOW).text(label);
+        assert!(
+            at.width > 0.0 && at.height > 0.0,
+            "{label:?} is not in view"
+        );
+        click_at(app, at.center());
+    }
+
+    /// The switch or list at the right end of the sidebar's row with this name.
+    #[track_caller]
+    fn control_of(app: &App, name: &str) -> iced::Point {
+        let shown = Shown::of(app, WINDOW);
+        let sidebar = shown.part(SIDEBAR);
+        iced::Point::new(
+            sidebar.x + sidebar.width - style::PAD - 10.0,
+            shown.text(name).center_y(),
+        )
+    }
+
+    #[track_caller]
+    fn click_control(app: &mut App, name: &str) {
+        let at = control_of(app, name);
+        click_at(app, at);
+    }
+
+    fn click_at(app: &mut App, at: iced::Point) {
         let button = mouse::Button::Left;
         send(
             app,
@@ -1723,21 +2188,19 @@ mod tests {
         let mut off = monitor("DP-1", 1920);
         off.config = OutputConfig::Disabled;
         app.update(Message::Loaded(Ok(vec![monitor("eDP-1", 0), off])));
-        // The panel's column: the outputs, then the settings; "Enabled" comes first there.
-        let (second, enabled) = ([3, 0, 1], [3, 1, 0]);
 
-        // The only one on: the box is there and does nothing.
-        click(&mut app, &enabled);
+        // The only one on: the switch is there and does nothing.
+        click_control(&mut app, "Enabled");
         assert!(configs(&app)[0].is_enabled());
 
-        click(&mut app, &second);
-        click(&mut app, &enabled);
+        click_text(&mut app, "DP-1 (off)");
+        click_control(&mut app, "Enabled");
         let on = configs(&app);
         assert_eq!(
             on[1].settings().unwrap().position,
             Position { x: 1920, y: 0 }
         );
-        click(&mut app, &enabled);
+        click_control(&mut app, "Enabled");
         assert!(!configs(&app)[1].is_enabled());
     }
 
@@ -1763,13 +2226,13 @@ mod tests {
         let scene = app.editor().scene(size);
         assert!(!scene.boxes[0].selected && scene.boxes[1].selected);
 
-        // Its box in the panel turns it off, not the other one.
-        click(&mut app, &[3, 1, 0]);
+        // The switch in the sidebar turns it off, not the other one.
+        click_control(&mut app, "Enabled");
         assert_eq!(configs(&app)[0].settings().map(|s| s.position.x), Some(0));
         assert!(!configs(&app)[1].is_enabled());
     }
 
-    /// Each list and the primary box, through the window: a list takes Ctrl and the wheel
+    /// Each list and the primary switch, through the window: a list takes Ctrl and the wheel
     /// to step to the entry below.
     #[test]
     fn every_setting_in_the_window_reaches_the_selected_output() {
@@ -1792,9 +2255,8 @@ mod tests {
         settings.mode = mode(1920, 1080, 75.0).into();
         app.update(Message::Loaded(Ok(vec![only])));
 
-        let step = |app: &mut App, item: usize| {
-            // The named row: the name, then the list.
-            let at = bounds_of(app, &[3, 1, item, 1]).center();
+        let step = |app: &mut App, name: &str| {
+            let at = control_of(app, name);
             send(
                 app,
                 &[
@@ -1810,56 +2272,18 @@ mod tests {
         };
         let settings = |app: &App| *configs(app)[0].settings().unwrap();
 
-        step(&mut app, 2);
+        step(&mut app, "Rate");
         assert_eq!(settings(&app).mode, mode(1920, 1080, 60.0).into());
-        step(&mut app, 1);
+        step(&mut app, "Resolution");
         assert_eq!(settings(&app).mode, mode(1280, 720, 60.0).into());
-        step(&mut app, 3);
+        step(&mut app, "Rotation");
         assert_eq!(settings(&app).rotation, Rotation::Left);
-        step(&mut app, 4);
+        step(&mut app, "Reflection");
         assert_eq!(settings(&app).reflection, Reflection::X);
-        step(&mut app, 5);
+        step(&mut app, "Scale");
         assert_eq!(settings(&app).scale, Scale::uniform(1.25).unwrap());
-        click(&mut app, &[3, 1, 6]);
+        click_control(&mut app, "Primary output");
         assert!(settings(&app).primary);
-    }
-
-    #[test]
-    fn the_canvas_gets_the_room_the_text_leaves() {
-        let mut app = started();
-        app.update(Message::Loaded(Err("no RandR".to_owned())));
-        let renderer = renderer();
-        let mut view = app.view();
-        let mut tree = Tree::new(view.as_widget());
-        let limits = Limits::new(iced::Size::ZERO, WINDOW);
-        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let rows = node.children()[1].children()[0].children();
-        // The status, the hint, the canvas, the settings, the Apply button and the note.
-        assert_eq!(rows.len(), 6);
-        let canvas = rows[2].bounds();
-        assert_eq!(canvas.width, 1024.0 - 32.0);
-        assert!(canvas.height > 600.0, "{canvas:?}");
-        let note = rows[5].bounds();
-        assert!(note.y + note.height <= 768.0 - 32.0, "{note:?}");
-    }
-
-    #[test]
-    fn many_notes_in_a_small_window_scroll_and_leave_the_canvas_its_room() {
-        let small = iced::Size::new(640.0, 480.0);
-        let mut app = started();
-        app.update(Message::Loaded(Ok(vec![monitor("eDP-1", 0)])));
-        app.outcome = (0..30).map(|i| format!("warning {i}")).collect();
-
-        let renderer = renderer();
-        let mut view = app.view();
-        let mut tree = Tree::new(view.as_widget());
-        let limits = Limits::new(iced::Size::ZERO, small);
-        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let rows = node.children()[1].children()[0].children();
-
-        let (canvas, notes) = (rows[2].bounds(), rows.last().unwrap().bounds());
-        assert!(canvas.height >= 80.0, "{canvas:?}");
-        assert!(notes.y + notes.height <= 480.0 - 16.0, "{notes:?}");
     }
 
     #[test]
@@ -1889,27 +2313,26 @@ mod tests {
         let mut app = started();
         assert_eq!(app.connection(), &Connection::Checking);
 
-        app.update(Message::Probed(Ok(Mode::Daemon)));
-        assert_eq!(app.connection(), &Connection::Ready(Mode::Daemon));
-        assert!(
-            app.status_line()
-                .contains("the crabrandr daemon was running")
-        );
-
-        app.update(Message::Probed(Ok(Mode::Direct)));
-        assert!(
-            app.status_line()
-                .contains("no crabrandr daemon was running")
-        );
+        for (mode, said) in [
+            (Mode::Daemon, "Daemon running at start"),
+            (Mode::Direct, "No daemon at start"),
+        ] {
+            app.update(Message::Probed(Ok(mode)));
+            assert_eq!(app.connection(), &Connection::Ready(mode));
+            assert!(Shown::of(&app, WINDOW).has(said), "{mode:?}");
+        }
 
         app.update(Message::Probed(Err("it broke".to_owned())));
-        assert_eq!(app.status_line(), "it broke");
+        let shown = Shown::of(&app, WINDOW);
+        assert!(shown.has("Daemon not known") && shown.has("it broke"));
     }
 
     #[test]
     fn a_session_that_could_not_be_built_is_shown() {
         let app = App::new(&Err("cannot load config.toml".to_owned()));
-        assert_eq!(app.status_line(), "cannot load config.toml");
+        let shown = Shown::of(&app, WINDOW);
+        assert!(shown.has("cannot load config.toml"));
+        assert!(shown.has("Profile not known"));
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@ use crabrandr_core::{
     backend::fake::FakeDisplay,
     model::{Connection, EdidHash, Mode, Output, RequestedMode, Rotation, Scale},
 };
-use iced::{Font, Pixels, widget::canvas::Program as _};
+use iced::{Color, Font, Pixels, widget::canvas::Program as _};
 use iced_core::{
     layout::Limits,
     renderer::{Headless, Style},

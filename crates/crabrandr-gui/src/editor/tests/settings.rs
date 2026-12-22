@@ -499,7 +499,7 @@ fn a_greyed_out_enabled_box_says_why() {
 /// The reason is part of the settings panel: one more row than when there is none.
 #[test]
 fn the_reason_is_shown_in_the_panel() {
-    let rows = |editor: &Editor| editor.panel().as_widget().children().len();
+    let rows = |editor: &Editor| editor.settings().as_widget().children().len();
     let mut free = editor([on("eDP-1", 0, 0), on("DP-1", 1920, 0)]);
     free.edit(Edit::Select(1));
     assert!(free.toggle_blocked().is_none());
