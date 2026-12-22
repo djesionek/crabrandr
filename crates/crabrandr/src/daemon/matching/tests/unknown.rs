@@ -62,7 +62,7 @@ async fn applied_preset(daemon: &mut Daemon) {
 
 /// What the loop logs on this thread, while the guard lives.
 #[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -76,7 +76,7 @@ impl io::Write for Logs {
 }
 
 impl Logs {
-    fn capture() -> (Self, DefaultGuard) {
+    pub(super) fn capture() -> (Self, DefaultGuard) {
         let logs = Self::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -87,10 +87,14 @@ impl Logs {
 
     /// The lines about a setup without a profile.
     fn unknown_lines(&self) -> Vec<String> {
+        self.lines_with("no profile for this setup")
+    }
+
+    pub(super) fn lines_with(&self, part: &str) -> Vec<String> {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()
-            .filter(|line| line.contains("no profile for this setup"))
+            .filter(|line| line.contains(part))
             .map(str::to_owned)
             .collect()
     }

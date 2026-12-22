@@ -16,6 +16,10 @@
 //! i3 floats a window whose size hints give the same minimum and maximum size, and centres a
 //! floating window that asks for no position. [`window_settings`] asks for exactly that, so
 //! no i3 configuration is needed.
+//!
+//! i3 opens it on the focused output, which can be the laptop's panel while the lid is
+//! closed. It is then moved, once open, to the middle of a monitor that can be seen
+//! ([`spot`]); i3 takes the focus along.
 
 use std::{
     process::Stdio,
@@ -298,6 +302,8 @@ pub enum Message {
     Applied(Result<ApplyOutcome, String>),
     EditorStarted(Result<(), String>),
     AppearanceChanged(Appearance),
+    /// The window is open: the window manager was asked to show it.
+    Opened,
 }
 
 /// What [`Chooser::update`] asks to be done.
@@ -444,6 +450,7 @@ impl Chooser {
                 self.appearance = appearance;
                 Effect::Nothing
             }
+            Message::Opened => Effect::Nothing,
         }
     }
 
@@ -662,6 +669,7 @@ impl Chooser {
             keyboard::listen().filter_map(|event| key_of(event).map(Message::Key)),
             window::close_requests().map(|_| Message::CloseRequested),
             system::theme_changes().map(Message::AppearanceChanged),
+            window::open_events().map(|_| Message::Opened),
         ])
     }
 }
@@ -990,6 +998,28 @@ fn window_settings_at(size: Size, scale: f32) -> window::Settings {
 struct Place {
     monitor: menu::Rect,
     scale: f32,
+    /// See [`screen::Spot::move_there`].
+    move_there: bool,
+}
+
+/// Where the popup belongs. A lid that takes longer than [`LIST_WAIT`] to read counts as
+/// unknown, which leaves the popup where the window manager puts it.
+pub fn spot(session: &Result<Arc<Session>, String>) -> Option<screen::Spot> {
+    screen::spot(|| {
+        let session = Arc::clone(session.as_ref().ok()?);
+        let (done, reading) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Too late, nobody listens any more.
+            let _ = done.send((session.lid)());
+        });
+        reading.recv_timeout(LIST_WAIT).ok().flatten()
+    })
+}
+
+/// Moves the window, `size` logical pixels large, to the middle of its monitor.
+fn bring(place: Place, size: Size) -> Task<Message> {
+    let (x, y) = screen::centred(place.monitor, size * place.scale);
+    window::oldest().and_then(move |id| window::move_to(id, Point::new(x, y)))
 }
 
 /// Moves the window up where one of `size` would end below its monitor: it grows downward
@@ -1031,9 +1061,14 @@ fn application(
             )
         },
         move |chooser: &mut Chooser, message| {
+            let opened = matches!(message, Message::Opened);
             let effect = chooser.update(message);
             let task = perform(effect, chooser.setup.clone(), &session, &editor);
             let size = chooser.size();
+            let task = match place.filter(|place| opened && place.move_there) {
+                Some(place) => Task::batch([bring(place, size), task]),
+                None => task,
+            };
             match shown.lock() {
                 Ok(mut shown) if *shown != size => {
                     *shown = size;
@@ -1058,12 +1093,16 @@ fn scaled(
     editor: Editor,
     start: Option<Start>,
     scale: f32,
-    monitor: Option<menu::Rect>,
+    spot: Option<screen::Spot>,
 ) -> Application<impl Program<State = Chooser, Message = Message, Theme = Theme>> {
     let size = start
         .as_ref()
         .map_or_else(|| Chooser::default().size(), |(chooser, _)| chooser.size());
-    let place = monitor.map(|monitor| Place { monitor, scale });
+    let place = spot.map(|spot| Place {
+        monitor: spot.monitor,
+        scale,
+        move_there: spot.move_there,
+    });
     application(session, editor, start, place)
         .window(window_settings_at(size, scale))
         .scale_factor(move |_| scale)
@@ -1101,19 +1140,19 @@ fn fit(screen: Option<(u32, u32)>, mut start: Start, scale: f32) -> (Start, f32)
 }
 
 /// Opens the popup, drawn at `scale` or as much of it as `screen` (the size in pixels of
-/// the monitor it opens on) has room for, and runs until it closes. The editor it starts
+/// the monitor of `spot`) has room for, and runs until it closes. The editor it starts
 /// gets `scale` and finds its own room. `ahead` is from [`read_ahead`].
 pub fn run(
     session: Result<Arc<Session>, String>,
     scale: f64,
-    monitor: Option<menu::Rect>,
+    spot: Option<screen::Spot>,
     ahead: Ahead,
 ) -> iced::Result {
-    let screen = monitor.and_then(screen::size_of);
+    let screen = spot.and_then(|spot| screen::size_of(spot.monitor));
     let editor: Editor = Arc::new(move || start_editor(scale));
     let start = read_first(&session, ahead, LIST_WAIT);
     let (start, drawn) = fit(screen, start, scale as f32);
-    scaled(session, editor, Some(start), drawn, monitor).run()
+    scaled(session, editor, Some(start), drawn, spot).run()
 }
 
 #[cfg(test)]

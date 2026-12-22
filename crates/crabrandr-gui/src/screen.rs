@@ -2,8 +2,13 @@
 //! than it.
 //!
 //! A new window is placed by the window manager; i3 puts it on the focused output. So the
-//! screen taken is the monitor of the focused window, else the one the pointer is on.
+//! screen taken is the monitor of the focused window, else the one the pointer is on. The
+//! chooser is moved off a laptop panel behind a closed lid, where nobody sees it ([`spot`]).
 
+use crabrandr_core::{
+    lid::{LidReading, LidState},
+    model::ConnectorName,
+};
 use iced::Size;
 use x11rb::{
     connection::Connection,
@@ -86,6 +91,58 @@ fn pick(
         .copied()
 }
 
+/// A lit monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Monitor {
+    area: Rect,
+    /// It is the laptop's built-in panel (R-PROF-8).
+    internal: bool,
+}
+
+/// Where the chooser belongs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spot {
+    pub monitor: Rect,
+    /// The window manager may open it on the panel behind the closed lid, so it is to be
+    /// moved to `monitor` once it is open.
+    pub move_there: bool,
+}
+
+/// What [`pick`] says, except that with the lid closed a monitor beside the panel is taken
+/// while there is one. The lid is read only when it matters.
+fn choose(
+    monitors: &[Monitor],
+    focused: Option<(i32, i32)>,
+    pointer: Option<(i32, i32)>,
+    lid: impl FnOnce() -> Option<LidReading>,
+) -> Option<Spot> {
+    let areas = |all: bool| -> Vec<Rect> {
+        let seen = monitors.iter().filter(|m| all || !m.internal);
+        seen.map(|m| m.area).collect()
+    };
+    let external = areas(false);
+    let move_there = !external.is_empty()
+        && external.len() < monitors.len()
+        && lid() == Some(LidReading::Lid(LidState::Closed));
+    let candidates = if move_there { external } else { areas(true) };
+    Some(Spot {
+        monitor: pick(&candidates, focused, pointer)?,
+        move_there,
+    })
+}
+
+/// Where the top left corner of a window of `size` pixels goes to be in the middle of
+/// `monitor`.
+pub fn centred(monitor: Rect, size: Size) -> (f32, f32) {
+    let middle = |from: i32, room: i32, taken: f32| {
+        from as f32 + ((room as f32 - taken) / 2.0).max(0.0).floor()
+    };
+    (
+        middle(monitor.x, monitor.width, size.width),
+        middle(monitor.y, monitor.height, size.height),
+    )
+}
+
 /// The size of a monitor in pixels.
 pub fn size_of(monitor: Rect) -> Option<(u32, u32)> {
     Some((
@@ -97,20 +154,47 @@ pub fn size_of(monitor: Rect) -> Option<(u32, u32)> {
 /// The monitor a window opens on now, in root window pixels; `None` when the display cannot
 /// tell.
 pub fn opening() -> Option<Rect> {
+    let (monitors, focused, pointer) = read()?;
+    choose(&monitors, focused, pointer, || None).map(|spot| spot.monitor)
+}
+
+/// Where the chooser belongs now, by [`opening`] and the lid.
+pub fn spot(lid: impl FnOnce() -> Option<LidReading>) -> Option<Spot> {
+    let (monitors, focused, pointer) = read()?;
+    choose(&monitors, focused, pointer, lid)
+}
+
+/// A point in root window pixels, where there is one.
+type At = Option<(i32, i32)>;
+
+/// The lit monitors, the middle of the focused window and the pointer.
+fn read() -> Option<(Vec<Monitor>, At, At)> {
     let (x, screen) = RustConnection::connect(None).ok()?;
     let root = x.setup().roots.get(screen)?.root;
-    let monitors: Vec<Rect> = x
+    // A monitor has the name of its output, unless the user defined it.
+    let internal = |name: u32| {
+        x.get_atom_name(name)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| {
+                ConnectorName::new(String::from_utf8_lossy(&reply.name)).is_internal()
+            })
+    };
+    let monitors: Vec<Monitor> = x
         .randr_get_monitors(root, true)
         .ok()?
         .reply()
         .ok()?
         .monitors
         .iter()
-        .map(|m| Rect {
-            x: m.x.into(),
-            y: m.y.into(),
-            width: m.width.into(),
-            height: m.height.into(),
+        .map(|m| Monitor {
+            area: Rect {
+                x: m.x.into(),
+                y: m.y.into(),
+                width: m.width.into(),
+                height: m.height.into(),
+            },
+            internal: internal(m.name),
         })
         .collect();
     let pointer = x
@@ -118,7 +202,7 @@ pub fn opening() -> Option<Rect> {
         .ok()
         .and_then(|cookie| cookie.reply().ok())
         .map(|p| (p.root_x.into(), p.root_y.into()));
-    pick(&monitors, focused(&x, root), pointer)
+    Some((monitors, focused(&x, root), pointer))
 }
 
 /// The centre of the window that has the focus, as the window manager names it.

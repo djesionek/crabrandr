@@ -639,6 +639,7 @@ async fn a_window_that_would_grow_below_its_screen_is_moved_up() {
     let place = Place {
         monitor,
         scale: 1.5,
+        move_there: false,
     };
     for (top, moves) in [(100.0, false), (600.0, true)] {
         let program = application(
@@ -661,6 +662,40 @@ async fn a_window_that_would_grow_below_its_screen_is_moved_up() {
         } else {
             assert_eq!(to, [], "at {top}, {height} high");
         }
+    }
+}
+
+/// i3 opens it on the focused output, the panel behind the closed lid: once open it is moved
+/// to the middle of the monitor that can be seen, and otherwise left alone.
+#[tokio::test]
+async fn an_open_window_is_moved_off_the_panel_behind_a_closed_lid() {
+    let monitor = menu::Rect {
+        x: 1920,
+        y: 100,
+        width: 2560,
+        height: 1440,
+    };
+    for move_there in [false, true] {
+        let place = Place {
+            monitor,
+            scale: 1.5,
+            move_there,
+        };
+        let program = application(
+            Err("no session".to_owned()),
+            Arc::new(|| Ok(())),
+            None,
+            Some(place),
+        );
+        let (mut chooser, _) = program.boot();
+        let size = chooser.size() * place.scale;
+        let task = program.update(&mut chooser, Message::Opened);
+        let to = moved(task, Point::new(700.0, 300.0)).await;
+        let middle = Point::new(
+            1920.0 + ((2560.0 - size.width) / 2.0).floor(),
+            100.0 + ((1440.0 - size.height) / 2.0).floor(),
+        );
+        assert_eq!(to, if move_there { vec![middle] } else { vec![] });
     }
 }
 

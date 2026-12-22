@@ -48,10 +48,12 @@ fn main() -> ExitCode {
 
     // Read beside what follows: the popup's window is sized to the list.
     let ahead = popup.then(|| chooser::read_ahead(&session));
-    let screen = screen::opening();
     let result = match ahead {
-        Some(ahead) => chooser::run(session, factor, screen, ahead),
-        None => app::run(session, factor, screen.and_then(screen::size_of)),
+        Some(ahead) => {
+            let spot = chooser::spot(&session);
+            chooser::run(session, factor, spot, ahead)
+        }
+        None => app::run(session, factor, screen::opening().and_then(screen::size_of)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

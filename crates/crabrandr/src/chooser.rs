@@ -133,11 +133,30 @@ pub fn exec() -> anyhow::Error {
     anyhow::anyhow!("cannot start {}: {error}", program.display())
 }
 
+/// A chooser that was opened.
+#[derive(Debug)]
+pub struct Opened(oneshot::Receiver<()>);
+
+impl Opened {
+    /// A chooser whose end [`closed`](Self::closed) tells once the sender is used; a dropped
+    /// sender stands for any other end.
+    pub fn new(ended: oneshot::Receiver<()>) -> Self {
+        Self(ended)
+    }
+
+    /// Waits for its end. Whether the user ended it: closed it, or made a choice in it that
+    /// was carried out. `false` when it failed, was killed, or was closed for the next one.
+    /// Dropping the future loses nothing; not to be called again once it returned.
+    pub async fn closed(&mut self) -> bool {
+        (&mut self.0).await.is_ok()
+    }
+}
+
 /// Opens the chooser for the daemon. Behind a trait so that tests start no program.
 pub trait OpenChooser: Send + Sync + fmt::Debug {
     /// Opens the chooser without waiting for it. A chooser opened before that still runs
-    /// is closed: it lists a setup that is gone. `Err` says why none can be opened.
-    fn open(&self) -> Result<(), String>;
+    /// is closed: the setup changed since. `Err` says why none can be opened.
+    fn open(&self) -> Result<Opened, String>;
 }
 
 /// The chooser as a process of the daemon's session. Needs a tokio runtime, which reaps it.
@@ -218,7 +237,7 @@ impl SystemChooser {
 }
 
 impl OpenChooser for SystemChooser {
-    fn open(&self) -> Result<(), String> {
+    fn open(&self) -> Result<Opened, String> {
         let mut child = tokio::process::Command::from(self.command()?)
             .spawn()
             .map_err(|error| format!("cannot start {}: {error}", self.program.display()))?;
@@ -227,6 +246,7 @@ impl OpenChooser for SystemChooser {
             // Fails when that one is gone already.
             let _ = previous.send(());
         }
+        let (ended, end) = oneshot::channel();
         tokio::spawn(async move {
             tokio::select! {
                 // A dropped sender (the daemon is exiting) is no request to close.
@@ -241,7 +261,10 @@ impl OpenChooser for SystemChooser {
                         Ok(status) if !status.success() => {
                             tracing::warn!(%status, "the chooser failed");
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            // The daemon may not want to know any more.
+                            let _ = ended.send(());
+                        }
                         Err(error) => tracing::warn!(%error, "cannot wait for the chooser"),
                     }
                     return;
@@ -249,7 +272,7 @@ impl OpenChooser for SystemChooser {
             }
             let _ = child.wait().await;
         });
-        Ok(())
+        Ok(Opened::new(end))
     }
 }
 

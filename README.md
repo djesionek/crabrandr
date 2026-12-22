@@ -246,7 +246,9 @@ bindsym $mod+p exec --no-startup-id crabrandr chooser
 
 With `on_unknown_setup = "chooser"` (the default) the daemon also opens it for a set of
 monitors it has no profile for, and when a profile fails to apply. That needs `crabrandr-gui`
-beside `crabrandr` or on the daemon's `PATH`.
+beside `crabrandr` or on the daemon's `PATH`. A chooser you close, or choose in, is not opened
+again by itself for that setup until the setup got a layout. One that was still open when the
+monitors or the lid changed opens again the next time. `crabrandr chooser` always opens it.
 
 Under the systemd unit the daemon starts the popup with `systemd-run --user --scope`, so
 stopping or restarting the service leaves it, and an editor opened from it, running.
@@ -467,6 +469,18 @@ lines of the config that run one of these; some of them may only ask and can sta
 look into included files, and does not see a command run through a wrapper script elsewhere,
 after `cd` into `~/.screenlayout` (`cd ~/.screenlayout && ./desk.sh`), with `env -u` or
 `exec -a`, behind a leading redirection, or inside a quoted `"$(...)"`.
+
+### All screens go blank when the lid is closed while docked
+
+If the system does not go to sleep, this can be the screen locker, not crabrandr: some lock
+and blank every screen when the lid closes, the external ones too. `light-locker` does so with
+its `lock-on-lid` setting. To switch that off:
+
+```sh
+gsettings set apps.light-locker lock-on-lid false
+```
+
+Closing the lid then no longer locks the screen by itself: lock it yourself before you leave.
 
 ## Limitations
 

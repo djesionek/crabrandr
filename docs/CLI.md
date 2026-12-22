@@ -372,7 +372,7 @@ messages are the popup's; if it cannot be started, the command exits with 1 and 
 It prints nothing of its own, so `--json` changes nothing.
 
 With `on_unknown_setup = "chooser"` the daemon opens the same popup by itself (SPEC
-R-DMN-2).
+R-DMN-2), but not again for a setup whose popup you closed: this command always opens it.
 
 ## `pause` and `resume`
 
