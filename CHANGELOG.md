@@ -22,6 +22,11 @@ is applied.
 - The editor has a new look: the settings of the selected output in a sidebar, messages in one
   place, a bar with Apply, or the countdown of a trial, that always stays in view, and the
   profile in use as the title; in light and dark (SPEC §4.6, #230).
+- The chooser, the profile list, the script dialogs and the message boxes have the same look.
+  The chooser shows each entry with a drawing of the arrangement it results in, and its window
+  is as large as its content. In the editor, Keep is the button that stands out during a trial,
+  the "Primary" mark stays inside its output, the daemon's state follows a daemon that starts
+  or stops, and the "Off: …" note is gone (R-CHO-2, #231).
 - The GUI's scale follows `Xft.dpi`, else 1, and never the screen's millimetres; `gui_scale` in
   `config.toml` and `crabrandr-gui --scale` override it (R-GUI-7, #220).
 

@@ -263,6 +263,7 @@ impl Panel {
                     checkbox(self.replace)
                         .label(format!("Replace the layout of `{profile}`"))
                         .text_size(style::BODY)
+                        .style(style::check)
                         .on_toggle_maybe(free.then_some(Message::Replace)),
                 );
         }

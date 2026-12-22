@@ -248,13 +248,13 @@ async fn the_list_marks_the_profile_of_the_current_setup_and_shows_unbound_layou
     );
     assert_eq!(listing.layouts, ["imported"]);
     assert_eq!(listing.notices, ["cannot read the profile file bad.toml"]);
-    let labels: Vec<String> = listing.profiles.iter().map(Row::label).collect();
+    let marks: Vec<_> = listing.profiles.iter().map(Row::setup_note).collect();
     assert_eq!(
-        labels,
+        marks,
         [
-            "away",
-            "desk (current setup too, not the one used)",
-            "▶ work (matches the current setup)"
+            None,
+            Some("current setup too, not the one used"),
+            Some("matches the current setup")
         ]
     );
 }
@@ -449,19 +449,33 @@ async fn the_rows_say_what_keeping_replaces() {
     w.add("travel", Fingerprint::new("elsewhere"), 100);
     w.open().await;
 
-    let texts: Vec<String> = w
-        .listing()
+    let listing = w.listing();
+    let notes: Vec<(&str, Option<String>)> = listing
         .profiles
         .iter()
-        .map(|row| w.app.profiles().row_text(row))
+        .map(|row| (row.name.as_str(), w.app.profiles().row_note(row)))
         .collect();
     assert_eq!(
-        texts,
+        notes,
         [
-            "▶ desk (matches the current setup)",
-            "travel (keeping it replaces the profile `desk`)"
+            ("desk", Some("matches the current setup".to_owned())),
+            (
+                "travel",
+                Some("keeping it replaces the profile `desk`".to_owned())
+            ),
         ]
     );
+    // The list shows each name with its note.
+    let shown = Shown::of(&w.app, WINDOW);
+    for text in [
+        "desk",
+        "In use",
+        "matches the current setup",
+        "travel",
+        "keeping it replaces the profile `desk`",
+    ] {
+        assert!(shown.has(text), "{text:?} in {:?}", shown.texts());
+    }
 }
 
 #[tokio::test]
@@ -618,23 +632,51 @@ async fn the_buttons_of_the_window_reach_the_list() {
     assert!(w.app.listing());
     w.run(Effect::List).await;
 
-    // Back, then the list's column, its scrollable, the column in it, the first row.
-    let entry = [1, 0, 0, 0];
-    let path = |button| [&entry[..], &[button]].concat();
-    click(&mut w.app, &path(2));
+    click_text(&mut w.app, "Rename");
     assert!(matches!(
         w.app.profiles().prompt(),
         Some(Prompt::Rename { .. })
     ));
-    click(&mut w.app, &path(3));
+    click_text(&mut w.app, "Duplicate");
     assert!(matches!(
         w.app.profiles().prompt(),
         Some(Prompt::Duplicate { .. })
     ));
-    click(&mut w.app, &path(4));
+    click_text(&mut w.app, "Delete");
     assert!(matches!(w.app.profiles().prompt(), Some(Prompt::Delete(_))));
-    click(&mut w.app, &path(1));
+    click_text(&mut w.app, "Apply");
     assert!(matches!(w.app.trial(), super::super::Trial::Starting));
-    click(&mut w.app, &[0]);
+    click_text(&mut w.app, "Back to the editor");
     assert!(!w.app.listing());
+}
+
+#[tokio::test]
+async fn in_the_list_apply_stands_out_and_delete_is_apart_at_every_size() {
+    let mut w = Window::new().await;
+    w.add("desk", w.setup(), 0);
+    let long = "a-profile-with-a-very-long-name-".repeat(4);
+    w.add(&long, Fingerprint::new("elsewhere"), 100);
+    w.open().await;
+    let fill = |label| super::arrangement::fill_of(&w.app, label);
+    assert_ne!(fill("Rename"), fill("Apply"));
+    for size in [
+        WINDOW,
+        iced::Size::new(640.0, 480.0),
+        iced::Size::new(427.0, 320.0),
+    ] {
+        let shown = Shown::of(&w.app, size);
+        let buttons = ["Apply", "Rename", "Duplicate", "Delete"].map(|label| shown.text(label));
+        for button in buttons {
+            assert!(
+                button.width > 10.0 && button.x + button.width <= size.width,
+                "{size:?}"
+            );
+        }
+        let [_, rename, duplicate, delete] = buttons;
+        let between = |a: Rectangle, b: Rectangle| b.x - (a.x + a.width);
+        assert!(
+            between(duplicate, delete) > between(rename, duplicate) + style::PAD,
+            "{size:?}: {buttons:?}"
+        );
+    }
 }

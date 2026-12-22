@@ -5,18 +5,28 @@
 //! else applies, saves or starts anything. A chosen layout is applied through the
 //! [`Session`] with saving asked for, as the CLI does (R-CHO-4, R-PROF-7).
 //!
+//! # The size of the window
+//!
+//! The window is as large as what it shows ([`Chooser::size`]). The list is therefore read
+//! before the window opens, on a thread of its own; only one that takes longer than
+//! [`LIST_WAIT`] lets the window open without it, to be resized once it arrives.
+//!
 //! # Floating and centred under i3
 //!
 //! i3 floats a window whose size hints give the same minimum and maximum size, and centres a
 //! floating window that asks for no position. [`window_settings`] asks for exactly that, so
 //! no i3 configuration is needed.
 
-use std::{process::Stdio, sync::Arc};
+use std::{
+    process::Stdio,
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
 
 use anyhow::Context;
 use crabrandr::{cli::Current, client::ApplyOutcome, engine::LayoutSource};
 use crabrandr_core::{
-    model::Fingerprint,
+    model::{Fingerprint, Layout},
     preset::{Preset, generate, generate_all},
     store::ProfileStore,
 };
@@ -26,15 +36,46 @@ use iced::{
     keyboard::{self, Key as Pressed, key::Named},
     system,
     theme::Mode as Appearance,
-    widget::{Column, column, container, text},
+    widget::{Column, Space, canvas, column, container, row, scrollable, text},
     window,
 };
 
-use crate::{app::theme_of, repaint, screen, session::Session};
+use crate::{
+    app::theme_of,
+    geometry::Rect,
+    repaint, screen,
+    session::Session,
+    style::{self, Tone},
+};
 
-/// The rows shown at once. The window cannot be resized, so a longer list scrolls with the
-/// selection.
+/// The most rows shown at once. A longer list scrolls with the selection.
 const ROWS: usize = 10;
+
+/// The rows a short screen has to have room for, else the popup is drawn smaller.
+const LEAST_ROWS: usize = 3;
+
+/// The height kept free for messages, which may arrive once the window is open: where the
+/// screen is short of it, fewer rows are shown.
+const MESSAGE_ROOM: f32 = 120.0;
+
+/// The width of the window, in logical pixels.
+const WIDTH: f32 = 420.0;
+/// Its height while there is no list to fit it to.
+const UNLISTED: f32 = 420.0;
+/// The height of a row of the list.
+const ROW: f32 = 38.0;
+/// The height of a line beside the rows: what is said of the list, and the key hint.
+const LINE: f32 = 20.0;
+/// The room for a row's drawing.
+const TILES: Size = Size::new(56.0, 28.0);
+/// The most room the errors, notices and warnings take; more of them scroll.
+const MESSAGES: f32 = 200.0;
+/// The height of a line of a message, and how many characters are taken to go on it: an
+/// estimate, on the low side, as a message that turns out longer scrolls.
+const MESSAGE_LINE: f32 = 17.0;
+const MESSAGE_CHARS: usize = 50;
+/// How long the window waits for the list before it opens without it.
+const LIST_WAIT: Duration = Duration::from_millis(200);
 
 /// One entry of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,10 +104,33 @@ impl Item {
     }
 }
 
+/// What a layout covers: the part of the screen of each enabled output.
+pub type Drawing = Vec<Rect>;
+
+fn drawing(layout: &Layout) -> Drawing {
+    layout
+        .outputs
+        .values()
+        .filter_map(|config| config.settings())
+        .map(|settings| {
+            let (w, h) = settings.footprint();
+            Rect {
+                x: settings.position.x.into(),
+                y: settings.position.y.into(),
+                w,
+                h,
+            }
+        })
+        .collect()
+}
+
 /// What there is to choose from, and what the user should know about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choices {
     pub items: Vec<Item>,
+    /// The arrangement each entry results in, in the order of `items`; empty where none is
+    /// known.
+    pub drawings: Vec<Drawing>,
     pub notices: Vec<String>,
     /// The setup the list was made for.
     pub setup: Fingerprint,
@@ -91,25 +155,31 @@ pub fn choices(session: &Session) -> anyhow::Result<Choices> {
     let fingerprint = &current.fingerprint.fingerprint;
     let found = store.match_setup(profiles.items.iter().map(|s| &s.value), fingerprint);
     let preferred = found.profile.map(|profile| profile.name.as_str());
-    let mut names: Vec<&str> = profiles
+    let mut matching: Vec<_> = profiles
         .items
         .iter()
-        .filter(|stored| stored.value.fingerprint == *fingerprint)
-        .map(|stored| stored.value.name.as_str())
+        .map(|stored| &stored.value)
+        .filter(|profile| profile.fingerprint == *fingerprint)
         .collect();
     // Enter takes the first entry: it must not undo the user's choice.
-    names.sort_by_key(|name| Some(*name) != preferred);
-    let mut items: Vec<Item> = names
+    matching.sort_by_key(|profile| Some(profile.name.as_str()) != preferred);
+    let (mut items, mut drawings): (Vec<Item>, Vec<Drawing>) = matching
         .into_iter()
-        .map(|name| Item::Profile(name.to_owned()))
-        .collect();
-    items.extend(
-        generate_all(&current.preset_monitors(), (session.lid)())
-            .into_iter()
-            .filter(|(_, layout)| layout.is_ok())
-            .map(|(preset, _)| Item::Preset(preset)),
-    );
+        .map(|profile| {
+            (
+                Item::Profile(profile.name.clone()),
+                drawing(&profile.layout),
+            )
+        })
+        .unzip();
+    for (preset, layout) in generate_all(&current.preset_monitors(), (session.lid)()) {
+        if let Ok(layout) = layout {
+            items.push(Item::Preset(preset));
+            drawings.push(drawing(&layout));
+        }
+    }
     items.push(Item::Editor);
+    drawings.push(Drawing::new());
     let notices = profiles
         .problems
         .iter()
@@ -118,6 +188,7 @@ pub fn choices(session: &Session) -> anyhow::Result<Choices> {
         .collect();
     Ok(Choices {
         items,
+        drawings,
         notices,
         setup: current.fingerprint.fingerprint,
     })
@@ -230,6 +301,15 @@ enum Phase {
     Done(Vec<String>),
 }
 
+/// One row of the list as the window shows it.
+struct Entry<'a> {
+    /// The number key that selects it.
+    number: Option<usize>,
+    label: String,
+    selected: bool,
+    drawing: &'a [Rect],
+}
+
 /// The text of the window, from top to bottom.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Screen {
@@ -253,6 +333,9 @@ impl Screen {
 pub struct Chooser {
     phase: Phase,
     items: Vec<Item>,
+    drawings: Vec<Drawing>,
+    /// The most height the screen has room for.
+    room: f32,
     /// The setup the list was made for; none before it, or when it could not be read.
     setup: Option<Fingerprint>,
     /// None when a number typed during the listing has no entry: Enter takes nothing.
@@ -270,6 +353,8 @@ impl Default for Chooser {
         Self {
             phase: Phase::Listing,
             items: Vec::new(),
+            drawings: Vec::new(),
+            room: f32::INFINITY,
             setup: None,
             selected: Some(0),
             queued: Vec::new(),
@@ -297,12 +382,14 @@ impl Chooser {
                 match listed {
                     Ok(choices) => {
                         self.items = choices.items;
+                        self.drawings = choices.drawings;
                         self.notices = choices.notices;
                         self.setup = Some(choices.setup);
                     }
                     // Without a list the editor is still on offer.
                     Err(error) => {
                         self.items = vec![Item::Editor];
+                        self.drawings.clear();
                         self.error = Some(error);
                     }
                 }
@@ -388,6 +475,31 @@ impl Chooser {
         theme_of(self.appearance)
     }
 
+    /// The rows of the list that are shown; none before there is a list to choose from.
+    fn rows(&self) -> impl Iterator<Item = Entry<'_>> {
+        let choosing = matches!(self.phase, Phase::Choosing | Phase::Busy);
+        let shown = self.shown_rows();
+        let first = first_row(self.selected.unwrap_or(0), self.items.len(), shown);
+        self.items
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(if choosing { shown } else { 0 })
+            .map(|(index, item)| Entry {
+                number: (index < 9).then_some(index + 1),
+                label: item.label(),
+                selected: Some(index) == self.selected,
+                drawing: self.drawings.get(index).map_or(&[], Vec::as_slice),
+            })
+    }
+
+    /// The rows the screen has room for beside [`MESSAGE_ROOM`], between one and [`ROWS`].
+    fn shown_rows(&self) -> usize {
+        let free = self.room - 2.0 * style::PAD - MESSAGE_ROOM;
+        // The cast saturates: an unknown screen has room for any number.
+        ((free / (ROW + style::TIGHT)) as usize).clamp(1, ROWS)
+    }
+
     /// What the window shows.
     pub fn screen(&self) -> Screen {
         let mut screen = Screen::default();
@@ -404,21 +516,11 @@ impl Chooser {
                 if self.phase == Phase::Busy {
                     screen.head.push("Applying…".to_owned());
                 }
-                let first = first_row(self.selected.unwrap_or(0), self.items.len());
-                for (index, item) in self.items.iter().enumerate().skip(first).take(ROWS) {
-                    let mark = if Some(index) == self.selected {
-                        '▶'
-                    } else {
-                        ' '
-                    };
-                    let number = match index {
-                        0..9 => (index + 1).to_string(),
-                        _ => " ".to_owned(),
-                    };
-                    screen
-                        .head
-                        .push(format!("{mark} {number}  {}", item.label()));
-                }
+                screen.head.extend(self.rows().map(|entry| {
+                    let mark = if entry.selected { '▶' } else { ' ' };
+                    let number = entry.number.map_or(" ".to_owned(), |n| n.to_string());
+                    format!("{mark} {number}  {}", entry.label)
+                }));
                 screen.body.extend(self.error.iter().cloned());
                 screen.body.extend(self.notices.iter().cloned());
             }
@@ -426,22 +528,73 @@ impl Chooser {
         screen
     }
 
+    /// How a message of the body is marked.
+    fn tone(&self, index: usize) -> Tone {
+        match self.phase {
+            Phase::Choosing | Phase::Busy if index == 0 && self.error.is_some() => Tone::Error,
+            _ => Tone::Warning,
+        }
+    }
+
+    /// The size of the window: as large as what it shows, and not larger than the screen
+    /// has room for.
+    pub fn size(&self) -> Size {
+        if self.phase == Phase::Listing {
+            return Size::new(WIDTH, UNLISTED.min(self.room));
+        }
+        let body = self.screen().body;
+        let rows = self.rows().count();
+        // Above the rows: what is said of a list not there yet, or of warnings.
+        let lines = 2 * usize::from(matches!(self.phase, Phase::Done(_)));
+        let messages = if body.is_empty() {
+            0.0
+        } else {
+            let height: f32 = body.iter().map(|message| message_height(message)).sum();
+            (height + style::TIGHT * body.len() as f32).min(MESSAGES)
+        };
+        // The room for the messages is there also when it is empty, with its spacing.
+        let height = 2.0 * style::PAD
+            + rows as f32 * ROW
+            + lines as f32 * LINE
+            + messages
+            + style::TIGHT * (rows + lines) as f32;
+        Size::new(WIDTH, height.ceil().min(self.room))
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let Screen { head, body, foot } = self.screen();
         // One line each, however long, so that their height is known.
-        let fixed = |line: String| text(line).wrapping(text::Wrapping::None).into();
-        // The body takes what head and foot leave, and is cut off there.
-        let body =
-            container(Column::with_children(body.into_iter().map(|l| text(l).into())).spacing(6))
+        let fixed = |line: String| {
+            container(text(line).size(style::BODY).wrapping(text::Wrapping::None))
+                .height(LINE)
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .clip(true);
+                .clip(true)
+                .into()
+        };
+        let busy = self.phase == Phase::Busy;
+        let rows: Vec<Element<'_, Message>> =
+            self.rows().map(|entry| row_of(entry, busy)).collect();
+        // With rows, what heads them is said in the selected one.
+        let head = if rows.is_empty() { head } else { Vec::new() };
+        let messages = body.into_iter().enumerate().map(|(index, message)| {
+            container(text(message).size(style::SMALL).width(Length::Fill))
+                .padding([4.0, style::GAP])
+                .width(Length::Fill)
+                .style(style::message(self.tone(index)))
+                .into()
+        });
+        // The body takes what head and foot leave, and scrolls there.
+        let body = scrollable(Column::with_children(messages).spacing(style::TIGHT))
+            .style(style::scroll)
+            .width(Length::Fill)
+            .height(Length::Fill);
         let column = column(head.into_iter().map(fixed))
+            .extend(rows)
             .push(body)
             .extend(foot.into_iter().map(fixed))
-            .spacing(6);
+            .spacing(style::TIGHT);
         let content = container(column)
-            .padding(16)
+            .padding(style::PAD)
             .width(Length::Fill)
             .height(Length::Fill);
         // An accent reaches above its line box, where the renderer would not erase it.
@@ -457,11 +610,134 @@ impl Chooser {
     }
 }
 
-/// The first of the [`ROWS`] rows shown, so that `selected` is among them.
-fn first_row(selected: usize, len: usize) -> usize {
+/// The height a message is taken to need.
+fn message_height(message: &str) -> f32 {
+    let lines: usize = message
+        .split('\n')
+        .map(|line| line.chars().count().div_ceil(MESSAGE_CHARS).max(1))
+        .sum();
+    lines as f32 * MESSAGE_LINE + 8.0
+}
+
+/// A row: the number key, the name and the drawing of the arrangement.
+fn row_of<'a>(entry: Entry<'a>, busy: bool) -> Element<'a, Message> {
+    let Entry {
+        number,
+        label,
+        selected,
+        drawing,
+    } = entry;
+    let number = text(number.map_or(String::new(), |n| n.to_string()))
+        .size(style::BODY)
+        .width(14);
+    let number = if selected {
+        number
+    } else {
+        number.style(style::muted)
+    };
+    let name = container(
+        text(label)
+            .size(style::BODY)
+            .font(if selected {
+                style::BOLD
+            } else {
+                iced::Font::DEFAULT
+            })
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Length::Fill)
+    .clip(true);
+    let end: Element<'a, Message> = if busy && selected {
+        text("Applying…").size(style::SMALL).into()
+    } else if drawing.is_empty() {
+        Space::new().width(TILES.width).into()
+    } else {
+        canvas(Tiles { drawing, selected })
+            .width(TILES.width)
+            .height(TILES.height)
+            .into()
+    };
+    container(
+        row![number, name, end]
+            .spacing(style::GAP)
+            .align_y(iced::Center),
+    )
+    .padding([0.0, style::GAP])
+    .height(ROW)
+    .width(Length::Fill)
+    .align_y(iced::Center)
+    .style(style::entry(selected))
+    .into()
+}
+
+/// The small drawing of an arrangement.
+struct Tiles<'a> {
+    drawing: &'a [Rect],
+    selected: bool,
+}
+
+/// The outputs of `drawing` in a room of `size`, as large as fits, in the middle. One that
+/// covers the same as another before it, as in a mirror, is drawn a little inside it, so
+/// that both are seen.
+fn tiles(drawing: &[Rect], size: Size) -> Vec<iced::Rectangle> {
+    let x = drawing.iter().map(|r| r.x).min().unwrap_or(0);
+    let y = drawing.iter().map(|r| r.y).min().unwrap_or(0);
+    let across = drawing.iter().map(|r| r.right() - x).max().unwrap_or(1) as f32;
+    let down = drawing.iter().map(|r| r.bottom() - y).max().unwrap_or(1) as f32;
+    let scale = ((size.width - 2.0) / across.max(1.0)).min((size.height - 2.0) / down.max(1.0));
+    let left = (size.width - across * scale) / 2.0;
+    let top = (size.height - down * scale) / 2.0;
+    drawing
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let below = drawing[..i].iter().filter(|other| *other == r).count();
+            let inset = 3.5 * below as f32;
+            iced::Rectangle {
+                x: left + (r.x - x) as f32 * scale + inset,
+                y: top + (r.y - y) as f32 * scale + inset,
+                width: (r.w as f32 * scale - 2.0 * inset).max(1.0),
+                height: (r.h as f32 * scale - 2.0 * inset).max(1.0),
+            }
+        })
+        .collect()
+}
+
+impl canvas::Program<Message> for Tiles<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        theme: &Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let colors = style::of(theme);
+        let (fill, line) = if self.selected {
+            (colors.accent_hover, colors.on_accent)
+        } else {
+            (colors.output, colors.output_line)
+        };
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        for tile in tiles(self.drawing, bounds.size()) {
+            let path = canvas::Path::rounded_rectangle(tile.position(), tile.size(), 2.0.into());
+            frame.fill(&path, fill);
+            frame.stroke(
+                &path,
+                canvas::Stroke::default().with_color(line).with_width(1.5),
+            );
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+/// The first of the `shown` rows, so that `selected` is among them.
+fn first_row(selected: usize, len: usize, shown: usize) -> usize {
     selected
-        .saturating_sub(ROWS - 1)
-        .min(len.saturating_sub(ROWS))
+        .saturating_sub(shown - 1)
+        .min(len.saturating_sub(shown))
 }
 
 /// Starts the editor, which is this program without arguments, as a process of its own:
@@ -536,21 +812,93 @@ fn perform(
     }
 }
 
-/// The state at the start, and what is asked for at once.
-fn boot(session: &Result<Arc<Session>, String>) -> (Chooser, Task<Message>) {
-    let appearance = system::theme().map(Message::AppearanceChanged);
-    let listed = match session {
-        Ok(session) => Task::perform(blocking(Arc::clone(session), choices), Message::Listed),
-        Err(error) => Task::done(Message::Listed(Err(error.clone()))),
+/// The list, read on a thread of its own, which nothing waits for when the window closes.
+type Reading = mpsc::Receiver<Result<Choices, String>>;
+
+/// The list being read since before the window: see [`read_ahead`].
+pub struct Ahead(Option<Reading>);
+
+/// Starts to read the list, so that it is there when the window is to be sized: whatever
+/// else the start of the program waits for runs beside it.
+pub fn read_ahead(session: &Result<Arc<Session>, String>) -> Ahead {
+    Ahead(session.as_ref().ok().map(|session| {
+        let session = Arc::clone(session);
+        let (done, reading) = mpsc::channel();
+        std::thread::spawn(move || {
+            // A window that has gone no longer listens.
+            let _ = done.send(choices(&session).map_err(|error| format!("{error:#}")));
+        });
+        reading
+    }))
+}
+
+/// The popup as far as it is known before its window opens: with the list, unless reading it
+/// takes longer than `wait` from now; then with what will bring it.
+fn read_first(
+    session: &Result<Arc<Session>, String>,
+    ahead: Ahead,
+    wait: Duration,
+) -> (Chooser, Option<Reading>) {
+    let mut chooser = Chooser::default();
+    let listed = match (ahead.0, session) {
+        (_, Err(error)) => Err(error.clone()),
+        (Some(reading), Ok(_)) => match reading.recv_timeout(wait) {
+            Ok(listed) => listed,
+            Err(mpsc::RecvTimeoutError::Timeout) => return (chooser, Some(reading)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("the task failed".to_owned()),
+        },
+        (None, Ok(_)) => return (chooser, None),
     };
-    (Chooser::default(), Task::batch([appearance, listed]))
+    chooser.update(Message::Listed(listed));
+    (chooser, None)
+}
+
+/// What the window starts with.
+type Start = (Chooser, Option<Reading>);
+
+/// The state at the start, and what is asked for at once. Without a `start` read before, the
+/// list is asked for now.
+fn boot(session: &Result<Arc<Session>, String>, start: Option<Start>) -> (Chooser, Task<Message>) {
+    let appearance = system::theme().map(Message::AppearanceChanged);
+    let (chooser, listed) = match start {
+        Some((chooser, None)) => (chooser, Task::none()),
+        Some((chooser, Some(reading))) => {
+            let listed = Task::perform(detached(move || reading.recv()), |read| {
+                Message::Listed(match read {
+                    Some(Ok(listed)) => listed,
+                    _ => Err("the task failed".to_owned()),
+                })
+            });
+            (chooser, listed)
+        }
+        None => {
+            let listed = match session {
+                Ok(session) => {
+                    Task::perform(blocking(Arc::clone(session), choices), Message::Listed)
+                }
+                Err(error) => Task::done(Message::Listed(Err(error.clone()))),
+            };
+            (Chooser::default(), listed)
+        }
+    };
+    (chooser, Task::batch([appearance, listed]))
+}
+
+/// Makes the window of `size` logical pixels, which it was not opened with.
+fn resize(size: Size) -> Task<Message> {
+    window::oldest().and_then(move |id| {
+        Task::batch([
+            window::set_min_size(id, Some(size)),
+            window::set_max_size(id, Some(size)),
+            window::resize(id, size),
+        ])
+    })
 }
 
 /// The window of the popup: small, of a fixed size and with no position of its own, which
 /// makes i3 float and centre it (see the module documentation). A request to close arrives
 /// as a message, so that it can wait for an apply.
-pub fn window_settings() -> window::Settings {
-    let size = Size::new(420.0, 420.0);
+pub fn window_settings(size: Size) -> window::Settings {
     window::Settings {
         size,
         min_size: Some(size),
@@ -569,8 +917,8 @@ pub fn window_settings() -> window::Settings {
 /// [`window_settings`] for drawing at `scale` (R-GUI-7). iced multiplies the size by the scale
 /// itself but passes the limits on as they are, and a window of a fixed size would stay
 /// at the unscaled one and cut the popup off.
-fn window_settings_at(scale: f32) -> window::Settings {
-    let settings = window_settings();
+fn window_settings_at(size: Size, scale: f32) -> window::Settings {
+    let settings = window_settings(size);
     window::Settings {
         min_size: settings.min_size.map(|size| size * scale),
         max_size: settings.max_size.map(|size| size * scale),
@@ -582,19 +930,40 @@ fn window_settings_at(scale: f32) -> window::Settings {
 fn application(
     session: Result<Arc<Session>, String>,
     editor: Editor,
+    start: Option<Start>,
 ) -> Application<impl Program<State = Chooser, Message = Message, Theme = Theme>> {
     let booted = session.clone();
+    let size = start
+        .as_ref()
+        .map_or_else(|| Chooser::default().size(), |(chooser, _)| chooser.size());
+    let start = Mutex::new(start);
+    // The size the window has, to tell when what it shows asks for another.
+    let shown = Mutex::new(size);
     iced::application(
-        move || boot(&booted),
+        move || {
+            boot(
+                &booted,
+                start.lock().ok().and_then(|mut start| start.take()),
+            )
+        },
         move |chooser: &mut Chooser, message| {
             let effect = chooser.update(message);
-            perform(effect, chooser.setup.clone(), &session, &editor)
+            let task = perform(effect, chooser.setup.clone(), &session, &editor);
+            let size = chooser.size();
+            match shown.lock() {
+                Ok(mut shown) if *shown != size => {
+                    *shown = size;
+                    Task::batch([resize(size), task])
+                }
+                _ => task,
+            }
         },
         Chooser::view,
     )
     .title("crabrandr chooser")
-    .window(window_settings())
+    .window(window_settings(size))
     .theme(Chooser::theme)
+    .style(|_, theme| style::window(theme))
     .subscription(Chooser::subscription)
 }
 
@@ -602,29 +971,58 @@ fn application(
 fn scaled(
     session: Result<Arc<Session>, String>,
     editor: Editor,
+    start: Option<Start>,
     scale: f32,
 ) -> Application<impl Program<State = Chooser, Message = Message, Theme = Theme>> {
-    application(session, editor)
-        .window(window_settings_at(scale))
+    let size = start
+        .as_ref()
+        .map_or_else(|| Chooser::default().size(), |(chooser, _)| chooser.size());
+    application(session, editor, start)
+        .window(window_settings_at(size, scale))
         .scale_factor(move |_| scale)
 }
 
-/// The scale the popup is drawn at on `screen`: `scale`, or less where it would be larger
-/// than the screen.
-fn fitted(screen: Option<(u32, u32)>, scale: f32) -> f32 {
-    screen::fixed(screen, window_settings().size, scale)
+/// The scale the popup is drawn at on `screen`: `scale`, or less where a window of `size`
+/// would be larger than the screen.
+fn fitted(screen: Option<(u32, u32)>, size: Size, scale: f32) -> f32 {
+    screen::fixed(screen, size, scale)
+}
+
+/// The height of a popup with `rows` rows and [`MESSAGE_ROOM`] below them.
+fn with_messages(rows: usize) -> Size {
+    let rows = rows as f32 * (ROW + style::TIGHT);
+    Size::new(WIDTH, 2.0 * style::PAD + rows + MESSAGE_ROOM)
+}
+
+/// The scale of a popup that starts as `start`, and `start` held to the room the screen has
+/// for it at that scale. The popup gives up rows before the scale does.
+fn fit(screen: Option<(u32, u32)>, mut start: Start, scale: f32) -> (Start, f32) {
+    // Without the list yet, any number of rows may follow.
+    let rows = if start.1.is_some() {
+        LEAST_ROWS
+    } else {
+        start.0.items.len().min(LEAST_ROWS)
+    };
+    let scale = fitted(screen, with_messages(rows), scale);
+    if let Some(screen) = screen {
+        start.0.room = screen::room(screen).1 / scale;
+    }
+    (start, scale)
 }
 
 /// Opens the popup, drawn at `scale` or as much of it as `screen` (the size in pixels of
 /// the monitor it opens on) has room for, and runs until it closes. The editor it starts
-/// gets `scale` and finds its own room.
+/// gets `scale` and finds its own room. `ahead` is from [`read_ahead`].
 pub fn run(
     session: Result<Arc<Session>, String>,
     scale: f64,
     screen: Option<(u32, u32)>,
+    ahead: Ahead,
 ) -> iced::Result {
     let editor: Editor = Arc::new(move || start_editor(scale));
-    scaled(session, editor, fitted(screen, scale as f32)).run()
+    let start = read_first(&session, ahead, LIST_WAIT);
+    let (start, drawn) = fit(screen, start, scale as f32);
+    scaled(session, editor, Some(start), drawn).run()
 }
 
 #[cfg(test)]

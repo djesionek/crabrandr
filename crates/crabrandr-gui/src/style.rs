@@ -7,7 +7,10 @@
 
 use iced::{
     Background, Border, Color, Font, Theme, border, font,
-    widget::{button, container, overlay::menu, pick_list, scrollable, text, text_input, toggler},
+    widget::{
+        button, checkbox, container, overlay::menu, pick_list, scrollable, text, text_input,
+        toggler,
+    },
 };
 
 /// The space around a bar's or panel's content.
@@ -220,6 +223,13 @@ impl Palette {
             ("mark of a warning", self.warning, self.warning_tint),
             ("mark of an error", self.danger, self.danger_tint),
             ("reason on a panel", self.warning, self.surface),
+            ("hint on a panel", self.muted, self.surface),
+            ("button that removes", self.danger, self.surface),
+            (
+                "button that removes, under the pointer",
+                self.text,
+                self.danger_tint,
+            ),
         ]
     }
 
@@ -277,6 +287,36 @@ pub fn trial(theme: &Theme) -> container::Style {
     container::Style {
         text_color: Some(colors.text),
         ..container::background(colors.tint)
+    }
+}
+
+/// A row of the chooser.
+pub fn entry(selected: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let colors = of(theme);
+        let (fill, text, line) = if selected {
+            (colors.accent_fill, colors.on_accent, colors.accent_fill)
+        } else {
+            (colors.surface, colors.text, colors.line)
+        };
+        container::Style {
+            text_color: Some(text),
+            border: outlined(line),
+            ..container::background(fill)
+        }
+    }
+}
+
+/// One thing of a list, or a box above the window; `marked` for the one that stands out.
+pub fn panel(marked: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let colors = of(theme);
+        let line = if marked { colors.accent } else { colors.line };
+        container::Style {
+            text_color: Some(colors.text),
+            border: outlined(line),
+            ..container::background(colors.surface)
+        }
     }
 }
 
@@ -358,6 +398,43 @@ pub fn primary(theme: &Theme, status: button::Status) -> button::Style {
         button::Status::Disabled => return secondary(theme, status),
     };
     filled(fill, colors.on_accent, outlined(fill))
+}
+
+/// A button that removes something for good.
+pub fn destructive(theme: &Theme, status: button::Status) -> button::Style {
+    let colors = of(theme);
+    let (fill, text) = match status {
+        button::Status::Active => (colors.surface, colors.danger),
+        button::Status::Hovered | button::Status::Pressed => (colors.danger_tint, colors.text),
+        button::Status::Disabled => return secondary(theme, status),
+    };
+    filled(fill, text, outlined(colors.line))
+}
+
+/// A box to tick.
+pub fn check(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let colors = of(theme);
+    let (ticked, disabled) = match status {
+        checkbox::Status::Active { is_checked } | checkbox::Status::Hovered { is_checked } => {
+            (is_checked, false)
+        }
+        checkbox::Status::Disabled { is_checked } => (is_checked, true),
+    };
+    let (fill, line, label) = match (disabled, ticked) {
+        (true, _) => (colors.control, colors.control_line, colors.muted),
+        (false, true) => (colors.accent_fill, colors.accent_fill, colors.text),
+        (false, false) => (colors.window, colors.muted, colors.text),
+    };
+    checkbox::Style {
+        background: fill.into(),
+        icon_color: if disabled {
+            colors.muted
+        } else {
+            colors.on_accent
+        },
+        border: border::rounded(TIGHT).width(1).color(line),
+        text_color: Some(label),
+    }
 }
 
 /// One of several of which one is selected.

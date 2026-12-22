@@ -183,7 +183,7 @@ async fn an_import_from_the_window_shows_the_parser_warnings() {
     w.press_text("Import script…").await;
     assert_eq!(w.app.scripts().kind(), Some(Kind::Import));
     assert_eq!(w.app.scripts().folder(), w.folder());
-    w.press(&[3, 0, 0]).await;
+    w.press(&[3, 0, 0, 0, 0]).await;
     assert_eq!(w.app.scripts().path(), "desk.sh");
     w.press(&ACCEPT).await;
 
@@ -617,7 +617,7 @@ async fn a_long_list_is_cut_and_says_by_how_much() {
     let notes = w.app.scripts().list_notes();
     assert_eq!(notes, ["2 more not shown: type the path."]);
     // After the 500th script comes the note, a line of text lower than a button.
-    let script = bounds_of(&w.app, &[3, 0, 499]);
-    let after = bounds_of(&w.app, &[3, 0, 500]);
+    let script = bounds_of(&w.app, &[3, 0, 0, 0, 499]);
+    let after = bounds_of(&w.app, &[3, 0, 0, 0, 500]);
     assert!(after.height < script.height, "{after:?} {script:?}");
 }

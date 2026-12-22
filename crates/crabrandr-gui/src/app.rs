@@ -74,6 +74,7 @@ use iced::{
 
 use crate::{
     chooser::{blocking, detached},
+    daemon,
     editor::{self, Dropped, Edit, Editor, Followed, Input, Monitor},
     follow, profiles, repaint, saving, screen, scripts,
     session::{Mode, Session},
@@ -954,14 +955,13 @@ impl App {
         theme_of(self.appearance)
     }
 
-    /// What the chip in the top bar says. The daemon is looked for once, so it says when: one
-    /// may start or stop later, and every apply looks again. Why it cannot be told is one of
-    /// the [`App::messages`].
+    /// What the chip in the top bar says: the daemon as last looked for, which is while the
+    /// window is open ([`daemon`]). Why it cannot be told is one of the [`App::messages`].
     pub fn daemon_line(&self) -> (Tone, &'static str) {
         match &self.connection {
             Connection::Checking => (Tone::Info, "Looking for the daemon…"),
-            Connection::Ready(Mode::Daemon) => (Tone::Good, "Daemon running at start"),
-            Connection::Ready(Mode::Direct) => (Tone::Info, "No daemon at start"),
+            Connection::Ready(Mode::Daemon) => (Tone::Good, "Daemon running"),
+            Connection::Ready(Mode::Direct) => (Tone::Info, "No daemon"),
             Connection::Failed(_) => (Tone::Error, "Daemon not known"),
         }
     }
@@ -1048,14 +1048,30 @@ impl App {
         let view: Element<'_, Message> = match &self.dialog {
             None => base.into(),
             Some(dialog) => {
-                let lines = dialog.lines.iter().map(|line| text(line.as_str()).into());
-                let body = column![text(dialog.title.as_str()).size(20)]
-                    .extend(lines)
-                    .push(button("OK").on_press(Message::Dismiss))
-                    .spacing(8)
-                    .max_width(600);
-                let boxed = container(body).padding(16).style(container::bordered_box);
-                stack![base, opaque(center(boxed))].into()
+                let lines = dialog
+                    .lines
+                    .iter()
+                    .map(|line| text(line.as_str()).size(style::BODY).into());
+                let body = column![
+                    text(dialog.title.as_str())
+                        .size(style::TITLE)
+                        .font(style::BOLD)
+                ]
+                .extend(lines)
+                .push(row![
+                    Space::new().width(Length::Fill),
+                    button(text("OK").size(style::BODY).font(style::BOLD))
+                        .padding(BUTTON)
+                        .style(style::primary)
+                        .on_press(Message::Dismiss)
+                ])
+                .spacing(style::GAP);
+                let boxed = container(body)
+                    .id(DIALOG)
+                    .padding(style::PAD)
+                    .max_width(DIALOG_WIDTH)
+                    .style(style::panel(false));
+                stack![base, opaque(center(boxed).padding(style::PAD))].into()
             }
         };
         repaint::whole(view)
@@ -1076,7 +1092,7 @@ impl App {
         let mut frame = if self.scripts.kind().is_some() {
             page(self.scripts.view().map(Message::Scripts))
         } else if self.listing {
-            page(self.list_view().into())
+            page(self.list_view(compact).into())
         } else if compact {
             column![
                 self.top_bar(size),
@@ -1285,13 +1301,13 @@ impl App {
             Trial::Starting => self.trial_text(),
             Trial::Running { asked, .. } => {
                 let open = asked.is_none();
-                let ask =
-                    |label, ask| plain(label).on_press_maybe(open.then_some(Message::Ask(ask)));
-                let buttons = row![
-                    ask("Keep", Ask::Keep),
-                    ask("Take back (Esc)", Ask::TakeBack)
-                ]
-                .spacing(style::GAP);
+                let keep = button(text("Keep").size(style::BODY).font(style::BOLD))
+                    .padding(BUTTON)
+                    .style(style::primary)
+                    .on_press_maybe(open.then_some(Message::Ask(Ask::Keep)));
+                let back = plain("Take back (Esc)")
+                    .on_press_maybe(open.then_some(Message::Ask(Ask::TakeBack)));
+                let buttons = row![keep, back].spacing(style::GAP);
                 if compact(size) {
                     Element::from(column![self.trial_text(), buttons].spacing(style::GAP))
                 } else {
@@ -1329,10 +1345,14 @@ impl App {
     }
 
     /// The list in place of the editor, under the way back.
-    fn list_view(&self) -> Column<'_, Message> {
-        let back = button("Back to the editor").on_press(Message::ShowProfiles(false));
+    fn list_view(&self, compact: bool) -> Column<'_, Message> {
+        let back = plain("Back to the editor").on_press(Message::ShowProfiles(false));
         let free = !self.busy() && !self.closing;
-        column![back, self.profiles.view(free).map(Message::Profiles)].spacing(8)
+        column![
+            back,
+            self.profiles.view(free, compact).map(Message::Profiles)
+        ]
+        .spacing(style::GAP)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1351,6 +1371,10 @@ impl App {
                 Some(source) => follow::subscription(source).map(Message::Follow),
                 None => Subscription::none(),
             },
+            match &self.follow {
+                Some(source) => daemon::subscription(source).map(Message::Probed),
+                None => Subscription::none(),
+            },
         ])
     }
 }
@@ -1361,6 +1385,10 @@ const CANVAS: &str = "canvas";
 const MESSAGES: &str = "messages";
 const BOTTOM: &str = "bottom";
 const STACKED: &str = "stacked";
+const DIALOG: &str = "dialog";
+
+/// The most room across a dialog takes.
+const DIALOG_WIDTH: f32 = 600.0;
 
 const SIDEBAR_WIDTH: f32 = 248.0;
 /// The most room, in logical pixels, the messages take, also in a window with little of it.
@@ -2196,10 +2224,6 @@ mod tests {
         }
     }
 
-    fn click(app: &mut App, path: &[usize]) {
-        click_at(app, bounds_of(app, path).center());
-    }
-
     /// Clicks the text, or what has it as its label.
     #[track_caller]
     fn click_text(app: &mut App, label: &str) {
@@ -2377,8 +2401,8 @@ mod tests {
         assert_eq!(app.connection(), &Connection::Checking);
 
         for (mode, said) in [
-            (Mode::Daemon, "Daemon running at start"),
-            (Mode::Direct, "No daemon at start"),
+            (Mode::Daemon, "Daemon running"),
+            (Mode::Direct, "No daemon"),
         ] {
             app.update(Message::Probed(Ok(mode)));
             assert_eq!(app.connection(), &Connection::Ready(mode));

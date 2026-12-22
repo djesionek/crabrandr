@@ -222,7 +222,7 @@ fn the_last_enabled_output_stays_on() {
     editor.edit(Edit::Enabled(false));
     // What is left starts at 0,0.
     assert_eq!(positions(&editor), [(0, 0)]);
-    assert_eq!(editor.notes(), ["Off: eDP-1"]);
+    assert!(!editor.monitors[0].config.is_enabled());
 
     editor.edit(Edit::Select(1));
     assert!(!editor.can_toggle());

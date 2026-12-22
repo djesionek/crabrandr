@@ -485,7 +485,14 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - **R-CHO-2** The chooser is a small, keyboard-driven popup listing: matching saved
   profiles for this setup, the presets, and "open editor". Arrow keys/number keys select,
   Enter applies, Escape closes without changes. A pick made once the setup is no longer the
-  one the list was read for applies nothing and says so; the window stays open.
+  one the list was read for applies nothing and says so; the window stays open. Each row has
+  its number key, its name (cut where it is too long) and, for a profile or preset, a small
+  drawing of the arrangement it results in. The window is as large as its content; errors,
+  notices and warnings beyond their room scroll. At most 10 rows are shown, and a longer list
+  scrolls with the selection; on a short screen fewer are shown, so that there stays room for
+  a message which arrives later, and the scale is lowered only where three rows and that
+  room would not fit. It opens once the list has been read, or without it after 200 ms, and
+  is then resized.
 - **R-CHO-3** The chooser opens on `crabrandr chooser` (to be bound to a key in i3), from
   the tray icon, and automatically per R-DMN-2.
 - **R-CHO-4** A layout chosen in the chooser is saved as the profile for the setup
@@ -500,31 +507,36 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 **Arrangement.** From top to bottom:
 
 - *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has none;
-  whether a daemon ran at the start (it is looked for once; every apply looks again); the
-  Profiles button. The name is read with the monitors and again after whatever the window did
+  whether a daemon runs (looked for every 2 s while the window is open; every apply looks
+  again); the Profiles button. The name is read with the monitors and again after whatever the window did
   that may change it. A profile changed by another program shows once the monitors change. When
   the name cannot be read, the reason is among the messages. The button is off while a trial
   starts or runs, as nothing in the list can be used then; a trial started from the list leaves
   the list open.
 - *Canvas,* with the free room, on a grid of dots. Above it one button per connected output,
   those that are off too, selects it. The selected output has a border and tint in the accent
-  colour (blue), the primary one a "Primary" mark; overlaps, gaps and the outputs they concern
-  are marked in red.
+  colour (blue), the primary one a "Primary" mark inside it, smaller or left out where there
+  is no room; overlaps, gaps and the outputs they concern are marked in red. That an output
+  is off is said by its button alone.
 - *Sidebar,* right of the canvas: the selected output's name and Enabled switch, then one row
   each for resolution, rate, rotation, reflection, scale and primary. It scrolls.
 - *Messages:* one place, under the canvas, for everything said without a dialog, each marked as
   a note, a warning or an error. It takes room only while there are any, and little of it: more
   of them scroll.
 - *Bottom bar:* import and export at the left, "Save as new profile…" and Apply at the right.
-  Apply is the only button in the accent colour. While a trial runs, its countdown, Keep and
-  Take back replace the bar, over the list of profiles too.
+  Apply is the only button in the accent colour. While a trial runs, its countdown, Keep (in
+  the accent colour) and Take back replace the bar, over the list of profiles too.
 
 The bars always stay in view; the middle gives way. In a window narrower than 600 or lower than
 400 logical pixels, such as one tiled small on a scaled screen, the canvas, the settings, the
 daemon's state, import and export are below each other and scroll; "Save as new profile…" opens
 at the top of them and is scrolled to. Light and dark follow the system; without a preference it
 is light. Text has a contrast of at least 4.5:1 in both. Colours, spacing and text sizes are in
-one module (`crabrandr-gui`, `style`), which every window is to use.
+one module (`crabrandr-gui`, `style`), which every window uses.
+
+The list of profiles has one panel for each profile and layout: the one the setup uses is
+marked, Apply is in the accent colour and Delete is set apart from the other buttons. The
+script dialog and the message boxes are made of the same panels, buttons and spacing.
 
 - **R-GUI-1** Canvas showing all outputs to scale; drag to position, with snapping to edges
   of other outputs.
@@ -604,8 +616,8 @@ one module (`crabrandr-gui`, `style`), which every window is to use.
   window (i3 opens new windows on its output), else the one under the pointer, else the
   first, less 8 pixels across and 48 down for the window manager's frame. The editor, 1024
   by 768 logical pixels where there is room, becomes smaller, down to 640 by 480; only
-  where even that does not fit at the chosen scale is its scale lowered. The chooser, of a
-  fixed size, is drawn at a lower scale. The tray menu scrolls (R-TRAY-1). A monitor that
+  where even that does not fit at the chosen scale is its scale lowered. The chooser, whose
+  size is that of its content, is drawn at a lower scale. The tray menu scrolls (R-TRAY-1). A monitor that
   cannot be read leaves size and scale as asked.
   The chooser's editor gets the chooser's scale. The
   daemon starts the chooser and the tray without options. A chooser started with `--scale`

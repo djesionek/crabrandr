@@ -223,6 +223,7 @@ fn listed(items: &[Item]) -> Chooser {
     let mut chooser = Chooser::default();
     chooser.update(Message::Listed(Ok(Choices {
         items: items.to_vec(),
+        drawings: Vec::new(),
         notices: Vec::new(),
         setup: Fingerprint::new("listed"),
     })));
@@ -309,6 +310,7 @@ fn arrive(chooser: &mut Chooser) {
     let items = three().items;
     chooser.update(Message::Listed(Ok(Choices {
         items,
+        drawings: Vec::new(),
         notices: Vec::new(),
         setup: Fingerprint::new("listed"),
     })));
@@ -378,9 +380,10 @@ fn a_number_typed_while_listing_without_an_entry_selects_nothing() {
 /// the same on every machine, also one without any system font.
 const TEST_FONT: Font = Font::with_name("Fira Sans");
 
-/// Where the lines of head and foot end up, laid out as in the window but without one.
+/// Where the rows and the lines of head and foot end up, laid out as in the window but
+/// without one.
 fn fixed_lines(chooser: &Chooser) -> Vec<Rectangle> {
-    let window = window_settings().size;
+    let window = chooser.size();
     let renderer = iced::Renderer::new(TEST_FONT, Pixels(16.0));
     let mut view = chooser.view();
     let mut tree = Tree::new(view.as_widget());
@@ -390,22 +393,28 @@ fn fixed_lines(chooser: &Chooser) -> Vec<Rectangle> {
     let column = &node.children()[1].children()[0];
     let screen = chooser.screen();
     let lines = column.children();
-    assert_eq!(lines.len(), screen.head.len() + 1 + screen.foot.len());
+    // Rows stand for what heads them.
+    let above = match chooser.rows().count() {
+        0 => screen.head.len(),
+        rows => rows,
+    };
+    assert_eq!(lines.len(), above + 1 + screen.foot.len());
     let offset = iced::Vector::new(column.bounds().x, column.bounds().y);
     lines
         .iter()
         .enumerate()
-        .filter(|(index, _)| *index != screen.head.len())
+        .filter(|(index, _)| *index != above)
         .map(|(_, line)| line.bounds() + offset)
         .collect()
 }
 
 fn assert_in_view(chooser: &Chooser) {
-    let window = window_settings().size;
-    let lines = fixed_lines(chooser);
-    let height = lines[0].height;
-    for line in lines {
-        assert_eq!(line.height, height, "a line wraps or is squeezed");
+    let window = chooser.size();
+    for line in fixed_lines(chooser) {
+        assert!(
+            line.height == ROW || line.height == LINE,
+            "a line wraps or is squeezed: {line:?}"
+        );
         assert!(line.y + line.height <= window.height, "{line:?}");
     }
 }
@@ -419,6 +428,7 @@ fn long_messages_leave_the_rows_and_the_key_hint_in_the_window() {
     let mut chooser = Chooser::default();
     chooser.update(Message::Listed(Ok(Choices {
         items,
+        drawings: Vec::new(),
         notices: vec![long.clone(); 30],
         setup: Fingerprint::new("listed"),
     })));
@@ -439,7 +449,7 @@ fn long_messages_leave_the_rows_and_the_key_hint_in_the_window() {
 /// The pixels of the window's content, drawn without a window: one row of RGBA after
 /// another.
 fn pixels(chooser: &Chooser) -> Vec<u8> {
-    let window = window_settings().size;
+    let window = chooser.size();
     let mut renderer = iced::Renderer::new(TEST_FONT, Pixels(16.0));
     let mut view = chooser.view();
     let mut tree = Tree::new(view.as_widget());
@@ -468,13 +478,18 @@ fn long_messages_are_not_drawn_over_the_key_hint() {
         chooser.update(Message::Applied(Ok(outcome(warnings))));
         chooser
     };
-    let short = warned(&["a hook failed"]);
+    // Fewer lines than there is room for, in as many words.
+    let short = warned(&["a hook failed ".repeat(30).as_str()]);
     // One warning which wraps into far more lines than there is room for.
     let long = warned(&["|gypsy| ".repeat(2000).as_str()]);
     // From the lower edge of the room for the messages down to the window's.
+    // Both in a window as large as the screen has room for.
+    let (mut short, mut long) = (short, long);
+    (short.room, long.room) = (200.0, 200.0);
+    assert_eq!(short.size(), long.size());
     let hint = fixed_lines(&long).pop().unwrap();
-    let row = window_settings().size.width as usize * 4;
-    let below = (hint.y - 5.0).ceil() as usize * row;
+    let row = long.size().width as usize * 4;
+    let below = (hint.y - style::TIGHT / 2.0).ceil() as usize * row;
 
     let (short, long) = (pixels(&short), pixels(&long));
 
@@ -562,7 +577,7 @@ fn scrolling_and_selecting_leave_nothing_behind() {
         })
         .collect();
     let mut chooser = listed(&items);
-    let size = window_settings().size;
+    let size = chooser.size();
     let mut surface = Surface::new(iced::Size::new(size.width as u32, size.height as u32));
     surface.present(chooser.view());
 
@@ -654,7 +669,11 @@ fn program(
         starts.fetch_add(1, Ordering::Relaxed);
         Ok(())
     });
-    (application(Ok(Arc::new(session)), editor), display, dir)
+    (
+        application(Ok(Arc::new(session)), editor, None),
+        display,
+        dir,
+    )
 }
 
 /// Runs `task` and everything that follows from it, as the runtime would; whether the
@@ -676,6 +695,8 @@ where
                 }
                 Action::Output(message) => tasks.push(Program::update(program, chooser, message)),
                 Action::Exit => exited = true,
+                // The window is resized to what it shows; see its own test.
+                Action::Window(_) => {}
                 _ => panic!("unexpected action"),
             }
         }
@@ -919,6 +940,7 @@ async fn without_a_session_the_reason_and_the_editor_are_shown() {
     let program = application(
         Err("cannot load config.toml".to_owned()),
         Arc::new(|| Ok(())),
+        None,
     );
     let (mut chooser, boot) = Program::boot(&program);
     drive(&program, &mut chooser, boot).await;
@@ -928,7 +950,12 @@ async fn without_a_session_the_reason_and_the_editor_are_shown() {
 
 #[test]
 fn the_popup_is_drawn_at_the_chosen_scale() {
-    let program = scaled(Err("no session".to_owned()), Arc::new(|| Ok(())), 1.25);
+    let program = scaled(
+        Err("no session".to_owned()),
+        Arc::new(|| Ok(())),
+        None,
+        1.25,
+    );
     let (chooser, _) = program.boot();
     let scale = Program::scale_factor(&program, &chooser, window::Id::unique());
     assert_eq!(scale, 1.25);
@@ -937,7 +964,7 @@ fn the_popup_is_drawn_at_the_chosen_scale() {
 #[test]
 fn the_fixed_size_of_the_popup_grows_with_the_scale() {
     // iced scales `size` itself, so the limits are the ones that must follow it.
-    let program = scaled(Err("no session".to_owned()), Arc::new(|| Ok(())), 1.5);
+    let program = scaled(Err("no session".to_owned()), Arc::new(|| Ok(())), None, 1.5);
     let settings = Program::window(&program).expect("a window");
     assert_eq!(settings.size, Size::new(420.0, 420.0));
     assert_eq!(settings.min_size, Some(Size::new(630.0, 630.0)));
@@ -946,7 +973,7 @@ fn the_fixed_size_of_the_popup_grows_with_the_scale() {
 
 #[test]
 fn the_window_is_one_i3_floats_and_centres() {
-    let program = application(Err("no session".to_owned()), Arc::new(|| Ok(())));
+    let program = application(Err("no session".to_owned()), Arc::new(|| Ok(())), None);
     let settings = Program::window(&program).expect("a window");
     // A fixed size floats the window.
     assert!(!settings.resizable);
@@ -975,8 +1002,228 @@ fn the_editor_is_started_at_the_scale_of_the_popup() {
 
 #[test]
 fn the_popup_is_not_larger_than_its_screen() {
-    let side = window_settings().size.height;
-    let scale = fitted(Some((1366, 768)), 4.0);
+    let size = with_messages(ROWS);
+    let side = size.height;
+    let scale = fitted(Some((1366, 768)), size, 4.0);
     assert!(side * scale <= 768.0, "{scale}");
-    assert_eq!(fitted(Some((1920, 1080)), 2.0), 2.0);
+    assert_eq!(fitted(Some((1920, 1080)), size, 1.0), 1.0);
+}
+
+/// Where the outputs of a drawing lie against each other: their left edges and widths.
+fn across(drawing: &[Rect]) -> Vec<(i64, i64)> {
+    drawing.iter().map(|r| (r.x, r.w)).collect()
+}
+
+#[test]
+fn every_entry_has_the_drawing_of_what_it_results_in() {
+    let d = docked();
+    d.profile("desk", true);
+    let choices = choices(&d.harness.session).unwrap();
+    assert_eq!(choices.drawings.len(), choices.items.len());
+    let of = |item: &Item| {
+        let at = choices.items.iter().position(|i| i == item).unwrap();
+        let mut drawing = across(&choices.drawings[at]);
+        drawing.sort_unstable();
+        drawing
+    };
+    let apart = vec![(0, 1920), (1920, 1920)];
+    assert_eq!(of(&Item::Profile("desk".to_owned())), apart);
+    assert_eq!(of(&Item::Preset(Preset::ExtendRight)), apart);
+    assert_eq!(of(&Item::Preset(Preset::Mirror)), [(0, 1920), (0, 1920)]);
+    assert_eq!(of(&Item::Preset(Preset::InternalOnly)), [(0, 1920)]);
+    assert_eq!(of(&Item::Editor), []);
+}
+
+#[test]
+fn a_drawing_fits_its_room_and_shows_both_outputs_of_a_mirror() {
+    let rect = |x, y, w, h| Rect { x, y, w, h };
+    for drawing in [
+        vec![rect(0, 0, 1920, 1080), rect(1920, 0, 2560, 1440)],
+        vec![rect(0, 0, 1080, 1920), rect(0, 1920, 1080, 1920)],
+        vec![rect(0, 0, 1920, 1080); 2],
+    ] {
+        let tiles = tiles(&drawing, TILES);
+        assert_eq!(tiles.len(), 2);
+        for tile in &tiles {
+            assert!(tile.x >= 0.0 && tile.y >= 0.0, "{tile:?}");
+            assert!(tile.x + tile.width <= TILES.width, "{tile:?}");
+            assert!(tile.y + tile.height <= TILES.height, "{tile:?}");
+        }
+        assert_ne!(tiles[0], tiles[1], "{drawing:?}");
+    }
+    assert!(tiles(&[], TILES).is_empty());
+}
+
+#[test]
+fn the_window_is_as_large_as_what_it_shows() {
+    let height = |chooser: &Chooser| chooser.size().height;
+    let three = three();
+    assert_eq!(
+        height(&three),
+        2.0 * style::PAD + 3.0 * (ROW + style::TIGHT)
+    );
+
+    let many: Vec<Item> = (0..30).map(|n| Item::Profile(format!("{n}"))).collect();
+    let full = listed(&many);
+    let rows = ROWS as f32 * (ROW + style::TIGHT);
+    assert_eq!(height(&full), 2.0 * style::PAD + rows);
+
+    let mut failed = self::three();
+    press(&mut failed, Key::Enter);
+    assert_eq!(height(&failed), height(&three), "applying changes no size");
+    failed.update(Message::Applied(Err("no such mode".to_owned())));
+    assert!(height(&failed) > height(&three));
+    for line in fixed_lines(&failed) {
+        assert!(line.y + line.height <= height(&failed), "{line:?}");
+    }
+
+    // Never more than the screen has room for.
+    failed.room = 80.0;
+    assert_eq!(height(&failed), 80.0);
+}
+
+#[test]
+fn the_selected_row_is_in_the_accent_colour() {
+    let mut chooser = three();
+    let image = |chooser: &Chooser| {
+        let rows = fixed_lines(chooser);
+        let pixels = pixels(chooser);
+        let width = chooser.size().width as usize;
+        // Inside each row, left of its number.
+        rows.iter()
+            .map(|row| {
+                let at = (row.center_y() as usize * width + row.x as usize + 3) * 4;
+                pixels[at..at + 3].to_vec()
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = image(&chooser);
+    assert_ne!(first[0], first[1]);
+    assert_eq!(first[1], first[2]);
+    press(&mut chooser, Key::Down);
+    let second = image(&chooser);
+    assert_eq!(
+        second,
+        [first[1].clone(), first[0].clone(), first[2].clone()]
+    );
+}
+
+/// The sizes `task` makes the window.
+async fn resized(task: Task<Message>) -> Vec<Size> {
+    let mut sizes = Vec::new();
+    let Some(mut actions) = iced_runtime::task::into_stream(task) else {
+        return sizes;
+    };
+    while let Some(action) = actions.next().await {
+        match action {
+            Action::Window(iced_runtime::window::Action::GetOldest(reply)) => {
+                reply.send(Some(window::Id::unique())).unwrap();
+            }
+            Action::Window(iced_runtime::window::Action::Resize(_, size)) => sizes.push(size),
+            _ => {}
+        }
+    }
+    sizes
+}
+
+#[tokio::test]
+async fn the_window_is_resized_when_what_it_shows_asks_for_it() {
+    let program = application(Err("no session".to_owned()), Arc::new(|| Ok(())), None);
+    let (mut chooser, _) = program.boot();
+    let listed = Message::Listed(Err("it broke".to_owned()));
+    let task = program.update(&mut chooser, listed);
+    assert_eq!(resized(task).await, [chooser.size()]);
+    // A key that changes no size asks for none.
+    let task = program.update(&mut chooser, Message::Key(Key::Down));
+    assert_eq!(resized(task).await, []);
+}
+
+#[test]
+fn a_list_read_in_time_sizes_the_window_it_opens_in() {
+    let d = docked();
+    let session = Ok(Arc::new(d.harness.session));
+    let ahead = read_ahead(&session);
+    let start = read_first(&session, ahead, Duration::from_secs(10));
+    assert!(start.1.is_none());
+    let size = start.0.size();
+    assert_eq!(start.0.items().len(), Preset::ALL.len() + 1);
+    assert!(size.height < UNLISTED, "{size:?}");
+    let program = application(Err("unused".to_owned()), Arc::new(|| Ok(())), Some(start));
+    let settings = Program::window(&program).expect("a window");
+    assert_eq!(settings.size, size);
+    let (chooser, _) = program.boot();
+    assert_eq!(chooser.size(), size);
+}
+
+#[tokio::test]
+async fn a_list_that_takes_long_arrives_in_the_open_window() {
+    let mut d = docked();
+    let backend = d.display.clone();
+    d.harness.session.connect = Box::new(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(Box::new(backend.backend()))
+    });
+    let session = Ok(Arc::new(d.harness.session));
+    let start = read_first(&session, read_ahead(&session), Duration::from_millis(1));
+    assert!(start.1.is_some());
+    assert_eq!(start.0.size(), Size::new(WIDTH, UNLISTED));
+    let program = application(session, Arc::new(|| Ok(())), Some(start));
+    let (mut chooser, task) = program.boot();
+    assert!(chooser.items().is_empty());
+    drive(&program, &mut chooser, task).await;
+    assert_eq!(chooser.items().len(), Preset::ALL.len() + 1);
+}
+
+#[test]
+fn the_popup_gives_up_rows_before_its_scale() {
+    // Three rows and the room for messages fit at this scale; a full list does not.
+    let ((chooser, _), scale) = fit(Some((1366, 768)), (full(), None), 2.0);
+    assert_eq!(scale, 2.0);
+    let rows = chooser.rows().count();
+    assert!((LEAST_ROWS..ROWS).contains(&rows), "{rows}");
+    assert!(chooser.size().height * scale <= 768.0);
+    // Where not even they fit, the scale is lowered, with the list read or not.
+    let (_, reading) = mpsc::channel();
+    for start in [(full(), None), (Chooser::default(), Some(reading))] {
+        let ((chooser, _), scale) = fit(Some((1366, 768)), start, 4.0);
+        assert!(scale < 4.0);
+        assert!(with_messages(LEAST_ROWS).height * scale <= 768.0, "{scale}");
+        assert!(chooser.size().height * scale <= 768.0);
+    }
+    // A screen of an unknown size takes them all.
+    let ((chooser, _), _) = fit(None, (full(), None), 2.0);
+    assert_eq!(chooser.rows().count(), ROWS);
+}
+
+fn full() -> Chooser {
+    let items: Vec<Item> = (0..14).map(|n| Item::Profile(format!("p{n:02}"))).collect();
+    listed(&items)
+}
+
+/// The height of the room for the messages, laid out as in the window.
+fn message_area(chooser: &Chooser) -> f32 {
+    let renderer = iced::Renderer::new(TEST_FONT, Pixels(16.0));
+    let mut view = chooser.view();
+    let mut tree = Tree::new(view.as_widget());
+    let limits = Limits::new(Size::ZERO, chooser.size());
+    let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let column = &node.children()[1].children()[0];
+    column.children()[chooser.rows().count()].bounds().height
+}
+
+#[test]
+fn an_error_after_opening_has_room_on_a_short_screen() {
+    let error = "the setup changed since the list was read, nothing applied: ".repeat(8);
+    for asked in [1.0, 1.5, 2.0, 3.0, 4.0] {
+        let ((mut chooser, _), scale) = fit(Some((1366, 768)), (full(), None), asked);
+        press(&mut chooser, Key::Up);
+        press(&mut chooser, Key::Enter);
+        chooser.update(Message::Applied(Err(error.clone())));
+        let area = message_area(&chooser);
+        assert!(area >= 100.0, "{area} at {asked}");
+        assert!(chooser.size().height * scale <= 768.0, "at {asked}");
+        assert_in_view(&chooser);
+        // The selection is still among the rows.
+        assert!(chooser.rows().any(|entry| entry.selected), "at {asked}");
+    }
 }

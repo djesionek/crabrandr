@@ -126,7 +126,8 @@ fn what_is_connected_is_read_from_the_display_and_dragging_applies_nothing() {
     let mut editor = editor(monitors);
     // Shown as it is: nothing is moved until the user drags.
     assert_eq!(positions(&editor), [(100, 0)]);
-    assert_eq!(editor.notes(), ["Off: DP-2"]);
+    // Said by the output's button, not by a note.
+    assert!(editor.notes().is_empty());
     assert_eq!(editor.layout().outputs.len(), 2);
 
     drag(&mut editor, (1000.0, 500.0), (500.0, 500.0), true);
@@ -760,17 +761,31 @@ mod following;
 
 /// Two lines, or three as with a rotated output or edits kept, from tiny to large.
 #[test]
-fn the_primary_mark_covers_no_line_of_the_label() {
+fn the_primary_mark_stays_inside_its_output_and_covers_no_line_of_the_label() {
     for lines in [2, 3] {
-        for height in 10..400 {
-            let area = Rectangle::new(Point::new(50.0, 50.0), Size::new(60.0, height as f32));
+        let mut sizes = std::collections::BTreeSet::new();
+        for (width, height) in (10..400).flat_map(|n| [(60, n), (n, 300), (n, n)]) {
+            let size = Size::new(width as f32, height as f32);
+            let area = Rectangle::new(Point::new(50.0, 50.0), size);
             let label = LabelSize::of(area, lines).height;
-            let (top, bottom) = (area.center_y() - label / 2.0, area.center_y() + label / 2.0);
-            let badge = badge(area, lines);
+            let top = area.center_y() - label / 2.0;
+            let Some(Badge { area: badge, .. }) = badge(area, lines) else {
+                sizes.insert(None);
+                continue;
+            };
+            sizes.insert(Some(badge.width as u32));
             assert!(
-                badge.y + badge.height <= top || badge.y >= bottom,
-                "{lines} lines, {height} high: {badge:?}, label from {top} to {bottom}"
+                badge.x >= area.x
+                    && badge.y >= area.y
+                    && badge.x + badge.width <= area.x + area.width
+                    && badge.y + badge.height <= top,
+                "{lines} lines, {size:?}: {badge:?}, label from {top}"
             );
         }
+        // Left out, smaller and as usual.
+        assert_eq!(
+            sizes.into_iter().collect::<Vec<_>>(),
+            [None, Some(40), Some(56)]
+        );
     }
 }
