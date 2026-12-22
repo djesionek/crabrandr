@@ -179,6 +179,23 @@ impl FakeDisplay {
         state.primary = None;
     }
 
+    /// Sets what `connector` shows, as `xrandr` run by the user does, past the checks of
+    /// [`DisplayBackend::apply`] (an output that is disconnected can keep its mode that way).
+    /// Reports [`BackendEvent::Changed`].
+    ///
+    /// # Panics
+    ///
+    /// If the display has no output named `connector`.
+    pub fn set_by_hand(&self, connector: &ConnectorName, config: OutputConfig) {
+        let mut state = self.lock();
+        let output = state
+            .outputs
+            .get_mut(connector)
+            .unwrap_or_else(|| panic!("fake display has no output {connector}"));
+        output.current = config;
+        state.emit(BackendEvent::Changed(connector.clone()));
+    }
+
     /// Puts another monitor, with `edid`, on the connected output `connector`, keeping its
     /// modes and configuration, as a KVM switch or a dock port may. Reports only
     /// [`BackendEvent::Changed`], as X11 does for a new EDID on a connected output.

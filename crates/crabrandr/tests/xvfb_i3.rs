@@ -1,8 +1,8 @@
 //! The daemon against a real X server and a real i3 (R-Q-4): windows on several
 //! workspaces, an output change, and the restore that follows (R-WM-2, R-WM-3).
 //!
-//! Needs `Xvfb`, `i3` and `xrandr`, so it is ignored by default. CI runs it in a job of its
-//! own; by hand:
+//! Needs `Xvfb`, `i3` and `xrandr`, so it is ignored by default (all but the test of the
+//! helper that runs commands). CI runs it in a job of its own; by hand:
 //!
 //! ```text
 //! cargo test -p crabrandr --test xvfb_i3 -- --ignored
@@ -28,7 +28,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -149,6 +149,38 @@ fn command(tmp: &Path, program: &str) -> Command {
     command
 }
 
+/// Runs `command` to the end, within [`HANG_GUARD`]; it is killed and the test fails when
+/// it takes longer. Its standard error is read while it runs: a child that writes more than
+/// the pipe holds would otherwise wait for a reader for ever.
+fn run_to_end(mut command: Command) {
+    // Not the whole command, whose `Debug` form lists the environment.
+    let what = format!("{:?} {:?}", command.get_program(), command.get_args());
+    let mut child = command
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("cannot run {what}: {error}"));
+    let mut pipe = child.stderr.take().expect("piped");
+    let reader = thread::spawn(move || {
+        let mut stderr = Vec::new();
+        let _ = pipe.read_to_end(&mut stderr);
+        String::from_utf8_lossy(&stderr).into_owned()
+    });
+    let deadline = Instant::now() + HANG_GUARD;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} did not finish within {HANG_GUARD:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = reader.join().unwrap();
+    assert!(status.success(), "{what}: {stderr}");
+}
+
 /// Polls `probe` until it gives `expected`.
 fn wait_for<T: PartialEq + std::fmt::Debug>(
     what: &str,
@@ -248,32 +280,11 @@ impl Session {
         }
     }
 
-    /// Runs `program` to the end, within [`HANG_GUARD`]; it is killed and the test fails
-    /// when it takes longer.
+    /// Runs `program` on the session's display, as [`run_to_end`] does.
     fn run(&self, program: &str, args: &[&str]) {
-        let mut child = command(&self.tmp.0, program)
-            .args(args)
-            .env("DISPLAY", &self.display)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|error| panic!("cannot run {program}: {error}"));
-        let deadline = Instant::now() + HANG_GUARD;
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("{program} {args:?} did not finish within {HANG_GUARD:?}");
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-        }
-        assert!(status.success(), "{program} {args:?}: {stderr}");
+        let mut command = command(&self.tmp.0, program);
+        command.args(args).env("DISPLAY", &self.display);
+        run_to_end(command);
     }
 
     fn i3_command(&mut self, command: &str) {
@@ -419,6 +430,16 @@ impl Session {
             .env("DISPLAY", &self.display);
         self.daemon = Some(Process::spawn(daemon, self.tmp.0.join("daemon.log")));
     }
+}
+
+/// Needs no X server, so it runs with the other tests.
+#[test]
+fn a_child_that_fills_the_stderr_pipe_is_not_blocked() {
+    let tmp = TempDir::new();
+    let mut shell = command(&tmp.0, "sh");
+    // Far more than a pipe holds, also one that was enlarged to the usual limit of 1 MiB.
+    shell.args(["-c", "head -c 8388608 /dev/zero >&2"]);
+    run_to_end(shell);
 }
 
 #[test]

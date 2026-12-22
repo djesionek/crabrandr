@@ -98,7 +98,7 @@ use crabrandr_core::{
     backend::{ApplyError, BackendError, DisplayBackend, EventReceiver},
     config::{HooksConfig, MAX_CONFIRM_TIMEOUT_S},
     lid::LidReading,
-    model::{ConnectorName, Fingerprint, MonitorId},
+    model::{ConnectorName, Fingerprint, MonitorId, Output, OutputConfig},
     recovery::{ApplyRecord, RecordKind},
 };
 use tokio::{
@@ -250,9 +250,27 @@ struct Worker {
     /// The layout the daemon last knew to be on screen; `None` when it cannot tell. See
     /// [`autosave`].
     known: Option<Screen>,
-    /// The setup a look made while paused would have switched gone outputs off on (SPEC §7
-    /// case 12), until the daemon resumes, a look sees another setup, or the user applies.
-    gone_held: Option<Fingerprint>,
+    /// The switch-off of gone outputs a look made while paused held back (SPEC §7 case
+    /// 12), until the daemon resumes or a look sees another setup or layout. The user's
+    /// apply or trial changes the layout, as it switches gone outputs off itself.
+    gone_held: Option<GoneHeld>,
+}
+
+/// A switch-off held back by the pause, with what was on screen when it was noted: what the
+/// user changes on screen afterwards wins (R-DMN-5).
+struct GoneHeld {
+    setup: Fingerprint,
+    screen: Shown,
+}
+
+/// What every output shows, disconnected ones included.
+type Shown = BTreeMap<ConnectorName, OutputConfig>;
+
+fn shown(outputs: &[Output]) -> Shown {
+    outputs
+        .iter()
+        .map(|output| (output.connector.clone(), output.current))
+        .collect()
 }
 
 impl Worker {
@@ -399,11 +417,12 @@ impl Worker {
             return;
         }
         // A switch-off held back by the pause is made by the first look at its setup after
-        // the resume, when one is owed; a look at another setup drops it.
+        // the resume, when one is owed; a look at another setup, or one that finds the
+        // screen changed since, drops it.
         let held = self
             .gone_held
             .take()
-            .is_some_and(|held| Some(&held) == setup);
+            .filter(|held| self.still_shown(held, lid));
         if !setup_unchanged {
             self.release_rescue_hold();
         }
@@ -439,13 +458,14 @@ impl Worker {
         match rescued {
             Ok(None) => {
                 // A setup the loop takes as unchanged, or one the user keeps (R-DMN-5).
-                if (!setup_unchanged || held) && !matches!(result, Ok(Matched::SameSetup)) {
-                    if paused {
-                        // Nothing changes on screen while paused: done on `resume`.
-                        self.gone_held = setup.cloned();
-                    } else {
-                        self.gone_outputs_off();
-                    }
+                let due = (!setup_unchanged || held.is_some())
+                    && !matches!(result, Ok(Matched::SameSetup));
+                if paused {
+                    // Nothing changes on screen while paused: done on `resume`. A look
+                    // that has nothing new to say keeps what an earlier one noted.
+                    self.gone_held = if due { self.note_gone(setup) } else { held };
+                } else if due {
+                    self.gone_outputs_off();
                 }
             }
             Ok(Some(rescue)) => {
@@ -479,20 +499,34 @@ impl Worker {
         }
     }
 
+    /// The switch-off to hold back for `setup`, with what is on screen now.
+    fn note_gone(&self, setup: Option<&Fingerprint>) -> Option<GoneHeld> {
+        let outputs = self.backend.as_deref()?.query().ok()?;
+        Some(GoneHeld {
+            setup: setup?.clone(),
+            screen: shown(&outputs),
+        })
+    }
+
+    /// Whether the screen is as it was when `held` was noted, on the same setup.
+    fn still_shown(&self, held: &GoneHeld, lid: Option<LidReading>) -> bool {
+        self.backend
+            .as_deref()
+            .and_then(|backend| backend.query().ok())
+            .is_some_and(|outputs| {
+                self.engine.fingerprint_of(&outputs, lid).as_ref() == Some(&held.setup)
+                    && shown(&outputs) == held.screen
+            })
+    }
+
     /// Makes the switch-off of SPEC §7 case 12 that the pause held back, if its setup is
-    /// still on screen and no trial runs.
+    /// still on screen and the screen is as it was. A trial changes the screen, so this
+    /// never acts during one.
     fn gone_outputs_off_held(&mut self) {
-        let Some(held) = self.gone_held.take() else {
-            return;
-        };
-        if self.engine.trial_deadline().is_some() {
-            return;
-        }
-        let Some(backend) = self.backend.as_deref() else {
-            return;
-        };
         let lid = (self.lid)();
-        if self.engine.setup_fingerprint(backend, lid).as_ref() == Some(&held) {
+        if let Some(held) = self.gone_held.take()
+            && self.still_shown(&held, lid)
+        {
             self.gone_outputs_off();
         }
     }
@@ -1257,8 +1291,6 @@ impl Applies {
             // It lit an output, which may be off again before anything looks.
             if matches!(result, Ok(_) | Err(EngineError::Save(_))) {
                 worker.release_rescue_hold();
-                // What the user applied is theirs, gone outputs left on included.
-                worker.gone_held = None;
             }
             worker.forget_last_trial(&result);
             worker.check_connection(&result);
@@ -1528,7 +1560,7 @@ impl Applies {
             if worker
                 .gone_held
                 .as_ref()
-                .is_some_and(|held| users.contains(&held.to_string()))
+                .is_some_and(|held| users.contains(&held.setup.to_string()))
             {
                 worker.gone_held = None;
             }
@@ -1659,7 +1691,6 @@ impl Applies {
             match result {
                 Ok(started) => {
                     worker.release_rescue_hold();
-                    worker.gone_held = None;
                     worker.trial_fingerprint = Some(started.fingerprint.to_string());
                     worker.asked_back = false;
                     worker.dropped = None;

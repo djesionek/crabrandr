@@ -51,8 +51,9 @@
 //! wanted layout on screen, an output still enabled though disconnected (the monitor of a
 //! dock that X11 keeps on its CRTC after an undock) is switched off (SPEC §7 case 12):
 //! otherwise the window manager keeps its workspaces where nobody sees them. While paused
-//! that is held back: `resume` makes it if the setup is still on screen and the user
-//! applied nothing since, or the look `resume` owes makes it.
+//! that is held back: `resume` makes it if the setup is still on screen, the screen did not
+//! change meanwhile (what the user did while paused wins), or the look `resume` owes
+//! makes it.
 //!
 //! # Trials, pause and an unknown setup
 //!
