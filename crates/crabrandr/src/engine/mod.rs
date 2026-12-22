@@ -342,8 +342,13 @@ pub enum NoLayout {
 
 /// Which try of the apply for a setup a look makes.
 enum Try<'a> {
-    /// The first, unless the setup is one of these.
-    First(&'a [Fingerprint]),
+    /// The first of a look.
+    First {
+        /// Nothing is applied to these setups.
+        unchanged_from: &'a [Fingerprint],
+        /// The setup the `pre_apply` hooks ran for already.
+        hooked: Option<&'a Fingerprint>,
+    },
     /// Another one for this setup, after an apply that failed: the `pre_apply` hooks ran.
     Again(&'a Fingerprint),
 }
@@ -827,7 +832,8 @@ impl Engine {
     /// the setup: if the fingerprint is not the same afterwards, nothing is applied either
     /// ([`Matched::SetupChanged`], [`Matched::SetupChangedBeforePreset`]). Otherwise it goes on as
     /// [`apply_gated`](Self::apply_gated) does: `gate`, taken right before the apply, is the
-    /// real check, as a pause may come while the hooks run.
+    /// real check, as a pause may come while the hooks run. On the setup `hooked` the
+    /// `pre_apply` hooks do not run: they did, for an apply that is still to be tried again.
     ///
     /// The attempt carries the setup it looked at, whatever the result, once it got that
     /// far: a caller that compares setups needs it after a failure too. After
@@ -838,10 +844,15 @@ impl Engine {
         backend: &mut dyn DisplayBackend,
         lid: Option<LidReading>,
         unchanged_from: &[Fingerprint],
+        hooked: Option<&Fingerprint>,
         held_back: impl Fn() -> bool,
         gate: impl FnOnce() -> Option<G>,
     ) -> MatchAttempt {
-        self.try_matching(backend, lid, Try::First(unchanged_from), held_back, gate)
+        let which = Try::First {
+            unchanged_from,
+            hooked,
+        };
+        self.try_matching(backend, lid, which, held_back, gate)
     }
 
     /// Tries once more what [`apply_matching_gated`](Self::apply_matching_gated) failed at on
@@ -913,7 +924,8 @@ impl Engine {
             connectors,
             profile: profile.clone(),
         });
-        if matches!(which, Try::First(unchanged_from) if unchanged_from.contains(&fingerprint)) {
+        if matches!(which, Try::First { unchanged_from, .. } if unchanged_from.contains(&fingerprint))
+        {
             return Ok(Matched::SameSetup);
         }
         let listing = listing.map_err(EngineError::Source)?;
@@ -930,8 +942,8 @@ impl Engine {
                 }
             },
         };
-        let first = match which {
-            Try::First(_) => true,
+        let hooks_due = match which {
+            Try::First { hooked, .. } => hooked != Some(&fingerprint),
             Try::Again(setup) if *setup == fingerprint => false,
             Try::Again(_) => {
                 return Ok(match wanted {
@@ -949,7 +961,7 @@ impl Engine {
             };
             let mut prepared = self.prepare_for(&outputs, &request)?;
             let shown = recovery::shows(&outputs, &prepared.target);
-            let run_hooks = first
+            let run_hooks = hooks_due
                 && attempt.unavailable.is_none()
                 && self
                     .hooks

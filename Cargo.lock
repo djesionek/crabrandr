@@ -672,6 +672,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "tracing-subscriber",
  "x11rb 0.14.0",
 ]
 

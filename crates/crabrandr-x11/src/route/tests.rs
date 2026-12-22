@@ -1,14 +1,18 @@
 //! Both routes against the scripted server of the executor tests, whose driver answers
 //! `FAILED` to configures as a dock does.
 
+use std::io;
+use std::sync::{Arc, Mutex};
+
 use crabrandr_core::backend::ApplyStep;
 use crabrandr_core::model::ConnectorName;
 
 use super::*;
-use crate::exec::FAILED;
 use crate::exec::tests::{Driver, FakeServer, scenarios};
+use crate::exec::{FAILED, SendError};
 use crate::plan::tests::{
-    C0, C1, DP1, M1080, ROTATE_0, dual, layout, light, primary, screen, settings, single, triple,
+    C0, C1, DP1, DP2, M1080, ROTATE_0, dual, layout, light, primary, screen, settings, single,
+    triple,
 };
 use crate::state::CrtcInfo;
 
@@ -368,4 +372,98 @@ fn the_log_line_names_what_was_refused_and_the_route() {
         "gentle route: step 'configure' refused for DP-1 at 2560x1440 59.951 Hz, \
          position 0,0, CRTC 49: the server answered FAILED"
     );
+}
+
+/// What is logged, in memory.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_refused_configure_is_logged_once_with_its_route() {
+    let logs = Logs::default();
+    let subscriber = |writer: Logs| {
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish()
+    };
+    // With a single dispatcher, `tracing` lets the thread that reaches a log line first, which
+    // may be another test's, decide for all whether it is wanted.
+    let _other = tracing::Dispatch::new(subscriber(Logs::default()));
+    let _guard = tracing::dispatcher::set_default(&subscriber(logs.clone()).into());
+    let (state, screen) = dual();
+    let mut server = FakeServer::new(&state, &screen);
+    server.driver = first(1);
+    let (result, _) = apply(&mut server, &docked());
+    assert_eq!(result, Ok(()));
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(logged.matches("refused for").count(), 1, "{logged}");
+    let line = "direct route: step 'configure' refused for ";
+    assert!(logged.contains(line), "{logged}");
+}
+
+/// Cannot turn any CRTC off.
+struct NeverOff;
+
+impl Sender for NeverOff {
+    fn send(&mut self, request: &Request) -> Result<(), SendError> {
+        match request {
+            Request::SetCrtcConfig(config) if config.mode == 0 => Err(SendError::Failed),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[test]
+fn a_failure_to_turn_something_off_takes_no_other_route() {
+    let (state, screen) = dual();
+    let alone = layout(&[("eDP-1", Some(primary(settings(1920, 1080, 0, 0))))]);
+    let mut routes = Vec::new();
+    let result = by_routes(|route| {
+        routes.push(route);
+        let requests = route.plan(&state, &screen, &alone)?;
+        route.execute(&mut NeverOff, &state, &screen, &requests)
+    });
+    let error = result.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            ApplyError::StepFailed {
+                step: ApplyStep::Disable,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(!error.is_retryable());
+    assert_eq!(routes, [Route::Direct]);
+}
+
+#[test]
+fn without_a_panel_the_primary_output_is_the_one_kept_lit() {
+    let (mut state, screen) = triple();
+    state.primary = DP2;
+    let smaller = layout(&[
+        ("DP-1", Some(settings(1920, 1080, 0, 0))),
+        ("DP-2", Some(primary(settings(1920, 1080, 1920, 0)))),
+    ]);
+    let requests = plan_gently(&state, &screen, &smaller).unwrap();
+    let off: Vec<_> = requests
+        .iter()
+        .filter(|planned| planned.step == ApplyStep::Disable)
+        .filter_map(|planned| planned.output.as_ref().map(ConnectorName::as_str))
+        .collect();
+    assert!(off.contains(&"DP-1"), "{off:?}");
+    assert!(!off.contains(&"DP-2"), "{off:?}");
 }

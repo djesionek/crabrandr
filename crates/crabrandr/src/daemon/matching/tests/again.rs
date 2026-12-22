@@ -1,9 +1,15 @@
 //! An apply the display could not carry out, as through a dock that is not ready, is tried
 //! again (R-DMN-1): when, how often, what stops it, and who hears of it when.
 
-use std::{io, sync::mpsc::Receiver};
+use std::{collections::BTreeMap, io, sync::mpsc::Receiver};
 
-use crabrandr_core::{config::OnUnknownSetup, preset::Preset, store::ProfileStore};
+use crabrandr_core::{
+    backend::{ApplyError, fake::FakeBackend},
+    config::OnUnknownSetup,
+    model::Capabilities,
+    preset::Preset,
+    store::ProfileStore,
+};
 use tracing::dispatcher::DefaultGuard;
 
 use super::{
@@ -309,36 +315,51 @@ fn an_apply_of_the_user_ends_the_tries_and_nothing_is_told() {
 
 #[test]
 fn an_apply_of_the_user_that_waits_for_a_try_to_end_is_not_followed_by_another() {
-    in_virtual_time(async {
-        let (began, begun) = tokio::sync::oneshot::channel();
-        let (go_on, wait) = std::sync::mpsc::channel();
-        let runner = HeldHook {
-            began: Mutex::new(Some(began)),
-            wait: Mutex::new(wait),
-        };
-        let mut scene =
-            Scene::start_hooked(OnUnknownSetup::Chooser, laptop_only(), 2, Some(runner)).await;
-        // Asked for while the first try has the engine.
-        begun.await.unwrap();
-        let applies = scene.daemon.applies.clone();
-        let params = ApplyParams {
-            target: Target::Layout { layout: mirrored() },
-            save: false,
-        };
-        let asked = tokio::spawn(async move { applies.apply(1, params).await });
-        tokio::task::yield_now().await;
-        go_on.send(()).unwrap();
-        settle(&mut scene.daemon).await;
-        // The client's own fails too, on the same dock. No other try follows it.
-        let response = asked.await.unwrap();
-        assert!(
-            matches!(response, crate::protocol::Response::Err { .. }),
-            "{response:?}"
-        );
-        assert_eq!(scene.display.failed_applies(), 2);
-        assert!(scene.display.applied().is_empty());
-        assert_eq!(scene.chooser.asked(), 1);
-    });
+    for failures in [1, 2] {
+        in_virtual_time(async {
+            let (began, begun) = tokio::sync::oneshot::channel();
+            let (go_on, wait) = std::sync::mpsc::channel();
+            let runner = HeldHook {
+                began: Mutex::new(Some(began)),
+                wait: Mutex::new(wait),
+            };
+            let mut scene = Scene::start_hooked(
+                OnUnknownSetup::Chooser,
+                laptop_only(),
+                failures,
+                Some(runner),
+            )
+            .await;
+            // Asked for while the first try has the engine.
+            begun.await.unwrap();
+            let applies = scene.daemon.applies.clone();
+            let params = ApplyParams {
+                target: Target::Layout { layout: mirrored() },
+                save: false,
+            };
+            let asked = tokio::spawn(async move { applies.apply(1, params).await });
+            tokio::task::yield_now().await;
+            go_on.send(()).unwrap();
+            settle(&mut scene.daemon).await;
+            let response = asked.await.unwrap();
+            if failures == 1 {
+                // The setup has a layout from the client: nothing is left to tell.
+                assert!(shows(&scene.display, &mirrored_resolved()));
+                assert_eq!(scene.display.applied().len(), 1);
+                assert_eq!(scene.heard(), ["applied"]);
+                scene.no_failure_told();
+                return;
+            }
+            // The client's own fails too, on the same dock. No other try follows it.
+            assert!(
+                matches!(response, crate::protocol::Response::Err { .. }),
+                "{response:?}"
+            );
+            assert_eq!(scene.display.failed_applies(), 2);
+            assert!(scene.display.applied().is_empty());
+            assert_eq!(scene.chooser.asked(), 1);
+        });
+    }
 }
 
 #[test]
@@ -488,6 +509,226 @@ fn a_preset_in_place_of_a_profile_is_tried_again_and_what_it_stands_in_for_told_
         assert!(scene.notices.try_recv().is_ok(), "the mode is not offered");
         assert_eq!(scene.notices.try_recv().ok(), None);
         assert_eq!(scene.hook_calls(), ["pre", "post"]);
+    });
+}
+
+#[test]
+fn a_monitor_that_comes_back_after_every_failed_try_does_not_start_the_count_anew() {
+    in_virtual_time(async {
+        let mut scene = Scene::start(ALWAYS).await;
+        let dp1 = ConnectorName::new("DP-1");
+        let tries = 1 + RETRY_WAITS.len();
+        for made in 1..=tries {
+            while scene.display.failed_applies() < made {
+                scene.daemon.look().await.ok();
+            }
+            if made < tries {
+                scene.nothing_told();
+                // The failed modeset makes the monitor drop and come back, in one burst.
+                scene.display.disconnect(&dp1);
+                scene.display.connect(monitor_1());
+            }
+        }
+        settle(&mut scene.daemon).await;
+        assert_eq!(scene.display.failed_applies(), tries);
+        assert_eq!(scene.hook_calls(), ["pre"]);
+        assert_eq!(scene.heard(), ["apply_failed"]);
+        assert!(scene.notices.try_recv().is_ok());
+        assert_eq!(scene.chooser.asked(), 1);
+
+        // Back once more after the last try: a new apply, but no second chooser or notice.
+        scene.display.disconnect(&dp1);
+        scene.display.connect(monitor_1());
+        settle(&mut scene.daemon).await;
+        tokio::time::sleep(QUIET * 3).await;
+        assert_eq!(scene.display.failed_applies(), 2 * tries);
+        assert_eq!(scene.hook_calls(), ["pre", "pre"]);
+        assert_eq!(scene.heard(), ["apply_failed"]);
+        assert_eq!(scene.notices.try_recv().ok(), None);
+        assert_eq!(scene.chooser.asked(), 1);
+        scene.profiles_unchanged();
+    });
+}
+
+#[test]
+fn a_monitor_that_comes_back_to_a_dock_that_is_ready_gets_its_layout_as_the_same_apply() {
+    in_virtual_time(async {
+        let mut scene = Scene::start(1).await;
+        scene.first_failure().await;
+        scene.display.disconnect(&ConnectorName::new("DP-1"));
+        scene.display.connect(monitor_1());
+        settle(&mut scene.daemon).await;
+        assert!(shows(&scene.display, &extended_resolved()));
+        assert_eq!(scene.hook_calls(), ["pre", "post"]);
+        assert_eq!(scene.heard(), ["applied"]);
+        scene.no_failure_told();
+    });
+}
+
+#[test]
+fn no_try_is_made_while_changes_still_come() {
+    in_virtual_time(async {
+        let mut scene = Scene::start(1).await;
+        scene.first_failure().await;
+        let panel = ConnectorName::new("eDP-1");
+        let as_it_is = enabled(0, false);
+        // Until well after the next try is due.
+        for _ in 0..8 {
+            tokio::time::sleep(DEBOUNCE / 2).await;
+            scene.display.set_by_hand(&panel, as_it_is);
+        }
+        assert!(scene.display.applied().is_empty());
+        settle(&mut scene.daemon).await;
+        assert!(shows(&scene.display, &extended_resolved()));
+    });
+}
+
+/// A display on which another monitor takes the place of the one on `DP-1` right after the
+/// query that brings `in_queries` to 0, reported as a changed output only.
+struct Swapping {
+    display: FakeBackend,
+    script: FakeDisplay,
+    in_queries: Arc<AtomicUsize>,
+}
+
+impl DisplayBackend for Swapping {
+    fn query(&self) -> Result<Vec<Output>, BackendError> {
+        let outputs = self.display.query();
+        if self.in_queries.load(SeqCst) > 0 && self.in_queries.fetch_sub(1, SeqCst) == 1 {
+            self.script.swap_edid(&ConnectorName::new("DP-1"), edid(2));
+        }
+        outputs
+    }
+
+    fn capabilities(&self) -> Result<BTreeMap<ConnectorName, Capabilities>, BackendError> {
+        self.display.capabilities()
+    }
+
+    fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        self.display.apply(layout)
+    }
+
+    fn subscribe(&self) -> Result<EventReceiver, BackendError> {
+        self.display.subscribe()
+    }
+}
+
+#[test]
+fn a_monitor_swapped_during_a_try_gets_a_look_of_its_own() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    let swapped = laptop_only();
+    swapped.swap_edid(&ConnectorName::new("DP-1"), edid(2));
+    let other = save_profile(&dir, &swapped, small_panel());
+    let display = laptop_only();
+    display.not_ready_at(dock(), 1);
+    let in_queries = Arc::new(AtomicUsize::new(0));
+    let mut config = display_config(dir.path(), &display);
+    let (script, count) = (display.clone(), in_queries.clone());
+    config.connect = Box::new(move || {
+        Ok(Box::new(Swapping {
+            display: script.backend(),
+            script: script.clone(),
+            in_queries: count.clone(),
+        }))
+    });
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(config).await;
+        let look = daemon.look().await;
+        assert!(look.is_err(), "{look:?}");
+        // The next query is the one that checks that the screen is still the same.
+        tokio::time::sleep(RETRY_WAITS[0] - POLL).await;
+        while daemon.looks.try_recv().is_ok() {}
+        in_queries.store(1, SeqCst);
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::SetupChanged { .. })), "{look:?}");
+        daemon.applied(&other).await;
+        assert!(shows(&display, &small_panel_resolved()));
+    });
+}
+
+#[test]
+fn the_worker_itself_makes_no_other_try_after_a_change_or_a_request() {
+    let dir = TempDir::new();
+    save_profiles(&dir);
+    for asked in [false, true] {
+        let display = laptop_only();
+        display.not_ready_at(dock(), 1);
+        in_virtual_time(async {
+            // No loop, which would see both before the worker does.
+            let events = Events::default();
+            let pause = PauseState::in_memory(events.clone());
+            let applies = Applies::start(display_config(dir.path(), &display), events, pause).await;
+            let look = Automatic::Matching {
+                unchanged_from: Vec::new(),
+                note_screen: true,
+                pending: None,
+            };
+            let again = applies.apply_automatic(look).await.again.unwrap();
+            if asked {
+                // It shows what is on screen already.
+                let current = Layout {
+                    outputs: [
+                        (MonitorId::Internal, enabled(0, true)),
+                        (external_monitor(), OutputConfig::Disabled),
+                    ]
+                    .into(),
+                };
+                let params = ApplyParams {
+                    target: Target::Layout { layout: current },
+                    save: false,
+                };
+                applies.apply(1, params).await;
+            } else {
+                let by_hand = small_panel().outputs[&MonitorId::Internal];
+                display.set_by_hand(&ConnectorName::new("eDP-1"), by_hand);
+            }
+            let before = display.applied().len();
+            let result = applies
+                .apply_automatic(Automatic::Again(Box::new(again)))
+                .await
+                .result;
+            if asked {
+                assert!(matches!(result, Err(AutoApplyError::Asked)), "{result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(AutoApplyError::ScreenChanged)),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(display.applied().len(), before);
+        });
+    }
+}
+
+#[test]
+fn a_preset_in_place_of_a_profile_that_always_fails_is_told_as_the_presets_failure() {
+    let mut lesser = monitor_1();
+    lesser.modes = vec![mode(1280, 720)];
+    lesser.preferred_mode = Some(mode(1280, 720));
+    let display = FakeDisplay::new([panel(), lesser.clone()]);
+    in_virtual_time(async {
+        let preset = OnUnknownSetup::Preset(Preset::ExtendRight);
+        let mut scene = Scene::start_with(preset, display, ALWAYS).await;
+        while scene.display.failed_applies() < 2 {
+            scene.daemon.look().await.ok();
+        }
+        // It comes back once: the profile that gave way is not told again.
+        scene.display.disconnect(&ConnectorName::new("DP-1"));
+        scene.display.connect(lesser);
+        settle(&mut scene.daemon).await;
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(scene.display.failed_applies(), 1 + RETRY_WAITS.len());
+        assert_eq!(scene.heard(), ["apply_failed", "apply_failed"]);
+        let told: Vec<String> = scene.notices.try_iter().map(|n| n.summary).collect();
+        assert_eq!(
+            told,
+            [
+                format!("Profile `{}` was not applied", scene.profiles.docked),
+                "The layout for this setup was not applied".to_owned(),
+            ]
+        );
+        assert_eq!(scene.hook_calls(), ["pre"]);
     });
 }
 

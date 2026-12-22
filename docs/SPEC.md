@@ -226,7 +226,12 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   Only after the last try is the failure told and the chooser opened (§7 case 5). There is no
   other try once the setup changed (it gets a look of its own), a client asked for an apply
   or a trial, whatever became of that, the layout on screen was changed by hand, the daemon
-  was paused, or it exits. After a pause, a trial or a client's apply the failure is told at
+  was paused, or it exits. A monitor that goes and comes back within one debounced change, so
+  that the setup is the same, does not start the count anew: a failed try can cause that
+  itself. The apply it leads to (at once, not after the wait) is the next of the four tries and
+  runs no `pre_apply` again. Only when that happens after the last try failed is it a new
+  apply, with hooks and tries of its own, as a dock may have become ready since; its failure is
+  told like any other, but the chooser does not open again for that setup (R-DMN-2). After a pause, a trial or a client's apply the failure is told at
   once if the setup got no layout from the client; the chooser follows R-DMN-2. The log says
   which try failed, when the next one is, and which one worked.
 - **R-DMN-2** `on_unknown_setup` is one of `chooser` (default: open the chooser),

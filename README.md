@@ -484,9 +484,9 @@ Closing the lid then no longer locks the screen by itself: lock it yourself befo
 
 ### A monitor on a dock stays dark, or the log says `the server answered FAILED`
 
-The graphics driver refused a mode it can show, often because the dock is not ready yet or an old mode
-still takes the bandwidth of its link. crabrandr then turns the outputs that change off and on
-again one at a time, and the daemon tries again after 1, 3 and 8 seconds. The chooser and the
+The graphics driver refused a mode it can show, often because the dock is not ready yet or an
+old mode still takes the bandwidth of its link. crabrandr then turns the outputs that change off
+and on again one at a time, and the daemon tries again after 1, 3 and 8 seconds. The chooser and the
 notification come only when the last try failed. Applying something yourself, or
 `crabrandr pause`, ends the tries. To see what was refused:
 

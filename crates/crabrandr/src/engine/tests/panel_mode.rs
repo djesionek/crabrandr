@@ -28,7 +28,7 @@ fn desk() -> LayoutSource {
 
 fn matching(f: &mut Fixture) -> MatchAttempt {
     f.engine
-        .apply_matching_gated(&mut f.backend, OPEN, &[], || false, || Some(()))
+        .apply_matching_gated(&mut f.backend, OPEN, &[], None, || false, || Some(()))
 }
 
 fn warned(problems: &[RecordProblem]) -> bool {

@@ -34,7 +34,7 @@ use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use crate::exec::{SendError, Sender};
-use crate::plan::Request;
+use crate::plan::{PlannedRequest, Request};
 use crate::route::{Route, by_routes};
 use crate::state::{CrtcInfo, ModeInfo, OutputInfo, Property, RandrState, ScreenInfo};
 use crate::{subscription, translate};
@@ -255,27 +255,7 @@ impl X11Backend {
             let _ = self.lost.set(BackendError::ConnectionLost(reason));
         }
         let physical = match &result {
-            Ok(()) => Some(
-                // The last one: the gentle route can set two.
-                requests
-                    .iter()
-                    .rev()
-                    .find_map(|planned| match planned.request {
-                        Request::SetScreenSize {
-                            width,
-                            height,
-                            width_mm,
-                            height_mm,
-                        } => Some(Physical {
-                            width,
-                            height,
-                            width_mm,
-                            height_mm,
-                        }),
-                        _ => None,
-                    })
-                    .unwrap_or(physical),
-            ),
+            Ok(()) => Some(size_after(&requests).unwrap_or(physical)),
             // Rolled back, or refused before anything changed.
             Err(ApplyError::StepFailed { .. } | ApplyError::Backend(BackendError::Request(_))) => {
                 Some(physical)
@@ -604,13 +584,7 @@ impl<'a> X11Sender<'a> {
                     .map_err(lost)?
                     .reply()
                     .map_err(refused)?;
-                match reply.status {
-                    randr::SetConfig::SUCCESS => Ok(()),
-                    randr::SetConfig::FAILED => Err(SendError::Failed),
-                    status => Err(SendError::Refused(format!(
-                        "the server answered {status:?}"
-                    ))),
-                }
+                answered(reply.status)
             }
             Request::SetCrtcTransform {
                 crtc,
@@ -660,6 +634,38 @@ impl Sender for X11Sender<'_> {
             self.lost.get_or_insert_with(|| reason.clone());
         }
         result
+    }
+}
+
+/// The screen size `requests` leave, if they set one: the last, as the gentle route can set two.
+fn size_after(requests: &[PlannedRequest]) -> Option<Physical> {
+    requests
+        .iter()
+        .rev()
+        .find_map(|planned| match planned.request {
+            Request::SetScreenSize {
+                width,
+                height,
+                width_mm,
+                height_mm,
+            } => Some(Physical {
+                width,
+                height,
+                width_mm,
+                height_mm,
+            }),
+            _ => None,
+        })
+}
+
+/// What the status of an `RRSetCrtcConfig` reply says. Only `FAILED` is the driver's.
+fn answered(status: randr::SetConfig) -> Result<(), SendError> {
+    match status {
+        randr::SetConfig::SUCCESS => Ok(()),
+        randr::SetConfig::FAILED => Err(SendError::Failed),
+        status => Err(SendError::Refused(format!(
+            "the server answered {status:?}"
+        ))),
     }
 }
 
@@ -799,6 +805,8 @@ impl DisplayBackend for X11Backend {
 mod tests {
     use std::cell::Cell;
 
+    use crabrandr_core::backend::ApplyStep;
+
     use super::*;
     use crate::{exec, plan};
 
@@ -829,6 +837,35 @@ mod tests {
             }],
             primary: 0,
         }
+    }
+
+    #[test]
+    fn only_the_status_failed_is_the_drivers_failure() {
+        assert_eq!(answered(randr::SetConfig::SUCCESS), Ok(()));
+        assert_eq!(answered(randr::SetConfig::FAILED), Err(SendError::Failed));
+        for status in [
+            randr::SetConfig::INVALID_CONFIG_TIME,
+            randr::SetConfig::INVALID_TIME,
+        ] {
+            assert!(matches!(answered(status), Err(SendError::Refused(_))));
+        }
+    }
+
+    #[test]
+    fn the_last_screen_size_of_a_plan_is_the_one_it_leaves() {
+        let size = |width, height| PlannedRequest {
+            step: ApplyStep::ScreenSize,
+            output: None,
+            request: Request::SetScreenSize {
+                width,
+                height,
+                width_mm: 500,
+                height_mm: 300,
+            },
+        };
+        let after = size_after(&[size(1920, 1920), size(1080, 1920)]).unwrap();
+        assert_eq!((after.width, after.height), (1080, 1920));
+        assert_eq!(size_after(&[]), None);
     }
 
     /// Plays `reads` in order and counts the calls.

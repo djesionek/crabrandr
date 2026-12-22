@@ -931,6 +931,9 @@ pub enum Automatic {
     Matching {
         unchanged_from: Vec<Fingerprint>,
         note_screen: bool,
+        /// The apply still to be tried again. On its setup this look is the next try of it:
+        /// what it told and its `pre_apply` hooks are not repeated.
+        pending: Option<Box<Again>>,
     },
     /// Another try of a [`Matching`](Self::Matching) that failed (R-DMN-1), unless a client
     /// asked for an apply since, or the setup or the layout on screen changed.
@@ -1495,8 +1498,13 @@ impl Applies {
                 let (engine, backend) = worker.parts();
                 let looked = !matches!(what, Automatic::Layout { .. });
                 // Told by an earlier try that the profile gave way to the preset.
-                let told_unavailable =
-                    matches!(&what, Automatic::Again(again) if again.unavailable);
+                let told_unavailable = match &what {
+                    Automatic::Again(again) => Some(again),
+                    Automatic::Matching { pending, .. } => pending.as_ref(),
+                    Automatic::Layout { .. } => None,
+                }
+                .filter(|again| again.unavailable)
+                .map(|again| again.setup().clone());
                 let note_screen = matches!(
                     what,
                     Automatic::Matching {
@@ -1505,10 +1513,15 @@ impl Applies {
                     }
                 );
                 let attempt = match what {
-                    Automatic::Matching { unchanged_from, .. } => engine.apply_matching_gated(
+                    Automatic::Matching {
+                        unchanged_from,
+                        pending,
+                        ..
+                    } => engine.apply_matching_gated(
                         backend,
                         lid,
                         &unchanged_from,
+                        pending.as_ref().map(|again| again.setup()),
                         || pause.is_paused(),
                         || pause.permit(),
                     ),
@@ -1640,7 +1653,10 @@ impl Applies {
                     }
                     *kept = Some(status);
                 }
-                if let Some(error) = unavailable.as_ref().filter(|_| !told_unavailable) {
+                if let Some(error) = unavailable
+                    .as_ref()
+                    .filter(|_| told_unavailable.is_none() || told_unavailable != fingerprint)
+                {
                     let message = error_message(error);
                     tracing::warn!(%message, "the profile of the setup cannot be applied");
                     outcome.events.extend(failed(0, error).events);

@@ -57,8 +57,13 @@
 //! told then, and the chooser waits for the pause or trial as always. A changed setup gets a
 //! look of its own, and a layout made by hand is the user's answer. A look that is due goes
 //! first, and a burst of changes settles before the next try; the changes the failed try
-//! reported itself lead to a look that finds the setup unchanged, which stops nothing. A
-//! monitor that went and came back is a new look, with tries of its own.
+//! reported itself lead to a look that finds the setup unchanged, which stops nothing.
+//!
+//! A monitor that went and came back within one burst, as a failed try itself may make it do,
+//! leads to a look at the same setup. That look is the next try, made at once: it counts, and
+//! runs no `pre_apply` hook again, so such a dock cannot keep the loop trying without anybody
+//! hearing of it. After the last try has failed, a monitor that comes back starts a new
+//! apply, like any other look.
 //!
 //! # A dark screen
 //!
@@ -626,7 +631,7 @@ impl MatchLoop {
     /// Makes the next try of the apply of `retry`.
     async fn try_again(&mut self, retry: Retry) -> After {
         let again = Automatic::Again(Box::new(retry.again.clone()));
-        let attempt = self.applies.apply_automatic(again).await;
+        let mut attempt = self.applies.apply_automatic(again).await;
         match &attempt.result {
             // This try applied nothing, so what there is to tell is the failure before it.
             Err(
@@ -650,7 +655,17 @@ impl MatchLoop {
                 tracing::info!("{why}");
                 self.forget_retry();
             }
-            _ => return self.take_in(attempt, retry.tries + 1).await,
+            result => {
+                if matches!(
+                    result,
+                    Ok(Matched::SetupChanged { .. } | Matched::SetupChangedBeforePreset { .. })
+                ) {
+                    // It changed right before the try. `last` stays the setup of the apply,
+                    // so the change, once settled, leads to a look however it is reported.
+                    attempt.setup = None;
+                }
+                return self.take_in(attempt, retry.tries + 1).await;
+            }
         }
         if let Some(looks) = &self.looks {
             let _ = looks.send(attempt.result);
@@ -693,14 +708,22 @@ impl MatchLoop {
         if due == Due::IfSetupChanged {
             unchanged_from.extend(self.last.clone());
         }
+        let pending = self.retry.as_ref().map(|r| Box::new(r.again.clone()));
         let attempt = self
             .applies
             .apply_automatic(Automatic::Matching {
                 unchanged_from,
                 note_screen: due == Due::Always,
+                pending,
             })
             .await;
-        self.take_in(attempt, 1).await
+        // On the setup of an apply to be tried again, this was its next try.
+        let made = self
+            .retry
+            .as_ref()
+            .filter(|retry| attempt.setup.as_ref() == Some(retry.again.setup()))
+            .map_or(0, |retry| retry.tries);
+        self.take_in(attempt, made + 1).await
     }
 
     /// Takes in what a look, or the try number `tries` of its apply, found and did.
