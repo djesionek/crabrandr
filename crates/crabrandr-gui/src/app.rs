@@ -40,6 +40,13 @@
 //! reports it. "Save as new profile…" ([`saving`]) saves the layout on screen as a new
 //! profile for the monitors connected now.
 //!
+//! # Undo, redo and reset (R-GUI-9)
+//!
+//! The keys act only while the editor is what is seen and no trial runs. In a text field they
+//! belong to the field: iced does not say that a key was pressed in one, so the window asks
+//! whether the field has the focus ([`Effect::UnlessTyping`]). Reset shows the layout as last
+//! read and has it read again, in case the screen changed unnoticed.
+//!
 //! # The arrangement
 //!
 //! From top to bottom: the bar with the profile in use, the daemon's state and the Profiles
@@ -67,7 +74,7 @@ use iced::{
     theme::Mode as Appearance,
     widget::{
         Column, Space, button, center, column, container, opaque, operation, responsive, row,
-        scrollable, stack, text,
+        scrollable, stack, text, tooltip,
     },
     window,
 };
@@ -91,6 +98,15 @@ pub enum Connection {
     Failed(String),
 }
 
+/// What brings the editor back to an earlier state (R-GUI-9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Back {
+    Undo,
+    Redo,
+    /// To the layout on screen.
+    Reset,
+}
+
 /// What the user asked of a running trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ask {
@@ -111,6 +127,10 @@ pub enum Message {
     Canvas(Input),
     /// A choice of output or of one of its settings.
     Setting(Edit),
+    /// The Undo, Redo and Reset buttons.
+    Back(Back),
+    /// The keys for undo and redo.
+    Key(Back),
     /// The Apply button.
     Apply,
     /// What the trial reports.
@@ -182,6 +202,8 @@ pub enum Effect {
     Save(saving::Request),
     /// Scroll to "Save as new profile…", which a small window has at its top.
     ShowQuestion,
+    /// Go back unless the name of "Save as new profile…" is being typed.
+    UnlessTyping(Back),
     /// Close the window.
     Exit,
     /// Quit without waiting for what still runs.
@@ -263,6 +285,8 @@ pub struct App {
     loaded: bool,
     /// The number of the last [`Effect::Reread`] asked for.
     rereads: u64,
+    /// The number of the last one answered.
+    answered: u64,
     /// "Save as new profile…".
     saving: saving::Panel,
     /// The profile the setup uses, and when that was asked for.
@@ -306,6 +330,7 @@ impl App {
             moved_in_trial: false,
             loaded: false,
             rereads: 0,
+            answered: 0,
             saving: saving::Panel::default(),
             in_use: None,
         }
@@ -324,6 +349,12 @@ impl App {
             Message::Canvas(_) | Message::Setting(_) if self.busy() => {}
             Message::Canvas(input) => self.editor.update(input),
             Message::Setting(edit) => self.editor.edit(edit),
+            Message::Back(back) => return self.go_back(back),
+            // Of an editor that is not seen, or under a dialog, nothing changes.
+            Message::Key(_)
+                if self.listing || self.scripts.kind().is_some() || self.dialog.is_some() => {}
+            Message::Key(back) if self.saving.is_open() => return Effect::UnlessTyping(back),
+            Message::Key(back) => return self.go_back(back),
             Message::Apply => return self.apply(),
             Message::Trial(update) => return self.trial_update(update),
             Message::Ask(ask) => return self.ask(ask),
@@ -370,8 +401,13 @@ impl App {
             Message::Follow(follow::Event::Changed) => return self.reread_effect(),
             // A later reading is on its way.
             Message::Reread(number, _) if number != self.rereads => {}
-            Message::Reread(_, Err(error)) => self.unread = Some(error),
-            Message::Reread(_, Ok(monitors)) => return self.reread(monitors),
+            Message::Reread(number, read) => {
+                self.answered = number;
+                match read {
+                    Ok(monitors) => return self.reread(monitors),
+                    Err(error) => self.unread = Some(error),
+                }
+            }
             Message::Save(message) => {
                 let free = !self.busy() && !self.closing;
                 let opens = matches!(message, saving::Message::Open);
@@ -408,6 +444,39 @@ impl App {
             Effect::Reread(number) if self.listing => Effect::ReloadAll(number),
             effect => effect,
         }
+    }
+
+    /// Undo, redo or reset, unless a trial shows its layout.
+    fn go_back(&mut self, back: Back) -> Effect {
+        if self.busy() {
+            return Effect::Nothing;
+        }
+        match back {
+            Back::Undo => self.editor.undo(),
+            Back::Redo => self.editor.redo(),
+            Back::Reset => self.editor.reset(),
+        }
+        if !self.editor.has_edits() {
+            // What was said of edits in the editor is no longer so.
+            for (_, line) in &mut self.outcome {
+                if let Some(rest) = line.strip_suffix(EDITS_LEFT) {
+                    *line = rest.trim_end().to_owned();
+                }
+            }
+            self.notice.retain(|line| !line.ends_with(MARKED));
+        }
+        if back == Back::Reset {
+            self.reread_effect()
+        } else {
+            Effect::Nothing
+        }
+    }
+
+    /// Whether the monitors are to be read again after a trial that left the edits as they
+    /// were: they changed during it, or a reading asked for during it has not come, which
+    /// may be of the layout on trial.
+    fn unsettled(&mut self) -> bool {
+        std::mem::take(&mut self.moved_in_trial) || self.answered != self.rereads
     }
 
     /// Asks for the monitors to be read again.
@@ -587,7 +656,7 @@ impl App {
             }
             Update::Refused(failure) => {
                 self.trial_over();
-                let moved = std::mem::take(&mut self.moved_in_trial);
+                let moved = self.unsettled();
                 // Even a layout refused unchanged is to be read before the window goes.
                 self.keep_open();
                 self.dialog = Some(Dialog::new("Apply failed", failure.lines()));
@@ -657,7 +726,7 @@ impl App {
                     // What the trial showed is no longer an edit, whenever it is read.
                     self.editor.accept();
                 }
-                let moved = std::mem::take(&mut self.moved_in_trial);
+                let moved = self.unsettled();
                 if self.closing && keeping {
                     self.keep_unanswered = Some(reload);
                     // What was said of waiting for the trial no longer holds; the wait
@@ -687,7 +756,7 @@ impl App {
     /// layout taken back the editor keeps the edits; after anything else it is to show
     /// what the screen shows.
     fn ended(&mut self, ended: Ended) -> bool {
-        let kept = "Your changes are still in the editor.";
+        let kept = EDITS_LEFT;
         let status = "`crabrandr status` tells more.";
         let mut warned = Vec::new();
         let (line, dialog, reload) = match ended {
@@ -955,14 +1024,14 @@ impl App {
         theme_of(self.appearance)
     }
 
-    /// What the chip in the top bar says: the daemon as last looked for, which is while the
+    /// What is said of the daemon in small, muted text: as it was as last looked for, which is while the
     /// window is open ([`daemon`]). Why it cannot be told is one of the [`App::messages`].
-    pub fn daemon_line(&self) -> (Tone, &'static str) {
+    pub fn daemon_line(&self) -> &'static str {
         match &self.connection {
-            Connection::Checking => (Tone::Info, "Looking for the daemon…"),
-            Connection::Ready(Mode::Daemon) => (Tone::Good, "Daemon running"),
-            Connection::Ready(Mode::Direct) => (Tone::Info, "No daemon"),
-            Connection::Failed(_) => (Tone::Error, "Daemon not known"),
+            Connection::Checking => "Looking for the daemon…",
+            Connection::Ready(Mode::Daemon) => "Daemon running",
+            Connection::Ready(Mode::Direct) => "No daemon",
+            Connection::Failed(_) => "Daemon not known",
         }
     }
 
@@ -1102,7 +1171,7 @@ impl App {
             ]
         } else {
             let left = column![
-                container(self.outputs()).padding([style::GAP, style::PAD]),
+                container(self.above_canvas()).padding([style::GAP, style::PAD]),
                 container(self.canvas()).height(Length::Fill),
                 container(hint()).padding([style::TIGHT, style::PAD]),
                 self.notices(size),
@@ -1146,11 +1215,11 @@ impl App {
     /// scrolls.
     fn stacked(&self, size: Size) -> Element<'_, Message> {
         let mut parts = column![
-            self.outputs(),
+            self.above_canvas(),
             container(self.canvas()).height((size.height / 2.0).clamp(120.0, 300.0)),
             hint(),
             self.settings(),
-            self.chip(),
+            self.daemon_state(),
         ]
         .spacing(style::GAP)
         .padding(style::PAD);
@@ -1187,6 +1256,33 @@ impl App {
         self.editor.outputs().map(Message::Setting)
     }
 
+    /// The outputs to select, and undo and redo at the right.
+    fn above_canvas(&self) -> Element<'_, Message> {
+        let free = !self.busy();
+        let step = |label, keys, back, can: bool| {
+            let button = button(text(label).size(style::SMALL))
+                .padding([3, 10])
+                .style(style::secondary)
+                .on_press_maybe((free && can).then_some(Message::Back(back)));
+            let keys = container(text(keys).size(style::SMALL))
+                .padding([style::TIGHT, style::GAP])
+                .style(style::panel(false));
+            tooltip(button, keys, tooltip::Position::Bottom)
+        };
+        row![
+            container(self.outputs()).width(Length::Fill),
+            step("Undo", "Ctrl+Z", Back::Undo, self.editor.can_undo()),
+            step(
+                "Redo",
+                "Ctrl+Shift+Z or Ctrl+Y",
+                Back::Redo,
+                self.editor.can_redo()
+            ),
+        ]
+        .spacing(style::GAP)
+        .into()
+    }
+
     fn settings(&self) -> Element<'_, Message> {
         self.editor.settings().map(Message::Setting)
     }
@@ -1198,11 +1294,10 @@ impl App {
             .map(Message::Save)
     }
 
-    fn chip(&self) -> Element<'_, Message> {
-        let (tone, state) = self.daemon_line();
-        container(text(state).size(style::SMALL).style(style::mark(tone)))
-            .padding([2, 10])
-            .style(style::chip(tone))
+    fn daemon_state(&self) -> Element<'_, Message> {
+        text(self.daemon_line())
+            .size(style::SMALL)
+            .style(style::muted)
             .into()
     }
 
@@ -1216,11 +1311,14 @@ impl App {
         let title = container(title)
             .max_width((size.width - rest).max(60.0))
             .clip(true);
-        let mut bar = row![title].spacing(style::PAD).align_y(iced::Center);
+        let mut bar = row![title, Space::new().width(Length::Fill)]
+            .spacing(style::PAD)
+            .align_y(iced::Center);
         if !compact(size) {
-            bar = bar.push(self.chip());
+            // At the far end from the name.
+            bar = bar.push(self.daemon_state());
         }
-        bar = bar.push(Space::new().width(Length::Fill)).push(
+        bar = bar.push(
             plain("Profiles…")
                 .on_press_maybe((!self.busy()).then_some(Message::ShowProfiles(true))),
         );
@@ -1279,24 +1377,41 @@ impl App {
     fn bottom_bar(&self, size: Size) -> Element<'_, Message> {
         let bar = match &self.trial {
             Trial::None => {
-                let save = plain("Save as new profile…").on_press_maybe(
-                    (!self.closing).then_some(Message::Save(saving::Message::Open)),
+                let small = compact(size);
+                // Closer together in a small window, so that they stay on one line.
+                let (around, gap) = if small {
+                    ([6.0, 8.0], style::TIGHT)
+                } else {
+                    (BUTTON, style::GAP)
+                };
+                let reset = plain("Reset").padding(around).on_press_maybe(
+                    self.editor
+                        .has_edits()
+                        .then_some(Message::Back(Back::Reset)),
                 );
+                let save = plain("Save as new profile…")
+                    .padding(around)
+                    .on_press_maybe(
+                        (!self.closing).then_some(Message::Save(saving::Message::Open)),
+                    );
                 let apply = button(text("Apply").size(style::BODY).font(style::BOLD))
-                    .padding(BUTTON)
+                    .padding(around)
                     .style(style::primary)
                     .on_press_maybe(self.can_apply().then_some(Message::Apply));
-                let bar = if compact(size) {
+                // On a second line where a wide font leaves too little room for one.
+                let layout = row![reset, save, apply]
+                    .spacing(gap)
+                    .align_y(iced::Center)
+                    .wrap()
+                    .vertical_spacing(style::TIGHT)
+                    .align_x(iced::Right);
+                let layout = container(layout).align_right(Length::Fill);
+                let bar = if small {
                     row![]
                 } else {
                     row(self.script_buttons())
                 };
-                bar.push(Space::new().width(Length::Fill))
-                    .push(save)
-                    .push(apply)
-                    .spacing(style::GAP)
-                    .align_y(iced::Center)
-                    .into()
+                bar.push(layout).spacing(style::GAP).into()
             }
             Trial::Starting => self.trial_text(),
             Trial::Running { asked, .. } => {
@@ -1364,7 +1479,13 @@ impl App {
         };
         Subscription::batch([
             system::theme_changes().map(Message::AppearanceChanged),
-            keyboard::listen().filter_map(|event| escape(&event).then_some(Message::Escape)),
+            keyboard::listen().filter_map(|event| {
+                if escape(&event) {
+                    Some(Message::Escape)
+                } else {
+                    back_key(&event).map(Message::Key)
+                }
+            }),
             window::close_requests().map(|_| Message::CloseRequested),
             ticks,
             match &self.follow {
@@ -1448,6 +1569,12 @@ fn started_note(note: String) -> (Tone, String) {
     }
 }
 
+/// Said after a trial that was taken back.
+const EDITS_LEFT: &str = "Your changes are still in the editor.";
+
+/// How a line of [`change_notice`] on edits the editor shows ends.
+const MARKED: &str = "marked and not applied.";
+
 /// How the monitors changed, as "gone: …; new: …"; `None` when no monitor came, went or
 /// changed by itself.
 fn change_parts(followed: &Followed) -> Option<String> {
@@ -1490,13 +1617,13 @@ fn change_notice(followed: &Followed) -> Vec<String> {
     }
     if !followed.kept.is_empty() {
         lines.push(format!(
-            "Your edits of {} are kept, marked and not applied.",
+            "Your edits of {} are kept, {MARKED}",
             names(&followed.kept)
         ));
     }
     if !followed.restored.is_empty() {
         lines.push(format!(
-            "Your edits of {}, set aside earlier, are back, marked and not applied.",
+            "Your edits of {}, set aside earlier, are back, {MARKED}",
             names(&followed.restored)
         ));
     }
@@ -1624,6 +1751,29 @@ fn escape(event: &keyboard::Event) -> bool {
     )
 }
 
+/// Undo for Ctrl+Z, redo for Ctrl+Shift+Z and Ctrl+Y. The key is known by the letter it types,
+/// wherever it is on the keyboard; by its place only where the layout has no Latin letters.
+fn back_key(event: &keyboard::Event) -> Option<Back> {
+    let keyboard::Event::KeyPressed {
+        key,
+        physical_key,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if !modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    let letter = key.to_latin(*physical_key)?.to_ascii_lowercase();
+    match (letter, modifiers.shift()) {
+        ('z', false) => Some(Back::Undo),
+        ('z', true) | ('y', false) => Some(Back::Redo),
+        _ => None,
+    }
+}
+
 /// The theme for the system's preference; light without one.
 pub(crate) fn theme_of(appearance: Appearance) -> Theme {
     match appearance {
@@ -1672,6 +1822,13 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
         Effect::Nothing => Task::none(),
         Effect::Exit => iced::exit(),
         Effect::ShowQuestion => operation::snap_to(STACKED, operation::RelativeOffset::START),
+        Effect::UnlessTyping(back) => operation::is_focused(saving::NAME).then(move |typing| {
+            if typing {
+                Task::none()
+            } else {
+                Task::done(Message::Back(back))
+            }
+        }),
         // Not `iced::exit`: dropping a running trial waits for it, which is what hangs. The
         // helper of an in-process trial sees this process gone and takes it back.
         Effect::Abandon => {
@@ -1854,6 +2011,7 @@ mod tests {
     mod managing;
     mod redraw;
     mod scripts;
+    mod steps;
     mod trial;
 
     fn started() -> App {

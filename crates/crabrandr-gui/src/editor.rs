@@ -9,7 +9,7 @@
 //! 0,0 again, as the X screen does ([`Editor::update`] on [`Input::Release`]).
 //!
 //! A change of the connected monitors while edits are not applied (R-GUI-8): see
-//! [`Editor::follow`].
+//! [`Editor::follow`]. Undo, redo and reset (R-GUI-9) are in [`steps`].
 
 use crabrandr_core::model::{
     Capabilities, ConnectorName, Layout, Mode, MonitorId, OutputConfig, OutputSettings, Position,
@@ -22,6 +22,7 @@ use iced::{
 use crabrandr::cli::Current;
 
 pub mod settings;
+mod steps;
 
 pub use settings::{Edit, Resolution};
 
@@ -118,6 +119,10 @@ pub struct Editor {
     /// same monitor, offering the same, is connected again (R-GUI-8). At most one entry for
     /// a monitor and what it offers.
     aside: Vec<Monitor>,
+    /// What undo and redo go through (R-GUI-9).
+    steps: steps::Steps,
+    /// The state before the drag under way, once it has started.
+    grabbed: Option<steps::State>,
 }
 
 /// What [`Editor::follow`] did, for the window to say (R-GUI-8).
@@ -254,7 +259,7 @@ impl Editor {
     pub fn load(&mut self, monitors: Vec<Monitor>) -> Followed {
         self.read = monitors.clone();
         self.monitors = monitors;
-        self.drag = None;
+        self.start_anew();
         self.selected = 0;
         self.carried.clear();
         self.follow(self.read.clone())
@@ -265,7 +270,7 @@ impl Editor {
     /// reading ([`Editor::follow`]) then shows the screen.
     pub fn accept(&mut self) {
         self.read = self.monitors.clone();
-        self.drag = None;
+        self.start_anew();
         self.carried.clear();
     }
 
@@ -286,6 +291,10 @@ impl Editor {
     /// Without edits kept or back, the editor shows exactly what was read. Kept edits are
     /// marked on the canvas once the setup changed, edits back always. Should they leave
     /// the layout off 0,0, it is moved back there, as after a drag.
+    ///
+    /// A reading that says the same as the one before and brings no edits back leaves
+    /// everything as it is, a drag under way and the steps of undo and redo included; after
+    /// any other the steps start anew (R-GUI-9).
     pub fn follow(&mut self, now: Vec<Monitor>) -> Followed {
         let mut followed = Followed::between(&self.read, &now);
 
@@ -391,9 +400,12 @@ impl Editor {
             .collect();
         followed.waiting = waiting;
 
+        if now == self.read && next == self.monitors {
+            return followed;
+        }
         self.read = now;
         self.monitors = next;
-        self.drag = None;
+        self.start_anew();
         self.selected = selected
             .and_then(|id| self.monitors.iter().position(|m| m.monitor == id))
             .unwrap_or(0);
@@ -504,7 +516,12 @@ impl Editor {
             }
             Input::Move { at, snap: snapping } => {
                 let Some(mut drag) = self.drag else { return };
-                drag.started |= (at.0 - drag.pressed.0).hypot(at.1 - drag.pressed.1) >= DRAG_START;
+                if !drag.started
+                    && (at.0 - drag.pressed.0).hypot(at.1 - drag.pressed.1) >= DRAG_START
+                {
+                    drag.started = true;
+                    self.grabbed = Some(self.state());
+                }
                 self.drag = Some(drag);
                 if !drag.started {
                     return;
@@ -528,8 +545,10 @@ impl Editor {
                 self.move_to(drag.monitor, to);
             }
             Input::Release => {
-                if self.drag.take().is_some_and(|drag| drag.started) {
+                let Some(drag) = self.drag.take() else { return };
+                if let Some(before) = self.grabbed.take() {
                     self.normalize();
+                    self.step(before, Some(drag.monitor));
                 }
             }
         }

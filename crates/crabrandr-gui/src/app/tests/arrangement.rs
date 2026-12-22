@@ -76,10 +76,13 @@ fn every_action_and_setting_is_in_the_window_at_every_size() {
             "Export script…",
             "Save as new profile…",
             "Looking for the daemon…",
+            "Undo",
+            "Redo",
+            "Reset",
         ] {
             assert!(shown.has(wanted), "{wanted:?} in {size:?}");
         }
-        for always in ["Apply", "Save as new profile…", "Profiles…"] {
+        for always in ["Apply", "Reset", "Save as new profile…", "Profiles…"] {
             in_view(&shown, always, size);
         }
     }
