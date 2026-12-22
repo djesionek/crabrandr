@@ -424,6 +424,9 @@ impl MatchLoop {
                     After::Reconnect => break,
                 }
             }
+            if due.is_some() && debouncer.deadline().is_none() {
+                self.chooser_while_look_waits().await;
+            }
             if self.held.is_some()
                 && due.is_none()
                 && debouncer.deadline().is_none()

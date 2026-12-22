@@ -1652,6 +1652,23 @@ impl Applies {
         active
     }
 
+    /// The fingerprint of the setup on screen now, also during a trial; `None` if it cannot
+    /// be told. Changes nothing, connects to nothing and is not a look: `status` does not
+    /// follow it.
+    pub(super) async fn setup_on_screen(&self) -> Option<Fingerprint> {
+        let (setup, _) = self
+            .run(|worker| {
+                let lid = (worker.lid)();
+                let setup = worker
+                    .backend
+                    .as_deref()
+                    .and_then(|backend| worker.engine.setup_fingerprint(backend, lid));
+                (setup, Outcome::answer_none())
+            })
+            .await;
+        setup
+    }
+
     /// The setup the daemon's last look at the display saw, for `status`; `None` before
     /// the first. Its `profile` is as of that look.
     pub fn setup(&self) -> Option<SetupStatus> {

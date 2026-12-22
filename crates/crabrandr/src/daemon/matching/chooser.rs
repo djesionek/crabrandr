@@ -9,7 +9,9 @@
 //! got a layout in between, from a look or from the user.
 //!
 //! A chooser that ends while a change has not settled is decided by the next look: if that
-//! finds the same setup, it was dismissed.
+//! finds the same setup, it was dismissed. During a trial no look is made: the setup is only
+//! read once a change settled, so that one left and found again in between is noticed. When it
+//! cannot be read, the end of that chooser is no answer.
 //!
 //! Never while paused or during a trial: a chooser either holds back opens once both are
 //! over, for the setup then on screen, if that has no profile or is the one whose profile
@@ -84,6 +86,36 @@ impl MatchLoop {
         self.shown
             .take_if(|shown| Some(&shown.setup) != self.last.as_ref());
         self.dismiss_closed();
+    }
+
+    /// A look is due, but a trial holds it back: what that would tell about the
+    /// chooser is read here, as the setup may be back before the trial ends.
+    pub(super) async fn chooser_while_look_waits(&mut self) {
+        if self.shown.is_none() {
+            return;
+        }
+        let on_screen = self.applies.setup_on_screen().await;
+        let Some(shown) = &mut self.shown else {
+            return;
+        };
+        match on_screen {
+            Some(setup) if setup == shown.setup => self.dismiss_closed(),
+            Some(_) => {
+                // Its setup went away. If it is back when the trial ends, that is a new
+                // appearance, which a look at a changed lid would not see.
+                let setup = shown.setup.clone();
+                self.shown = None;
+                self.held.get_or_insert(Held {
+                    setup,
+                    failed: false,
+                });
+            }
+            None => {
+                // In doubt it was not answered, and no second one is opened either.
+                shown.window = None;
+                shown.closed = false;
+            }
+        }
     }
 
     fn dismiss_closed(&mut self) {

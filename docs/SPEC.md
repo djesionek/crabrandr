@@ -211,24 +211,27 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   The daemon opens at most one chooser from when a setup appears until another setup is on
   screen, however often it looks; a failed apply of the setup's profile counts towards the same
   one (§7 case 5). When the setup appears again it opens another, unless the user had answered
-  the earlier one. A chooser is answered only when the user closed it, or chose in it, while its
-  setup was still on screen: one still open when the setup changed, closed only afterwards,
-  killed or crashed (it ended with a failure), or one that could not be started was not. When it
-  ends while a change has not settled, the next look decides: answered if that finds the same
-  setup. An answered setup gets no chooser by itself while the daemon runs until it got a layout
-  in between, the user's own (an `apply` through the daemon, saved or not, or a confirmed trial)
-  included; each time it appears without one, one info line says so and names `crabrandr
-  chooser`. It opens none while paused (at `resume` it does, for the setup then on screen, if
-  that has no profile) or during a trial (it does once the trial ended, likewise, or for the
-  setup whose profile had failed). A layout the user gives a setup cancels the chooser held back
-  for it. One chooser of the daemon's is open at a time: opening the next closes the earlier
-  one, which was made before the setup changed. A restarted daemon does not know of a chooser
-  opened before it, which stays open beside the next one. A chooser that ends with a failure
-  (also a `systemd-run` that cannot start it) is logged. It can be opened when the daemon has a
-  `DISPLAY` and finds `crabrandr-gui` beside itself or on `PATH`; the daemon neither waits for
-  it nor closes it when exiting. A daemon that is a systemd user service starts it through
-  `systemd-run --user --scope`, so that stopping or restarting the service does not close it, or
-  the editor opened from it, with unsaved changes; without `systemd-run` it does.
+  the earlier one. A chooser is answered only when the user closed it, or chose in it, while
+  its setup was still on screen: one still open when the setup changed, closed only afterwards,
+  killed or crashed (it ended with a failure), or one that could not be started was not. When
+  it ends while a change has not settled, the next look decides: answered if that finds the
+  same setup. During a trial, when no look is made, the setup is read once a change settled:
+  another one means that the chooser's setup went away, also if it is back when the trial ends;
+  if it cannot be read, a later end of the chooser is no answer. An answered setup gets no
+  chooser by itself while the daemon runs until it got a layout in between, the user's own (an
+  `apply` through the daemon, saved or not, or a confirmed trial) included; each time it
+  appears without one, one info line says so and names `crabrandr chooser`. It opens none while
+  paused (at `resume` it does, for the setup then on screen, if that has no profile) or during
+  a trial (it does once the trial ended, likewise, or for the setup whose profile had failed).
+  A layout the user gives a setup cancels the chooser held back for it. One chooser of the
+  daemon's is open at a time: opening the next closes the earlier one, which was made before
+  the setup changed. A restarted daemon does not know of a chooser opened before it, which
+  stays open beside the next one. A chooser that ends with a failure (also a `systemd-run` that
+  cannot start it) is logged. It can be opened when the daemon has a `DISPLAY` and finds
+  `crabrandr-gui` beside itself or on `PATH`; the daemon neither waits for it nor closes it
+  when exiting. A daemon that is a systemd user service starts it through
+  `systemd-run --user --scope`, so that stopping or restarting the service does not close it,
+  or the editor opened from it, with unsaved changes; without `systemd-run` it does.
   While any profile file cannot be read, no preset is applied to a setup no profile matches:
   that file might be the profile for this setup (as in R-PROF-7). When nothing is applied
   the daemon says why, naming the unreadable files, once per setup: a later look at the same

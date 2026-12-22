@@ -714,3 +714,141 @@ fn a_layout_the_user_gave_the_setup_meanwhile_cancels_the_held_chooser() {
         assert_eq!(chooser.asked(), before);
     });
 }
+
+/// No look is made during a trial, so the one after it finds the setup of before. That this
+/// one was gone in between, with its chooser closed then, is noticed all the same.
+#[test]
+fn a_chooser_closed_while_another_setup_was_on_screen_during_a_trial_was_not_answered() {
+    // Closed once that change had settled, before it had, or not at all.
+    for closed in [Some(QUIET), Some(DEBOUNCE / 2), None] {
+        let dir = TempDir::new();
+        let display = laptop_only();
+        in_virtual_time(async {
+            let (mut daemon, chooser) = docked(&dir, &display).await;
+            begin_trial(&daemon.applies).await;
+            tokio::time::sleep(DEBOUNCE * 3).await;
+            display.disconnect(&dp1());
+            if let Some(after) = closed {
+                tokio::time::sleep(after).await;
+                chooser.close();
+            }
+            tokio::time::sleep(DEBOUNCE * 3).await;
+            display.connect(monitor_1());
+            tokio::time::sleep(DEBOUNCE * 3).await;
+            assert_eq!(chooser.asked(), 1, "opened during the trial");
+            daemon.applies.revert(2).await;
+            settle(&mut daemon).await;
+            assert_eq!(chooser.asked(), 2, "closed: {closed:?}");
+
+            // This one is answered.
+            chooser.close();
+            settle(&mut daemon).await;
+            replug(&mut daemon, &display, monitor_1()).await;
+            assert_eq!(chooser.asked(), 2, "closed: {closed:?}");
+        });
+    }
+}
+
+/// The same with the lid, which leads to a look only at another setup.
+#[test]
+fn a_chooser_closed_with_the_lid_moved_during_a_trial_was_not_answered() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let mut config = config(&dir, &display, OnUnknownSetup::Chooser);
+    let (mut lid, changes) = super::lid::Lid::open(&mut config);
+    in_virtual_time(async {
+        let chooser = Arc::new(FakeChooser::default());
+        let events = Events::default();
+        let pause = PauseState::in_memory(events.clone());
+        let opener = Some(chooser.clone() as Arc<dyn OpenChooser>);
+        let mut daemon = Daemon::launch(config, pause, events, Some(changes), opener).await;
+        settle(&mut daemon).await;
+        assert_eq!(chooser.asked(), 1);
+        begin_trial(&daemon.applies).await;
+        tokio::time::sleep(DEBOUNCE * 3).await;
+        lid.set(LidReading::Lid(LidState::Closed));
+        tokio::time::sleep(DEBOUNCE * 3).await;
+        chooser.close();
+        lid.set(LidReading::Lid(LidState::Open));
+        tokio::time::sleep(DEBOUNCE * 3).await;
+        assert_eq!(chooser.asked(), 1);
+        daemon.applies.revert(2).await;
+        settle(&mut daemon).await;
+        assert_eq!(chooser.asked(), 2);
+    });
+}
+
+#[test]
+fn a_chooser_closed_on_its_own_setup_during_a_trial_was_answered() {
+    // Also when a change that ended where it began waits for the look after the trial.
+    for bounced in [false, true] {
+        let dir = TempDir::new();
+        let display = laptop_only();
+        in_virtual_time(async {
+            let (mut daemon, chooser) = docked(&dir, &display).await;
+            begin_trial(&daemon.applies).await;
+            tokio::time::sleep(DEBOUNCE * 3).await;
+            if bounced {
+                display.disconnect(&dp1());
+                tokio::time::sleep(DEBOUNCE / 5).await;
+                display.connect(monitor_1());
+                tokio::time::sleep(DEBOUNCE * 3).await;
+            }
+            chooser.close();
+            tokio::time::sleep(DEBOUNCE * 3).await;
+            // Gone only after the answer, and back before the trial ends.
+            display.disconnect(&dp1());
+            tokio::time::sleep(DEBOUNCE * 3).await;
+            display.connect(monitor_1());
+            tokio::time::sleep(DEBOUNCE * 3).await;
+            daemon.applies.revert(2).await;
+            settle(&mut daemon).await;
+            assert_eq!(chooser.asked(), 1, "bounced: {bounced}");
+        });
+    }
+}
+
+#[test]
+fn a_setup_that_cannot_be_read_during_a_trial_makes_no_answer_and_no_second_chooser() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let (mut matching, applies, chooser) = looked(&dir, &display).await;
+        begin_trial(&applies).await;
+        chooser.close();
+        matching.chooser_ended(true, false);
+        display.drop_connection();
+        matching.chooser_while_look_waits().await;
+        // The setup can be read again, and is the same: too late to tell.
+        assert!(applies.subscribe().await.is_err(), "notices the loss");
+        assert!(applies.reconnect().await);
+        matching.chooser_while_look_waits().await;
+        assert!(matching.dismissed.is_empty());
+        assert_eq!(matching.offer_chooser(false), Offer::Had);
+        assert_eq!(chooser.asked(), 1);
+    });
+}
+
+/// With a change of the display and the end of the chooser both waiting, the change counts
+/// first: the setup may have been gone when the user closed the chooser.
+#[test]
+fn a_change_that_waits_with_the_end_of_the_chooser_is_taken_first() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let (mut matching, _applies, chooser) = looked(&dir, &display).await;
+        let (sender, changes) = mpsc::unbounded_channel();
+        sender.send(Ok(BackendEvent::Disconnected(dp1()))).unwrap();
+        chooser.close();
+        let watch = tokio::time::timeout(QUIET, matching.watch(Changes::Forwarded(changes)));
+        // The first look still finds the dock, the one after the change does not.
+        let unplug = async {
+            tokio::time::sleep(DEBOUNCE / 2).await;
+            display.disconnect(&dp1());
+        };
+        let (ended, ()) = tokio::join!(watch, unplug);
+        assert!(ended.is_err(), "the loop ended");
+        assert_eq!(chooser.asked(), 2, "the panel alone gets its own");
+        assert!(matching.dismissed.is_empty());
+    });
+}
