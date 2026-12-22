@@ -67,8 +67,8 @@ Documentation and packaging (M6)
 - **Hardware acceptance is not done:** #25 (M1), #40 (M2), #52 (M3), #57 (M4), #63 (M5) and
   #66 (M6-03, performance checks). Keep a way back, for example a known-good `xrandr`
   command, when you try 0.1 on a real machine.
-- **Q8:** a tray icon on StatusNotifier-only hosts is open (#203, SPEC §8 Q8). The tray works
-  where XEmbed icons are shown.
+- **Q8:** there is no tray icon on StatusNotifier-only hosts; 0.1 does not support them
+  (#203, SPEC §1). The tray works where XEmbed icons are shown.
 - Captured EDID fixtures from real monitors are missing (#91).
 - Leftovers from reviews are open as issues (for example #151, #152, #156, #160, #168, #169,
   #171, #179, #182, #184, #186, #189, #191, #194, #196, #200, #205, #207); none was judged to

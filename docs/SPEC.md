@@ -33,6 +33,10 @@ the things ARandR users bolt on with scripts today:
 | Scaling (was Q4) | v1 supports the RandR scale factor per output, as `xrandr --scale` does. DPI settings (`Xft.dpi`) are not managed; this is documented as a limitation. |
 | Window restore default (was Q3) | `restore.windows = true`. Each profile keeps its own window arrangement: windows re-sorted while another profile was active return to their remembered workspaces. Users can switch it off. |
 | Layouts made by hand while paused (was Q7) | Never saved, neither while paused nor on `resume`: pause means "hands off" (R-DMN-5, §7 case 10). |
+| Tray on StatusNotifier-only hosts (was Q8) | Not in 0.1: no StatusNotifierItem support and no dependency for it (R-TRAY-2). |
+| A change settled during a trial (was Q9) | After a trial that ended by a revert, pause then `resume` applies the profile of the setup connected now (R-DMN-5). |
+| A monitor replugged within the debounce while paused (was Q10) | `resume` restores nothing (R-DMN-5). |
+| Disconnected outputs while paused (was Q11) | Pause means pause: the output stays as it is, and `resume` cleans up (R-DMN-5, §7 case 12). |
 | Chooser form (was Q2) | An own iced window in v1. A `crabrandr chooser --dmenu` mode for rofi/dmenu is a later item. |
 | Language | English for spec, docs, issues |
 | License | `MIT OR Apache-2.0`. Clean reimplementation: no code is taken from ARandR (GPL-3) or autorandr (GPL-3). |
@@ -254,9 +258,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   one by the rules of §7 case 7, also while paused, for known and unknown setups alike, and
   changes nothing else (no profile or preset, no hooks, no windows moved). Switching off an
   output left enabled though disconnected (§7 case 12) is not part of the exception: while
-  paused it waits for `resume`. An apply the user asks for through the daemon (apply, trial
-  apply,
-  confirm, revert from the CLI or GUI) is carried out while paused, and a running trial is
+  paused the output stays as it is, and `resume` cleans up. An apply the user asks for
+  through the daemon (apply, trial apply, confirm, revert from the CLI or GUI) is carried out
+  while paused, and a running trial is
   still reverted when its time is up. Pause takes effect for every automatic apply that has
   not started; one already running finishes; the answer to `pause` is sent only after the
   paused state is in force (no automatic apply running; applies the user asked for are not
@@ -284,8 +288,13 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   so an apply held back then is owed: `resume` applies as a start would, also over a
   layout made by hand. An apply that was held back is looked at `debounce_ms` after
   `resume`, so that a change made just before it has settled; a change not yet settled at
-  `resume` that ends on a setup the user keeps leads to no apply. All applies, automatic
-  or asked for, run one at a time.
+  `resume` that ends on a setup the user keeps leads to no apply. A change that settled
+  while a trial ran was not looked at then: after a trial that ended by a revert, the look
+  that waited for its end is what `resume` runs if the daemon was paused before it was made,
+  and pause then `resume` applies the profile of the setup connected now, over the reverted
+  layout. A monitor with nothing to do that is unplugged and plugged again within the
+  debounce while paused gets nothing back on `resume`. All applies, automatic or asked for,
+  run one at a time.
   Paused means hands off the windows too (R-WM): the daemon moves none for a change seen
   while paused, neither after the debounce nor later on `resume`, and it drops a restore
   that comes due or is cut off while paused. Nor does it record what is on screen then:
@@ -661,7 +670,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - **R-TRAY-1** Tray icon with menu: the name of the setup's profile (the one the setup
   prefers, which is not always the layout on screen), presets, saved profiles for this
   setup, pause/resume daemon, open editor.
-- **R-TRAY-2** The tray is optional and can be disabled in the config.
+- **R-TRAY-2** The tray is optional and can be disabled in the config. 0.1 has no
+  StatusNotifierItem support: a host that accepts only that shows no icon.
 - **R-TRAY-3** The icon is two monitors side by side, drawn by hand on the pixel grid for
   16, 22, 24 and 32 pixels, not one bitmap scaled. The size is the largest of the four that
   fits the icon window the bar gives (its height, or its width when that is less; 16 when
@@ -908,88 +918,29 @@ else is rejected with an error naming the key.
     where one is wanted, opens as R-DMN-2 says. Not during a trial. After a look at the same
     setup, or at a setup the user keeps at `resume` (R-DMN-5), nothing is switched off, so
     an apply that failed is not repeated for the changes its rollback reports.
-    While paused nothing is switched off (R-DMN-5): the daemon notes the setup instead, and
-    switches the output off on `resume` if that setup is still on screen, is not the one the
-    user paused on, and the user applied nothing in between (an `apply` or a trial); when
-    `resume` owes a look (an apply the pause held back), that look does it, should it not
-    put the wanted layout on screen. A look at another setup while paused drops what was
-    noted. An output the user keeps on while it reads as disconnected (a projector whose
-    detection is broken, say) is switched off at the next look at a changed setup that
-    gets no layout.
-    (Decided for #218, Q11; the owner confirms.)
+    While paused nothing is switched off (R-DMN-5): the daemon notes the setup and what every
+    output shows, and switches the output off on `resume` if that setup is still on screen,
+    nothing shown has changed since it was noted, and it is not the setup the user paused on;
+    when `resume` owes a look (an apply the pause held back), that look does it, should it
+    not put the wanted layout on screen. What the user does by hand while paused wins: a
+    look at another setup, or a change of what an output shows (`xrandr`, or an `apply` or
+    trial, which switch such outputs off themselves), drops what was noted, and `resume`
+    moves nothing and sets no primary output. A change made by hand before the daemon's look
+    at the undocked setup is part of what it notes. An output the user keeps on while it
+    reads as disconnected (a projector whose detection is broken, say) is switched off at
+    the next look at a changed setup that gets no layout.
 ## 8. Open questions
 
-Q8, Q9 and Q10 are open. Until they are decided the conservative behaviour below stands: the
-daemon applies nothing it was not asked to, and loses nothing the user chose.
-Q11 was decided for #218 and is implemented; it waits for the owner's confirmation.
+None is open.
 
-Q2–Q6 were decided on 2026-12-19 and Q7 on 2026-12-21; they are recorded in §1 ("Decisions
-already made") and in the requirements they affect.
-
-### Q8 — StatusNotifier-only hosts
-
-**Open; the owner decides.** M6-01 (issue #64) aimed at an icon that shows in i3bar and in
-StatusNotifier hosts. The XEmbed approach of Q1 reaches i3bar, but not a host that accepts
-only StatusNotifierItem: such a host shows no icon. Does 0.1 have to reach those hosts too?
-
-**Recommendation:** none in 0.1. The tray is optional (R-TRAY-2), and i3bar, the bar of the
-window manager crabrandr integrates with, takes XEmbed. Until this is decided, no
-StatusNotifierItem support and no dependency for it are added.
-
-### Q9 — A change settled during a trial, then `resume`
-
-**Open; the owner decides.** A display change that settles while a trial runs is not looked
-at, and the trial may end by a revert. If the user then pauses and resumes, should the
-daemon apply the profile of the new setup over the reverted layout? Today it does, as
-R-DMN-5 says for a change seen while paused: the look that waited for the trial's end is
-still pending when the daemon is paused, and it is that look that `resume` then runs.
-
-**Recommendation:** keep it, since the setup differs from the one the reverted layout was
-made for. The alternative is to apply nothing until the next change. Raised by #168 item 2.
-
-### Q10 — A monitor replugged within the debounce while paused
-
-**Open; the owner decides.** A monitor with nothing to do (no profile asks for it) is
-unplugged and plugged again within the debounce while the daemon is paused. The look after
-the replug finds nothing to do again, so nothing is held and nothing is applied on `resume`.
-Should the layout it had before be put back?
-
-**Recommendation:** no; the daemon does not apply anything it was not asked to while paused.
-Raised by #168 item 3.
-
-### Q11 — An output left enabled after its monitor was unplugged
-
-**Decided for #218; the owner confirms.** Found on real hardware: docked with a profile,
-then undocked into a setup with no profile. X11 kept the dock's output enabled on its CRTC
-though it was disconnected; the default `on_unknown_setup = "chooser"` applies nothing and
-case 7 sees a lit panel, so the panel showed what it showed before and the window manager
-kept the workspaces of the output that was gone, where nobody could use them. No rule said
-that an output that is no longer connected must be off: only applies did that, as a side
-effect.
-
-**Decision:** §7 case 12. After a look at a changed setup that left the wanted layout off
-screen, the daemon switches off the outputs that are enabled though disconnected, and
-leaves the rest as it is (moved to 0,0, with a primary output). Reasons: nothing on such an
-output can be seen, so switching it off overrides no layout of the user's; and the chooser,
-which opens on the focused workspace, could otherwise open on the output nobody sees. The
-alternative, applying `internal only` or another preset to an unknown setup by default,
-would change what R-DMN-2 says `chooser` does, and is not taken. An output whose connection
-RandR reports as "unknown" is not switched off. While paused the switch-off waits for
-`resume` (pause means hands off, R-DMN-5); `resume` makes it if the setup is still on screen,
-is not the one the user paused on, and the user applied nothing in between. An output the user keeps on while it reads as
-disconnected (a projector whose detection is broken) is switched off at the next look at a
-changed setup that gets no layout.
-
-**Open for the owner:** should a disconnected output be switched off even while paused?
-**Recommendation:** yes, that output only, without moving the others or setting a primary
-output: nothing on it can be seen, and the window manager keeps workspaces there until
-`resume`.
+Q2–Q6 were decided on 2026-12-19, Q7 on 2026-12-21 and Q8–Q11 on 2026-12-22; they are
+recorded in §1 ("Decisions already made") and in the requirements they affect.
 
 ### Q1 — Tray under i3bar (settled by spike M6-01)
 
 **Approach:** the tray icon speaks XEmbed (the freedesktop System Tray protocol) directly
-over `x11rb` and draws its own menu. No bridge is required. Whether StatusNotifier-only
-hosts need support as well is Q8.
+over `x11rb` and draws its own menu. No bridge is required. StatusNotifier-only hosts
+are not supported in 0.1 (was Q8).
 
 The menu is not an `iced` window, although `iced` is the GUI toolkit (§1): it has to close on
 a click anywhere else, which takes a pointer grab. `iced` 0.14 offers override-redirect

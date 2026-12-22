@@ -2,7 +2,7 @@
 //! unplugged, and X11 keeps its output enabled, on its CRTC, though it is disconnected.
 //! Whatever the setup gets, such an output must not stay on (SPEC §7 case 12).
 
-use crabrandr_core::{config::OnUnknownSetup, store::ProfileStore};
+use crabrandr_core::{config::OnUnknownSetup, preset::Preset, store::ProfileStore};
 
 use super::{
     chooser::{FakeChooser, settle, start},
@@ -253,6 +253,162 @@ fn switching_off_a_gone_output_that_fails_is_not_tried_again_on_the_same_setup()
         settle(&mut daemon).await;
         display.disconnect(&dp1());
         daemon.no_apply().await;
+        assert!(shows(&display, &full_panel_resolved()));
+    });
+}
+
+/// Docked with a small panel mode, which no preset would give: whether a preset or only the
+/// switch-off ran shows in the panel's mode.
+fn small_panel_and_monitor() -> Layout {
+    let mut layout = small_panel();
+    layout
+        .outputs
+        .insert(external_monitor(), enabled(1280, false));
+    layout
+}
+
+/// Paused and undocked from [`small_panel_and_monitor`] into a setup that gets the preset
+/// `internal only`: the look is refused, so `resume` owes it.
+async fn undocked_while_paused_with_a_preset(dir: &TempDir, display: &FakeDisplay) -> Daemon {
+    let name = save_profile(dir, &laptop_only(), small_panel_and_monitor());
+    let preset = OnUnknownSetup::Preset(Preset::InternalOnly);
+    let (mut daemon, _chooser) = start(dir, display, preset, false).await;
+    daemon.applied(&name).await;
+    settle(&mut daemon).await;
+    daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+    display.disconnect(&dp1());
+    daemon.no_apply().await;
+    assert!(enabled_at(display, "DP-1"));
+    daemon
+}
+
+#[test]
+fn the_look_a_resume_owes_switches_the_gone_output_off_with_its_preset() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = undocked_while_paused_with_a_preset(&dir, &display).await;
+        let applies = display.applied().len();
+
+        daemon.pause.resume().unwrap();
+        settle(&mut daemon).await;
+        assert!(!enabled_at(&display, "DP-1"));
+        assert!(shows(&display, &full_panel_resolved()));
+        // The preset alone: no switch-off of its own went before it.
+        assert_eq!(display.applied().len(), applies + 1);
+    });
+}
+
+#[test]
+fn a_preset_that_fails_on_resume_still_leaves_the_gone_output_off() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let mut daemon = undocked_while_paused_with_a_preset(&dir, &display).await;
+        let applies = display.applied().len();
+
+        display.fail_apply_at(Step::global(ApplyStep::ScreenSize), "boom");
+        daemon.pause.resume().unwrap();
+        settle(&mut daemon).await;
+        assert!(!enabled_at(&display, "DP-1"));
+        // The panel keeps its mode: the preset failed, the switch-off did not.
+        assert!(shows(&display, &small_panel_resolved()));
+        assert_eq!(display.applied().len(), applies + 1);
+    });
+}
+
+/// The panel as the user sets it by hand while paused, the gone output left on.
+fn set_panel_by_hand(display: &FakeDisplay) {
+    display.set_by_hand(&ConnectorName::new("eDP-1"), small_panel_at(1920));
+}
+
+fn small_panel_at(x: i32) -> OutputConfig {
+    let OutputConfig::Enabled(mut settings) = small_panel().outputs[&MonitorId::Internal] else {
+        unreachable!()
+    };
+    settings.position.x = x;
+    OutputConfig::Enabled(settings)
+}
+
+#[test]
+fn a_layout_set_by_hand_while_paused_is_left_alone_on_resume() {
+    // Looked at before the resume, or still settling when it comes.
+    for looked in [true, false] {
+        let dir = TempDir::new();
+        let display = laptop_only();
+        let name = save_profile(&dir, &laptop_only(), extended());
+        in_virtual_time(async {
+            let (mut daemon, _chooser) =
+                start(&dir, &display, OnUnknownSetup::Nothing, false).await;
+            daemon.applied(&name).await;
+            settle(&mut daemon).await;
+            daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+            display.disconnect(&dp1());
+            daemon.no_apply().await;
+            let applies = display.applied().len();
+
+            set_panel_by_hand(&display);
+            if looked {
+                daemon.no_apply().await;
+            } else {
+                tokio::time::sleep(DEBOUNCE / 4).await;
+            }
+            daemon.pause.resume().unwrap();
+            daemon.no_apply().await;
+            assert_eq!(display.applied().len(), applies, "looked: {looked}");
+            assert!(enabled_at(&display, "DP-1"), "looked: {looked}");
+        });
+    }
+}
+
+#[test]
+fn a_look_that_finds_the_screen_unchanged_while_paused_keeps_the_switch_off() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let name = save_profile(&dir, &laptop_only(), extended());
+    in_virtual_time(async {
+        let (mut daemon, _chooser) = start(&dir, &display, OnUnknownSetup::Nothing, false).await;
+        daemon.applied(&name).await;
+        settle(&mut daemon).await;
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        display.disconnect(&dp1());
+        daemon.no_apply().await;
+
+        // An event that changes nothing on screen.
+        let panel = ConnectorName::new("eDP-1");
+        let shown = display.backend().query().unwrap();
+        let current = shown.iter().find(|o| o.connector == panel).unwrap().current;
+        display.set_by_hand(&panel, current);
+        daemon.no_apply().await;
+
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert!(!enabled_at(&display, "DP-1"));
+    });
+}
+
+#[test]
+fn a_switch_off_noted_for_another_setup_is_not_made_at_resume() {
+    let dir = TempDir::new();
+    let display = with_both();
+    let name = save_profile(&dir, &with_both(), three());
+    in_virtual_time(async {
+        let (mut daemon, _chooser) = start(&dir, &display, OnUnknownSetup::Nothing, false).await;
+        daemon.applied(&name).await;
+        settle(&mut daemon).await;
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        display.disconnect(&dp1());
+        daemon.no_apply().await;
+        let applies = display.applied().len();
+
+        // Another monitor goes, and `resume` comes before that change settled: the setup
+        // noted is not the one there now, which gets its own look.
+        display.disconnect(&ConnectorName::new("DP-2"));
+        tokio::time::sleep(DEBOUNCE / 4).await;
+        daemon.pause.resume().unwrap();
+        tokio::time::sleep(DEBOUNCE / 4).await;
+        assert_eq!(display.applied().len(), applies);
+        settle(&mut daemon).await;
         assert!(shows(&display, &full_panel_resolved()));
     });
 }

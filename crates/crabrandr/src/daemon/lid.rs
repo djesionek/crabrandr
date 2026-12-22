@@ -23,10 +23,16 @@ use super::{
     matching::{Backoff, RETRY_MAX},
 };
 
+/// The wait before a nudged read tries to connect again, after the first such try failed;
+/// doubled up to [`RETRY_MAX`]. Short of the default debounce, so the look that follows the
+/// notification tries again.
+const NUDGE_RETRY_FIRST: Duration = Duration::from_millis(100);
+
 /// Tells the lid reader that the watcher's source has just opened, so the reader opens its
 /// own at the next read instead of up to [`RETRY_MAX`] later: the loop, told of a change, must
-/// not read the lid as unknown. It holds until a read has opened the source, however many
-/// reads fail first. Clones share it.
+/// not read the lid as unknown. It holds until a read has succeeded, however many fail
+/// first; the tries to connect it brings forward back off, so a logind that never answers
+/// this reader is not asked at every read. Clones share it.
 #[derive(Clone, Debug, Default)]
 pub struct LidNudge(Arc<AtomicBool>);
 
@@ -145,16 +151,24 @@ fn lid_reader_every<S: LidSource + Send + 'static>(
 ) -> ReadLid {
     let mut source = connect().ok();
     let mut tried = Instant::now();
+    // How long the next nudged try waits after the last one; the first goes at once.
+    let mut nudged_wait = Duration::ZERO;
     Box::new(move || {
-        if source.is_none() && (nudge.is_set() || tried.elapsed() >= every) {
+        if source.is_none()
+            && (tried.elapsed() >= every || (nudge.is_set() && tried.elapsed() >= nudged_wait))
+        {
             source = connect().ok();
             tried = Instant::now();
-            // Sticky: a try that fails does not use up the nudge.
-            if source.is_some() {
-                nudge.clear();
+            if source.is_none() && nudge.is_set() {
+                nudged_wait = (nudged_wait * 2).clamp(NUDGE_RETRY_FIRST, RETRY_MAX);
             }
         }
-        source.as_ref().and_then(|source| source.current().ok())
+        let reading = source.as_ref().and_then(|source| source.current().ok());
+        // Sticky: a read that fails does not use up the nudge.
+        if reading.is_some() {
+            nudge.clear();
+        }
+        reading
     })
 }
 
@@ -244,13 +258,14 @@ mod tests {
     }
 
     #[test]
-    fn a_nudge_holds_until_a_read_has_opened_the_source() {
+    fn a_nudge_holds_until_a_try_has_opened_the_source() {
         let calls = Arc::new(AtomicUsize::new(0));
         let nudge = LidNudge::default();
         // Fails at start and at the first nudged read.
         let mut read = lid_reader(connect_on(3, &calls), nudge.clone());
         nudge.set();
         assert_eq!(read(), None, "the nudged read fails");
+        std::thread::sleep(NUDGE_RETRY_FIRST);
         assert_eq!(
             read(),
             Some(OPEN),
@@ -258,6 +273,53 @@ mod tests {
         );
         assert_eq!(calls.load(SeqCst), 3);
         assert!(!nudge.is_set());
+    }
+
+    /// A source whose first reading fails.
+    struct Flaky(Arc<AtomicUsize>);
+
+    impl LidSource for Flaky {
+        fn current(&self) -> Result<LidReading, LidError> {
+            match self.0.fetch_add(1, SeqCst) {
+                0 => Err(LidError::Unavailable("not yet".to_owned())),
+                _ => Ok(OPEN),
+            }
+        }
+
+        fn wait_for_change(&mut self) -> Result<LidReading, LidError> {
+            Err(LidError::Stopped)
+        }
+    }
+
+    #[test]
+    fn a_nudge_holds_until_a_read_succeeds() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let nudge = LidNudge::default();
+        let mut read = lid_reader(move || Ok(Flaky(reads.clone())), nudge.clone());
+        nudge.set();
+        assert_eq!(read(), None, "the source is open, its reading fails");
+        assert!(nudge.is_set());
+        assert_eq!(read(), Some(OPEN));
+        assert!(!nudge.is_set());
+    }
+
+    #[test]
+    fn a_nudged_reader_backs_off_from_a_logind_that_never_answers() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let nudge = LidNudge::default();
+        let mut read = lid_reader(connect_on(usize::MAX, &calls), nudge.clone());
+        nudge.set();
+        let started = Instant::now();
+        while started.elapsed() < NUDGE_RETRY_FIRST * 4 {
+            assert_eq!(read(), None);
+        }
+        // One at start, one at once, then after 100 ms, 200 ms, 400 ms...: as many as fit
+        // in the time that passed, which a slow machine makes longer.
+        let passed = started.elapsed().as_secs_f64() / NUDGE_RETRY_FIRST.as_secs_f64();
+        let most = 2 + (passed + 1.0).log2().floor() as usize;
+        let tried = calls.load(SeqCst);
+        assert!(tried <= most, "{tried} tries, at most {most} expected");
+        assert!(tried >= 3, "it goes on trying: {tried} tries");
     }
 
     #[test]
