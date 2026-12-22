@@ -283,6 +283,14 @@ fn shown(outputs: &[Output]) -> Shown {
         .collect()
 }
 
+/// How the screen compares with an [`OnScreen`] noted before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Still {
+    Shown,
+    OtherLayout,
+    OtherSetup,
+}
+
 impl Worker {
     /// Takes the [`apply_lock`] unless it is held already, waiting while another process
     /// holds it, until `stopping`: `false` then. A lock that cannot be taken for another
@@ -438,7 +446,7 @@ impl Worker {
         let held = self
             .gone_held
             .take()
-            .filter(|held| self.still_shown(held, lid) == Some(true));
+            .filter(|held| self.still_shown(held, lid) == Some(Still::Shown));
         if !setup_unchanged {
             self.release_rescue_hold();
         }
@@ -524,14 +532,20 @@ impl Worker {
         })
     }
 
-    /// Whether the screen is as it was when `held` was noted, on the same setup.
-    fn still_shown(&self, held: &OnScreen, lid: Option<LidReading>) -> Option<bool> {
+    /// Whether the screen is as it was when `held` was noted, on the same setup. `None` if
+    /// it cannot be read.
+    fn still_shown(&self, held: &OnScreen, lid: Option<LidReading>) -> Option<Still> {
         self.backend
             .as_deref()
             .and_then(|backend| backend.query().ok())
             .map(|outputs| {
-                self.engine.fingerprint_of(&outputs, lid).as_ref() == Some(&held.setup)
-                    && shown(&outputs) == held.screen
+                if self.engine.fingerprint_of(&outputs, lid).as_ref() != Some(&held.setup) {
+                    Still::OtherSetup
+                } else if shown(&outputs) != held.screen {
+                    Still::OtherLayout
+                } else {
+                    Still::Shown
+                }
             })
     }
 
@@ -541,7 +555,7 @@ impl Worker {
     fn gone_outputs_off_held(&mut self) {
         let lid = (self.lid)();
         if let Some(held) = self.gone_held.take()
-            && self.still_shown(&held, lid) == Some(true)
+            && self.still_shown(&held, lid) == Some(Still::Shown)
         {
             self.gone_outputs_off();
         }
@@ -909,9 +923,12 @@ pub enum AutoApplyError {
     /// No other try ([`Automatic::Again`]): a client asked for an apply since the last one.
     #[error("not tried again: another apply was asked for")]
     Asked,
-    /// No other try: the setup or the layout on screen changed since the last one.
+    /// No other try: the layout on screen changed since the last one, on the same setup.
     #[error("not tried again: what is on screen changed")]
     ScreenChanged,
+    /// No try now: the setup is another one than at the last one.
+    #[error("not tried now: the setup changed")]
+    SetupChanged,
     /// No other try: what is on screen could not be read.
     #[error("not tried again: what is on screen could not be read")]
     ScreenUnknown,
@@ -931,8 +948,10 @@ pub enum Automatic {
     Matching {
         unchanged_from: Vec<Fingerprint>,
         note_screen: bool,
-        /// The apply still to be tried again. On its setup this look is the next try of it:
-        /// what it told and its `pre_apply` hooks are not repeated.
+        /// The apply still to be tried again. Nothing is applied to its setup now: its next
+        /// try comes when it is due. With `note_screen` the answer holds it as
+        /// [`AutoApplied::again`], with what is on screen now: a monitor that went and came
+        /// back may have changed that, or be on another connector.
         pending: Option<Box<Again>>,
     },
     /// Another try of a [`Matching`](Self::Matching) that failed (R-DMN-1), unless a client
@@ -985,7 +1004,8 @@ pub struct AutoApplied {
     pub unavailable: bool,
     /// The apply failed in a way that another try may get past. The failure was not told:
     /// the caller tries again ([`Automatic::Again`]) or has it told
-    /// ([`Applies::tell_failed`]).
+    /// ([`Applies::tell_failed`]). After [`Matched::SameSetup`], the pending apply of the look
+    /// ([`Automatic::Matching`]).
     pub again: Option<Again>,
     pub result: Result<Matched, AutoApplyError>,
 }
@@ -1485,8 +1505,9 @@ impl Applies {
                     } else {
                         let screen = again.screen.as_ref();
                         match screen.and_then(|screen| worker.still_shown(screen, lid)) {
-                            Some(true) => None,
-                            Some(false) => Some(AutoApplyError::ScreenChanged),
+                            Some(Still::Shown) => None,
+                            Some(Still::OtherSetup) => Some(AutoApplyError::SetupChanged),
+                            Some(Still::OtherLayout) => Some(AutoApplyError::ScreenChanged),
                             None => Some(AutoApplyError::ScreenUnknown),
                         }
                     };
@@ -1498,13 +1519,8 @@ impl Applies {
                 let (engine, backend) = worker.parts();
                 let looked = !matches!(what, Automatic::Layout { .. });
                 // Told by an earlier try that the profile gave way to the preset.
-                let told_unavailable = match &what {
-                    Automatic::Again(again) => Some(again),
-                    Automatic::Matching { pending, .. } => pending.as_ref(),
-                    Automatic::Layout { .. } => None,
-                }
-                .filter(|again| again.unavailable)
-                .map(|again| again.setup().clone());
+                let told_unavailable =
+                    matches!(&what, Automatic::Again(again) if again.unavailable);
                 let note_screen = matches!(
                     what,
                     Automatic::Matching {
@@ -1512,19 +1528,23 @@ impl Applies {
                         ..
                     }
                 );
+                let mut still_pending = None;
                 let attempt = match what {
                     Automatic::Matching {
-                        unchanged_from,
+                        mut unchanged_from,
                         pending,
                         ..
-                    } => engine.apply_matching_gated(
-                        backend,
-                        lid,
-                        &unchanged_from,
-                        pending.as_ref().map(|again| again.setup()),
-                        || pause.is_paused(),
-                        || pause.permit(),
-                    ),
+                    } => {
+                        unchanged_from.extend(pending.iter().map(|again| again.setup().clone()));
+                        still_pending = pending;
+                        engine.apply_matching_gated(
+                            backend,
+                            lid,
+                            &unchanged_from,
+                            || pause.is_paused(),
+                            || pause.permit(),
+                        )
+                    }
                     Automatic::Again(again) => engine.retry_matching_gated(
                         backend,
                         lid,
@@ -1612,6 +1632,17 @@ impl Applies {
                         unavailable: unavailable.is_some(),
                         error,
                         record_problem,
+                    })
+                    .or_else(|| {
+                        let pending = still_pending.filter(|pending| {
+                            note_screen
+                                && matches!(result, Ok(Matched::SameSetup))
+                                && fingerprint.as_ref() == Some(pending.setup())
+                        })?;
+                        Some(Again {
+                            screen: worker.on_screen(fingerprint.as_ref()),
+                            ..*pending
+                        })
                     });
                 if again.is_some() {
                     worker.link.hold_restore(true);
@@ -1653,10 +1684,7 @@ impl Applies {
                     }
                     *kept = Some(status);
                 }
-                if let Some(error) = unavailable
-                    .as_ref()
-                    .filter(|_| told_unavailable.is_none() || told_unavailable != fingerprint)
-                {
+                if let Some(error) = unavailable.as_ref().filter(|_| !told_unavailable) {
                     let message = error_message(error);
                     tracing::warn!(%message, "the profile of the setup cannot be applied");
                     outcome.events.extend(failed(0, error).events);

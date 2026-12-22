@@ -226,14 +226,20 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   Only after the last try is the failure told and the chooser opened (§7 case 5). There is no
   other try once the setup changed (it gets a look of its own), a client asked for an apply
   or a trial, whatever became of that, the layout on screen was changed by hand, the daemon
-  was paused, or it exits. A monitor that goes and comes back within one debounced change, so
-  that the setup is the same, does not start the count anew: a failed try can cause that
-  itself. The apply it leads to (at once, not after the wait) is the next of the four tries and
-  runs no `pre_apply` again. Only when that happens after the last try failed is it a new
-  apply, with hooks and tries of its own, as a dock may have become ready since; its failure is
-  told like any other, but the chooser does not open again for that setup (R-DMN-2). After a pause, a trial or a client's apply the failure is told at
-  once if the setup got no layout from the client; the chooser follows R-DMN-2. The log says
-  which try failed, when the next one is, and which one worked.
+  was paused, or it exits.
+  A monitor may go and come back in between, as a failed try can cause itself; that does not
+  start the count anew. When it is back within one debounced change, so that the setup is the
+  same, nothing is applied at once: the next try comes when it is due. When it stays away
+  longer, the setup without it is handled as any other, and the number of failed tries is kept
+  for 60 s from that look. A return within that time leads to an apply at once, which runs
+  `pre_apply` again, as the setup did change, but is the next of the four tries. The count ends
+  when that setup gets a layout or its failure is told. A monitor that comes back after the
+  last try failed gets a new apply, with hooks and tries of its own, as a dock may have become
+  ready since; its failure is told like any other, and whether the chooser opens again for that
+  setup follows R-DMN-2.
+  After a pause, a trial or a client's apply the failure is told at once if the setup got no
+  layout from the client; the chooser follows R-DMN-2. The log says which try failed, when the
+  next one is, and which one worked.
 - **R-DMN-2** `on_unknown_setup` is one of `chooser` (default: open the chooser),
   `preset:<name>` (apply that preset silently) or `nothing`. `<name>` is one of the presets of
   R-CHO-1; another name is rejected as an invalid configuration value. The preset is applied

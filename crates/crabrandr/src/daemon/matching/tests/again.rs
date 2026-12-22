@@ -565,6 +565,171 @@ fn a_monitor_that_comes_back_to_a_dock_that_is_ready_gets_its_layout_as_the_same
     });
 }
 
+/// Unplugs the monitor of the dock for `away`, long enough for a look at the laptop alone.
+async fn away_for(scene: &mut Scene, away: Duration) {
+    scene.display.disconnect(&ConnectorName::new("DP-1"));
+    tokio::time::sleep(away).await;
+    assert!(shows(&scene.display, &small_panel_resolved()));
+    scene.display.connect(monitor_1());
+}
+
+/// Waits until `tries` applies failed.
+async fn failures(scene: &mut Scene, tries: usize) {
+    while scene.display.failed_applies() < tries {
+        scene.daemon.look().await.ok();
+    }
+}
+
+#[test]
+fn a_monitor_that_stays_away_after_every_failed_try_does_not_start_the_count_anew() {
+    for (away, answered) in [(1, false), (3, false), (1, true)] {
+        let away = Duration::from_secs(away);
+        in_virtual_time(async {
+            let mut scene = Scene::start(ALWAYS).await;
+            let started = Instant::now();
+            let tries = 1 + RETRY_WAITS.len();
+            for made in 1..tries {
+                failures(&mut scene, made).await;
+                assert!(!scene.heard().contains(&"apply_failed".to_owned()));
+                scene.no_failure_told();
+                away_for(&mut scene, away).await;
+            }
+            failures(&mut scene, tries).await;
+            assert!(started.elapsed() < Duration::from_secs(15));
+            let failed = |heard: Vec<String>| heard.iter().filter(|e| *e == "apply_failed").count();
+            assert_eq!(failed(scene.heard()), 1);
+            assert!(scene.notices.try_recv().is_ok());
+            assert_eq!(scene.chooser.asked(), 1);
+
+            // It was told: the next time is a new apply, with four tries. The chooser opens again
+            // with its failure, unless the user had answered the earlier one (R-DMN-2).
+            if answered {
+                settle(&mut scene.daemon).await;
+                scene.chooser.close();
+                settle(&mut scene.daemon).await;
+            }
+            away_for(&mut scene, away).await;
+            settle(&mut scene.daemon).await;
+            settle(&mut scene.daemon).await;
+            assert_eq!(scene.display.failed_applies(), 2 * tries);
+            assert_eq!(failed(scene.heard()), 1);
+            assert_eq!(scene.chooser.asked(), if answered { 1 } else { 2 });
+        });
+    }
+}
+
+#[test]
+fn a_monitor_gets_four_tries_again_once_the_count_has_ended() {
+    #[derive(Debug, PartialEq)]
+    enum End {
+        Time,
+        Layout,
+        ToldAtOnce,
+    }
+    let second = Duration::from_secs(1);
+    for end in [End::Time, End::Layout, End::ToldAtOnce] {
+        in_virtual_time(async {
+            let mut scene = Scene::start(ALWAYS).await;
+            failures(&mut scene, 1).await;
+            match end {
+                End::Time => {}
+                End::Layout => scene.display.not_ready_at(dock(), 0),
+                End::ToldAtOnce => scene.display.fail_apply_at(dock(), "bad value"),
+            }
+            if end != End::Time {
+                away_for(&mut scene, second).await;
+                settle(&mut scene.daemon).await;
+                let docked = shows(&scene.display, &extended_resolved());
+                assert_eq!(docked, end == End::Layout);
+                assert_eq!(scene.chooser.asked(), usize::from(!docked));
+                scene.display.not_ready_at(dock(), ALWAYS);
+            }
+            let before = scene.display.failed_applies();
+            let away = if end == End::Time {
+                COUNT_KEPT
+            } else {
+                Duration::ZERO
+            };
+            away_for(&mut scene, away + second).await;
+            settle(&mut scene.daemon).await;
+            settle(&mut scene.daemon).await;
+            let made = scene.display.failed_applies() - before;
+            assert_eq!(made, 1 + RETRY_WAITS.len(), "{end:?}");
+        });
+    }
+}
+
+#[test]
+fn a_monitor_that_comes_back_at_once_waits_for_the_next_try() {
+    in_virtual_time(async {
+        let mut scene = Scene::start(1).await;
+        scene.first_failure().await;
+        let failed = Instant::now();
+        tokio::time::sleep(POLL).await;
+        scene.display.disconnect(&ConnectorName::new("DP-1"));
+        scene.display.connect(monitor_1());
+        let look = scene.daemon.look().await;
+        assert!(matches!(look, Ok(Matched::SameSetup)), "{look:?}");
+        assert!(failed.elapsed() < RETRY_WAITS[0]);
+        scene.nothing_told();
+        scene.daemon.applied(&scene.profiles.docked.clone()).await;
+        assert_eq!(failed.elapsed().as_secs(), 1);
+    });
+}
+
+#[test]
+fn a_monitor_that_comes_back_on_another_connector_gets_its_layout_at_the_next_try() {
+    in_virtual_time(async {
+        let mut scene = Scene::start(1).await;
+        scene.first_failure().await;
+        scene.display.remove(&ConnectorName::new("DP-1"));
+        let elsewhere = output("DP-3", Some(edid(1)), OutputConfig::Disabled);
+        scene.display.connect(elsewhere);
+        settle(&mut scene.daemon).await;
+        let mut expected = extended_resolved();
+        let on_dock = expected.outputs.remove(&ConnectorName::new("DP-1"));
+        expected
+            .outputs
+            .insert(ConnectorName::new("DP-3"), on_dock.unwrap());
+        assert!(shows(&scene.display, &expected));
+        assert_eq!(scene.hook_calls(), ["pre", "post"]);
+        assert_eq!(scene.heard(), ["applied"]);
+        scene.no_failure_told();
+    });
+}
+
+#[test]
+fn another_monitor_in_the_same_burst_gets_an_apply_of_its_own() {
+    in_virtual_time(async {
+        let mut scene = Scene::start(ALWAYS).await;
+        let other = output("DP-1", Some(edid(2)), OutputConfig::Disabled);
+        let setup = FakeDisplay::new([panel(), other.clone()]);
+        let id = |n| {
+            let name = ConnectorName::new("DP-1");
+            identify(&name, Some(&edid(n)), Some(&mode(1920, 1080)), false).id
+        };
+        let mut layout = extended();
+        let on_dock = layout.outputs.remove(&id(1)).unwrap();
+        layout.outputs.insert(id(2), on_dock);
+        let profile = save_profile(&scene.dir, &setup, layout);
+
+        failures(&mut scene, 2).await;
+        scene.nothing_told();
+        scene.display.disconnect(&ConnectorName::new("DP-1"));
+        scene.display.connect(other);
+        failures(&mut scene, 3).await;
+        assert!(scene.daemon.applies.wm().restore_held());
+        settle(&mut scene.daemon).await;
+        settle(&mut scene.daemon).await;
+        assert_eq!(scene.display.failed_applies(), 2 + 1 + RETRY_WAITS.len());
+        assert!(!scene.daemon.applies.wm().restore_held());
+        assert_eq!(scene.hook_calls(), ["pre", "pre"]);
+        assert_eq!(scene.heard(), ["apply_failed"]);
+        let notice = scene.notices.try_recv().unwrap();
+        assert!(notice.summary.contains(&profile), "{notice:?}");
+    });
+}
+
 #[test]
 fn no_try_is_made_while_changes_still_come() {
     in_virtual_time(async {
@@ -584,20 +749,25 @@ fn no_try_is_made_while_changes_still_come() {
 }
 
 /// A display on which another monitor takes the place of the one on `DP-1` right after the
-/// query that brings `in_queries` to 0, reported as a changed output only.
+/// query that brings `in_queries` to 0, or right before it if that is to see it (`seen`),
+/// reported as a changed output only.
 struct Swapping {
     display: FakeBackend,
     script: FakeDisplay,
     in_queries: Arc<AtomicUsize>,
+    seen: bool,
 }
 
 impl DisplayBackend for Swapping {
     fn query(&self) -> Result<Vec<Output>, BackendError> {
-        let outputs = self.display.query();
+        let before = self.display.query();
         if self.in_queries.load(SeqCst) > 0 && self.in_queries.fetch_sub(1, SeqCst) == 1 {
             self.script.swap_edid(&ConnectorName::new("DP-1"), edid(2));
+            if self.seen {
+                return self.display.query();
+            }
         }
-        outputs
+        before
     }
 
     fn capabilities(&self) -> Result<BTreeMap<ConnectorName, Capabilities>, BackendError> {
@@ -613,38 +783,79 @@ impl DisplayBackend for Swapping {
     }
 }
 
-#[test]
-fn a_monitor_swapped_during_a_try_gets_a_look_of_its_own() {
-    let dir = TempDir::new();
-    save_profiles(&dir);
+/// The first try failed, and the next one, now over, applied nothing: the monitor was swapped
+/// right before its check of the screen (`seen`) or right after it. With the profile of the
+/// other monitor's setup.
+async fn swapped_during_a_try(
+    dir: &TempDir,
+    seen: bool,
+    hooks: &HookRecorder,
+) -> (FakeDisplay, Daemon, String) {
+    save_profiles(dir);
     let swapped = laptop_only();
     swapped.swap_edid(&ConnectorName::new("DP-1"), edid(2));
-    let other = save_profile(&dir, &swapped, small_panel());
+    let other = save_profile(dir, &swapped, small_panel());
     let display = laptop_only();
     display.not_ready_at(dock(), 1);
     let in_queries = Arc::new(AtomicUsize::new(0));
     let mut config = display_config(dir.path(), &display);
+    config.hooks.pre_apply = vec!["pre".to_owned()];
+    config.runner = Box::new(hooks.clone());
     let (script, count) = (display.clone(), in_queries.clone());
     config.connect = Box::new(move || {
         Ok(Box::new(Swapping {
             display: script.backend(),
             script: script.clone(),
             in_queries: count.clone(),
+            seen,
         }))
     });
-    in_virtual_time(async {
-        let mut daemon = Daemon::start(config).await;
-        let look = daemon.look().await;
-        assert!(look.is_err(), "{look:?}");
-        // The next query is the one that checks that the screen is still the same.
-        tokio::time::sleep(RETRY_WAITS[0] - POLL).await;
-        while daemon.looks.try_recv().is_ok() {}
-        in_queries.store(1, SeqCst);
-        let look = daemon.look().await;
+    let mut daemon = Daemon::start(config).await;
+    let look = daemon.look().await;
+    assert!(look.is_err(), "{look:?}");
+    // The next query is the one that checks that the screen is still the same.
+    tokio::time::sleep(RETRY_WAITS[0] - POLL).await;
+    while daemon.looks.try_recv().is_ok() {}
+    in_queries.store(1, SeqCst);
+    let look = daemon.look().await;
+    if seen {
+        assert!(
+            matches!(look, Err(AutoApplyError::SetupChanged)),
+            "{look:?}"
+        );
+    } else {
         assert!(matches!(look, Ok(Matched::SetupChanged { .. })), "{look:?}");
-        daemon.applied(&other).await;
-        assert!(shows(&display, &small_panel_resolved()));
-    });
+    }
+    (display, daemon, other)
+}
+
+#[test]
+fn a_monitor_swapped_during_a_try_gets_a_look_of_its_own() {
+    for seen in [false, true] {
+        let dir = TempDir::new();
+        in_virtual_time(async {
+            let hooks = HookRecorder::default();
+            let (display, mut daemon, other) = swapped_during_a_try(&dir, seen, &hooks).await;
+            daemon.applied(&other).await;
+            assert!(shows(&display, &small_panel_resolved()));
+        });
+    }
+}
+
+#[test]
+fn a_monitor_swapped_during_a_try_and_back_at_once_is_still_tried_again() {
+    for seen in [false, true] {
+        let dir = TempDir::new();
+        in_virtual_time(async {
+            let hooks = HookRecorder::default();
+            let (display, mut daemon, _) = swapped_during_a_try(&dir, seen, &hooks).await;
+            display.swap_edid(&ConnectorName::new("DP-1"), edid(1));
+            settle(&mut daemon).await;
+            assert!(shows(&display, &extended_resolved()));
+            assert_eq!(display.failed_applies(), 1);
+            assert_eq!(hooks.calls().len(), 1, "one apply");
+        });
+    }
 }
 
 #[test]
@@ -717,7 +928,7 @@ fn a_preset_in_place_of_a_profile_that_always_fails_is_told_as_the_presets_failu
         scene.display.disconnect(&ConnectorName::new("DP-1"));
         scene.display.connect(lesser);
         settle(&mut scene.daemon).await;
-        tokio::time::sleep(QUIET).await;
+        settle(&mut scene.daemon).await;
         assert_eq!(scene.display.failed_applies(), 1 + RETRY_WAITS.len());
         assert_eq!(scene.heard(), ["apply_failed", "apply_failed"]);
         let told: Vec<String> = scene.notices.try_iter().map(|n| n.summary).collect();

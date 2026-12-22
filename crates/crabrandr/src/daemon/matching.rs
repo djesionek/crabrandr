@@ -59,11 +59,18 @@
 //! first, and a burst of changes settles before the next try; the changes the failed try
 //! reported itself lead to a look that finds the setup unchanged, which stops nothing.
 //!
-//! A monitor that went and came back within one burst, as a failed try itself may make it do,
-//! leads to a look at the same setup. That look is the next try, made at once: it counts, and
-//! runs no `pre_apply` hook again, so such a dock cannot keep the loop trying without anybody
-//! hearing of it. After the last try has failed, a monitor that comes back starts a new
-//! apply, like any other look.
+//! A monitor may go and come back, as a failed try itself may make it do. Such a dock must not
+//! keep the loop trying without anybody hearing of it:
+//!
+//! - Within one burst, the look finds the same setup and applies nothing. The next try comes
+//!   when it is due, on the screen as the look found it.
+//! - When it stays away longer, the setup without it gets a look of its own, which ends the
+//!   tries. Their number is kept for [`COUNT_KEPT`]: the look at the setup that is back is an
+//!   apply with its own hooks, but counts as the next of the four tries. A layout for that
+//!   setup, or a failure that is told, ends the count.
+//!
+//! After the last try has failed, a monitor that comes back starts a new apply, like any other
+//! look.
 //!
 //! # A dark screen
 //!
@@ -173,6 +180,11 @@ pub const RETRY_WAITS: [Duration; 3] = [
     Duration::from_secs(3),
     Duration::from_secs(8),
 ];
+
+/// How long the number of failed tries of a setup is kept once another setup took its place
+/// (R-DMN-1). A dock that trains its links anew is back well within it; a monitor plugged in
+/// later is a new apply.
+pub(super) const COUNT_KEPT: Duration = Duration::from_secs(60);
 
 /// How often the thread that forwards the display's changes checks that the loop still
 /// listens, when no change comes.
@@ -348,6 +360,9 @@ pub struct MatchLoop {
     held: Option<chooser::Held>,
     /// The apply that is to be tried again.
     retry: Option<Retry>,
+    /// How many tries failed on setups that another one took the place of before the last
+    /// try, and until when that counts.
+    broken_off: HashMap<Fingerprint, (usize, Instant)>,
     /// Where every look is reported, in tests.
     looks: Option<mpsc::UnboundedSender<Look>>,
     /// Where every layout made outside the daemon that stayed is reported, in tests.
@@ -368,6 +383,7 @@ impl MatchLoop {
             shown: None,
             held: None,
             retry: None,
+            broken_off: HashMap::new(),
             looks: None,
             externals: None,
         }
@@ -488,9 +504,14 @@ impl MatchLoop {
             if due.is_none()
                 && debouncer.deadline().is_none()
                 && let Some(retry) = self.retry.take_if(|retry| retry.at <= Instant::now())
-                && matches!(self.try_again(retry).await, After::Reconnect)
             {
-                break;
+                match self.try_again(retry).await {
+                    After::Done => {}
+                    // The setup changed, and may change back at once: look at what it
+                    // settles as, which ends the tries or leaves them due.
+                    After::StillDue => debouncer.event(Instant::now().into_std()),
+                    After::Reconnect => break,
+                }
             }
             if self.held.is_some()
                 && due.is_none()
@@ -594,6 +615,7 @@ impl MatchLoop {
     /// back for it is not wanted any more.
     fn had_layout(&mut self, setup: &Fingerprint) {
         self.said.remove(setup);
+        self.broken_off.remove(setup);
         self.forget_dismissed(setup);
         self.held.take_if(|held| held.setup == *setup);
         if self
@@ -628,10 +650,32 @@ impl MatchLoop {
         }
     }
 
-    /// Makes the next try of the apply of `retry`.
+    /// Ends the tries, as `setup` took the place of theirs, but keeps their number in case
+    /// that one comes back. [`take_in`](Self::take_in) lets the restores of the window
+    /// manager's state go, unless the apply for `setup` failed and is to be tried again too.
+    fn break_off(&mut self, setup: &Fingerprint) {
+        let now = Instant::now();
+        self.broken_off.retain(|_, (_, until)| *until > now);
+        if let Some(retry) = self.retry.take_if(|retry| retry.again.setup() != setup) {
+            self.broken_off
+                .insert(retry.again.setup().clone(), (retry.tries, now + COUNT_KEPT));
+        }
+    }
+
+    /// How many tries failed on `setup` before another one took its place for a while.
+    fn made_before(&self, setup: &Fingerprint) -> usize {
+        self.broken_off
+            .get(setup)
+            .filter(|(_, until)| *until > Instant::now())
+            .map_or(0, |(tries, _)| *tries)
+    }
+
+    /// Makes the next try of the apply of `retry`. [`After::StillDue`] if the setup changed:
+    /// the try waits for a look at it.
     async fn try_again(&mut self, retry: Retry) -> After {
         let again = Automatic::Again(Box::new(retry.again.clone()));
-        let mut attempt = self.applies.apply_automatic(again).await;
+        let attempt = self.applies.apply_automatic(again).await;
+        let mut after = After::Done;
         match &attempt.result {
             // This try applied nothing, so what there is to tell is the failure before it.
             Err(
@@ -655,22 +699,20 @@ impl MatchLoop {
                 tracing::info!("{why}");
                 self.forget_retry();
             }
-            result => {
-                if matches!(
-                    result,
-                    Ok(Matched::SetupChanged { .. } | Matched::SetupChangedBeforePreset { .. })
-                ) {
-                    // It changed right before the try. `last` stays the setup of the apply,
-                    // so the change, once settled, leads to a look however it is reported.
-                    attempt.setup = None;
-                }
-                return self.take_in(attempt, retry.tries + 1).await;
+            // It changed right before the try. `last` stays the setup of the apply, so the
+            // look finds the change however it is reported.
+            Err(AutoApplyError::SetupChanged)
+            | Ok(Matched::SetupChanged { .. } | Matched::SetupChangedBeforePreset { .. }) => {
+                tracing::info!("the setup changed before the next try");
+                self.retry = Some(retry);
+                after = After::StillDue;
             }
+            _ => return self.take_in(attempt, retry.tries + 1).await,
         }
         if let Some(looks) = &self.looks {
             let _ = looks.send(attempt.result);
         }
-        After::Done
+        after
     }
 
     /// The try number `tries` of an apply failed: arranges for the next one, or gives up
@@ -679,6 +721,8 @@ impl MatchLoop {
         let wait = RETRY_WAITS.get(tries - 1).filter(|_| again.possible());
         let of = RETRY_WAITS.len() + 1;
         let error = again.error();
+        // From here on the retry has the count, or the failure is told.
+        self.broken_off.remove(again.setup());
         match wait {
             Some(wait) => {
                 tracing::warn!(%error, "try {tries} of {of} failed; trying again in {wait:?}");
@@ -709,7 +753,7 @@ impl MatchLoop {
             unchanged_from.extend(self.last.clone());
         }
         let pending = self.retry.as_ref().map(|r| Box::new(r.again.clone()));
-        let attempt = self
+        let mut attempt = self
             .applies
             .apply_automatic(Automatic::Matching {
                 unchanged_from,
@@ -717,12 +761,16 @@ impl MatchLoop {
                 pending,
             })
             .await;
-        // On the setup of an apply to be tried again, this was its next try.
-        let made = self
-            .retry
-            .as_ref()
-            .filter(|retry| attempt.setup.as_ref() == Some(retry.again.setup()))
-            .map_or(0, |retry| retry.tries);
+        if matches!(attempt.result, Ok(Matched::SameSetup))
+            && let Some(again) = attempt.again.take()
+            && let Some(retry) = &mut self.retry
+        {
+            retry.again = again;
+        }
+        let made = attempt.setup.as_ref().map_or(0, |setup| {
+            self.break_off(setup);
+            self.made_before(setup)
+        });
         self.take_in(attempt, made + 1).await
     }
 
@@ -820,6 +868,7 @@ impl MatchLoop {
             Err(
                 AutoApplyError::Asked
                 | AutoApplyError::ScreenChanged
+                | AutoApplyError::SetupChanged
                 | AutoApplyError::ScreenUnknown,
             ) => After::Done,
             // Tried again below, or given up.
@@ -838,6 +887,9 @@ impl MatchLoop {
                             | EngineError::Resolve(_)
                             | EngineError::Journal(_)
                     ) {
+                        if let Some(setup) = &self.last {
+                            self.broken_off.remove(setup);
+                        }
                         self.offer_chooser(true);
                     }
                     After::Done
