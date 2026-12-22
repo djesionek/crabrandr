@@ -166,6 +166,7 @@ fn no_rescue_while_a_trial_runs() {
                 layout: external_only(),
             },
             timeout_secs: 60,
+            expect: None,
         };
         daemon.applies.trial_apply(1, params).await;
         display.disconnect(&dp1());
@@ -310,6 +311,7 @@ fn dark_again_after_a_request(request: Request) {
             let params = TrialApplyParams {
                 target,
                 timeout_secs: 60,
+                expect: None,
             };
             daemon.applies.trial_apply(1, params).await;
             daemon.applies.confirm(2).await;
@@ -371,6 +373,7 @@ fn a_look_refused_by_a_trial_lights_nothing() {
                 layout: external_only(),
             },
             timeout_secs: 60,
+            expect: None,
         };
         daemon.applies.trial_apply(1, params).await;
         display.disconnect(&dp1());

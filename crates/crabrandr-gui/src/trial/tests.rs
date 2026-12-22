@@ -824,6 +824,44 @@ async fn a_setup_that_changed_since_it_was_read_is_not_applied() {
     assert!(h.display.applied().is_empty());
 }
 
+/// An undock between the editor's reading and its apply (R-GUI-8): the layout made for
+/// the docked setup is not applied to the setup without the dock, whichever monitors it
+/// names.
+#[tokio::test]
+async fn a_layout_made_before_an_undock_is_not_applied_after_it() {
+    let h = quiet();
+    let dock = ConnectorName::new("HDMI-1");
+    let mode = crabrandr_core::model::Mode {
+        width: 1280,
+        height: 720,
+        refresh: None,
+        interlaced: false,
+    };
+    h.display.connect(crabrandr_core::model::Output {
+        connector: dock.clone(),
+        connection: crabrandr_core::model::Connection::Connected,
+        modes: vec![mode],
+        preferred_mode: Some(mode),
+        current: OutputConfig::Disabled,
+        edid: None,
+    });
+    let session = Arc::new(session_of(&h));
+    let (seen, docked) = edited(&session);
+    assert_eq!(seen.len(), 2);
+    h.display.disconnect(&dock);
+    let mut undocked = docked.clone();
+    undocked.outputs.retain(|id, _| *id == seen[0].monitor);
+
+    for layout in [docked, undocked] {
+        let mut updates = Box::pin(start(Arc::clone(&session), seen.clone(), layout));
+        match next(&mut updates).await {
+            Update::SetupChanged(monitors) => assert_eq!(monitors.len(), 1),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(h.display.applied().is_empty());
+}
+
 #[test]
 fn only_the_setup_counts_as_a_change_not_the_settings() {
     let h = quiet();
@@ -1031,12 +1069,13 @@ async fn through_the_daemon_the_countdown_is_the_one_it_answered() {
     assert!(deadline >= before + Duration::from_secs(7));
     assert!(deadline <= Instant::now() + Duration::from_secs(7));
     // It asked for the configured timeout, with the editor's layout.
-    let (_, layout) = edited(&h.session);
+    let (seen, layout) = edited(&h.session);
     assert_eq!(
         daemon.calls(),
         [Call::TrialApply(crabrandr::protocol::TrialApplyParams {
             target: Target::Layout { layout },
             timeout_secs: 15,
+            expect: Some(expected(&seen)),
         })]
     );
     assert!(h.display.applied().is_empty());
@@ -1048,7 +1087,7 @@ async fn through_the_daemon_a_saved_profile_is_tried_by_name() {
     let daemon = trial_daemon(&h, 15, json!({}));
     let seen = editor::read(&h.session).unwrap();
     let source = LayoutSource::Profile("desk".to_owned());
-    let mut updates = Box::pin(start_source(Arc::new(session_of(&h)), seen, source));
+    let mut updates = Box::pin(start_source(Arc::new(session_of(&h)), seen.clone(), source));
 
     started(next(&mut updates).await);
 
@@ -1059,6 +1098,7 @@ async fn through_the_daemon_a_saved_profile_is_tried_by_name() {
                 name: "desk".to_owned()
             },
             timeout_secs: 15,
+            expect: Some(expected(&seen)),
         })]
     );
 }
@@ -1206,4 +1246,119 @@ fn a_failure_without_an_apply_is_its_message_alone() {
         unknown.lines()[3],
         "The connection to the display was lost: what the screen shows is unknown."
     );
+}
+
+/// A monitor that came after the editor's re-read and before the apply, here plugged in by
+/// a `pre_apply` hook: the layout made without it is not applied, and the editor is given
+/// the monitors now (R-GUI-8).
+#[tokio::test]
+async fn in_process_a_monitor_plugged_in_right_before_the_apply_is_not_switched_off() {
+    struct Plugs(crabrandr_core::backend::fake::FakeDisplay);
+    impl crabrandr::hooks::ProcessRunner for Plugs {
+        fn run(
+            &self,
+            _: &crabrandr::hooks::CommandSpec,
+            _: Duration,
+        ) -> std::io::Result<crabrandr::hooks::ProcessResult> {
+            self.0.connect(dock());
+            Ok(crabrandr::hooks::ProcessResult {
+                finish: crabrandr::hooks::Finish::Exited(Some(0)),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                truncated: false,
+            })
+        }
+    }
+    let h = quiet();
+    let mut session = session_of(&h);
+    session.hooks.pre_apply = vec!["pre".into()];
+    let display = h.display.clone();
+    session.runner = Box::new(move || Box::new(Plugs(display.clone())));
+    let (seen, layout) = edited(&session);
+    let mut updates = Box::pin(start(Arc::new(session), seen.clone(), layout));
+
+    match next(&mut updates).await {
+        Update::SetupChanged(monitors) => assert_eq!(monitors.len(), seen.len() + 1),
+        other => panic!("{other:?}"),
+    }
+    assert!(h.display.applied().is_empty());
+    assert!(!journal_left(&h));
+}
+
+/// A monitor of HDMI-1, not connected in the harness.
+fn dock() -> crabrandr_core::model::Output {
+    let mode = crabrandr_core::model::Mode {
+        width: 1280,
+        height: 720,
+        refresh: None,
+        interlaced: false,
+    };
+    crabrandr_core::model::Output {
+        connector: ConnectorName::new("HDMI-1"),
+        connection: crabrandr_core::model::Connection::Connected,
+        modes: vec![mode],
+        preferred_mode: Some(mode),
+        current: OutputConfig::Disabled,
+        edid: None,
+    }
+}
+
+/// The daemon found other monitors than those sent, as a dock came after the window's
+/// re-read: the editor is given the monitors now.
+#[tokio::test]
+async fn through_the_daemon_a_setup_changed_answer_hands_the_monitors_now_back() {
+    let h = quiet();
+    let display = h.display.clone();
+    let daemon = Scripted::start(
+        h.session.socket.as_deref().unwrap(),
+        Box::new(move |call| match call {
+            Call::TrialApply(_) => {
+                display.connect(dock());
+                (
+                    Err(error(ErrorCode::SetupChanged, "the monitors changed", None)),
+                    vec![],
+                )
+            }
+            _ => (Err(error(ErrorCode::Unknown, "unexpected", None)), vec![]),
+        }),
+    );
+    let mut updates = start_on(&h);
+    match next(&mut updates).await {
+        Update::SetupChanged(monitors) => {
+            assert!(monitors.iter().any(|m| m.connector.as_str() == "HDMI-1"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(daemon.calls().len(), 1);
+    assert!(h.display.applied().is_empty());
+}
+
+/// A daemon older than `expect` refuses the field: nothing is applied, and the user is told
+/// why.
+#[tokio::test]
+async fn through_an_older_daemon_that_refuses_expect_nothing_is_applied() {
+    let h = quiet();
+    let daemon = Scripted::start(
+        h.session.socket.as_deref().unwrap(),
+        Box::new(|call| match call {
+            Call::TrialApply(_) => (
+                Err(error(
+                    ErrorCode::InvalidParams,
+                    "unknown field `expect`",
+                    None,
+                )),
+                vec![],
+            ),
+            _ => (Err(error(ErrorCode::Unknown, "unexpected", None)), vec![]),
+        }),
+    );
+    let mut updates = start_on(&h);
+    let failure = refused(next(&mut updates).await);
+    assert!(
+        failure.message.contains("nothing was applied"),
+        "{failure:?}"
+    );
+    assert!(failure.message.contains("older"), "{failure:?}");
+    assert_eq!(daemon.calls().len(), 1);
+    assert!(h.display.applied().is_empty());
 }

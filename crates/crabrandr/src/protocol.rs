@@ -9,7 +9,7 @@
 
 use crabrandr_core::{
     backend::{ApplyError, ApplyStep, BackendError},
-    model::Layout,
+    model::{ConnectorName, Layout, MonitorId},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -94,6 +94,19 @@ pub struct TrialApplyParams {
     pub target: Target,
     /// Seconds until the daemon reverts on its own (R-GUI-3).
     pub timeout_secs: u32,
+    /// The connected monitors the layout was made for (R-GUI-8): when the daemon finds
+    /// others right before the apply, after the `pre_apply` hooks, nothing is applied and
+    /// the answer is `setup_changed`. Absent: not checked, as before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Vec<ExpectedMonitor>>,
+}
+
+/// One monitor a layout was made for, on its connector (`expect` of `trial_apply`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedMonitor {
+    pub monitor: MonitorId,
+    pub connector: ConnectorName,
 }
 
 /// A request, without its id. `method` names the variant and `params` carries its fields.
@@ -260,6 +273,8 @@ pub enum ErrorCode {
     ApplyFailed,
     /// The daemon serves [`MAX_CONNECTIONS`] clients already.
     TooManyConnections,
+    /// The connected monitors are not those of `expect`: nothing was applied (R-GUI-8).
+    SetupChanged,
     Internal,
     /// Any code this build does not know. The daemon never sends it.
     #[serde(other)]

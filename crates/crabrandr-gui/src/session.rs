@@ -145,6 +145,7 @@ impl Session {
             source,
             save,
             lid: (self.lid)(),
+            expect: None,
         };
         let direct = Direct {
             backend: backend.as_mut(),

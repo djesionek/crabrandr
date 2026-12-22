@@ -28,6 +28,7 @@ fn trial(h: &Harness) -> Engine {
         source: moved(),
         save: true,
         lid: None,
+        expect: None,
     };
     engine
         .trial_apply_for(&mut h.display.backend(), &request, Duration::from_secs(15))

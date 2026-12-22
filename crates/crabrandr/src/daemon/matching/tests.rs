@@ -211,6 +211,7 @@ fn save_profile_with(
         source: LayoutSource::Layout(layout),
         save: true,
         lid,
+        expect: None,
     };
     match engine.apply(&mut setup.backend(), &request).unwrap().saved {
         SaveResult::Created(name) => name,
@@ -863,6 +864,7 @@ fn a_trial_confirmed_while_paused_is_kept_on_resume() {
         let params = TrialApplyParams {
             target: Target::Layout { layout: mirrored() },
             timeout_secs: 15,
+            expect: None,
         };
         for response in [
             daemon.applies.trial_apply(1, params).await,
@@ -1274,6 +1276,7 @@ fn a_change_during_a_trial_is_applied_once_the_trial_has_ended() {
                 layout: small_panel(),
             },
             timeout_secs: 60,
+            expect: None,
         };
         daemon.applies.trial_apply(1, params).await;
         assert!(daemon.applies.trial_running());
@@ -1620,6 +1623,7 @@ fn a_confirmed_trial_of_a_profile_is_told_at_once() {
                 name: "zulu".to_owned(),
             },
             timeout_secs: 15,
+            expect: None,
         };
         daemon.applies.trial_apply(1, params).await;
         assert_eq!(

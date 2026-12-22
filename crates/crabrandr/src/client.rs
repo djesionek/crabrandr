@@ -32,9 +32,9 @@ use crate::{
     hooks::{MIN_HOOK_TIMEOUT, OUTPUT_GRACE, ProcessRunner},
     paths::{self, RuntimeDirError},
     protocol::{
-        ApplyParams, ApplyResult, Call, ErrorBody, Event, HelloParams, HelloResult, MAX_LINE_BYTES,
-        NoParams, PAUSE_WAIT, Request, Response, RevertResult, SaveKind, StatusResult, Target,
-        TrialApplyParams, TrialApplyResult,
+        ApplyParams, ApplyResult, Call, ErrorBody, Event, ExpectedMonitor, HelloParams,
+        HelloResult, MAX_LINE_BYTES, NoParams, PAUSE_WAIT, Request, Response, RevertResult,
+        SaveKind, StatusResult, Target, TrialApplyParams, TrialApplyResult,
     },
 };
 
@@ -237,9 +237,24 @@ impl Client {
         target: Target,
         timeout_secs: u32,
     ) -> anyhow::Result<TrialApplyResult> {
+        self.trial_apply_expecting(target, timeout_secs, None)
+    }
+
+    /// [`Client::trial_apply`] of a layout made for the monitors in `expect` (R-GUI-8): when
+    /// the daemon finds others, nothing is applied and the error's code is
+    /// [`ErrorCode::SetupChanged`](crate::protocol::ErrorCode::SetupChanged). A daemon
+    /// older than the field refuses it with `invalid_params`, so nothing is applied then
+    /// either.
+    pub fn trial_apply_expecting(
+        &mut self,
+        target: Target,
+        timeout_secs: u32,
+        expect: Option<Vec<ExpectedMonitor>>,
+    ) -> anyhow::Result<TrialApplyResult> {
         self.apply_call(Call::TrialApply(TrialApplyParams {
             target,
             timeout_secs,
+            expect,
         }))
     }
 
