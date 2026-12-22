@@ -267,6 +267,76 @@ make_units() {
     unit_with '%h/.cargo/bin/crabrandr' >"$work/unit.home"
 }
 
+# --- the menu entry -------------------------------------------------------------------------
+
+# A value of type string as the Desktop Entry specification writes it: backslashes doubled.
+desktop_string() {
+    printf '%s\n' "$1" | sed 's/\\/\\\\/g'
+}
+
+# The path $1 as the program of an Exec key: % doubled; quoted, with " ` $ and \ escaped, if
+# it holds more than plain characters; then escaped as every string value is.
+desktop_exec() {
+    argument=$(printf '%s\n' "$1" | sed 's/%/%%/g')
+    case $1 in
+    *[!A-Za-z0-9/._+,:@%-]*)
+        argument=\"$(printf '%s\n' "$argument" | sed 's/["`$\\]/\\&/g')\"
+        ;;
+    esac
+    desktop_string "$argument"
+}
+
+# Writes the desktop file for this install to $work/desktop: the shipped one with the full
+# path of the editor. The name of a program in Exec may not hold a =, so then it is as shipped.
+make_desktop() {
+    program=$root/bin/crabrandr-gui
+    case $program in
+    *=*) cp -- "$src/dist/desktop/crabrandr.desktop" "$work/desktop" ;;
+    *)
+        EXEC=$(desktop_exec "$program") TRY=$(desktop_string "$program") awk '
+            $0 == "Exec=crabrandr-gui" { print "Exec=" ENVIRON["EXEC"]; next }
+            $0 == "TryExec=crabrandr-gui" { print "TryExec=" ENVIRON["TRY"]; next }
+            { print }' "$src/dist/desktop/crabrandr.desktop" >"$work/desktop"
+        ;;
+    esac
+}
+
+# Says what dmenu_run and rofi -show run do with crabrandr-gui: they list the programs on PATH
+# and read no desktop files. Only the PATH of this shell can be seen here.
+path_advice() {
+    program=$root/bin/crabrandr-gui
+    on_path=0
+    case $root in
+    *:*) ;; # PATH is split at a :, so this directory cannot be on it.
+    *)
+        case :${PATH:-}: in
+        *:"$root/bin":* | *:"$root/bin/":*) on_path=1 ;;
+        esac
+        ;;
+    esac
+    found=$(command -v crabrandr-gui 2>/dev/null || true)
+    if [ -n "$found" ]; then
+        # The same file by another name, such as a link to it.
+        # shellcheck disable=SC3013 # -ef is in dash, bash and busybox.
+        [ ! "$found" -ef "$program" ] || return 0
+        # A dry run before the first install: what will be found then cannot be told.
+        [ "$on_path" = 0 ] || [ -e "$program" ] || return 0
+        say "dmenu_run and rofi -show run start $found, not $program."
+        return 0
+    fi
+    [ "$on_path" = 0 ] || return 0
+    case $root in
+    *:*)
+        say "$root/bin holds a :, so it cannot be put on PATH, and dmenu_run and rofi -show run"
+        say "do not list crabrandr-gui there."
+        return 0
+        ;;
+    esac
+    say "$root/bin is not on PATH, so dmenu_run and rofi -show run do not list crabrandr-gui there."
+    say "To get it listed, add that directory to PATH for the whole session, before i3 starts"
+    say "(in a file your login reads), not only in the shell's rc file."
+}
+
 # --- systemd --------------------------------------------------------------------------------
 
 have() {
@@ -503,6 +573,7 @@ do_install() {
             die "crates/crabrandr-gui/icons/${icon%%:*} is missing from the clone"
     done
     make_units
+    make_desktop
     install_programs
 
     if [ "$dry" = 0 ]; then
@@ -523,7 +594,12 @@ do_install() {
             esac
         done <"$work/installed"
     fi
-    put "$src/dist/desktop/crabrandr.desktop" "$desktop"
+    # An unchanged entry of an earlier install, which ran the editor by name, is replaced.
+    put "$work/desktop" "$desktop" "$src/dist/desktop/crabrandr.desktop"
+    if cmp -s -- "$work/desktop" "$src/dist/desktop/crabrandr.desktop"; then
+        say "a desktop file cannot hold a path with a =, so the entry this script writes runs" \
+            "crabrandr-gui by name and needs $root/bin on the launcher's PATH"
+    fi
     for icon in $icons; do
         put "$src/crates/crabrandr-gui/icons/${icon%%:*}" "$icon_dir/${icon#*:}"
     done
@@ -540,6 +616,7 @@ do_install() {
     else
         print_lines
     fi
+    path_advice
 }
 
 do_uninstall() {
@@ -572,6 +649,7 @@ do_uninstall() {
         printf '%s\n' "$root" >"$work/roots"
     fi
     make_units
+    make_desktop
 
     # The daemon first: it takes back a trial that runs before it ends. A unit of a package
     # elsewhere is not ours to stop.
@@ -594,7 +672,7 @@ do_uninstall() {
         take "$unit" "$work/unit" "$work/unit.shipped" "$work/unit.home"
         reload_units
     fi
-    take "$desktop" "$src/dist/desktop/crabrandr.desktop"
+    take "$desktop" "$work/desktop" "$src/dist/desktop/crabrandr.desktop"
     for icon in $icons; do
         take "$icon_dir/${icon#*:}" "$src/crates/crabrandr-gui/icons/${icon%%:*}"
     done

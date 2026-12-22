@@ -46,8 +46,8 @@ dist/local.sh install --i3
 It builds both programs with `cargo install --locked` into `~/.cargo/bin` (`CARGO_INSTALL_ROOT`
 or `CARGO_HOME` change that; `install.root` in Cargo's config is not read) and puts the man
 pages, the desktop file, the icon (in the hicolor theme) and the systemd user unit, with the
-path of the installed program, under your own directories. `--i3` adds the autostart to the i3 config, between two marker
-comments:
+path of the installed program in the unit and the desktop file, under your own directories.
+`--i3` adds the autostart to the i3 config, between two marker comments:
 
 ```
 # >>> crabrandr >>> added by dist/local.sh
@@ -58,9 +58,21 @@ exec --no-startup-id systemctl --user import-environment DISPLAY XAUTHORITY && s
 The daemon then starts with your next i3 login. Without `--i3` the script prints the line
 instead. Run it again to update: a daemon that runs through the unit is restarted, one that
 does not run stays off. `--dry-run` shows what would happen and changes nothing. The editor
-and the chooser load the X11 client libraries and `libxkbcommon-x11` when they start. The
-menu entry runs `crabrandr-gui` by name, so it does not start the editor where the launcher
-does not have `~/.cargo/bin` (or the directory you chose) on its `PATH`.
+and the chooser load the X11 client libraries and `libxkbcommon-x11` when they start.
+
+Launchers that read desktop files (`rofi -show drun`, `i3-dmenu-desktop`) show the menu entry
+whatever their `PATH` is; `dmenu_run` and `rofi -show run` list only the programs on `PATH`.
+If `~/.cargo/bin` (or the directory you chose) is not on it, the script says so: add it for the
+whole session, before i3 starts (in a file your login reads, such as `~/.profile` with many
+login managers), not only in your shell's rc file. If the `PATH` has another `crabrandr-gui`
+that comes first, such as a package's, the script names that one instead: it is the one those two
+start. The script sees only the `PATH` of the shell it runs in, so all this applies also if the
+session's `PATH` differs. It edits no shell or session file.
+
+If the directory holds a `=`, which a desktop file cannot express, the menu entry runs
+`crabrandr-gui` by name and needs the `PATH` too. A directory with a `%` gives an entry that
+follows the specification but that GLib-based launchers reject and hide; `i3-dmenu-desktop`
+starts it. A directory with a `:` cannot be on the `PATH` at all.
 
 What the script does when in doubt:
 
@@ -102,7 +114,8 @@ It stops the daemon that runs through the unit (a running trial is taken back fi
 removes what `install` put there, the i3 block included; the i3 config is copied first and
 the copies stay. The programs are removed from every directory `install` built into; if cargo
 cannot remove one, it is named and `uninstall` can be run again. It also removes an install
-made by hand as above, as far as the files are unchanged. Your profiles, `config.toml` and state stay, and it says where they are;
+made by hand as above, as far as the files are unchanged (a copy of the shipped desktop file
+included). Your profiles, `config.toml` and state stay, and it says where they are;
 `--purge` removes `~/.config/crabrandr` and `~/.local/state/crabrandr` too (or the ones
 under `XDG_CONFIG_HOME` and `XDG_STATE_HOME`), after a question. A directory that is a link
 is kept. `--dry-run` works here too.
