@@ -453,6 +453,18 @@ Only mode, rate, position, rotation, reflection, scale and the primary output ar
 not DPI, gamma, panning or other transforms. Move what your autorandr hooks did to
 `[hooks]` or to the profile's `[hooks]`; the variables are crabrandr's, listed above.
 
+## Troubleshooting
+
+### The layout or the primary output is lost on an i3 reload
+
+The sign is this line in the daemon's log right after a reload:
+`saved the layout changed outside crabrandr as the profile of the setup`. A line of the i3
+config still sets up the monitors, typically `exec_always` with `xrandr`, `autorandr` or a
+script in `~/.screenlayout/`. i3 runs it again on every reload, and with `auto_save` the
+daemon then saves its layout over your profile. Remove the line or comment it out, also in
+files the config includes, then set the layout once more. `dist/local.sh install` names such
+lines of the config, but does not look into included files.
+
 ## Limitations
 
 - X11 only. DPI (`Xft.dpi`) is not managed; crabrandr only follows it to size its own windows.
