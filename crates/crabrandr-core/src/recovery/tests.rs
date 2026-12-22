@@ -356,6 +356,7 @@ fn only_an_unknown_screen_keeps_the_record() {
             output: Some(connector("DP-1")),
             step: ApplyStep::Configure,
             reason: "bad match".into(),
+            retryable: false,
         },
         ApplyError::Backend(BackendError::Request("refused".into())),
     ];

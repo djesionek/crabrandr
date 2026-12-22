@@ -44,6 +44,9 @@ pub trait DisplayBackend: Send {
     /// layout that fails [`ResolvedLayout::validate`] (several primary outputs, a negative
     /// position): the check holds for every display system, so backends must agree on it.
     ///
+    /// A backend may try more than one way to the layout within one call; the result is that
+    /// of the call as a whole.
+    ///
     /// All-or-nothing as far as the display system allows (R-X11-3); the error says which
     /// case happened:
     ///
@@ -211,6 +214,10 @@ pub enum ApplyError {
         output: Option<ConnectorName>,
         step: ApplyStep,
         reason: String,
+        /// The display system found nothing wrong with the request and still could not
+        /// carry it out (RandR answers `FAILED` to a configure): the same layout may work
+        /// a little later, such as once a dock is ready.
+        retryable: bool,
     },
     /// A step failed and restoring the previous layout failed too, or the connection was
     /// lost while restoring. The layout may be partly applied: query to learn the screen
@@ -232,6 +239,21 @@ pub enum ApplyError {
     /// layout partly applied.
     #[error(transparent)]
     Backend(#[from] BackendError),
+}
+
+impl ApplyError {
+    /// Whether the same layout may work a little later: the display system could not carry
+    /// out a valid request, and the layout before is back. Never for a layout refused before
+    /// anything changed, a rollback that failed or a lost connection.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::StepFailed {
+                retryable: true,
+                ..
+            }
+        )
+    }
 }
 
 impl From<LayoutError> for ApplyError {
@@ -302,6 +324,7 @@ mod tests {
             output: Some(ConnectorName::new("DP-2")),
             step: ApplyStep::Configure,
             reason: "bad match".into(),
+            retryable: false,
         };
         assert_eq!(
             error.to_string(),

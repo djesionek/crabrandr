@@ -33,6 +33,10 @@ is applied.
 - The GUI's scale follows `Xft.dpi`, else 1, and never the screen's millimetres; `gui_scale` in
   `config.toml` and `crabrandr-gui --scale` override it (R-GUI-7, #220).
 
+- An apply that the graphics driver fails, as through a dock, is made once more with the
+  changing outputs turned off first and on one at a time, and the daemon tries its own apply
+  again after 1, 3 and 8 seconds before it reports a failure (R-X11-3, R-DMN-1, #259).
+
 Layout model and storage (M1)
 
 - Monitor identity from EDID, the setup fingerprint and profiles stored per setup, with a

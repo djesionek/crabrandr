@@ -36,7 +36,7 @@ impl FakeChooser {
     }
 
     /// The user closes it, or chose in it.
-    fn close(&self) {
+    pub(super) fn close(&self) {
         let last = self.last.lock().unwrap().take();
         // The loop may have stopped listening.
         let _ = last.expect("a chooser is open").send(());

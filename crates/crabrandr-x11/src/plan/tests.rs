@@ -38,7 +38,7 @@ const VIRTUAL: u32 = 6;
 
 const EDP: u32 = 0x41;
 pub(crate) const DP1: u32 = 0x42;
-const DP2: u32 = 0x43;
+pub(crate) const DP2: u32 = 0x43;
 const HDMI: u32 = 0x44;
 
 pub(crate) const C0: u32 = 0x30;

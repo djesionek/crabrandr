@@ -381,6 +381,7 @@ fn a_look_refused_by_a_trial_lights_nothing() {
         let what = Automatic::Matching {
             unchanged_from: Vec::new(),
             note_screen: true,
+            pending: None,
         };
         let attempt = daemon.applies.apply_automatic(what).await;
         assert!(

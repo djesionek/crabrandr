@@ -482,6 +482,21 @@ gsettings set apps.light-locker lock-on-lid false
 
 Closing the lid then no longer locks the screen by itself: lock it yourself before you leave.
 
+### A monitor on a dock stays dark, or the log says `the server answered FAILED`
+
+The graphics driver refused a mode it can show, often because the dock is not ready yet or an
+old mode still takes the bandwidth of its link. crabrandr then turns the outputs that change off
+and on again one at a time, and the daemon tries again after 1, 3 and 8 seconds. The chooser and the
+notification come only when the last try failed. Applying something yourself, or
+`crabrandr pause`, ends the tries. To see what was refused:
+
+```
+journalctl --user -u crabrandr | grep -e refused -e 'try '
+```
+
+Each line names the output, mode, rate, position and CRTC. If the last try fails too, choose a
+lower refresh rate or resolution for one monitor on the dock: the link may not carry them all.
+
 ## Limitations
 
 - X11 only. DPI (`Xft.dpi`) is not managed; crabrandr only follows it to size its own windows.

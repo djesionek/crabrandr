@@ -2,7 +2,7 @@
 //! `org.freedesktop.Notifications` on the session bus.
 //!
 //! What is told: an automatic apply that failed or did not start (the profile of the setup,
-//! or the preset for an unknown one), profile files that cannot be read when that leaves a
+//! or the preset for an unknown one; one that is tried again, only after the last try), profile files that cannot be read when that leaves a
 //! setup without a layout, a preset that cannot be made for the setup, and a trial that
 //! could not be taken back. What a client asked for is answered to the client, and an
 //! unreachable display is only logged.
@@ -157,10 +157,7 @@ impl Notices {
             }
         }
 
-        if let Some(error) = &attempt.unavailable {
-            let notice = not_applied(profile, error_message(error));
-            inner.tell(&mut told, &setup, profile, "unavailable", notice);
-        }
+        inner.tell_unavailable(&mut told, attempt, &setup, profile);
         // With `unavailable`, what else failed is the preset that stood in.
         let profile = profile.filter(|_| attempt.unavailable.is_none());
 
@@ -217,6 +214,17 @@ impl Notices {
         }
     }
 
+    /// [`attempted`](Self::attempted) for an apply that failed and may be tried again: only
+    /// that the profile of the setup gave way to a preset, which no other try changes.
+    pub(super) fn attempted_first(&self, attempt: &MatchAttempt) {
+        if let Some(inner) = &self.0 {
+            let seen = attempt.setup.as_ref();
+            let setup = seen.map(|seen| seen.fingerprint.to_string());
+            let profile = seen.and_then(|seen| seen.profile.as_deref());
+            inner.tell_unavailable(&mut lock(&inner.told), attempt, &setup, profile);
+        }
+    }
+
     /// The setup with the fingerprint `setup` has got a layout that a client asked for:
     /// the next failure on it is news.
     pub(super) fn laid_out(&self, setup: &str) {
@@ -239,6 +247,20 @@ impl Notices {
 }
 
 impl Inner {
+    /// Tells that the profile of the setup asks for a mode that is not offered, if so.
+    fn tell_unavailable(
+        &self,
+        told: &mut HashSet<Cause>,
+        attempt: &MatchAttempt,
+        setup: &Option<String>,
+        profile: Option<&str>,
+    ) {
+        if let Some(error) = &attempt.unavailable {
+            let notice = not_applied(profile, error_message(error));
+            self.tell(told, setup, profile, "unavailable", notice);
+        }
+    }
+
     /// Sends `notice` unless its cause was told.
     fn tell(
         &self,

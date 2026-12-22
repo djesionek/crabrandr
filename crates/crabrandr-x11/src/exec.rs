@@ -12,7 +12,9 @@
 //! - `Ok(())` when every request went through;
 //! - [`ApplyError::StepFailed`] when a request was refused and every request before it
 //!   was undone: the server is back where it started. The error names the refused
-//!   request's step and output. A refusal of the first request leaves nothing to undo;
+//!   request's step and output. A refusal of the first request leaves nothing to undo. When
+//!   the server answered `FAILED` to a configure, the error is
+//!   [retryable](ApplyError::is_retryable), and [`route`](crate::route) tries another way;
 //! - [`ApplyError::RollbackFailed`] when undoing was refused too, or the connection went
 //!   away while undoing; the reason for that comes after the refused step's. Undoing
 //!   stops there, so the layout is partly applied. A [`Sender`] that lost its connection
@@ -63,7 +65,8 @@
 //!
 //! - CRTCs turned off in the first phase are still off. A CRTC replaced, or two outputs
 //!   swapping CRTCs, can leave an output dark, and when every enabled CRTC was replaced,
-//!   no output is on at all: a black screen, which R-X11-5 otherwise rules out;
+//!   no output is on at all: a black screen, which R-X11-5 otherwise rules out. On the
+//!   [gentle route](crate::plan::plan_gently) that is every output that changes but one;
 //! - the screen may have its new size with CRTCs not yet configured for it;
 //! - the primary output may be unset, or still the old one.
 //!
@@ -89,7 +92,7 @@ use crate::plan::{CrtcConfig, Filter, PlannedRequest, Request, millimetres};
 use crate::state::{RandrState, ScreenInfo};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Sends one RandR request and waits for the server's answer.
 pub trait Sender {
@@ -103,9 +106,15 @@ pub trait Sender {
 pub enum SendError {
     /// The server refused the request and changed nothing; the reason as it said it.
     Refused(String),
+    /// The server answered `FAILED` to an `RRSetCrtcConfig` it found nothing wrong with, as
+    /// the driver could not carry it out, and changed nothing.
+    Failed,
     /// The connection to the server is gone.
     ConnectionLost(String),
 }
+
+/// The reason of [`SendError::Failed`].
+pub(crate) const FAILED: &str = "the server answered FAILED";
 
 /// Sends `plan`, made for `state` on a screen of `screen`, through `sender`, undoing the
 /// requests sent so far in reverse when one is refused. See the module docs for what the
@@ -118,6 +127,18 @@ pub fn execute<S: Sender + ?Sized>(
     state: &RandrState,
     screen: &ScreenInfo,
     plan: &[PlannedRequest],
+) -> Result<(), ApplyError> {
+    execute_telling(sender, state, screen, plan, |_, _| ())
+}
+
+/// [`execute`] that tells `refused` which request was refused and why, before undoing the
+/// others.
+pub(crate) fn execute_telling<S: Sender + ?Sized>(
+    sender: &mut S,
+    state: &RandrState,
+    screen: &ScreenInfo,
+    plan: &[PlannedRequest],
+    refused: impl FnOnce(&PlannedRequest, &str),
 ) -> Result<(), ApplyError> {
     let mut tracker = Tracker::new(state, screen);
     if let Some(crtc) = plan
@@ -144,7 +165,14 @@ pub fn execute<S: Sender + ?Sized>(
                 return Err(BackendError::ConnectionLost(reason).into());
             }
             Err(SendError::Refused(reason)) => {
-                return Err(roll_back(sender, planned, reason, &undo));
+                refused(planned, &reason);
+                return Err(roll_back(sender, planned, reason, false, &undo));
+            }
+            Err(SendError::Failed) => {
+                refused(planned, FAILED);
+                // Only to turn something on: that may go another way, or a little later.
+                let retryable = planned.step == ApplyStep::Configure;
+                return Err(roll_back(sender, planned, FAILED.into(), retryable, &undo));
             }
         }
     }
@@ -152,17 +180,20 @@ pub fn execute<S: Sender + ?Sized>(
 }
 
 /// Undoes the requests sent before `failed` was refused for `reason`, last first, and
-/// says how that went. `undo` holds, per request sent, the requests that undo it.
+/// says how that went. `undo` holds, per request sent, the requests that undo it;
+/// `retryable` goes into the error when the layout before is back.
 fn roll_back<S: Sender + ?Sized>(
     sender: &mut S,
     failed: &PlannedRequest,
     reason: String,
+    retryable: bool,
     undo: &[Vec<PlannedRequest>],
 ) -> ApplyError {
     for request in undo.iter().rev().flatten() {
         let why = match sender.send(&request.request) {
             Ok(()) => continue,
             Err(SendError::Refused(refused)) => refused,
+            Err(SendError::Failed) => FAILED.into(),
             Err(SendError::ConnectionLost(lost)) => format!("connection lost: {lost}"),
         };
         let on = request
@@ -181,6 +212,7 @@ fn roll_back<S: Sender + ?Sized>(
         output: failed.output.clone(),
         step: failed.step,
         reason,
+        retryable,
     }
 }
 

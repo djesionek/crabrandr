@@ -385,7 +385,7 @@ impl WmLoop {
         }
         self.held = None;
         // The match-and-apply loop may be about to apply; it wakes this task after.
-        if !self.link.has_looked() {
+        if !self.link.has_looked() || self.link.restore_held() {
             return None;
         }
         if let Some(at) = self

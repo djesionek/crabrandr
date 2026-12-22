@@ -14,27 +14,35 @@ use crate::plan::tests::{
     C1, C2, DP1, M1080, ONE, ROTATE_0, ROTATE_90, ROTATE_180, dual, dual_layout, footprint, layout,
     light, primary, rotated_scaled, screen, settings, single, triple,
 };
+use crate::route::Route;
 use crate::state::{CrtcInfo, OutputInfo};
 
 const INJECTED: &str = "injected refusal";
 
 /// A model of the server: applies what RandR would accept, refuses the rest, and refuses
 /// or loses the connection at the request numbers it is told to.
-struct FakeServer {
-    state: RandrState,
-    screen: ScreenInfo,
+pub(crate) struct FakeServer {
+    pub(crate) state: RandrState,
+    pub(crate) screen: ScreenInfo,
     /// Transforms and their filters sent and not yet put in effect, per CRTC.
     pending: BTreeMap<u32, ([i32; 9], Filter)>,
     /// Every request received, refused ones included.
-    sent: Vec<Request>,
+    pub(crate) sent: Vec<Request>,
     /// Request numbers, from 0, to refuse.
     refuse: Vec<usize>,
     /// The request number at which the connection is lost.
     lose_at: Option<usize>,
+    /// Whether the driver cannot carry out a configure that turns something on, asked with
+    /// the state before it: answered `FAILED`.
+    pub(crate) driver: Driver,
+    /// The fewest connected outputs lit at any time.
+    pub(crate) fewest_lit: usize,
 }
 
+pub(crate) type Driver = Box<dyn FnMut(&RandrState, &CrtcConfig) -> bool>;
+
 impl FakeServer {
-    fn new(state: &RandrState, screen: &ScreenInfo) -> Self {
+    pub(crate) fn new(state: &RandrState, screen: &ScreenInfo) -> Self {
         Self {
             state: state.clone(),
             screen: *screen,
@@ -42,6 +50,8 @@ impl FakeServer {
             sent: Vec::new(),
             refuse: Vec::new(),
             lose_at: None,
+            driver: Box::new(|_, _| false),
+            fewest_lit: usize::MAX,
         }
     }
 
@@ -238,26 +248,47 @@ impl Sender for FakeServer {
         if self.refuse.contains(&number) {
             return Err(SendError::Refused(format!("{INJECTED} {number}")));
         }
-        self.carry_out(request).map_err(SendError::Refused)
+        if let Request::SetCrtcConfig(config) = request
+            && config.mode != 0
+            && (self.driver)(&self.state, config)
+        {
+            return Err(SendError::Failed);
+        }
+        self.carry_out(request).map_err(SendError::Refused)?;
+        let lit = self.state.outputs.iter().filter(|output| {
+            output.connection == 0
+                && self
+                    .state
+                    .crtcs
+                    .iter()
+                    .any(|crtc| crtc.id == output.crtc && crtc.mode != 0)
+        });
+        self.fewest_lit = self.fewest_lit.min(lit.count());
+        Ok(())
     }
 }
 
 /// A state, its screen and a layout to apply to it.
-struct Scenario {
-    name: String,
-    state: RandrState,
-    screen: ScreenInfo,
-    layout: ResolvedLayout,
+pub(crate) struct Scenario {
+    pub(crate) name: String,
+    pub(crate) state: RandrState,
+    pub(crate) screen: ScreenInfo,
+    pub(crate) layout: ResolvedLayout,
+    pub(crate) route: Route,
 }
 
 impl Scenario {
-    fn plan(&self) -> Vec<PlannedRequest> {
-        plan(&self.state, &self.screen, &self.layout)
+    pub(crate) fn plan(&self) -> Vec<PlannedRequest> {
+        self.route
+            .plan(&self.state, &self.screen, &self.layout)
             .unwrap_or_else(|error| panic!("{}: {error}", self.name))
     }
 
     /// Runs the plan on a fresh server set up by `setup`.
-    fn run(&self, setup: impl FnOnce(&mut FakeServer)) -> (FakeServer, Result<(), ApplyError>) {
+    pub(crate) fn run(
+        &self,
+        setup: impl FnOnce(&mut FakeServer),
+    ) -> (FakeServer, Result<(), ApplyError>) {
         let mut server = FakeServer::new(&self.state, &self.screen);
         setup(&mut server);
         let result = execute(&mut server, &self.state, &self.screen, &self.plan());
@@ -356,8 +387,8 @@ fn rotated_scaled_filtered() -> (RandrState, ScreenInfo) {
 
 /// Every fixture to every layout, and back from each layout to every fixture; the CRTC
 /// swaps of the plan tests; a CRTC without transform support; filters the plan never
-/// sends.
-fn scenarios() -> Vec<Scenario> {
+/// sends. Each on both routes.
+pub(crate) fn scenarios() -> Vec<Scenario> {
     let mut fixtures: Vec<(&str, (RandrState, ScreenInfo))> = vec![
         ("single", single()),
         ("dual", dual()),
@@ -373,24 +404,28 @@ fn scenarios() -> Vec<Scenario> {
     fixtures.push(("triple, C2 without transforms", (plain, plain_screen)));
 
     let mut scenarios = Vec::new();
-    for (name, (state, screen)) in &fixtures {
-        for (index, layout) in layouts().into_iter().enumerate() {
+    for route in [Route::Direct, Route::Gentle] {
+        for (name, (state, screen)) in &fixtures {
+            for (index, layout) in layouts().into_iter().enumerate() {
+                scenarios.push(Scenario {
+                    name: format!("{name} to layout {index}, {route}"),
+                    state: state.clone(),
+                    screen: *screen,
+                    layout,
+                    route,
+                });
+            }
+        }
+        for (dp1_x, how) in [(2760, "grows"), (1920, "narrows")] {
+            let (state, screen) = crossed();
             scenarios.push(Scenario {
-                name: format!("{name} to layout {index}"),
-                state: state.clone(),
-                screen: *screen,
-                layout,
+                name: format!("crossed CRTCs, screen {how}, {route}"),
+                state,
+                screen,
+                layout: crossed_layout(dp1_x),
+                route,
             });
         }
-    }
-    for (dp1_x, how) in [(2760, "grows"), (1920, "narrows")] {
-        let (state, screen) = crossed();
-        scenarios.push(Scenario {
-            name: format!("crossed CRTCs, screen {how}"),
-            state,
-            screen,
-            layout: crossed_layout(dp1_x),
-        });
     }
     scenarios
 }
@@ -445,6 +480,7 @@ fn refusal_at_every_step_restores_the_previous_state() {
                     output: planned.output.clone(),
                     step: planned.step,
                     reason: format!("{INJECTED} {failing}"),
+                    retryable: false,
                 }),
                 "{what}"
             );
@@ -565,6 +601,7 @@ fn undo_names_the_step_and_output_it_undoes() {
         state,
         screen,
         layout: dual_layout(),
+        route: Route::Direct,
     };
     let requests = scenario.plan();
     assert_eq!(

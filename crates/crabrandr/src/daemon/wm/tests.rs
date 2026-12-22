@@ -10,7 +10,10 @@ use std::{
 };
 
 use crabrandr_core::{
-    backend::{DisplayBackend, fake::FakeDisplay},
+    backend::{
+        ApplyStep, DisplayBackend,
+        fake::{FakeDisplay, Step},
+    },
     config::RestoreConfig,
     lid::{LidReading, LidState},
     model::{ConnectorName, Layout, MonitorId, Output, ResolvedLayout},
@@ -398,6 +401,40 @@ impl Daemon {
             .find(|w| w.name == name)
             .map(|w| w.monitor.clone())
     }
+}
+
+#[test]
+fn an_apply_that_works_at_the_third_try_is_followed_by_one_restore() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        wm.show(&UNDOCKED, evacuated_state());
+        daemon.display.disconnect(&ConnectorName::new(DOCK));
+        wm.emit(WmEvent::OutputsChanged);
+        quiet().await;
+        let before = wm.commands().len();
+
+        // Back on a dock that is not ready, though i3 has its output: a restore between two
+        // tries would find all it needs.
+        let step = Step::on(ConnectorName::new(DOCK), ApplyStep::Configure);
+        daemon.display.not_ready_at(step, 2);
+        wm.show(&DOCKED, evacuated_state());
+        daemon.display.connect(monitor(false));
+        wm.emit(WmEvent::OutputsChanged);
+        tokio::time::sleep(DEBOUNCE + Duration::from_secs(4)).await;
+        assert_eq!(daemon.display.failed_applies(), 2);
+        assert_eq!(wm.commands().len(), before, "restored between two tries");
+        quiet().await;
+        assert!(daemon.shows(&extended_resolved()));
+        let moves = wm.commands()[before..]
+            .iter()
+            .filter(|command| **command == move_to_dock())
+            .count();
+        assert_eq!(moves, 1);
+        assert_eq!(daemon.recorded("2"), Some(external_monitor()));
+    });
 }
 
 /// The monitor as it is when plugged in again, `lit` as the docked layout has it.

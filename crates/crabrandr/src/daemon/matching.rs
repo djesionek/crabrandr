@@ -35,10 +35,42 @@
 //!
 //! The fingerprint it last saw is kept whatever the look led to: applied, already shown,
 //! paused, no profile, or a failed apply. So the events a failed apply and its rollback
-//! cause do not lead to another try; the next setup change does. When the `pre_apply`
+//! cause do not lead to another look; the next setup change does. When the `pre_apply`
 //! hooks changed the setup, the fingerprint kept is the one before the hooks, so the next
 //! settled burst looks again even when the change was reported only as a changed output
 //! (a monitor swapped on the same connector).
+//!
+//! # An apply that failed is tried again
+//!
+//! A dock may not be ready yet when its monitors are first seen, and the driver then fails a
+//! configure of a layout it can show. After such a failure
+//! ([retryable](crabrandr_core::backend::ApplyError::is_retryable), the layout before
+//! restored) the loop tries again after each of [`RETRY_WAITS`]; the backend takes its gentler
+//! route within every try. It all counts as one apply: the `pre_apply` hooks ran before the
+//! first try, workspaces are restored after the last ([`WmLink`](super::link::WmLink) holds
+//! that back), and only when the last try failed is the failure told (`apply_failed`, the
+//! notification) and the chooser opened.
+//!
+//! No other try is made once a client asked for an apply or a trial, the daemon was paused,
+//! the setup changed, or the layout on screen is not the one the failed try left. The first
+//! two leave the setup without its layout, unless the client gave it one, so the failure is
+//! told then, and the chooser waits for the pause or trial as always. A changed setup gets a
+//! look of its own, and a layout made by hand is the user's answer. A look that is due goes
+//! first, and a burst of changes settles before the next try; the changes the failed try
+//! reported itself lead to a look that finds the setup unchanged, which stops nothing.
+//!
+//! A monitor may go and come back, as a failed try itself may make it do. Such a dock must not
+//! keep the loop trying without anybody hearing of it:
+//!
+//! - Within one burst, the look finds the same setup and applies nothing. The next try comes
+//!   when it is due, on the screen as the look found it.
+//! - When it stays away longer, the setup without it gets a look of its own, which ends the
+//!   tries. Their number is kept for [`COUNT_KEPT`]: the look at the setup that is back is an
+//!   apply with its own hooks, but counts as the next of the four tries. A layout for that
+//!   setup, or a failure that is told, ends the count.
+//!
+//! After the last try has failed, a monitor that comes back starts a new apply, like any other
+//! look.
 //!
 //! # A dark screen
 //!
@@ -114,7 +146,7 @@ use tokio::{
 };
 
 use super::{
-    Applies, AutoApplyError, Automatic, Events, LidChanges,
+    Again, Applies, AutoApplied, AutoApplyError, Automatic, Events, LidChanges,
     applies::{External, Screen},
     lid,
 };
@@ -138,6 +170,21 @@ pub const RETRY_MAX: Duration = Duration::from_secs(30);
 /// saved, whatever `debounce_ms`: with a debounce of 0 every step of an `xrandr` run would
 /// otherwise be saved.
 pub(crate) const STAY_MIN: Duration = Duration::from_millis(100);
+
+/// The waits before another try of an apply that the display could not carry out (R-DMN-1),
+/// each from the end of the try before. A dock usually is ready within a second or two; the
+/// last wait covers one that trains its links anew. Together they stay short enough that the
+/// chooser still comes while the user waits for a picture.
+pub const RETRY_WAITS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(8),
+];
+
+/// How long the number of failed tries of a setup is kept once another setup took its place
+/// (R-DMN-1). A dock that trains its links anew is back well within it; a monitor plugged in
+/// later is a new apply.
+pub(super) const COUNT_KEPT: Duration = Duration::from_secs(60);
 
 /// How often the thread that forwards the display's changes checks that the loop still
 /// listens, when no change comes.
@@ -282,6 +329,15 @@ enum After {
     Reconnect,
 }
 
+/// An apply that failed and is to be tried again.
+struct Retry {
+    again: Again,
+    /// How many tries were made.
+    tries: usize,
+    /// When the next one is due.
+    at: Instant,
+}
+
 /// The match-and-apply loop. See the [module docs](self).
 pub struct MatchLoop {
     applies: Applies,
@@ -302,6 +358,11 @@ pub struct MatchLoop {
     shown: Option<chooser::Shown>,
     /// The chooser a pause or a trial holds back.
     held: Option<chooser::Held>,
+    /// The apply that is to be tried again.
+    retry: Option<Retry>,
+    /// How many tries failed on setups that another one took the place of before the last
+    /// try, and until when that counts.
+    broken_off: HashMap<Fingerprint, (usize, Instant)>,
     /// Where every look is reported, in tests.
     looks: Option<mpsc::UnboundedSender<Look>>,
     /// Where every layout made outside the daemon that stayed is reported, in tests.
@@ -321,6 +382,8 @@ impl MatchLoop {
             dismissed: HashSet::new(),
             shown: None,
             held: None,
+            retry: None,
+            broken_off: HashMap::new(),
             looks: None,
             externals: None,
         }
@@ -388,7 +451,9 @@ impl MatchLoop {
         // Changes before this subscription are unknown (R-WM-2).
         self.applies.wm().changes_missed();
         loop {
+            let mut interrupted = self.applies.paused() || self.applies.trial_running();
             if let Some(resumed) = self.applies.take_resumed() {
+                interrupted = true;
                 // What is on screen now was there while paused (R-DMN-5).
                 self.applies
                     .note_resumed(resumed.owed, resumed.users.clone())
@@ -404,6 +469,11 @@ impl MatchLoop {
                 }
             }
             self.forget_laid_out();
+            if let Some(retry) = &self.retry
+                && (interrupted || self.applies.asked_since(&retry.again))
+            {
+                self.give_up().await;
+            }
             if let Some(paused) = check
                 && debouncer.deadline().is_none()
                 && !self.applies.trial_running()
@@ -413,6 +483,10 @@ impl MatchLoop {
                     self.applies.external_candidate(paused).await.map(|screen| {
                         (screen, Instant::now() + self.config.debounce.max(STAY_MIN))
                     });
+                if candidate.is_some() && self.retry.is_some() {
+                    tracing::info!("the layout was changed by hand; not trying again");
+                    self.forget_retry();
+                }
             }
             if let Some(look) = due
                 && debouncer.deadline().is_none()
@@ -427,6 +501,18 @@ impl MatchLoop {
             if due.is_some() && debouncer.deadline().is_none() {
                 self.chooser_while_look_waits().await;
             }
+            if due.is_none()
+                && debouncer.deadline().is_none()
+                && let Some(retry) = self.retry.take_if(|retry| retry.at <= Instant::now())
+            {
+                match self.try_again(retry).await {
+                    After::Done => {}
+                    // The setup changed, and may change back at once: look at what it
+                    // settles as, which ends the tries or leaves them due.
+                    After::StillDue => debouncer.event(Instant::now().into_std()),
+                    After::Reconnect => break,
+                }
+            }
             if self.held.is_some()
                 && due.is_none()
                 && debouncer.deadline().is_none()
@@ -436,6 +522,11 @@ impl MatchLoop {
             }
             let deadline = debouncer.deadline().map(Instant::from_std);
             let stayed = candidate.as_ref().map(|(_, at)| *at);
+            let again = self
+                .retry
+                .as_ref()
+                .filter(|_| due.is_none() && deadline.is_none())
+                .map(|retry| retry.at);
             tokio::select! {
                 biased;
                 // A trial that ended or a resume lets a look go ahead; other events only
@@ -502,6 +593,7 @@ impl MatchLoop {
                         }
                     }
                 }
+                () = sleep_until(again), if again.is_some() => {}
                 () = kick.notified() => {
                     // Fell behind on the daemon's events and was dropped: listen again, and
                     // look, as what it missed may have been waited for.
@@ -515,14 +607,136 @@ impl MatchLoop {
             }
         }
         self.events.unsubscribe(subscription);
+        // The next subscription starts with a look.
+        self.forget_retry();
     }
 
     /// The setup got a layout: it is news again when it next gets none, and a chooser held
     /// back for it is not wanted any more.
     fn had_layout(&mut self, setup: &Fingerprint) {
         self.said.remove(setup);
+        self.broken_off.remove(setup);
         self.forget_dismissed(setup);
         self.held.take_if(|held| held.setup == *setup);
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.again.setup() == setup)
+        {
+            self.forget_retry();
+        }
+    }
+
+    /// Makes no other try, and says nothing: something else took the place of the apply.
+    fn forget_retry(&mut self) {
+        self.retry = None;
+        self.applies.wm().hold_restore(false);
+    }
+
+    /// Makes no other try of the apply: it failed for good, which is told now, and the setup
+    /// gets the chooser (SPEC §7 case 5), unless a client gave it a layout or it is gone.
+    async fn give_up(&mut self) {
+        let Some(Retry { again, tries, .. }) = self.retry.take() else {
+            return;
+        };
+        self.applies.wm().hold_restore(false);
+        if self.last.as_ref() != Some(again.setup()) {
+            return;
+        }
+        let error = again.error().clone();
+        if self.applies.tell_failed(again).await {
+            tracing::warn!(%error, tries, "the layout of the setup could not be applied");
+            self.offer_chooser(true);
+        }
+    }
+
+    /// Ends the tries, as `setup` took the place of theirs, but keeps their number in case
+    /// that one comes back. [`take_in`](Self::take_in) lets the restores of the window
+    /// manager's state go, unless the apply for `setup` failed and is to be tried again too.
+    fn break_off(&mut self, setup: &Fingerprint) {
+        let now = Instant::now();
+        self.broken_off.retain(|_, (_, until)| *until > now);
+        if let Some(retry) = self.retry.take_if(|retry| retry.again.setup() != setup) {
+            self.broken_off
+                .insert(retry.again.setup().clone(), (retry.tries, now + COUNT_KEPT));
+        }
+    }
+
+    /// How many tries failed on `setup` before another one took its place for a while.
+    fn made_before(&self, setup: &Fingerprint) -> usize {
+        self.broken_off
+            .get(setup)
+            .filter(|(_, until)| *until > Instant::now())
+            .map_or(0, |(tries, _)| *tries)
+    }
+
+    /// Makes the next try of the apply of `retry`. [`After::StillDue`] if the setup changed:
+    /// the try waits for a look at it.
+    async fn try_again(&mut self, retry: Retry) -> After {
+        let again = Automatic::Again(Box::new(retry.again.clone()));
+        let attempt = self.applies.apply_automatic(again).await;
+        let mut after = After::Done;
+        match &attempt.result {
+            // This try applied nothing, so what there is to tell is the failure before it.
+            Err(
+                AutoApplyError::Asked
+                | AutoApplyError::ScreenUnknown
+                | AutoApplyError::Engine(
+                    EngineError::NotStarted
+                    | EngineError::TrialInProgress
+                    | EngineError::Query(_)
+                    | EngineError::Setup(_)
+                    | EngineError::Source(_),
+                ),
+            ) => {
+                if let Err(why) = &attempt.result {
+                    tracing::info!("no other try: {why}");
+                }
+                self.retry = Some(retry);
+                self.give_up().await;
+            }
+            Err(why @ AutoApplyError::ScreenChanged) => {
+                tracing::info!("{why}");
+                self.forget_retry();
+            }
+            // It changed right before the try. `last` stays the setup of the apply, so the
+            // look finds the change however it is reported.
+            Err(AutoApplyError::SetupChanged)
+            | Ok(Matched::SetupChanged { .. } | Matched::SetupChangedBeforePreset { .. }) => {
+                tracing::info!("the setup changed before the next try");
+                self.retry = Some(retry);
+                after = After::StillDue;
+            }
+            _ => return self.take_in(attempt, retry.tries + 1).await,
+        }
+        if let Some(looks) = &self.looks {
+            let _ = looks.send(attempt.result);
+        }
+        after
+    }
+
+    /// The try number `tries` of an apply failed: arranges for the next one, or gives up
+    /// after the last.
+    async fn failed_try(&mut self, again: Again, tries: usize) {
+        let wait = RETRY_WAITS.get(tries - 1).filter(|_| again.possible());
+        let of = RETRY_WAITS.len() + 1;
+        let error = again.error();
+        // From here on the retry has the count, or the failure is told.
+        self.broken_off.remove(again.setup());
+        match wait {
+            Some(wait) => {
+                tracing::warn!(%error, "try {tries} of {of} failed; trying again in {wait:?}");
+            }
+            None => tracing::warn!(%error, "try {tries} of {of} failed; not trying again"),
+        }
+        self.retry = Some(Retry {
+            again,
+            tries,
+            at: Instant::now() + wait.copied().unwrap_or_default(),
+        });
+        if wait.is_none() {
+            self.give_up().await;
+        }
     }
 
     /// [`had_layout`](Self::had_layout) for what the user applied: no look tells of it.
@@ -538,13 +752,56 @@ impl MatchLoop {
         if due == Due::IfSetupChanged {
             unchanged_from.extend(self.last.clone());
         }
-        let attempt = self
+        let pending = self.retry.as_ref().map(|r| Box::new(r.again.clone()));
+        let mut attempt = self
             .applies
             .apply_automatic(Automatic::Matching {
                 unchanged_from,
                 note_screen: due == Due::Always,
+                pending,
             })
             .await;
+        if matches!(attempt.result, Ok(Matched::SameSetup))
+            && let Some(again) = attempt.again.take()
+            && let Some(retry) = &mut self.retry
+        {
+            retry.again = again;
+        }
+        let made = attempt.setup.as_ref().map_or(0, |setup| {
+            self.break_off(setup);
+            self.made_before(setup)
+        });
+        self.take_in(attempt, made + 1).await
+    }
+
+    /// Takes in what a look, or the try number `tries` of its apply, found and did.
+    async fn take_in(&mut self, mut attempt: AutoApplied, tries: usize) -> After {
+        let again = attempt.again.take();
+        // Whatever became of this setup takes the place of an apply still to be tried again.
+        // Not a look that applied nothing as the setup is the same, or that could not.
+        let same = self.retry.as_ref().is_some_and(|retry| {
+            attempt
+                .setup
+                .as_ref()
+                .is_none_or(|s| s == retry.again.setup())
+        });
+        let nothing_done = matches!(
+            attempt.result,
+            Ok(Matched::SameSetup)
+                | Err(AutoApplyError::Engine(
+                    EngineError::NotStarted
+                        | EngineError::TrialInProgress
+                        | EngineError::Query(_)
+                        | EngineError::Setup(_)
+                        | EngineError::Source(_)
+                ))
+        );
+        if again.is_none() && !(same && nothing_done) {
+            self.forget_retry();
+        }
+        if tries > 1 && matches!(attempt.result, Ok(Matched::Applied { .. })) {
+            tracing::info!("try {tries} of {} worked", RETRY_WAITS.len() + 1);
+        }
         if let Some(setup) = attempt.setup {
             self.last = Some(setup);
             self.chooser_after_look();
@@ -607,9 +864,18 @@ impl MatchLoop {
                 After::Done
             }
             Err(AutoApplyError::NoDisplay(_)) => After::Reconnect,
+            // Only for another try, which deals with them.
+            Err(
+                AutoApplyError::Asked
+                | AutoApplyError::ScreenChanged
+                | AutoApplyError::SetupChanged
+                | AutoApplyError::ScreenUnknown,
+            ) => After::Done,
+            // Tried again below, or given up.
+            Err(AutoApplyError::Engine(_)) if again.is_some() => After::Done,
             Err(AutoApplyError::Engine(error)) => {
                 // Logged, and announced (`apply_failed`) if an apply was started, by the
-                // apply path. Tried again on the next setup change, not before.
+                // apply path. Looked at again on the next setup change, not before.
                 if super::applies::connection_lost(error) {
                     After::Reconnect
                 } else {
@@ -621,6 +887,9 @@ impl MatchLoop {
                             | EngineError::Resolve(_)
                             | EngineError::Journal(_)
                     ) {
+                        if let Some(setup) = &self.last {
+                            self.broken_off.remove(setup);
+                        }
                         self.offer_chooser(true);
                     }
                     After::Done
@@ -632,6 +901,9 @@ impl MatchLoop {
         if matches!(after, After::Done) {
             self.spared.clear();
             self.applies.wm().looked(self.last.as_ref());
+        }
+        if let Some(again) = again {
+            self.failed_try(again, tries).await;
         }
         if let Some(looks) = &self.looks {
             let _ = looks.send(attempt.result);

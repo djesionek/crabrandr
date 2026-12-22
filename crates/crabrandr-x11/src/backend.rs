@@ -16,7 +16,9 @@
 //! An apply checks the layout ([`ResolvedLayout::validate`]), grabs the server, reads the
 //! state and the screen, [plans](crate::plan) the requests and [executes](crate::exec)
 //! them, rolling back on a refusal, then lets the server go. Until the first request
-//! nothing changes: every error up to there means the screen is as it was.
+//! nothing changes: every error up to there means the screen is as it was. When the driver
+//! could not carry out a configure, all of this is done once more on the gentle
+//! [route](crate::route).
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -31,8 +33,9 @@ use x11rb::protocol::render;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
-use crate::exec::{self, SendError, Sender};
-use crate::plan::{self, Request};
+use crate::exec::{SendError, Sender};
+use crate::plan::{PlannedRequest, Request};
+use crate::route::{Route, by_routes};
 use crate::state::{CrtcInfo, ModeInfo, OutputInfo, Property, RandrState, ScreenInfo};
 use crate::{subscription, translate};
 
@@ -186,11 +189,18 @@ impl X11Backend {
 
     /// Applies an already validated `layout`; see [`DisplayBackend::apply`].
     ///
+    /// Takes the direct route, then the gentle one if need be; see [`route`](crate::route).
+    fn apply_validated(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+        by_routes(|route| self.apply_on(route, layout))
+    }
+
+    /// Applies `layout` on `route`.
+    ///
     /// Grabs the server for the whole sequence, rollback included, so no other client sees
     /// the steps in between or changes the configuration among them. The physical size is
     /// read again first when it is stale, which takes a new connection: one cannot be made
     /// while the server is grabbed.
-    fn apply_validated(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
+    fn apply_on(&mut self, route: Route, layout: &ResolvedLayout) -> Result<(), ApplyError> {
         for _ in 0..ATTEMPTS {
             let physical = match self.physical {
                 Some(physical) => physical,
@@ -198,7 +208,7 @@ impl X11Backend {
             };
             self.physical = Some(physical);
             let outcome = under_grab(&self.connection, &self.lost, || {
-                self.apply_grabbed(layout, physical)
+                self.apply_grabbed(route, layout, physical)
             })?;
             match outcome {
                 Grabbed::Stale => self.physical = None,
@@ -227,43 +237,25 @@ impl X11Backend {
     }
 
     /// Reads, plans and executes while the server is grabbed, assuming `physical`.
-    fn apply_grabbed(&self, layout: &ResolvedLayout, physical: Physical) -> Grabbed {
+    fn apply_grabbed(&self, route: Route, layout: &ResolvedLayout, physical: Physical) -> Grabbed {
         let (state, config_timestamp, screen) = match self.read_for_apply(physical) {
             Ok(Some(read)) => read,
             Ok(None) => return Grabbed::Stale,
             Err(error) => return Grabbed::Done(Err(error.into()), Some(physical)),
         };
-        let requests = match plan::plan(&state, &screen, layout) {
+        let requests = match route.plan(&state, &screen, layout) {
             Ok(requests) => requests,
             Err(error) => return Grabbed::Done(Err(error.into()), Some(physical)),
         };
         let mut sender = X11Sender::new(&self.connection, self.root, config_timestamp);
-        let result = exec::execute(&mut sender, &state, &screen, &requests);
+        let result = route.execute(&mut sender, &state, &screen, &requests);
         // A connection lost while rolling back is reported as `RollbackFailed`, to keep
         // the failed step; the backend is finished all the same.
         if let Some(reason) = sender.lost {
             let _ = self.lost.set(BackendError::ConnectionLost(reason));
         }
         let physical = match &result {
-            Ok(()) => Some(
-                requests
-                    .iter()
-                    .find_map(|planned| match planned.request {
-                        Request::SetScreenSize {
-                            width,
-                            height,
-                            width_mm,
-                            height_mm,
-                        } => Some(Physical {
-                            width,
-                            height,
-                            width_mm,
-                            height_mm,
-                        }),
-                        _ => None,
-                    })
-                    .unwrap_or(physical),
-            ),
+            Ok(()) => Some(size_after(&requests).unwrap_or(physical)),
             // Rolled back, or refused before anything changed.
             Err(ApplyError::StepFailed { .. } | ApplyError::Backend(BackendError::Request(_))) => {
                 Some(physical)
@@ -592,14 +584,7 @@ impl<'a> X11Sender<'a> {
                     .map_err(lost)?
                     .reply()
                     .map_err(refused)?;
-                if reply.status == randr::SetConfig::SUCCESS {
-                    Ok(())
-                } else {
-                    Err(SendError::Refused(format!(
-                        "the server answered {:?}",
-                        reply.status
-                    )))
-                }
+                answered(reply.status)
             }
             Request::SetCrtcTransform {
                 crtc,
@@ -649,6 +634,38 @@ impl Sender for X11Sender<'_> {
             self.lost.get_or_insert_with(|| reason.clone());
         }
         result
+    }
+}
+
+/// The screen size `requests` leave, if they set one: the last, as the gentle route can set two.
+fn size_after(requests: &[PlannedRequest]) -> Option<Physical> {
+    requests
+        .iter()
+        .rev()
+        .find_map(|planned| match planned.request {
+            Request::SetScreenSize {
+                width,
+                height,
+                width_mm,
+                height_mm,
+            } => Some(Physical {
+                width,
+                height,
+                width_mm,
+                height_mm,
+            }),
+            _ => None,
+        })
+}
+
+/// What the status of an `RRSetCrtcConfig` reply says. Only `FAILED` is the driver's.
+fn answered(status: randr::SetConfig) -> Result<(), SendError> {
+    match status {
+        randr::SetConfig::SUCCESS => Ok(()),
+        randr::SetConfig::FAILED => Err(SendError::Failed),
+        status => Err(SendError::Refused(format!(
+            "the server answered {status:?}"
+        ))),
     }
 }
 
@@ -788,7 +805,10 @@ impl DisplayBackend for X11Backend {
 mod tests {
     use std::cell::Cell;
 
+    use crabrandr_core::backend::ApplyStep;
+
     use super::*;
+    use crate::{exec, plan};
 
     /// One connected output showing mode 1, or naming mode 2 too when `dangling`, as a
     /// monitor plugged in mid-query can leave it.
@@ -817,6 +837,35 @@ mod tests {
             }],
             primary: 0,
         }
+    }
+
+    #[test]
+    fn only_the_status_failed_is_the_drivers_failure() {
+        assert_eq!(answered(randr::SetConfig::SUCCESS), Ok(()));
+        assert_eq!(answered(randr::SetConfig::FAILED), Err(SendError::Failed));
+        for status in [
+            randr::SetConfig::INVALID_CONFIG_TIME,
+            randr::SetConfig::INVALID_TIME,
+        ] {
+            assert!(matches!(answered(status), Err(SendError::Refused(_))));
+        }
+    }
+
+    #[test]
+    fn the_last_screen_size_of_a_plan_is_the_one_it_leaves() {
+        let size = |width, height| PlannedRequest {
+            step: ApplyStep::ScreenSize,
+            output: None,
+            request: Request::SetScreenSize {
+                width,
+                height,
+                width_mm: 500,
+                height_mm: 300,
+            },
+        };
+        let after = size_after(&[size(1920, 1920), size(1080, 1920)]).unwrap();
+        assert_eq!((after.width, after.height), (1080, 1920));
+        assert_eq!(size_after(&[]), None);
     }
 
     /// Plays `reads` in order and counts the calls.
@@ -1100,6 +1149,7 @@ mod tests {
         };
 
         use super::super::*;
+        use crate::{exec, plan};
 
         fn display() -> String {
             std::env::var("CRABRANDR_TEST_DISPLAY").expect(
@@ -1257,6 +1307,7 @@ mod tests {
                         output: requests[at].output.clone(),
                         step: requests[at].step,
                         reason: "injected".into(),
+                        retryable: false,
                     })
                 );
                 assert_eq!(backend.read_raw_state().unwrap(), state, "refused at {at}");

@@ -64,6 +64,8 @@ struct Owed {
     hands_off: bool,
     /// The match-and-apply loop has looked at the setup once.
     looked: bool,
+    /// An apply that failed is to be tried again: its restore waits for the last try.
+    trying: bool,
 }
 
 #[derive(Default)]
@@ -192,6 +194,20 @@ impl WmLink {
 
     pub(super) fn has_looked(&self) -> bool {
         self.owed().looked
+    }
+
+    /// Holds restores back while an apply that failed is to be tried again (R-DMN-1), or
+    /// lets them go: one apply leads to one restore.
+    pub(super) fn hold_restore(&self, hold: bool) {
+        let before = std::mem::replace(&mut self.owed().trying, hold);
+        if before && !hold {
+            self.poke();
+        }
+    }
+
+    /// Whether [`hold_restore`](Self::hold_restore) holds restores back.
+    pub(super) fn restore_held(&self) -> bool {
+        self.owed().trying
     }
 
     /// Whether a restore for the setup `setup` may move windows now (R-DMN-5): it belongs

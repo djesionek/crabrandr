@@ -97,6 +97,20 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   and, for a step that belongs to one output, that output (a screen size change belongs to
   none). If restoring fails too, or the connection is lost during the apply, the error says
   so: the layout may then be partly applied.
+  A driver can fail a configure (`RRSetCrtcConfig` answers `FAILED`) of a layout it can show,
+  as through a dock whose link is still taken by an old mode of another output. When that
+  happened and the previous layout is restored, the same apply, whoever asked for it, takes a
+  second, gentler route: the outputs that change are turned off first and then turned on one
+  at a time. If no unchanged output stays lit, one that the layout keeps on its CRTC is
+  changed in place instead of being turned off, the internal panel if there is a choice
+  (R-X11-5); only a layout that keeps none leaves the screen dark for a moment. The gentle
+  route is all-or-nothing as well, and its error is the one reported, or that of the first
+  route if it could not start. Each route has its own server grab and nothing waits while
+  the server is grabbed. The two are one apply: one record (§7 case 11), hooks once, one
+  save. Trials, their reverts and recovery get the same. Any other refusal (a layout
+  rejected before anything changes, another error of the server, a failed restore, a lost
+  connection) gets no second route. The log names the route and the output, mode, rate,
+  position and CRTC of every refused configure.
 - **R-X11-4** Emit an event when outputs are connected, disconnected or changed. Events are
   debounced (default 500 ms, configurable) because docks report outputs one after another.
 - **R-X11-5** Never apply a layout that leaves zero enabled outputs. Such a request is
@@ -202,6 +216,30 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
 - **R-DMN-1** On start and on every debounced setup change: compute the fingerprint; if a
   profile matches, apply it (of several, the preferred one, R-PROF-9); if none matches,
   follow `on_unknown_setup`.
+  When that apply, of a profile or a preset, fails because the display failed a configure on
+  both routes of R-X11-3 and the previous layout is restored, the daemon tries again 1 s, 3 s
+  and 8 s after the try before failed, so four times in all: a dock is often ready only a
+  while after its monitors are seen. (1 s and 3 s cover a dock that is starting, 8 s one that
+  trains its links anew; longer waits would keep the user from the chooser.) It is one apply:
+  `pre_apply` ran before the first try and does not run again, `post_apply` runs once when a
+  try works, nothing in between is saved, and windows are restored once, after the last try.
+  Only after the last try is the failure told and the chooser opened (§7 case 5). There is no
+  other try once the setup changed (it gets a look of its own), a client asked for an apply
+  or a trial, whatever became of that, the layout on screen was changed by hand, the daemon
+  was paused, or it exits.
+  A monitor may go and come back in between, as a failed try can cause itself; that does not
+  start the count anew. When it is back within one debounced change, so that the setup is the
+  same, nothing is applied at once: the next try comes when it is due. When it stays away
+  longer, the setup without it is handled as any other, and the number of failed tries is kept
+  for 60 s from that look. A return within that time leads to an apply at once, which runs
+  `pre_apply` again, as the setup did change, but is the next of the four tries. The count ends
+  when that setup gets a layout or its failure is told. A monitor that comes back after the
+  last try failed gets a new apply, with hooks and tries of its own, as a dock may have become
+  ready since; its failure is told like any other, and whether the chooser opens again for that
+  setup follows R-DMN-2.
+  After a pause, a trial or a client's apply the failure is told at once if the setup got no
+  layout from the client; the chooser follows R-DMN-2. The log says which try failed, when the
+  next one is, and which one worked.
 - **R-DMN-2** `on_unknown_setup` is one of `chooser` (default: open the chooser),
   `preset:<name>` (apply that preset silently) or `nothing`. `<name>` is one of the presets of
   R-CHO-1; another name is rejected as an invalid configuration value. The preset is applied
@@ -965,6 +1003,9 @@ else is rejected with an error naming the key.
    the mode; they run once per look, so not again for the preset. An apply the user asks
    for only fails. A mode missing on the internal panel is replaced by its preferred mode
    instead (R-PROF-1), and counts as missing only where that cannot be done.
+   The chooser and the desktop notification also follow an apply of the daemon's that failed
+   on the display. Where that is tried again (R-DMN-1), they and `apply_failed` come after
+   the last try only.
 6. Lid closed while docked → own fingerprint (R-PROF-3); internal panel disabled by profile.
 7. Last external monitor unplugged while internal is disabled → never zero outputs
    (R-X11-5): enable the internal panel with its preferred mode. With the lid closed, or
@@ -1023,7 +1064,9 @@ else is rejected with an error naming the key.
     record to `$XDG_STATE_HOME/crabrandr/apply-journal.toml`: the layout the screen showed
     before and the layout being applied. It removes the record once the apply succeeded,
     or failed in a way that left the screen as it was or restored it (R-X11-3); a trial
-    apply (R-DMN-7) keeps it until it is confirmed or reverted. If the record cannot be
+    apply (R-DMN-7) keeps it until it is confirmed or reverted. The record covers both routes
+    of an apply (R-X11-3); each later try of the daemon's (R-DMN-1) writes its own. If the
+    record cannot be
     removed after a successful apply, the layout is still saved and the problem is reported
     as a warning, not as a failed apply. At the next start, and at once when restoring
     fails during an apply, crabrandr queries the display. A record whose target layout is
