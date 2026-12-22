@@ -128,6 +128,7 @@ pub(crate) fn harness() -> Harness {
         state_dir: dir.path().join("state"),
         home: Some(dir.path().join("home")),
         settings: Settings::default(),
+        gui_scale: None,
         hooks: HooksConfig {
             pre_apply: vec!["before-apply".to_owned()],
             post_apply: Vec::new(),
@@ -295,6 +296,22 @@ fn load_takes_settings_and_hooks_from_the_configuration() {
     assert!(!session.settings.lid_aware);
     assert_eq!(session.hooks.post_apply, ["after"]);
     assert_eq!(session.store_root, dir.path());
+}
+
+#[test]
+fn load_takes_the_gui_scale_from_the_configuration() {
+    let dir = TempDir::new();
+    let load = |text: &str| {
+        std::fs::write(dir.path().join("config.toml"), text).unwrap();
+        Session::load(
+            Some(dir.path().to_owned()),
+            Some(dir.path().join("state")),
+            None,
+        )
+    };
+    assert_eq!(load("").unwrap().gui_scale, None);
+    assert_eq!(load("gui_scale = 1.5\n").unwrap().gui_scale, Some(1.5));
+    assert!(load("gui_scale = 9\n").is_err());
 }
 
 #[test]

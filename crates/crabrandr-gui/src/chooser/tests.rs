@@ -927,6 +927,24 @@ async fn without_a_session_the_reason_and_the_editor_are_shown() {
 }
 
 #[test]
+fn the_popup_is_drawn_at_the_chosen_scale() {
+    let program = scaled(Err("no session".to_owned()), Arc::new(|| Ok(())), 1.25);
+    let (chooser, _) = program.boot();
+    let scale = Program::scale_factor(&program, &chooser, window::Id::unique());
+    assert_eq!(scale, 1.25);
+}
+
+#[test]
+fn the_fixed_size_of_the_popup_grows_with_the_scale() {
+    // iced scales `size` itself, so the limits are the ones that must follow it.
+    let program = scaled(Err("no session".to_owned()), Arc::new(|| Ok(())), 1.5);
+    let settings = Program::window(&program).expect("a window");
+    assert_eq!(settings.size, Size::new(420.0, 420.0));
+    assert_eq!(settings.min_size, Some(Size::new(630.0, 630.0)));
+    assert_eq!(settings.max_size, Some(Size::new(630.0, 630.0)));
+}
+
+#[test]
 fn the_window_is_one_i3_floats_and_centres() {
     let program = application(Err("no session".to_owned()), Arc::new(|| Ok(())));
     let settings = Program::window(&program).expect("a window");
@@ -947,4 +965,10 @@ fn the_window_is_one_i3_floats_and_centres() {
         Program::title(&program, &Chooser::default(), window::Id::unique()),
         "crabrandr chooser"
     );
+}
+
+#[test]
+fn the_editor_is_started_at_the_scale_of_the_popup() {
+    let command = editor_command("crabrandr-gui".into(), 1.5);
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["--scale=1.5"]);
 }

@@ -168,8 +168,10 @@ impl Programs {
 
 /// Puts the icon into the tray and serves it until the display goes away. With
 /// `tray = false` it returns at once, without a connection to the display.
-pub fn run(session: anyhow::Result<Session>) -> anyhow::Result<()> {
-    run_with(session, x11::run)
+pub fn run(session: anyhow::Result<Session>, scale: Option<f64>) -> anyhow::Result<()> {
+    run_with(session, |session, programs| {
+        x11::run(session, programs, scale)
+    })
 }
 
 /// [`run`] with what connects to the display and serves the icon, so that tests reach none.

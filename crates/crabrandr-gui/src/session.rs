@@ -54,6 +54,8 @@ pub struct Session {
     /// The user's home directory, where ARandR keeps its scripts; `None` when unknown.
     pub home: Option<PathBuf>,
     pub settings: Settings,
+    /// `gui_scale` of the configuration (R-GUI-7).
+    pub gui_scale: Option<f64>,
     /// The `[hooks]` table of the configuration (R-DMN-4).
     pub hooks: HooksConfig,
     pub connect: Connect,
@@ -101,6 +103,7 @@ impl Session {
         Ok(Self {
             socket,
             settings: Settings::from_config(&config),
+            gui_scale: config.gui_scale,
             hooks: config.hooks,
             store_root,
             state_dir,

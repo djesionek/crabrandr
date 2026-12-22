@@ -206,6 +206,7 @@ on_unknown_setup = "chooser"   # or "nothing", or "preset:<name>", e.g. "preset:
 confirm_timeout_s = 15         # the editor's countdown, 1 to 180
 notifications = true           # desktop notifications when the daemon fails at something
 tray = true                    # the daemon starts the tray icon; false: no icon
+# gui_scale = 1.5              # size of the windows and the tray menu, 0.5 to 4; not set: Xft.dpi / 96, else 1
 
 [restore]                      # i3 only
 workspaces = true
@@ -220,6 +221,20 @@ hook_timeout_s = 10            # per command, at least 1
 
 The daemon reads the file when it starts, so restart it after a change. A file with a value
 that is not allowed stops it with a message naming the key.
+
+### Size of the windows
+
+`crabrandr-gui` draws the editor, the chooser and the tray menu at a scale it chooses itself,
+like most programs of an X11 desktop: `Xft.dpi` divided by 96 when your X resources set it
+(`xrdb -query | grep Xft.dpi`), else 1. The size of the screen in millimetres that RandR
+reports is never used: it is often wrong for a laptop panel. To change the size, set
+`gui_scale` in `config.toml` (a number from 0.5 to 4) or start the program with
+`crabrandr-gui --scale 1.25` (also `--scale 1.25 chooser` and `--scale 1.25 tray`); the
+option wins over the file, the file over `Xft.dpi`. The daemon starts the chooser and the
+tray without options, so for them the file is what counts. `WINIT_X11_SCALE_FACTOR` is ignored.
+Only `Xft.dpi` is read (the last line of it wins); a scale that your desktop sets only through
+XSETTINGS (for example with `xsettingsd`) is not followed and gives 1: set `gui_scale` then.
+At scale 4 a window can be larger than a small screen.
 
 ### Hooks
 
@@ -334,7 +349,7 @@ not DPI, gamma, panning or other transforms. Move what your autorandr hooks did 
 
 ## Limitations
 
-- X11 only. DPI (`Xft.dpi`) is not managed.
+- X11 only. DPI (`Xft.dpi`) is not managed; crabrandr only follows it to size its own windows.
 - i3 restore covers which screen a workspace is on and which workspace a window is on, not
   the arrangement inside a workspace.
 - With systemd before 256, closing or opening the lid is noticed only with the next display

@@ -468,9 +468,17 @@ fn first_row(selected: usize, len: usize) -> usize {
 /// it gets an ordinary window, and the popup can close.
 pub type Editor = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
-fn start_editor() -> Result<(), String> {
+/// The editor's command: at the scale of the popup, the one the user may have asked for on
+/// the command line.
+fn editor_command(program: std::path::PathBuf, scale: f64) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.arg(format!("--scale={scale}"));
+    command
+}
+
+fn start_editor(scale: f64) -> Result<(), String> {
     let start = || -> std::io::Result<()> {
-        std::process::Command::new(std::env::current_exe()?)
+        editor_command(std::env::current_exe()?, scale)
             .stdin(Stdio::null())
             .spawn()?;
         Ok(())
@@ -558,6 +566,18 @@ pub fn window_settings() -> window::Settings {
     }
 }
 
+/// [`window_settings`] for drawing at `scale` (R-GUI-7). iced multiplies the size by the scale
+/// itself but passes the limits on as they are, and a window of a fixed size would stay
+/// at the unscaled one and cut the popup off.
+fn window_settings_at(scale: f32) -> window::Settings {
+    let settings = window_settings();
+    window::Settings {
+        min_size: settings.min_size.map(|size| size * scale),
+        max_size: settings.max_size.map(|size| size * scale),
+        ..settings
+    }
+}
+
 /// Everything iced is told about the popup. Building it opens nothing.
 fn application(
     session: Result<Arc<Session>, String>,
@@ -578,9 +598,20 @@ fn application(
     .subscription(Chooser::subscription)
 }
 
-/// Opens the popup and runs until it closes.
-pub fn run(session: Result<Arc<Session>, String>) -> iced::Result {
-    application(session, Arc::new(start_editor)).run()
+/// [`application`] drawn at `scale` (R-GUI-7), on top of the toolkit's own scale, which is 1.
+fn scaled(
+    session: Result<Arc<Session>, String>,
+    editor: Editor,
+    scale: f32,
+) -> Application<impl Program<State = Chooser, Message = Message, Theme = Theme>> {
+    application(session, editor)
+        .window(window_settings_at(scale))
+        .scale_factor(move |_| scale)
+}
+
+/// Opens the popup, drawn at `scale`, and runs until it closes.
+pub fn run(session: Result<Arc<Session>, String>, scale: f64) -> iced::Result {
+    scaled(session, Arc::new(move || start_editor(scale)), scale as f32).run()
 }
 
 #[cfg(test)]

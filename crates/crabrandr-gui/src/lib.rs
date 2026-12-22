@@ -3,7 +3,7 @@
 //! [`session`] is how the GUI reaches the apply engine; [`app`] is the main window's state
 //! and how it changes, [`chooser`] the same for the chooser popup, [`editor`] the canvas of
 //! the main window, [`profiles`] its list of saved profiles, [`scripts`] its ARandR import
-//! and export, [`tray`] the tray icon and its menu, [`geometry`] the arithmetic under the canvas, [`trial`] how the window
+//! and export, [`scale`] the size of what is drawn, [`tray`] the tray icon and its menu, [`geometry`] the arithmetic under the canvas, [`trial`] how the window
 //! applies a layout and [`watch`] the helper that takes a trial back when the window is
 //! gone. None needs a window to be tested, so none needs a display.
 
@@ -13,6 +13,7 @@ pub mod editor;
 pub mod geometry;
 pub mod profiles;
 mod repaint;
+pub mod scale;
 pub mod scripts;
 pub mod session;
 pub mod tray;

@@ -1073,9 +1073,17 @@ fn application(
     .subscription(App::subscription)
 }
 
-/// Opens the window and runs until it is closed.
-pub fn run(session: Result<Arc<Session>, String>) -> iced::Result {
-    application(session).run()
+/// [`application`] drawn at `scale` (R-GUI-7), on top of the toolkit's own scale, which is 1.
+fn scaled(
+    session: Result<Arc<Session>, String>,
+    scale: f32,
+) -> Application<impl Program<State = App, Message = Message, Theme = Theme>> {
+    application(session).scale_factor(move |_| scale)
+}
+
+/// Opens the window, drawn at `scale`, and runs until it is closed.
+pub fn run(session: Result<Arc<Session>, String>, scale: f64) -> iced::Result {
+    scaled(session, scale as f32).run()
 }
 
 #[cfg(test)]
@@ -1138,6 +1146,16 @@ mod tests {
 
         assert_eq!(Program::theme(&program, &app, window), Some(Theme::Dark));
         assert_eq!(app.connection(), &Connection::Ready(Mode::Daemon));
+    }
+
+    #[test]
+    fn the_main_window_is_drawn_at_the_chosen_scale() {
+        let program = scaled(Err("no session".to_owned()), 1.5);
+        let (app, _) = program.boot();
+        assert_eq!(
+            Program::scale_factor(&program, &app, window::Id::unique()),
+            1.5
+        );
     }
 
     #[tokio::test]

@@ -547,6 +547,22 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   or export takes it as far as it is, and stays open if it fails or if the parser warned
   (the warnings are listed and are to be read). The list shows at most 500 entries and
   says how many more there are, and says when entries could not be listed.
+- **R-GUI-7** The scale of the editor, the chooser and the tray menu is chosen by
+  crabrandr, not by the toolkit: the `--scale <factor>` option of `crabrandr-gui` (0.5 to 4),
+  else `gui_scale` of the config (§5), else `Xft.dpi` of the `RESOURCE_MANAGER` property
+  divided by 96, else 1; the result is held within 0.5 to 4. It is never derived from the
+  size in millimetres of the screen or of an output, which RandR often reports wrongly and
+  which changes with the layout (the toolkit, winit, does derive it from the output when
+  `Xft.dpi` is unset: that made the GUI too large on a laptop panel, #220). The toolkit's own
+  scale is pinned to 1 (`WINIT_X11_SCALE_FACTOR`, set by `crabrandr-gui` starting itself
+  again, whatever the environment says; when that restart fails, the program does not start,
+  so that the two scales never multiply) so that it does not multiply with this one. Only
+  `Xft.dpi` is read, the last line of it winning; a scale that a desktop sets only through
+  XSETTINGS is not followed (winit would have), and gives 1 (reading XSETTINGS is a possible
+  follow-up). At the largest scale, 4, a window can exceed a small screen: a known limit.
+  The chooser's editor gets the chooser's scale. The
+  daemon starts the chooser and the tray without options. A chooser started with `--scale`
+  starts the editor with the same.
 - **R-GUI-6** Works without the daemon running (direct apply through the backend).
   Without the daemon a trial (R-GUI-3) runs in the editor's own process, which keeps its
   deadline. Before anything is applied, the editor takes the apply lock (§7 case 11) and
@@ -660,6 +676,7 @@ on_unknown_setup = "chooser"   # "chooser" | "preset:<name>" | "nothing"
 confirm_timeout_s = 15
 tray = true
 notifications = true           # desktop notifications for the daemon's failures (R-Q-6)
+# gui_scale = 1.5              # scale of the GUI windows and the tray menu (R-GUI-7); unset: Xft.dpi / 96, else 1
 
 [restore]
 workspaces = true
@@ -674,7 +691,8 @@ hook_timeout_s = 10
 
 `confirm_timeout_s` and `hooks.hook_timeout_s` must be at least 1, and `confirm_timeout_s` at
 most 180 (R-DMN-7); a value outside that is rejected with an error naming the key.
-`debounce_ms = 0` is valid and means no debounce.
+`debounce_ms = 0` is valid and means no debounce. `gui_scale`, when present, is a number
+from 0.5 to 4 (an integer is fine); anything else is rejected with an error naming the key.
 
 ## 6. Quality requirements
 
