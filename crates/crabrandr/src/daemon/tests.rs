@@ -24,8 +24,8 @@ use crate::{
         MIN_PROTOCOL_VERSION, OUTBOUND_QUEUE, PROTOCOL_VERSION, Rollback,
     },
     testutil::{
-        HANG_GUARD, TempDir, TestDaemon, display_config, extended, extended_resolved, laptop_only,
-        laptop_resolved,
+        HANG_GUARD, TempDir, TestDaemon, capture_log, display_config, extended, extended_resolved,
+        laptop_only, laptop_resolved,
     },
 };
 
@@ -462,6 +462,21 @@ fn the_lock_alone_keeps_a_second_daemon_out() {
     daemon.stop();
     // The lock goes with the daemon.
     TestDaemon::start(&tmp.socket()).unwrap().stop();
+}
+
+#[test]
+fn a_lock_let_go_is_free_although_a_child_being_started_has_a_copy() {
+    let tmp = TempDir::new();
+    let lock = take_lock(&tmp.socket()).unwrap();
+    // What a fork on another thread leaves in the child until its exec.
+    let copy = lock.0.try_clone().unwrap();
+    assert!(matches!(
+        take_lock(&tmp.socket()),
+        Err(StartError::AlreadyRunning(_))
+    ));
+    drop(lock);
+    take_lock(&tmp.socket()).expect("the lock was let go");
+    drop(copy);
 }
 
 #[test]
@@ -1878,7 +1893,7 @@ fn a_revert_that_outlasts_the_shutdown_wait_is_abandoned_and_logged_as_such() {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_log(subscriber);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

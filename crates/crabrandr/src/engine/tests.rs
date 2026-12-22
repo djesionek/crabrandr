@@ -2872,14 +2872,14 @@ mod choice {
             .with_writer(move || writer.clone())
             .finish();
 
-        tracing::subscriber::with_default(subscriber, || {
-            for _ in 0..3 {
-                let attempt =
-                    f.engine
-                        .apply_matching_gated(&mut f.backend, OPEN, &[], || false, || Some(()));
-                assert_eq!(attempt.setup.unwrap().profile.as_deref(), Some("desk"));
-            }
-        });
+        let guard = crate::testutil::capture_log(subscriber);
+        for _ in 0..3 {
+            let attempt =
+                f.engine
+                    .apply_matching_gated(&mut f.backend, OPEN, &[], || false, || Some(()));
+            assert_eq!(attempt.setup.unwrap().profile.as_deref(), Some("desk"));
+        }
+        drop(guard);
 
         let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert_eq!(logged.matches("`work`, is gone").count(), 1, "{logged}");

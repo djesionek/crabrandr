@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU32, Ordering},
         mpsc,
     },
@@ -21,6 +21,8 @@ use crabrandr_core::{
         OutputSettings, Position, RefreshRate, ResolvedLayout,
     },
 };
+
+use tracing::{Dispatch, dispatcher::DefaultGuard};
 
 use crate::{
     daemon::{DisplayConfig, Events, MatchConfig, PauseState, Server, StartError, run_server},
@@ -61,6 +63,25 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Sends what this thread logs to `subscriber` while the guard lives.
+///
+/// Every test that reads the log captures it with this. `tracing` remembers for the whole
+/// process whether a log line is wanted. With a single dispatcher it asks only the thread
+/// that reaches the line first, and if that is another test's, which wants none, the line
+/// is lost here too. So a second dispatcher that wants every line stays for good.
+pub fn capture_log(subscriber: impl Into<Dispatch>) -> DefaultGuard {
+    static OTHER: OnceLock<Dispatch> = OnceLock::new();
+    OTHER.get_or_init(|| {
+        Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_max_level(tracing::Level::TRACE)
+                .finish(),
+        )
+    });
+    tracing::dispatcher::set_default(&subscriber.into())
 }
 
 /// A daemon on its own thread and runtime. `start` returns once the socket is bound, so
@@ -331,5 +352,47 @@ pub fn display_config(dir: &Path, display: &FakeDisplay) -> DisplayConfig {
             ))
         }),
         notices: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Set in the environment of the re-run test binary.
+    const MARKER: &str = "CRABRANDR_TESTUTIL_LOG_HELPER";
+
+    fn say() {
+        tracing::warn!("said");
+    }
+
+    /// Runs again in a process of its own: here a capture of another test could hide the
+    /// fault.
+    #[test]
+    fn a_line_another_thread_reached_first_is_captured() {
+        if std::env::var_os(MARKER).is_none() {
+            let name = "testutil::tests::a_line_another_thread_reached_first_is_captured";
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(MARKER, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        let (sender, lines) = mpsc::channel::<()>();
+        let _guard = capture_log(
+            tracing_subscriber::fmt()
+                .with_writer(move || {
+                    sender.send(()).unwrap();
+                    std::io::sink()
+                })
+                .finish(),
+        );
+        thread::spawn(say).join().unwrap();
+        assert!(lines.try_recv().is_err(), "another thread's line");
+        say();
+        lines.try_recv().expect("this thread's line was lost");
     }
 }

@@ -264,7 +264,7 @@ pub struct Server {
     /// `None` until [`Server::attach_display`]; requests to apply fail until then.
     applies: Option<Applies>,
     file: SocketFile,
-    lock: File,
+    lock: Lock,
     /// [`SHUTDOWN_WAIT`], shorter in tests.
     shutdown_wait: Duration,
     /// Notified by a second signal: abandon the apply under way at once.
@@ -288,7 +288,7 @@ pub struct Stopped {
 struct Held {
     _listener: StdUnixListener,
     _file: SocketFile,
-    _lock: File,
+    _lock: Lock,
 }
 
 impl Stopped {
@@ -310,8 +310,22 @@ impl Drop for Stopped {
     }
 }
 
+/// The lock that makes this the only daemon on its socket, held until it is dropped.
+#[derive(Debug)]
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a child being started on another thread has a copy
+        // of the descriptor until its exec, and the lock lasts as long as any copy.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "cannot release the daemon's lock");
+        }
+    }
+}
+
 /// Takes the lock that makes this the only daemon on `socket`.
-fn take_lock(socket: &Path) -> Result<File, StartError> {
+fn take_lock(socket: &Path) -> Result<Lock, StartError> {
     let path = socket.with_extension("lock");
     let io_error = |source| StartError::Io {
         path: path.clone(),
@@ -325,7 +339,7 @@ fn take_lock(socket: &Path) -> Result<File, StartError> {
         .open(&path)
         .map_err(io_error)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(Lock(file)),
         Err(fs::TryLockError::WouldBlock) => Err(StartError::AlreadyRunning(socket.to_owned())),
         Err(fs::TryLockError::Error(error)) => Err(io_error(error)),
     }
