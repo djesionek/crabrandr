@@ -113,6 +113,12 @@ unit_name=crabrandr.service
 unit=$config_home/systemd/user/$unit_name
 desktop=$data_home/applications/crabrandr.desktop
 man_dir=$data_home/man/man1
+icon_dir=$data_home/icons/hicolor
+# The icon files: the one in the clone, then its place in the hicolor theme.
+icons="logo.svg:scalable/apps/crabrandr.svg
+16x16.png:16x16/apps/crabrandr.png
+24x24.png:24x24/apps/crabrandr.png
+32x32.png:32x32/apps/crabrandr.png"
 record_dir=$data_home/crabrandr-local
 record=$record_dir/installed
 
@@ -491,6 +497,11 @@ remove_programs() {
 # --- the commands ---------------------------------------------------------------------------
 
 do_install() {
+    # A missing icon stops the install before anything is built or written.
+    for icon in $icons; do
+        [ -f "$src/crates/crabrandr-gui/icons/${icon%%:*}" ] ||
+            die "crates/crabrandr-gui/icons/${icon%%:*} is missing from the clone"
+    done
     make_units
     install_programs
 
@@ -513,6 +524,9 @@ do_install() {
         done <"$work/installed"
     fi
     put "$src/dist/desktop/crabrandr.desktop" "$desktop"
+    for icon in $icons; do
+        put "$src/crates/crabrandr-gui/icons/${icon%%:*}" "$icon_dir/${icon#*:}"
+    done
     put "$work/unit" "$unit" "$work/unit.shipped" "$work/unit.home"
     reload_units
     if [ -e "$unit" ] && unit_is_running; then
@@ -581,6 +595,9 @@ do_uninstall() {
         reload_units
     fi
     take "$desktop" "$src/dist/desktop/crabrandr.desktop"
+    for icon in $icons; do
+        take "$icon_dir/${icon#*:}" "$src/crates/crabrandr-gui/icons/${icon%%:*}"
+    done
     for page in "$src"/dist/man/*.1; do
         take "$man_dir/${page##*/}" "$page"
     done

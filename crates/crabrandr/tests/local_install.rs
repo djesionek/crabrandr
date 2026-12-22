@@ -242,7 +242,9 @@ impl Home {
                     walk(&path, into);
                     "directory".to_owned()
                 } else {
-                    fs::read_to_string(&path).unwrap()
+                    // The PNG icons are not text.
+                    String::from_utf8(fs::read(&path).unwrap())
+                        .unwrap_or_else(|binary| format!("{:?}", binary.into_bytes()))
                 };
                 into.insert(path, text);
             }
@@ -255,6 +257,24 @@ impl Home {
 
 const UNIT: &str = ".config/systemd/user/crabrandr.service";
 const DESKTOP: &str = ".local/share/applications/crabrandr.desktop";
+const ICONS: [(&str, &str); 4] = [
+    (
+        "logo.svg",
+        ".local/share/icons/hicolor/scalable/apps/crabrandr.svg",
+    ),
+    (
+        "16x16.png",
+        ".local/share/icons/hicolor/16x16/apps/crabrandr.png",
+    ),
+    (
+        "24x24.png",
+        ".local/share/icons/hicolor/24x24/apps/crabrandr.png",
+    ),
+    (
+        "32x32.png",
+        ".local/share/icons/hicolor/32x32/apps/crabrandr.png",
+    ),
+];
 const PAGE: &str = ".local/share/man/man1/crabrandr.1";
 const PROGRAM: &str = ".cargo/bin/crabrandr";
 const GUI: &str = ".cargo/bin/crabrandr-gui";
@@ -283,6 +303,13 @@ fn install_puts_everything_in_place_and_uninstall_takes_it_away_again() {
     assert_eq!(home.read(PROGRAM), "crabrandr 1\n");
     assert_eq!(home.read(GUI), "crabrandr-gui 1\n");
     assert_eq!(home.read(DESKTOP), shipped("desktop/crabrandr.desktop"));
+    for (source, installed) in ICONS {
+        assert_eq!(
+            fs::read(home.path(installed)).unwrap(),
+            fs::read(root().join("crates/crabrandr-gui/icons").join(source)).unwrap(),
+            "{installed}"
+        );
+    }
     for page in fs::read_dir(root().join("dist/man")).unwrap() {
         let name = page.unwrap().file_name().into_string().unwrap();
         assert_eq!(
@@ -464,6 +491,38 @@ fn a_failed_first_build_leaves_no_program() {
     let (out, _) = home.run_with_input(&["install"], "");
     assert!(!out.status.success());
     assert!(!home.path(PROGRAM).exists() && !home.path(UNIT).exists());
+}
+
+/// A clone without one of the PNG files is noticed before anything is built or written.
+#[test]
+fn install_refuses_a_clone_without_an_icon() {
+    let home = Home::new("no icon");
+    let clone = home.scratch.join("clone");
+    fs::create_dir_all(clone.join("dist")).unwrap();
+    let icons = clone.join("crates/crabrandr-gui/icons");
+    fs::create_dir_all(&icons).unwrap();
+    fs::copy(root().join("dist/local.sh"), clone.join("dist/local.sh")).unwrap();
+    for dir in ["man", "desktop", "systemd"] {
+        symlink(root().join("dist").join(dir), clone.join("dist").join(dir)).unwrap();
+    }
+    for (source, _) in ICONS {
+        if source != "24x24.png" {
+            fs::copy(
+                root().join("crates/crabrandr-gui/icons").join(source),
+                icons.join(source),
+            )
+            .unwrap();
+        }
+    }
+    let mut command = home.command("/bin/sh");
+    command.arg(clone.join("dist/local.sh")).arg("install");
+    home.check_isolation(&command);
+    let out = command.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(text.contains("24x24.png is missing"), "{text}");
+    assert!(home.snapshot().is_empty());
+    assert_eq!(home.log(), "");
 }
 
 #[test]

@@ -40,6 +40,11 @@ package() {
   install -Dm755 -t "$pkgdir/usr/bin" target/release/crabrandr target/release/crabrandr-gui
   install -Dm644 -t "$pkgdir/usr/lib/systemd/user" dist/systemd/crabrandr.service
   install -Dm644 -t "$pkgdir/usr/share/applications" dist/desktop/crabrandr.desktop
+  local icons=crates/crabrandr-gui/icons hicolor="$pkgdir/usr/share/icons/hicolor" size
+  install -Dm644 "$icons/logo.svg" "$hicolor/scalable/apps/crabrandr.svg"
+  for size in 16x16 24x24 32x32; do
+    install -Dm644 "$icons/$size.png" "$hicolor/$size/apps/crabrandr.png"
+  done
   install -Dm644 -t "$pkgdir/usr/share/man/man1" dist/man/*.1
   install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md docs/CLI.md
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-MIT LICENSE-APACHE

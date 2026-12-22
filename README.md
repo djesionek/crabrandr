@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="crates/crabrandr-gui/icons/logo.svg" alt="crabrandr logo: a red crab whose stalked eyes are two monitors" width="160">
+</p>
+
 # crabrandr 🦀
 
 A display layout manager for X11, written in Rust: ARandR's editor, plus the parts everyone
@@ -41,8 +45,8 @@ dist/local.sh install --i3
 
 It builds both programs with `cargo install --locked` into `~/.cargo/bin` (`CARGO_INSTALL_ROOT`
 or `CARGO_HOME` change that; `install.root` in Cargo's config is not read) and puts the man
-pages, the desktop file and the systemd user unit, with the path of the installed program,
-under your own directories. `--i3` adds the autostart to the i3 config, between two marker
+pages, the desktop file, the icon (in the hicolor theme) and the systemd user unit, with the
+path of the installed program, under your own directories. `--i3` adds the autostart to the i3 config, between two marker
 comments:
 
 ```

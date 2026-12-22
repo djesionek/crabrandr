@@ -1098,6 +1098,7 @@ fn the_window_is_one_i3_floats_and_centres() {
     );
     // Closing is decided by the chooser.
     assert!(!settings.exit_on_close_request);
+    assert!(settings.icon.is_some());
     assert_eq!(
         Program::title(&program, &Chooser::default(), window::Id::unique()),
         "crabrandr chooser"

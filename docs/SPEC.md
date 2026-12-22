@@ -546,7 +546,9 @@ at the top of them and is scrolled to. Light and dark follow the system; without
 is light. Text has a contrast of at least 4.5:1 in both. Colours, spacing and text sizes are in
 one module (`crabrandr-gui`, `style`), which every window uses. For window manager rules, the
 `WM_CLASS` (instance and class) of the editor is `crabrandr-editor`, of the chooser
-`crabrandr-chooser` and of the tray icon and its menu `crabrandr-tray`.
+`crabrandr-chooser` and of the tray icon and its menu `crabrandr-tray`. The editor and the
+chooser set the logo as their window icon (`_NET_WM_ICON`); the desktop entry names it
+`crabrandr` in the hicolor theme. The tray icon is not the logo (R-TRAY-3).
 
 The list of profiles has one panel for each profile and layout: the one the setup uses is
 marked and only its Apply is in the accent colour; Delete is set apart from the other buttons. The
