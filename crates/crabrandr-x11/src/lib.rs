@@ -6,6 +6,7 @@ pub mod dump;
 pub mod events;
 pub mod exec;
 pub mod plan;
+pub mod route;
 pub mod state;
 mod subscription;
 pub mod translate;

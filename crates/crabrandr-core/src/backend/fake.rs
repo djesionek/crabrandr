@@ -73,6 +73,8 @@ struct State {
     /// The connection backends opened now get; dropping the connection moves it on.
     connection: u64,
     fault: Option<(Step, Fault)>,
+    /// How many applies failed at a scripted step so far.
+    failed: usize,
     rollback_failure: Option<String>,
     /// Width and height the screen may not exceed; `None` for no limit.
     max_screen: Option<(u32, u32)>,
@@ -83,6 +85,8 @@ struct State {
 #[derive(Debug)]
 enum Fault {
     Fail(String),
+    /// Fails this many applies, with an error that is worth another try.
+    NotReady(usize),
     DropConnection,
 }
 
@@ -110,6 +114,7 @@ impl FakeDisplay {
                 subscribers: Vec::new(),
                 connection: 0,
                 fault: None,
+                failed: 0,
                 rollback_failure: None,
                 max_screen: None,
                 applied: Vec::new(),
@@ -256,6 +261,18 @@ impl FakeDisplay {
     /// [`drop_connection_at`](Self::drop_connection_at).
     pub fn fail_apply_at(&self, step: Step, reason: impl Into<String>) {
         self.lock().fault = Some((step, Fault::Fail(reason.into())));
+    }
+
+    /// Makes the next `times` applies that reach `step` fail there as a dock that is not
+    /// ready does: the layout before is restored and the error
+    /// [is retryable](ApplyError::is_retryable). Replaces an earlier fault.
+    pub fn not_ready_at(&self, step: Step, times: usize) {
+        self.lock().fault = (times > 0).then_some((step, Fault::NotReady(times)));
+    }
+
+    /// How many applies failed at a scripted step so far.
+    pub fn failed_applies(&self) -> usize {
+        self.lock().failed
     }
 
     /// Makes the next apply that reaches `step` lose the connection there, as
@@ -473,12 +490,19 @@ impl State {
         fault: Fault,
         saved: (BTreeMap<ConnectorName, Output>, Option<ConnectorName>),
     ) -> ApplyError {
-        let reason = match fault {
+        self.failed += 1;
+        let (reason, retryable) = match fault {
             Fault::DropConnection => {
                 self.drop_connection();
                 return lost(CONNECTION_DROPPED).into();
             }
-            Fault::Fail(reason) => reason,
+            Fault::Fail(reason) => (reason, false),
+            Fault::NotReady(times) => {
+                if times > 1 {
+                    self.fault = Some((step.clone(), Fault::NotReady(times - 1)));
+                }
+                ("not ready".to_owned(), true)
+            }
         };
         if let Some(rollback_reason) = self.rollback_failure.take() {
             return ApplyError::RollbackFailed {
@@ -495,6 +519,7 @@ impl State {
             output: step.output,
             step: step.kind,
             reason,
+            retryable,
         }
     }
 }
@@ -918,6 +943,7 @@ mod tests {
                         output: step.output.clone(),
                         step: step.kind,
                         reason: "refused".into(),
+                        retryable: false,
                     }),
                     "failure at {step:?}"
                 );

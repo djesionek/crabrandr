@@ -367,67 +367,215 @@ pub fn plan(
     screen: &ScreenInfo,
     layout: &ResolvedLayout,
 ) -> Result<Vec<PlannedRequest>, PlanError> {
-    if !layout.outputs.values().any(OutputConfig::is_enabled) {
-        return Err(PlanError::NoEnabledOutput);
-    }
-    layout.validate()?;
-    let targets = targets(state, layout)?;
-    let assignment = assign_or_explain(&targets)?;
-    let wanted = crtc_targets(state, &targets, &assignment);
-    let current = crtc_currents(state);
-
-    let size = screen_size(&targets, screen)?;
-    let old_size = (u64::from(screen.width), u64::from(screen.height));
-    let (before, after, actions) = order(&current, &wanted, old_size, size);
+    let goal = Goal::of(state, screen, layout)?;
+    let (before, after, actions) = order(&goal.current, &goal.wanted, goal.old_size, goal.size);
 
     let mut requests = Vec::new();
     for (index, action) in actions.iter().enumerate() {
         if matches!(action, Action::Disable | Action::Replace) {
-            requests.push(PlannedRequest {
-                step: ApplyStep::Disable,
-                output: current[index].as_ref().and_then(|now| now.name.clone()),
-                request: Request::SetCrtcConfig(CrtcConfig {
-                    crtc: state.crtcs[index].id,
-                    x: 0,
-                    y: 0,
-                    mode: 0,
-                    rotation: u16::from(randr::Rotation::ROTATE0),
-                    outputs: Vec::new(),
-                }),
-            });
+            goal.turn_off(&mut requests, state, index);
         }
     }
     for &index in &before {
-        configure(&mut requests, state, &wanted, index);
+        configure(&mut requests, state, &goal.wanted, index);
     }
-    if size != old_size {
-        requests.push(PlannedRequest {
-            step: ApplyStep::ScreenSize,
-            output: None,
-            request: Request::SetScreenSize {
-                // `screen_size` checked both against the 16-bit maximum.
-                width: u16::try_from(size.0).unwrap_or(u16::MAX),
-                height: u16::try_from(size.1).unwrap_or(u16::MAX),
-                width_mm: millimetres(size.0, screen.width, screen.width_mm),
-                height_mm: millimetres(size.1, screen.height, screen.height_mm),
-            },
-        });
+    if goal.size != goal.old_size {
+        requests.push(resize(screen, goal.size));
     }
     for &index in &after {
-        configure(&mut requests, state, &wanted, index);
+        configure(&mut requests, state, &goal.wanted, index);
+    }
+    goal.set_primary(&mut requests, state);
+    Ok(requests)
+}
+
+/// Another way to the same layout as [`plan`], for when the driver refused that one (R-X11-3):
+/// what is to be configured never has to fit beside an old mode, which may hold the
+/// bandwidth of a dock's link or a display pipe it needs.
+///
+/// 1. Every CRTC that changes is turned off, except one if no other output stays lit
+///    (R-X11-5): one that shows the same output before and after, on the same CRTC, the
+///    internal panel if there is a choice, then the new primary output, then the first in
+///    the server's CRTC order. Only a layout that keeps no lit output on its CRTC leaves the
+///    screen dark for a moment.
+/// 2. That one is changed in place, alone. The screen is made large enough for both its
+///    configurations first if the new one does not fit the old size.
+/// 3. The screen gets its new size.
+/// 4. The other CRTCs are configured, one after another, in the server's order.
+/// 5. The primary output is set or cleared, if it changes.
+///
+/// Every state on the way is valid as in [`plan`]: what is lit during a resize is unchanged,
+/// so it fits both sizes, or is the one of step 2, for which the screen is made to fit. No
+/// output is on another CRTC when it is configured: the others are off, and the one changed
+/// in place, which may give up a clone, goes first.
+pub fn plan_gently(
+    state: &RandrState,
+    screen: &ScreenInfo,
+    layout: &ResolvedLayout,
+) -> Result<Vec<PlannedRequest>, PlanError> {
+    let goal = Goal::of(state, screen, layout)?;
+    let changes: Vec<usize> = (0..goal.current.len())
+        .filter(|&index| match (&goal.current[index], &goal.wanted[index]) {
+            (None, None) => false,
+            (Some(now), Some(then)) => !now.same_config(then),
+            _ => true,
+        })
+        .collect();
+    let in_place = goal.kept_lit(state, &changes);
+
+    let mut requests = Vec::new();
+    for &index in &changes {
+        if goal.current[index].is_some() && Some(index) != in_place {
+            goal.turn_off(&mut requests, state, index);
+        }
+    }
+    let mut size = goal.old_size;
+    if let Some(index) = in_place {
+        if let Some(then) = &goal.wanted[index]
+            && !then.fits(size)
+        {
+            size = (size.0.max(goal.size.0), size.1.max(goal.size.1));
+            requests.push(resize(screen, size));
+        }
+        configure(&mut requests, state, &goal.wanted, index);
+    }
+    if size != goal.size {
+        requests.push(resize(screen, goal.size));
+    }
+    for &index in &changes {
+        if Some(index) != in_place {
+            configure(&mut requests, state, &goal.wanted, index);
+        }
+    }
+    goal.set_primary(&mut requests, state);
+    Ok(requests)
+}
+
+/// A layout checked against a state: what every CRTC shows now and is to show, and the
+/// screen sizes that go with it.
+struct Goal {
+    current: Vec<Option<CrtcState>>,
+    wanted: Vec<Option<CrtcState>>,
+    old_size: (u64, u64),
+    size: (u64, u64),
+    primary: Option<(u32, ConnectorName)>,
+}
+
+impl Goal {
+    fn of(
+        state: &RandrState,
+        screen: &ScreenInfo,
+        layout: &ResolvedLayout,
+    ) -> Result<Self, PlanError> {
+        if !layout.outputs.values().any(OutputConfig::is_enabled) {
+            return Err(PlanError::NoEnabledOutput);
+        }
+        layout.validate()?;
+        let targets = targets(state, layout)?;
+        let assignment = assign_or_explain(&targets)?;
+        Ok(Self {
+            current: crtc_currents(state),
+            wanted: crtc_targets(state, &targets, &assignment),
+            old_size: (screen.width.into(), screen.height.into()),
+            size: screen_size(&targets, screen)?,
+            primary: targets
+                .iter()
+                .find(|target| target.primary)
+                .map(|target| (target.id, target.name.clone())),
+        })
     }
 
-    let primary = targets.iter().find(|target| target.primary);
-    if state.primary != primary.map_or(0, |target| target.id) {
+    /// Which of the CRTCs that change (`changes`) is changed in place on the gentle route,
+    /// so that an output stays lit; `None` when an unchanged one does, or none can.
+    fn kept_lit(&self, state: &RandrState, changes: &[usize]) -> Option<usize> {
+        // The outputs lit on this CRTC now and in the layout. A monitor that was unplugged
+        // may still be on its CRTC: nobody sees it.
+        let kept = |index: usize| -> Vec<u32> {
+            let (Some(now), Some(then)) = (&self.current[index], &self.wanted[index]) else {
+                return Vec::new();
+            };
+            let connected = |id: &u32| {
+                state.outputs.iter().any(|output| {
+                    output.id == *id
+                        && output.connection != u8::from(randr::Connection::DISCONNECTED)
+                })
+            };
+            now.outputs
+                .iter()
+                .copied()
+                .filter(|id| then.outputs.contains(id) && connected(id))
+                .collect()
+        };
+        if (0..self.current.len()).any(|index| !changes.contains(&index) && !kept(index).is_empty())
+        {
+            return None;
+        }
+        let internal = |id: &u32| {
+            state
+                .outputs
+                .iter()
+                .any(|output| output.id == *id && output_name(output).is_internal())
+        };
+        let primary = self.primary.as_ref().map(|(id, _)| *id);
+        changes
+            .iter()
+            .copied()
+            .filter(|&index| !kept(index).is_empty())
+            .min_by_key(|&index| {
+                let kept = kept(index);
+                (
+                    !kept.iter().any(internal),
+                    !kept.iter().any(|&id| Some(id) == primary),
+                    index,
+                )
+            })
+    }
+
+    /// Turns the CRTC at `index` off.
+    fn turn_off(&self, requests: &mut Vec<PlannedRequest>, state: &RandrState, index: usize) {
         requests.push(PlannedRequest {
-            step: ApplyStep::Primary,
-            output: primary.map(|target| target.name.clone()),
-            request: Request::SetOutputPrimary {
-                output: primary.map_or(0, |target| target.id),
-            },
+            step: ApplyStep::Disable,
+            output: self.current[index]
+                .as_ref()
+                .and_then(|now| now.name.clone()),
+            request: Request::SetCrtcConfig(CrtcConfig {
+                crtc: state.crtcs[index].id,
+                x: 0,
+                y: 0,
+                mode: 0,
+                rotation: u16::from(randr::Rotation::ROTATE0),
+                outputs: Vec::new(),
+            }),
         });
     }
-    Ok(requests)
+
+    /// Sets or clears the primary output, if it changes.
+    fn set_primary(&self, requests: &mut Vec<PlannedRequest>, state: &RandrState) {
+        let output = self.primary.as_ref().map_or(0, |(id, _)| *id);
+        if state.primary != output {
+            requests.push(PlannedRequest {
+                step: ApplyStep::Primary,
+                output: self.primary.as_ref().map(|(_, name)| name.clone()),
+                request: Request::SetOutputPrimary { output },
+            });
+        }
+    }
+}
+
+/// Sets the screen to `size`, keeping the DPI `screen` has now.
+fn resize(screen: &ScreenInfo, size: (u64, u64)) -> PlannedRequest {
+    PlannedRequest {
+        step: ApplyStep::ScreenSize,
+        output: None,
+        request: Request::SetScreenSize {
+            // `screen_size` checked the new size against the 16-bit maximum, and the size
+            // now is one the server has.
+            width: u16::try_from(size.0).unwrap_or(u16::MAX),
+            height: u16::try_from(size.1).unwrap_or(u16::MAX),
+            width_mm: millimetres(size.0, screen.width, screen.width_mm),
+            height_mm: millimetres(size.1, screen.height, screen.height_mm),
+        },
+    }
 }
 
 /// An enabled output of the layout, checked against the state.
