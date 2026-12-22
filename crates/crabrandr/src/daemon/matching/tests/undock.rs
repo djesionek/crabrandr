@@ -117,7 +117,7 @@ fn with_nothing_for_an_unknown_setup_the_gone_output_is_switched_off_too() {
 }
 
 #[test]
-fn while_paused_the_gone_output_is_switched_off_and_nothing_else() {
+fn while_paused_the_gone_output_stays_on_until_resume_switches_it_off() {
     let dir = TempDir::new();
     let display = laptop_only();
     let name = save_profile(&dir, &laptop_only(), panel_right_of_the_monitor());
@@ -130,16 +130,65 @@ fn while_paused_the_gone_output_is_switched_off_and_nothing_else() {
 
         display.disconnect(&dp1());
         daemon.no_apply().await;
-        // The output that is gone is off; the panel keeps what it showed, at 0,0.
-        assert!(!enabled_at(&display, "DP-1"));
-        assert!(shows(&display, &full_panel_resolved()));
-        assert_eq!(display.applied().len(), applies + 1);
+        // Paused: nothing changes on screen (R-DMN-5).
+        assert!(enabled_at(&display, "DP-1"));
+        assert_eq!(display.applied().len(), applies);
         assert_eq!(chooser.asked(), 0, "no chooser while paused");
 
         daemon.pause.resume().unwrap();
         daemon.no_apply().await;
+        // The output that is gone is off; the panel keeps what it showed, at 0,0.
+        assert!(!enabled_at(&display, "DP-1"));
+        assert!(shows(&display, &full_panel_resolved()));
         assert_eq!(display.applied().len(), applies + 1);
         assert_eq!(chooser.asked(), 1, "the chooser on resume");
+        assert_eq!(profile_count(&dir), 1);
+    });
+}
+
+#[test]
+fn an_undock_while_paused_resumed_within_one_debounce_switches_the_gone_output_off() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let name = save_profile(&dir, &laptop_only(), extended());
+    in_virtual_time(async {
+        let (mut daemon, chooser) = start(&dir, &display, OnUnknownSetup::Chooser, false).await;
+        daemon.applied(&name).await;
+        settle(&mut daemon).await;
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+
+        display.disconnect(&dp1());
+        tokio::time::sleep(DEBOUNCE / 2).await;
+        daemon.pause.resume().unwrap();
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::Unknown { .. })), "{look:?}");
+        settle(&mut daemon).await;
+        assert!(!enabled_at(&display, "DP-1"));
+        assert!(shows(&display, &full_panel_resolved()));
+        assert_eq!(chooser.asked(), 1);
+    });
+}
+
+#[test]
+fn a_gone_output_held_back_by_the_pause_is_left_alone_after_another_change() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    let name = save_profile(&dir, &laptop_only(), extended());
+    in_virtual_time(async {
+        let (mut daemon, _chooser) = start(&dir, &display, OnUnknownSetup::Nothing, false).await;
+        daemon.applied(&name).await;
+        settle(&mut daemon).await;
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        let applies = display.applied().len();
+
+        display.disconnect(&dp1());
+        daemon.no_apply().await;
+        // The monitor back while paused: the setup the user paused on, which they keep.
+        display.connect(monitor_1());
+        daemon.no_apply().await;
+        daemon.pause.resume().unwrap();
+        daemon.no_apply().await;
+        assert_eq!(display.applied().len(), applies);
     });
 }
 

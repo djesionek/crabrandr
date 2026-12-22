@@ -18,7 +18,7 @@
 //!   an external output could be lit instead): the internal panel at its preferred mode
 //!   unless its lid is closed, or else the first connected external output.
 //! - [`gone_outputs_off`] gives the layout that switches off the outputs that are still
-//!   enabled though no longer connected (SPEC §7 case 12), when a connected one is lit.
+//!   enabled though disconnected (SPEC §7 case 12), when another one is lit.
 //!
 //! [`keeps_record`] is the one rule for when an apply's record stays after an error: when
 //! the error leaves the screen in a state nobody knows.
@@ -208,25 +208,35 @@ pub fn rescue_layout(outputs: &[Output], lid: Option<LidReading>) -> Option<Reso
     })
 }
 
-/// The layout that switches off every output that is enabled though no longer connected,
-/// as X11 leaves the output of an unplugged monitor (SPEC §7 case 12), with the names of
-/// those outputs; `None` when there is none, or when no connected output is enabled
-/// ([`rescue_layout`] lights one then, and turns every other output off).
+/// The layout that switches off every output that is enabled though disconnected, as X11
+/// leaves the output of an unplugged monitor (SPEC §7 case 12), with the names of those
+/// outputs; `None` when there is none, or when no other output is enabled ([`rescue_layout`]
+/// lights one then, and turns every other output off).
 ///
-/// The connected outputs keep what they show, moved together so that the layout starts at
+/// The other outputs, connected or of a connection RandR cannot tell, keep what they show, moved together so that the layout starts at
 /// 0,0, as an output that is gone may have been the one left of or above them. When none of
 /// them is primary, the internal panel becomes primary if it is lit, or else the first lit
 /// output by connector name.
 pub fn gone_outputs_off(outputs: &[Output]) -> Option<(Vec<ConnectorName>, ResolvedLayout)> {
     let gone: Vec<ConnectorName> = outputs
         .iter()
-        .filter(|output| output.connection != Connection::Connected && output.current.is_enabled())
+        .filter(|output| {
+            output.connection == Connection::Disconnected && output.current.is_enabled()
+        })
         .map(|output| output.connector.clone())
         .collect();
     if gone.is_empty() {
         return None;
     }
-    let mut layout = current_layout(outputs);
+    // An output whose connection RandR cannot tell (some drivers report a working VGA or
+    // virtual output so) keeps what it shows, like a connected one.
+    let mut layout = ResolvedLayout {
+        outputs: outputs
+            .iter()
+            .filter(|output| output.connection != Connection::Disconnected)
+            .map(|output| (output.connector.clone(), output.current))
+            .collect(),
+    };
     let lit = || {
         layout
             .outputs

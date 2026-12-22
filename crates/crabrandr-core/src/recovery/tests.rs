@@ -699,3 +699,39 @@ fn nothing_to_switch_off_without_a_gone_output_or_a_lit_one() {
     assert_eq!(gone_outputs_off(&outputs), None);
     assert!(rescue_layout(&outputs, None).is_some());
 }
+
+#[test]
+fn an_output_of_unknown_connection_is_not_gone_and_keeps_what_it_shows() {
+    // Some drivers report a working VGA or virtual output with an unknown connection.
+    let unknown = |name: &str, current: OutputConfig| Output {
+        connection: Connection::Unknown,
+        ..output(name, current)
+    };
+    let outputs = vec![
+        output("eDP-1", enabled(0, true)),
+        unknown("VGA-1", enabled(1920, false)),
+        disconnected("DP-1", enabled(3840, false)),
+    ];
+    let (gone, layout) = gone_outputs_off(&outputs).unwrap();
+    assert_eq!(gone, [connector("DP-1")]);
+    assert_eq!(
+        layout,
+        self::layout([("VGA-1", enabled(1920, false)), ("eDP-1", enabled(0, true))])
+    );
+    // Alone, it is nothing to switch off.
+    let outputs = vec![
+        output("eDP-1", enabled(0, true)),
+        unknown("VGA-1", enabled(1920, false)),
+    ];
+    assert_eq!(gone_outputs_off(&outputs), None);
+}
+
+#[test]
+fn a_panel_below_the_gone_output_moves_up_to_the_origin() {
+    let outputs = vec![
+        disconnected("DP-1", at(0, 0, true)),
+        output("eDP-1", at(320, 1080, false)),
+    ];
+    let (_, layout) = gone_outputs_off(&outputs).unwrap();
+    assert_eq!(layout, self::layout([("eDP-1", at(0, 0, true))]));
+}

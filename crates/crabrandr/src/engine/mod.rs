@@ -1443,11 +1443,11 @@ impl Engine {
         self.rescue(backend, lid)
     }
 
-    /// Switches off the outputs that are still enabled though no longer connected (SPEC §7
-    /// case 12), as the daemon does after a look at a setup that changed and did not get
-    /// its layout. Like the check for a dark screen it takes no leave from anyone and runs
-    /// while the daemon is paused too. Nothing when there is no such output, or when no
-    /// connected output is lit (the check for a dark screen does it then).
+    /// Switches off the outputs that are still enabled though disconnected (SPEC §7 case
+    /// 12), as the daemon does after a look at a setup that changed and did not get its
+    /// layout. It takes no leave from the pause: the daemon holds it back while paused and
+    /// makes it on `resume`. Nothing when there is no such output, or when no other output
+    /// is lit (the check for a dark screen does it then).
     ///
     /// The answer names the outputs switched off.
     pub fn gone_outputs_off(
