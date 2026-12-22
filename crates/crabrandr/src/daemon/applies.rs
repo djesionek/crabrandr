@@ -26,7 +26,9 @@
 //! client asks for (`apply`, `trial_apply`, `confirm`, `revert`) is the user's own choice and
 //! runs while paused; it takes no permit, so `pause` never waits for it, a running trial
 //! included. Recovery takes none either: it finishes what was cut short. Nor does the check
-//! for a dark screen after a look (SPEC §7 case 7), which runs while paused (R-DMN-5).
+//! for a dark screen after a look (SPEC §7 case 7), which runs while paused (R-DMN-5). The
+//! switch-off of disconnected outputs after a look (SPEC §7 case 12) takes none: while paused
+//! it is held back and made on `resume`.
 //!
 //! # Shutdown
 //!
@@ -247,6 +249,9 @@ struct Worker {
     /// The layout the daemon last knew to be on screen; `None` when it cannot tell. See
     /// [`autosave`].
     known: Option<Screen>,
+    /// The setup a look made while paused would have switched gone outputs off on (SPEC §7
+    /// case 12), until the daemon resumes, a look sees another setup, or the user applies.
+    gone_held: Option<Fingerprint>,
 }
 
 impl Worker {
@@ -377,17 +382,27 @@ impl Worker {
     /// Switches one output on if the look that just ended (`result`; `looked` is false for
     /// another automatic apply) left no output lit (SPEC §7 case 7). Pause does not hold
     /// this back (R-DMN-5). `setup_unchanged` says the look saw the fingerprint the one
-    /// before it saw, or could not tell.
+    /// before it saw, or could not tell; `setup` is the fingerprint it saw. Then switches
+    /// off the outputs that are enabled though disconnected (SPEC §7 case 12) if the setup changed,
+    /// or holds that back while `paused`.
     fn rescue_after_look(
         &mut self,
         looked: bool,
         setup_unchanged: bool,
+        setup: Option<&Fingerprint>,
+        paused: bool,
         result: &Result<Matched, EngineError>,
         lid: Option<LidReading>,
     ) {
         if !looked {
             return;
         }
+        // A switch-off held back by the pause is made by the first look at its setup after
+        // the resume, when one is owed; a look at another setup drops it.
+        let held = self
+            .gone_held
+            .take()
+            .is_some_and(|held| Some(&held) == setup);
         if !setup_unchanged {
             self.release_rescue_hold();
         }
@@ -421,12 +436,63 @@ impl Worker {
         let failed = matches!(&rescued, Ok(Some(rescue)) if rescue.result.is_err());
         self.rescue_failed.store(failed, Ordering::SeqCst);
         match rescued {
-            Ok(None) => {}
+            Ok(None) => {
+                // A setup the loop takes as unchanged, or one the user keeps (R-DMN-5).
+                if (!setup_unchanged || held) && !matches!(result, Ok(Matched::SameSetup)) {
+                    if paused {
+                        // Nothing changes on screen while paused: done on `resume`.
+                        self.gone_held = setup.cloned();
+                    } else {
+                        self.gone_outputs_off();
+                    }
+                }
+            }
             Ok(Some(rescue)) => {
                 tracing::warn!(?rescue, "no output was lit");
                 self.forget_last_trial(&Ok::<_, EngineError>(()));
             }
             Err(error) => tracing::error!(%error, "cannot check that an output is lit"),
+        }
+    }
+
+    /// Switches off the outputs that are still enabled though disconnected (SPEC §7 case
+    /// 12), after a look at a setup that changed. Only then: on the same setup, an
+    /// output that the user lit again is theirs, and an apply that fails is not repeated
+    /// for the changes its own rollback reports.
+    fn gone_outputs_off(&mut self) {
+        let (engine, backend) = self.parts();
+        let switched = engine.gone_outputs_off(backend);
+        self.check_connection(&switched);
+        // Only an apply may have changed the screen.
+        if !matches!(switched, Ok(None)) {
+            self.forget_last_trial(&switched);
+        }
+        match switched {
+            Ok(None) => {}
+            Ok(Some(outputs)) => {
+                tracing::info!(?outputs, "switched off outputs that are disconnected");
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot switch off the outputs that are disconnected");
+            }
+        }
+    }
+
+    /// Makes the switch-off of SPEC §7 case 12 that the pause held back, if its setup is
+    /// still on screen and no trial runs.
+    fn gone_outputs_off_held(&mut self) {
+        let Some(held) = self.gone_held.take() else {
+            return;
+        };
+        if self.engine.trial_deadline().is_some() {
+            return;
+        }
+        let Some(backend) = self.backend.as_deref() else {
+            return;
+        };
+        let lid = (self.lid)();
+        if self.engine.setup_fingerprint(backend, lid).as_ref() == Some(&held) {
+            self.gone_outputs_off();
         }
     }
 
@@ -958,6 +1024,7 @@ impl Applies {
             link: link.clone(),
             notices: config.notices,
             known: None,
+            gone_held: None,
         };
         Self {
             rescue_failed: worker.rescue_failed.clone(),
@@ -1188,6 +1255,8 @@ impl Applies {
             // It lit an output, which may be off again before anything looks.
             if matches!(result, Ok(_) | Err(EngineError::Save(_))) {
                 worker.release_rescue_hold();
+                // What the user applied is theirs, gone outputs left on included.
+                worker.gone_held = None;
             }
             worker.forget_last_trial(&result);
             worker.check_connection(&result);
@@ -1329,7 +1398,14 @@ impl Applies {
                         .as_ref()
                         .is_some_and(|kept| kept.fingerprint == setup.fingerprint.to_string())
                 });
-                worker.rescue_after_look(looked, setup_unchanged, &result, lid);
+                worker.rescue_after_look(
+                    looked,
+                    setup_unchanged,
+                    setup.as_ref().map(|setup| &setup.fingerprint),
+                    pause.is_paused(),
+                    &result,
+                    lid,
+                );
                 // Only an apply may have changed the screen.
                 if !matches!(&result, Ok(matched) if !matches!(matched, Matched::Applied { .. })) {
                     worker.forget_last_trial(&result);
@@ -1435,12 +1511,26 @@ impl Applies {
     /// [`SAVE_WHILE_PAUSED`](autosave::SAVE_WHILE_PAUSED). A change made while paused may
     /// be read only after the resume (the loop was busy, or had not polled yet); it came
     /// while paused all the same, so it is never saved.
-    pub(crate) async fn note_resumed(&self) {
-        if autosave::SAVE_WHILE_PAUSED {
-            return;
-        }
-        self.run(|worker| {
-            worker.note_screen();
+    /// `owed`: the resume owes a look, which then makes the switch-off held back by the
+    /// pause (SPEC §7 case 12); otherwise it is made here, unless its setup is one of
+    /// `users`, which the user paused on or applied a layout to.
+    pub(crate) async fn note_resumed(&self, owed: bool, users: Vec<String>) {
+        let pause = self.pause.clone();
+        self.run(move |worker| {
+            // Paused again meanwhile: held back until the next `resume`.
+            if worker
+                .gone_held
+                .as_ref()
+                .is_some_and(|held| users.contains(&held.to_string()))
+            {
+                worker.gone_held = None;
+            }
+            if !owed && !pause.is_paused() {
+                worker.gone_outputs_off_held();
+            }
+            if !autosave::SAVE_WHILE_PAUSED {
+                worker.note_screen();
+            }
             ((), Outcome::answer_none())
         })
         .await;
@@ -1557,6 +1647,7 @@ impl Applies {
             match result {
                 Ok(started) => {
                     worker.release_rescue_hold();
+                    worker.gone_held = None;
                     worker.trial_fingerprint = Some(started.fingerprint.to_string());
                     worker.asked_back = false;
                     worker.dropped = None;

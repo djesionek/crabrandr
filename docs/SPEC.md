@@ -220,7 +220,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   that file might be the profile for this setup (as in R-PROF-7). When nothing is applied
   the daemon says why, naming the unreadable files, once per setup: a later look at the same
   setup says it again only if the reason changed or the setup got a layout in between. If no
-  output is then lit, §7 case 7 applies.
+  output is then lit, §7 case 7 applies. After a look at a setup that changed, an output
+  left enabled though disconnected is switched off (§7 case 12).
 - **R-DMN-3** The daemon does nothing if the current layout already equals the profile's, or
   the preset's for an unknown setup. The profile's layout is the resolved one (R-PROF-1).
   Where it replaces a panel's mode and there is a `pre_apply` hook, which may add the stored
@@ -251,8 +252,10 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   setup change, lid or plug event): while paused it still detects changes but applies
   nothing of its own. The one exception is R-X11-5: with no output lit, the daemon enables
   one by the rules of §7 case 7, also while paused, for known and unknown setups alike, and
-  changes nothing else (no profile or preset, no hooks, no windows moved). An apply the user
-  asks for through the daemon (apply, trial apply,
+  changes nothing else (no profile or preset, no hooks, no windows moved). Switching off an
+  output left enabled though disconnected (§7 case 12) is not part of the exception: while
+  paused it waits for `resume`. An apply the user asks for through the daemon (apply, trial
+  apply,
   confirm, revert from the CLI or GUI) is carried out while paused, and a running trial is
   still reverted when its time is up. Pause takes effect for every automatic apply that has
   not started; one already running finishes; the answer to `pause` is sent only after the
@@ -819,11 +822,37 @@ from 0.5 to 4 (an integer is fine); anything else is rejected with an error nami
     record that cannot be read or removed never keeps case 7 from running: the problem is
     reported together with what case 7 did. After a failed apply
     it is reported together with the apply's own error, never instead of it.
-
+12. A monitor is unplugged (an undock, say) and X11 leaves its output enabled on its CRTC,
+    though disconnected → the window manager keeps the output and the workspaces on it, which
+    nobody can see. A layout the daemon applies switches such an output off, as it does every
+    output the layout does not list. After a look at a setup whose fingerprint differs from
+    the last one that did not find or put the wanted layout on screen (no usable profile and
+    no preset, `on_unknown_setup = "chooser"` or `"nothing"` included, or a failed apply),
+    the daemon switches off every output whose RandR connection is "disconnected" and that
+    is enabled, right after the check of case 7 when that lit nothing. An output whose
+    connection RandR reports as "unknown" (some drivers report a working VGA or virtual
+    output so) is not switched off and keeps what it shows. The other outputs keep what they
+    show, moved together so that the layout starts at 0,0; when none of them is primary, the
+    internal panel becomes primary if it is lit, else the first lit output by connector
+    name. Like the check of case 7 this is no apply of a profile: it writes no apply record
+    (§7 case 11), runs no hooks and is not saved; the setup stays unknown and the chooser,
+    where one is wanted, opens as R-DMN-2 says. Not during a trial. After a look at the same
+    setup, or at a setup the user keeps at `resume` (R-DMN-5), nothing is switched off, so
+    an apply that failed is not repeated for the changes its rollback reports.
+    While paused nothing is switched off (R-DMN-5): the daemon notes the setup instead, and
+    switches the output off on `resume` if that setup is still on screen, is not the one the
+    user paused on, and the user applied nothing in between (an `apply` or a trial); when
+    `resume` owes a look (an apply the pause held back), that look does it, should it not
+    put the wanted layout on screen. A look at another setup while paused drops what was
+    noted. An output the user keeps on while it reads as disconnected (a projector whose
+    detection is broken, say) is switched off at the next look at a changed setup that
+    gets no layout.
+    (Decided for #218, Q11; the owner confirms.)
 ## 8. Open questions
 
 Q8, Q9 and Q10 are open. Until they are decided the conservative behaviour below stands: the
 daemon applies nothing it was not asked to, and loses nothing the user chose.
+Q11 was decided for #218 and is implemented; it waits for the owner's confirmation.
 
 Q2–Q6 were decided on 2026-12-19 and Q7 on 2026-12-21; they are recorded in §1 ("Decisions
 already made") and in the requirements they affect.
@@ -858,6 +887,34 @@ Should the layout it had before be put back?
 
 **Recommendation:** no; the daemon does not apply anything it was not asked to while paused.
 Raised by #168 item 3.
+
+### Q11 — An output left enabled after its monitor was unplugged
+
+**Decided for #218; the owner confirms.** Found on real hardware: docked with a profile,
+then undocked into a setup with no profile. X11 kept the dock's output enabled on its CRTC
+though it was disconnected; the default `on_unknown_setup = "chooser"` applies nothing and
+case 7 sees a lit panel, so the panel showed what it showed before and the window manager
+kept the workspaces of the output that was gone, where nobody could use them. No rule said
+that an output that is no longer connected must be off: only applies did that, as a side
+effect.
+
+**Decision:** §7 case 12. After a look at a changed setup that left the wanted layout off
+screen, the daemon switches off the outputs that are enabled though disconnected, and
+leaves the rest as it is (moved to 0,0, with a primary output). Reasons: nothing on such an
+output can be seen, so switching it off overrides no layout of the user's; and the chooser,
+which opens on the focused workspace, could otherwise open on the output nobody sees. The
+alternative, applying `internal only` or another preset to an unknown setup by default,
+would change what R-DMN-2 says `chooser` does, and is not taken. An output whose connection
+RandR reports as "unknown" is not switched off. While paused the switch-off waits for
+`resume` (pause means hands off, R-DMN-5); `resume` makes it if the setup is still on screen,
+is not the one the user paused on, and the user applied nothing in between. An output the user keeps on while it reads as
+disconnected (a projector whose detection is broken) is switched off at the next look at a
+changed setup that gets no layout.
+
+**Open for the owner:** should a disconnected output be switched off even while paused?
+**Recommendation:** yes, that output only, without moving the others or setting a primary
+output: nothing on it can be seen, and the window manager keeps workspaces there until
+`resume`.
 
 ### Q1 — Tray under i3bar (settled by spike M6-01)
 

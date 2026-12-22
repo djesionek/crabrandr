@@ -85,7 +85,7 @@ struct Inner {
     /// A look the pause refused is to be made once the daemon is resumed.
     owed: bool,
     /// The settled setups of a pause that was resumed, until the loop takes them.
-    resumed: Option<Vec<String>>,
+    resumed: Option<Settled>,
     /// The fingerprint of the setup the loop last looked at, paused or not.
     seen: Option<String>,
     /// The last rewrite of the file failed, so it lags behind this state.
@@ -127,6 +127,9 @@ pub struct Resumed {
     /// The setups the user settled on while paused: a change that has not settled yet and
     /// ends on one of them leads to no apply.
     pub kept: Vec<String>,
+    /// Of those, the setups the user paused on or applied a layout to: what is on screen
+    /// there is theirs.
+    pub users: Vec<String>,
 }
 
 /// What a look of the loop found, for [`PauseState::looked`].
@@ -319,7 +322,7 @@ impl PauseState {
             }
             inner.since = None;
             let settled = std::mem::take(&mut inner.settled);
-            inner.resumed = Some(settled.all().into_iter().flatten().cloned().collect());
+            inner.resumed = Some(settled);
             inner.unsaved = false;
             tracing::info!("resumed");
             self.0.events.publish(&Event::Resumed);
@@ -383,9 +386,17 @@ impl PauseState {
         }
         let kept = inner.resumed.take();
         let owed = std::mem::take(&mut inner.owed);
-        (owed || kept.is_some()).then(|| Resumed {
-            owed,
-            kept: kept.unwrap_or_default(),
+        (owed || kept.is_some()).then(|| {
+            let kept = kept.unwrap_or_default();
+            Resumed {
+                owed,
+                kept: kept.all().into_iter().flatten().cloned().collect(),
+                users: [&kept.paused_on, &kept.chosen]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect(),
+            }
         })
     }
 

@@ -8,7 +8,7 @@ use crate::{chooser::OpenChooser, engine::NoLayout};
 
 /// Counts the choosers asked for; `broken` ones cannot be opened.
 #[derive(Debug, Default)]
-struct FakeChooser {
+pub(super) struct FakeChooser {
     asked: AtomicUsize,
     broken: bool,
 }
@@ -25,7 +25,7 @@ impl OpenChooser for FakeChooser {
 }
 
 impl FakeChooser {
-    fn asked(&self) -> usize {
+    pub(super) fn asked(&self) -> usize {
         self.asked.load(SeqCst)
     }
 }
@@ -36,7 +36,7 @@ fn config(dir: &TempDir, display: &FakeDisplay, on_unknown: OnUnknownSetup) -> D
     config
 }
 
-async fn start(
+pub(super) async fn start(
     dir: &TempDir,
     display: &FakeDisplay,
     on_unknown: OnUnknownSetup,
@@ -58,7 +58,7 @@ fn dp1() -> ConnectorName {
 }
 
 /// Takes looks until none comes for [`QUIET`].
-async fn settle(daemon: &mut Daemon) {
+pub(super) async fn settle(daemon: &mut Daemon) {
     while tokio::time::timeout(QUIET, daemon.looks.recv())
         .await
         .is_ok()

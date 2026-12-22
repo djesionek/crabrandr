@@ -47,6 +47,13 @@
 //! the fingerprint of the one before, however the look came about, only if none is enabled
 //! at all.
 //!
+//! After a look at a setup that differs from the one before, which did not find or put the
+//! wanted layout on screen, an output still enabled though disconnected (the monitor of a
+//! dock that X11 keeps on its CRTC after an undock) is switched off (SPEC §7 case 12):
+//! otherwise the window manager keeps its workspaces where nobody sees them. While paused
+//! that is held back: `resume` makes it if the setup is still on screen and the user
+//! applied nothing since, or the look `resume` owes makes it.
+//!
 //! # Trials, pause and an unknown setup
 //!
 //! While a trial runs or its revert is pending no look is made: a change that settles then
@@ -379,7 +386,9 @@ impl MatchLoop {
         loop {
             if let Some(resumed) = self.applies.take_resumed() {
                 // What is on screen now was there while paused (R-DMN-5).
-                self.applies.note_resumed().await;
+                self.applies
+                    .note_resumed(resumed.owed, resumed.users.clone())
+                    .await;
                 if resumed.owed {
                     // Look at what the pause held back, a debounce period from now: a
                     // change made just before the resume settles first.
