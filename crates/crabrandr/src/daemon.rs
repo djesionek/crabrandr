@@ -263,6 +263,9 @@ pub struct Server {
     pause: PauseState,
     /// `None` until [`Server::attach_display`]; requests to apply fail until then.
     applies: Option<Applies>,
+    /// The clients being served, and the places left for more.
+    connections: JoinSet<()>,
+    limit: Arc<Semaphore>,
     file: SocketFile,
     lock: Lock,
     /// [`SHUTDOWN_WAIT`], shorter in tests.
@@ -385,6 +388,8 @@ impl Server {
             events,
             pause,
             applies: None,
+            connections: JoinSet::new(),
+            limit: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             file,
             lock,
             shutdown_wait: SHUTDOWN_WAIT,
@@ -405,12 +410,50 @@ impl Server {
     /// Gives the server its engine and display: connects and runs the recovery (a trial or
     /// an apply cut short by a crash is taken back, SPEC §7 case 11) before any client is
     /// served. Taking the socket first makes sure only one daemon does this.
+    ///
+    /// The recovery waits for the apply lock: an editor without the daemon holds it for as
+    /// long as its trial runs. Once that has lasted a while, clients are accepted and told
+    /// so in answer to whatever they ask, until the lock is taken.
     pub async fn attach_display(&mut self, config: DisplayConfig) -> Applies {
         let applies = Applies::new(config, self.events.clone(), self.pause.clone());
         // Kept before it connects: a shutdown during the recovery waits for it too.
         self.applies = Some(applies.clone());
-        applies.reconnect().await;
+        {
+            let mut held_up = applies.held_up();
+            let connecting = applies.reconnect();
+            tokio::pin!(connecting);
+            loop {
+                let refusing = *held_up.borrow_and_update();
+                tokio::select! {
+                    _ = &mut connecting => break,
+                    accepted = self.listener.accept(), if refusing => match accepted {
+                        Ok((stream, _)) => self.admit(stream),
+                        Err(error) => {
+                            tracing::warn!(%error, "accept failed; backing off");
+                            tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        }
+                    },
+                    Ok(()) = held_up.changed() => {}
+                    Some(_) = self.connections.join_next(), if !self.connections.is_empty() => {}
+                }
+            }
+        }
         applies
+    }
+
+    /// Serves `stream` in a task of its own, or refuses it over the limit.
+    fn admit(&mut self, stream: UnixStream) {
+        let Ok(permit) = self.limit.clone().try_acquire_owned() else {
+            refuse(&stream);
+            return;
+        };
+        let shared = Shared {
+            events: self.events.clone(),
+            pause: self.pause.clone(),
+            applies: self.applies.clone(),
+        };
+        self.connections
+            .spawn(connection(stream, shared, IDLE_TIMEOUT, permit));
     }
 
     #[cfg(test)]
@@ -428,29 +471,13 @@ impl Server {
     /// ([`Server::stop`]). At most [`MAX_CONNECTIONS`] clients are served at once; one more
     /// gets a `too_many_connections` error and is closed. A failing `accept` is logged and
     /// retried after a pause.
-    pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<Stopped> {
-        let mut connections = JoinSet::new();
-        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    pub async fn serve(mut self, shutdown: impl Future<Output = ()>) -> io::Result<Stopped> {
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
                 () = &mut shutdown => break,
                 accepted = self.listener.accept() => match accepted {
-                    Ok((stream, _)) => match limit.clone().try_acquire_owned() {
-                        Ok(permit) => {
-                            connections.spawn(connection(
-                                stream,
-                                Shared {
-                                    events: self.events.clone(),
-                                    pause: self.pause.clone(),
-                                    applies: self.applies.clone(),
-                                },
-                                IDLE_TIMEOUT,
-                                permit,
-                            ));
-                        }
-                        Err(_) => refuse(&stream),
-                    },
+                    Ok((stream, _)) => self.admit(stream),
                     Err(error) if matches!(
                         error.kind(),
                         io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
@@ -463,19 +490,19 @@ impl Server {
                         }
                     }
                 },
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                Some(_) = self.connections.join_next(), if !self.connections.is_empty() => {}
             }
         }
-        // Waits until every connection is gone, its subscription and writer with it.
-        connections.shutdown().await;
         self.stop().await
     }
 
     /// Stops without serving: no further apply starts, the one under way finishes and an
     /// unconfirmed trial is taken back ([`Applies::stop`]), within [`SHUTDOWN_WAIT`], less
     /// when told to abandon it. The socket and the lock go to the [`Stopped`] returned.
-    async fn stop(self) -> io::Result<Stopped> {
+    async fn stop(mut self) -> io::Result<Stopped> {
         tracing::info!("shutting down");
+        // Waits until every connection is gone, its subscription and writer with it.
+        self.connections.shutdown().await;
         let finished = match &self.applies {
             Some(applies) => tokio::select! {
                 // With the engine free and no trial there is nothing to abandon, whatever
@@ -554,6 +581,11 @@ fn refuse(stream: &UnixStream) {
     }
 }
 
+/// What a client is told while the daemon waits for the apply lock.
+const HELD_UP: &str = "the daemon is starting and waits until another crabrandr process (an \
+                       editor's trial without the daemon, say) has ended; nothing was done, \
+                       try again then";
+
 /// What every connection shares with the rest of the daemon.
 #[derive(Clone)]
 struct Shared {
@@ -586,6 +618,9 @@ async fn respond(line: &str, state: &mut ConnState, shared: &Shared) -> Reply {
         Err(error) => return plain(error.into_response()),
     };
     let id = request.id;
+    if shared.applies.as_ref().is_some_and(Applies::is_held_up) {
+        return plain(Response::error(Some(id), ErrorCode::InvalidState, HELD_UP));
+    }
     plain(match request.call {
         Call::Hello(params) if params.min_version > params.max_version => Response::error(
             Some(id),

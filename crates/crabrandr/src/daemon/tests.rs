@@ -18,6 +18,7 @@ use crabrandr_core::{
 use serde_json::{Value, json};
 
 use crate::{
+    apply_lock,
     client::{Client, daemon_state, route_with_timeout},
     protocol::{
         ApplyFailure, ErrorCode, Event, IDLE_TIMEOUT, MAX_CONNECTIONS, MAX_LINE_BYTES,
@@ -1998,4 +1999,124 @@ fn a_second_signal_abandons_the_revert_of_a_trial_and_leaves_its_record() {
         TestDaemon::start(&tmp.socket()),
         Err(StartError::AlreadyRunning(_))
     ));
+}
+
+/// A daemon started on a display while the test holds the apply lock, as an editor does for
+/// its trial without the daemon.
+struct HeldUp {
+    lock: fs::File,
+    stop: tokio::sync::oneshot::Sender<()>,
+    finished: mpsc::Receiver<()>,
+}
+
+impl HeldUp {
+    fn start(tmp: &TempDir) -> Self {
+        let lock = apply_lock::try_take(&tmp.path().join("state"))
+            .unwrap()
+            .unwrap();
+        let config = display_config(tmp.path(), &laptop_only());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (bound, listening) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let socket = tmp.socket();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let held = runtime.block_on(async {
+                let server = Server::bind(&socket).unwrap();
+                bound.send(()).unwrap();
+                let shutdown = async {
+                    let _ = stopped.await;
+                };
+                run_server(server, Some(config), None, shutdown, |_| {})
+                    .await
+                    .unwrap()
+            });
+            held.shut_down(runtime);
+            done.send(()).unwrap();
+        });
+        listening.recv_timeout(HANG_GUARD).expect("not listening");
+        Self {
+            lock,
+            stop,
+            finished,
+        }
+    }
+
+    fn stop(self) {
+        self.stop.send(()).unwrap();
+        self.finished
+            .recv_timeout(HANG_GUARD)
+            .expect("the daemon does not stop");
+    }
+}
+
+#[test]
+fn a_client_asking_while_the_daemon_waits_for_the_lock_is_told_why() {
+    let tmp = TempDir::new();
+    let daemon = HeldUp::start(&tmp);
+    let mut raw = Raw::connect(&tmp.socket());
+    let answer = raw.ask(json!({"id": 1, "method": "hello",
+        "params": {"min_version": 1, "max_version": 1}}));
+    assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains("trial without the daemon"), "{message}");
+    // What a client that knows nothing of this says of it, as the CLI does.
+    let refused = route_with_timeout(Some(&tmp.socket()), HANG_GUARD)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(format!("{refused:#}").contains(message), "{refused:#}");
+
+    // The editor is gone: the same connection is served.
+    drop(daemon.lock);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
+    loop {
+        let answer = raw.ask(json!({"id": 2, "method": "hello",
+            "params": {"min_version": 1, "max_version": 1}}));
+        if answer.get("result").is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{answer}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    daemon.stop.send(()).unwrap();
+    daemon
+        .finished
+        .recv_timeout(HANG_GUARD)
+        .expect("the daemon does not stop");
+}
+
+#[test]
+fn a_short_wait_for_the_lock_refuses_nobody() {
+    let tmp = TempDir::new();
+    let daemon = HeldUp::start(&tmp);
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.send_line(
+        &json!({"id": 1, "method": "hello", "params": {"min_version": 1, "max_version": 1}})
+            .to_string(),
+    );
+    // Longer than a unit test's own wait in `try_lock` (1 s), so that the daemon has
+    // begun to wait, and short of the grace after that.
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(daemon.lock);
+    let answer = raw.recv_raw().expect("no answer");
+    assert!(answer.contains("result"), "{answer}");
+    daemon.stop.send(()).unwrap();
+    daemon
+        .finished
+        .recv_timeout(HANG_GUARD)
+        .expect("the daemon does not stop");
+}
+
+#[test]
+fn a_daemon_held_up_stops_and_closes_its_clients() {
+    let tmp = TempDir::new();
+    let daemon = HeldUp::start(&tmp);
+    let mut raw = Raw::connect(&tmp.socket());
+    let answer = raw.ask(json!({"id": 1, "method": "status", "params": {}}));
+    assert_eq!(error_code(&answer), "invalid_state", "{answer}");
+    daemon.stop();
+    assert!(raw.recv_raw().is_none());
 }

@@ -39,6 +39,13 @@ closes the connection.
 The first request on a connection must be `hello`; every other method before a successful
 `hello` fails with `hello_required`.
 
+A daemon that starts while another process holds the apply lock (an editor's trial without
+the daemon, say) cannot serve anyone until it is let go. Once that has lasted a second or
+more, it answers every request, `hello` included, with `invalid_state` and a message that
+says so; nothing is done. The connection stays usable: the same requests are served once
+the daemon has the lock. A shorter wait is not said, and a request made during it is
+answered after it.
+
 ## Compatibility rules
 
 These hold for every version of the protocol:

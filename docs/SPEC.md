@@ -987,7 +987,9 @@ else is rejected with an error naming the key.
     until the trial has ended, and the daemon from before its recovery at start until it
     exits. An apply in a process that finds the lock held applies nothing and says that
     another crabrandr process is applying a layout; a daemon that finds it held at start
-    waits until it is let go, and only then runs its recovery and serves clients; a stop
+    waits until it is let go, and only then runs its recovery and serves clients; once
+    that has lasted a second or more, it answers whatever a client asks with an error that
+    says why, and serves the client once it has the lock (R-DMN-7). A stop
     of the daemon during that wait ends it, as the wait for an engine call does. A lock
     that cannot be taken for another reason than being held (such as a file system
     without `flock`) is never taken for free: an apply in the CLI's or the editor's own

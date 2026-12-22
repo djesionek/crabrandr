@@ -102,7 +102,7 @@ use crabrandr_core::{
     recovery::{ApplyRecord, RecordKind},
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, OwnedMutexGuard},
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch},
     task::AbortHandle,
 };
 
@@ -141,6 +141,10 @@ pub const UNREAD_LIMIT: Duration = Duration::from_secs(60);
 
 /// How often the daemon tries again to take the [`apply_lock`] another process holds.
 const LOCK_RETRY: Duration = Duration::from_millis(200);
+
+/// How long the lock is waited for before clients are told so: a short apply, by the CLI
+/// say, is just waited out, and whoever asks meanwhile is served after it.
+const LOCK_GRACE: Duration = Duration::from_secs(1);
 
 /// The most time a stopping daemon needs left of its bound to start the revert of a trial:
 /// a revert that process exit would cut between two requests to the display is worse than
@@ -200,6 +204,8 @@ impl Clock for RuntimeClock {
 
 /// The engine and what it works on. Only ever used on the blocking pool, under the mutex.
 struct Worker {
+    /// Set while [`take_apply_lock`](Self::take_apply_lock) has waited a while.
+    held_up: watch::Sender<bool>,
     engine: Engine,
     backend: Option<Box<dyn DisplayBackend>>,
     connect: Connect,
@@ -281,18 +287,18 @@ impl Worker {
         if self.apply_lock.is_some() {
             return true;
         }
-        let mut waiting = false;
-        loop {
+        let mut waiting: Option<Instant> = None;
+        let taken = loop {
             match apply_lock::try_take(&self.state_dir) {
                 Ok(Some(file)) => {
-                    if waiting {
+                    if waiting.is_some() {
                         tracing::info!("the other process is done; going on");
                     }
                     self.apply_lock = Some(file);
-                    return true;
+                    break true;
                 }
-                Ok(None) if !waiting => {
-                    waiting = true;
+                Ok(None) if waiting.is_none() => {
+                    waiting = Some(Instant::now());
                     tracing::info!(
                         "another crabrandr process applies a layout or runs a trial (an editor \
                          without the daemon, say); waiting until it is done"
@@ -305,14 +311,20 @@ impl Worker {
                         path = %apply_lock::path(&self.state_dir).display(),
                         "cannot take the apply lock; going on without it"
                     );
-                    return true;
+                    break true;
                 }
             }
             if stopping.load(Ordering::SeqCst) {
-                return false;
+                break false;
+            }
+            if waiting.is_some_and(|since| since.elapsed() >= LOCK_GRACE) {
+                self.held_up
+                    .send_if_modified(|held| !std::mem::replace(held, true));
             }
             std::thread::sleep(LOCK_RETRY);
-        }
+        };
+        self.held_up.send_replace(false);
+        taken
     }
 
     /// Makes sure there is a connection: when there is none, connects and runs the
@@ -1005,6 +1017,9 @@ pub struct Applies {
     store_root: Arc<Path>,
     /// `on_unknown_setup = "chooser"`.
     chooser_wanted: bool,
+    /// The worker has waited [`LOCK_GRACE`] for another process to let go of the apply
+    /// lock, and waits on.
+    held_up: watch::Sender<bool>,
 }
 
 impl Applies {
@@ -1026,7 +1041,9 @@ impl Applies {
         let store_root = Arc::from(config.store_root.as_path());
         let chooser_wanted =
             config.settings.on_unknown_setup == crabrandr_core::config::OnUnknownSetup::Chooser;
+        let held_up = watch::Sender::new(false);
         let worker = Worker {
+            held_up: held_up.clone(),
             state_dir: config.state_dir.clone(),
             apply_lock: None,
             engine: Engine::configured(
@@ -1075,6 +1092,7 @@ impl Applies {
             hooks,
             store_root,
             chooser_wanted,
+            held_up,
             laid_out: Arc::default(),
         }
     }
@@ -1185,6 +1203,17 @@ impl Applies {
             }
         };
         tokio::time::timeout(wait, stopped).await.is_ok()
+    }
+
+    /// Changes as [`is_held_up`](Self::is_held_up) does.
+    pub(super) fn held_up(&self) -> watch::Receiver<bool> {
+        self.held_up.subscribe()
+    }
+
+    /// Whether the daemon has been waiting a while for another process's apply or trial to
+    /// end before it can do anything.
+    pub(super) fn is_held_up(&self) -> bool {
+        *self.held_up.borrow()
     }
 
     /// Connects to the display if there is no connection, running the recovery first.
