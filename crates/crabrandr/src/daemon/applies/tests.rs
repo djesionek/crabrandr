@@ -2892,7 +2892,7 @@ impl Warnings {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        (log, tracing::subscriber::set_default(subscriber))
+        (log, crate::testutil::capture_log(subscriber))
     }
 
     fn lines_with(&self, part: &str) -> usize {

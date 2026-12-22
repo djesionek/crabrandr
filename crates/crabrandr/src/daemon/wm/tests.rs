@@ -931,7 +931,7 @@ fn without_a_window_manager_the_daemon_applies_and_says_so_once() {
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::testutil::capture_log(subscriber);
     in_virtual_time(async {
         let wm = Wm::default();
         wm.show(&DOCKED, docked_state());
@@ -1651,7 +1651,7 @@ fn a_held_back_restore_is_logged_once_and_says_that_resume_alone_does_not_end_it
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::testutil::capture_log(subscriber);
     in_virtual_time(async {
         let wm = Wm::default();
         let daemon = held_by_the_pause(&wm).await;

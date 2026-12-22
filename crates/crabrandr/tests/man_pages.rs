@@ -40,9 +40,11 @@ fn the_man_pages_match_the_cli_definition() {
         generate(&committed);
         return;
     }
-    let fresh = Path::new(env!("CARGO_TARGET_TMPDIR")).join("man");
-    generate(&fresh);
-    let (fresh, committed) = (pages(&fresh), pages(&committed));
+    // Of this run alone: a second one in the same target directory writes its own.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("man-{}", std::process::id()));
+    generate(&dir);
+    let (fresh, committed) = (pages(&dir), pages(&committed));
+    fs::remove_dir_all(&dir).unwrap();
     let names = |pages: &BTreeMap<String, String>| pages.keys().cloned().collect::<Vec<_>>();
     let update = "run `CRABRANDR_UPDATE_MAN=1 cargo test -p crabrandr --test man_pages`";
     assert_eq!(

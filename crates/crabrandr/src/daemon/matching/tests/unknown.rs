@@ -1,13 +1,13 @@
 //! Setups no profile matches: `on_unknown_setup` (R-DMN-2).
 
-use std::{io, sync::OnceLock};
+use std::io;
 
 use crabrandr_core::{
     config::{Config, OnUnknownSetup},
     preset::{Preset, PresetError},
     store::ProfileStore,
 };
-use tracing::{Dispatch, subscriber::DefaultGuard};
+use tracing::subscriber::DefaultGuard;
 
 use super::*;
 use crate::engine::NoLayout;
@@ -77,23 +77,12 @@ impl io::Write for Logs {
 
 impl Logs {
     fn capture() -> (Self, DefaultGuard) {
-        // A second dispatcher that stays: with only one, a callsite first reached by a
-        // test on another thread could be cached as never wanted.
-        static OTHER: OnceLock<Dispatch> = OnceLock::new();
-        OTHER.get_or_init(|| {
-            Dispatch::new(
-                tracing_subscriber::fmt()
-                    .with_writer(io::sink)
-                    .with_max_level(tracing::Level::TRACE)
-                    .finish(),
-            )
-        });
         let logs = Self::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(move || writer.clone())
             .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+        (logs, crate::testutil::capture_log(subscriber))
     }
 
     /// The lines about a setup without a profile.
