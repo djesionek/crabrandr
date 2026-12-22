@@ -421,12 +421,43 @@ impl Worker {
         let failed = matches!(&rescued, Ok(Some(rescue)) if rescue.result.is_err());
         self.rescue_failed.store(failed, Ordering::SeqCst);
         match rescued {
-            Ok(None) => {}
+            Ok(None) => {
+                // A setup the loop takes as unchanged, or one the user keeps (R-DMN-5).
+                if !setup_unchanged && !matches!(result, Ok(Matched::SameSetup)) {
+                    self.gone_outputs_off();
+                }
+            }
             Ok(Some(rescue)) => {
                 tracing::warn!(?rescue, "no output was lit");
                 self.forget_last_trial(&Ok::<_, EngineError>(()));
             }
             Err(error) => tracing::error!(%error, "cannot check that an output is lit"),
+        }
+    }
+
+    /// Switches off the outputs that are still enabled though no longer connected (SPEC §7
+    /// case 12), after a look at a setup that changed. Only then: on the same setup, an
+    /// output that the user lit again is theirs, and an apply that fails is not repeated
+    /// for the changes its own rollback reports.
+    fn gone_outputs_off(&mut self) {
+        let (engine, backend) = self.parts();
+        let switched = engine.gone_outputs_off(backend);
+        self.check_connection(&switched);
+        // Only an apply may have changed the screen.
+        if !matches!(switched, Ok(None)) {
+            self.forget_last_trial(&switched);
+        }
+        match switched {
+            Ok(None) => {}
+            Ok(Some(outputs)) => {
+                tracing::info!(
+                    ?outputs,
+                    "switched off outputs that are no longer connected"
+                );
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot switch off the outputs that are no longer connected");
+            }
         }
     }
 

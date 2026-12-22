@@ -47,6 +47,12 @@
 //! the fingerprint of the one before, however the look came about, only if none is enabled
 //! at all.
 //!
+//! After a look at a setup that differs from the one before, which did not find or put the
+//! wanted layout on screen, an output still enabled though no longer connected (the
+//! monitor of a dock that X11 keeps on its CRTC after an undock) is switched off, paused or
+//! not (SPEC §7 case 12): otherwise the window manager keeps its workspaces where nobody
+//! sees them.
+//!
 //! # Trials, pause and an unknown setup
 //!
 //! While a trial runs or its revert is pending no look is made: a change that settles then

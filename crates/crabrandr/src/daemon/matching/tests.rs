@@ -49,6 +49,7 @@ mod external;
 mod lid;
 mod notices;
 mod rescue;
+mod undock;
 mod unknown;
 
 fn in_virtual_time<F: Future>(scenario: F) -> F::Output {

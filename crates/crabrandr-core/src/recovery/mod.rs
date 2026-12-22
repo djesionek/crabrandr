@@ -17,6 +17,8 @@
 //!   on when no connected output is lit (a panel behind a closed lid does not count while
 //!   an external output could be lit instead): the internal panel at its preferred mode
 //!   unless its lid is closed, or else the first connected external output.
+//! - [`gone_outputs_off`] gives the layout that switches off the outputs that are still
+//!   enabled though no longer connected (SPEC §7 case 12), when a connected one is lit.
 //!
 //! [`keeps_record`] is the one rule for when an apply's record stays after an error: when
 //! the error leaves the screen in a state nobody knows.
@@ -30,7 +32,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{ApplyError, BackendError};
 use crate::lid::{LidReading, LidState};
-use crate::model::{Connection, Output, OutputConfig, OutputSettings, Position, ResolvedLayout};
+use crate::model::{
+    Connection, ConnectorName, Output, OutputConfig, OutputSettings, Position, ResolvedLayout,
+};
 
 pub use journal::{ApplyJournal, FORMAT_VERSION, JOURNAL_FILE, JournalError};
 
@@ -202,6 +206,57 @@ pub fn rescue_layout(outputs: &[Output], lid: Option<LidReading>) -> Option<Reso
     Some(ResolvedLayout {
         outputs: [(connector.clone(), OutputConfig::Enabled(settings))].into(),
     })
+}
+
+/// The layout that switches off every output that is enabled though no longer connected,
+/// as X11 leaves the output of an unplugged monitor (SPEC §7 case 12), with the names of
+/// those outputs; `None` when there is none, or when no connected output is enabled
+/// ([`rescue_layout`] lights one then, and turns every other output off).
+///
+/// The connected outputs keep what they show, moved together so that the layout starts at
+/// 0,0, as an output that is gone may have been the one left of or above them. When none of
+/// them is primary, the internal panel becomes primary if it is lit, or else the first lit
+/// output by connector name.
+pub fn gone_outputs_off(outputs: &[Output]) -> Option<(Vec<ConnectorName>, ResolvedLayout)> {
+    let gone: Vec<ConnectorName> = outputs
+        .iter()
+        .filter(|output| output.connection != Connection::Connected && output.current.is_enabled())
+        .map(|output| output.connector.clone())
+        .collect();
+    if gone.is_empty() {
+        return None;
+    }
+    let mut layout = current_layout(outputs);
+    let lit = || {
+        layout
+            .outputs
+            .values()
+            .filter_map(OutputConfig::settings)
+            .copied()
+    };
+    let left = lit().map(|settings| settings.position.x).min()?;
+    let top = lit().map(|settings| settings.position.y).min()?;
+    let has_primary = lit().any(|settings| settings.primary);
+    let primary = (!has_primary)
+        .then(|| {
+            layout
+                .outputs
+                .iter()
+                .filter(|(_, config)| config.is_enabled())
+                .min_by_key(|(connector, _)| (!connector.is_internal(), (*connector).clone()))
+                .map(|(connector, _)| connector.clone())
+        })
+        .flatten();
+    for (connector, config) in &mut layout.outputs {
+        if let OutputConfig::Enabled(settings) = config {
+            settings.position.x -= left;
+            settings.position.y -= top;
+            if primary.as_ref() == Some(connector) {
+                settings.primary = true;
+            }
+        }
+    }
+    Some((gone, layout))
 }
 
 #[cfg(test)]

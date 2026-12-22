@@ -1443,6 +1443,25 @@ impl Engine {
         self.rescue(backend, lid)
     }
 
+    /// Switches off the outputs that are still enabled though no longer connected (SPEC §7
+    /// case 12), as the daemon does after a look at a setup that changed and did not get
+    /// its layout. Like the check for a dark screen it takes no leave from anyone and runs
+    /// while the daemon is paused too. Nothing when there is no such output, or when no
+    /// connected output is lit (the check for a dark screen does it then).
+    ///
+    /// The answer names the outputs switched off.
+    pub fn gone_outputs_off(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+    ) -> Result<Option<Vec<ConnectorName>>, EngineError> {
+        let outputs = backend.query().map_err(EngineError::Query)?;
+        let Some((gone, layout)) = recovery::gone_outputs_off(&outputs) else {
+            return Ok(None);
+        };
+        backend.apply(&layout).map_err(EngineError::apply)?;
+        Ok(Some(gone))
+    }
+
     /// Queries, and switches one output on if no connected output is (SPEC §7 case 7).
     fn rescue(
         &self,

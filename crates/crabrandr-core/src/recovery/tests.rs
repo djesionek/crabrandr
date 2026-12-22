@@ -608,3 +608,94 @@ fn opening_the_record_is_retried_when_interrupted() {
     assert_eq!(calls, 3);
     assert_eq!(text, fs::read_to_string(journal.path()).unwrap());
 }
+
+fn at(x: i32, y: i32, primary: bool) -> OutputConfig {
+    OutputConfig::Enabled(OutputSettings {
+        mode: mode(1920, 1080).into(),
+        position: Position { x, y },
+        rotation: Default::default(),
+        reflection: Default::default(),
+        scale: Default::default(),
+        primary,
+    })
+}
+
+#[test]
+fn a_gone_output_still_enabled_is_switched_off_and_the_panel_made_primary() {
+    // Undocked: the monitor on DP-1 is gone, its output still on.
+    let outputs = vec![
+        output("eDP-1", enabled(0, false)),
+        disconnected("DP-1", enabled(1920, true)),
+    ];
+    let (gone, layout) = gone_outputs_off(&outputs).unwrap();
+    assert_eq!(gone, [connector("DP-1")]);
+    assert_eq!(layout, self::layout([("eDP-1", enabled(0, true))]));
+
+    // The panel before another output whose name comes first.
+    let outputs = vec![
+        output("DP-2", enabled(1920, false)),
+        output("eDP-1", enabled(0, false)),
+        disconnected("DP-1", enabled(3840, true)),
+    ];
+    let (_, layout) = gone_outputs_off(&outputs).unwrap();
+    assert_eq!(
+        layout,
+        self::layout([("DP-2", enabled(1920, false)), ("eDP-1", enabled(0, true))])
+    );
+}
+
+#[test]
+fn what_is_left_moves_to_the_origin_and_keeps_its_primary() {
+    let outputs = vec![
+        disconnected("DP-1", at(0, 0, false)),
+        output("eDP-1", at(1920, 360, false)),
+        output("HDMI-1", at(3840, 0, true)),
+        output("DP-2", OutputConfig::Disabled),
+    ];
+    let (gone, layout) = gone_outputs_off(&outputs).unwrap();
+    assert_eq!(gone, [connector("DP-1")]);
+    assert_eq!(
+        layout,
+        self::layout([
+            ("DP-2", OutputConfig::Disabled),
+            ("HDMI-1", at(1920, 0, true)),
+            ("eDP-1", at(0, 360, false)),
+        ])
+    );
+}
+
+#[test]
+fn without_a_lit_panel_the_first_lit_output_becomes_primary() {
+    let outputs = vec![
+        output("eDP-1", OutputConfig::Disabled),
+        output("HDMI-1", enabled(1920, false)),
+        output("DP-2", enabled(0, false)),
+        disconnected("DP-1", enabled(3840, true)),
+    ];
+    let (_, layout) = gone_outputs_off(&outputs).unwrap();
+    assert_eq!(
+        layout,
+        self::layout([
+            ("DP-2", enabled(0, true)),
+            ("HDMI-1", enabled(1920, false)),
+            ("eDP-1", OutputConfig::Disabled),
+        ])
+    );
+}
+
+#[test]
+fn nothing_to_switch_off_without_a_gone_output_or_a_lit_one() {
+    // Nothing is gone; a gone output that is off already.
+    let outputs = vec![
+        output("eDP-1", enabled(0, true)),
+        disconnected("DP-1", OutputConfig::Disabled),
+    ];
+    assert_eq!(gone_outputs_off(&outputs), None);
+    // No connected output lit: that is for the rescue.
+    let outputs = vec![
+        output("eDP-1", OutputConfig::Disabled),
+        disconnected("DP-1", enabled(0, true)),
+    ];
+    assert_eq!(gone_outputs_off(&outputs), None);
+    assert!(rescue_layout(&outputs, None).is_some());
+}
