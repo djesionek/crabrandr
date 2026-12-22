@@ -31,6 +31,7 @@ use x11rb::{
         xtest::ConnectionExt as _,
     },
     rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
 };
 
 const HANG_GUARD: Duration = Duration::from_secs(30);
@@ -132,6 +133,8 @@ fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
 /// A window of the tray: the icon or the menu.
 #[derive(Debug, Clone, Copy)]
 struct Seen {
+    window: Window,
+    depth: u8,
     parent: Window,
     x: i32,
     y: i32,
@@ -232,13 +235,18 @@ impl Session {
 
     /// i3 with a bar at the bottom that has a tray.
     fn i3(&self, tray_output: &str) -> Process {
+        self.i3_with(tray_output, "")
+    }
+
+    /// The same, with `more` in the bar block.
+    fn i3_with(&self, tray_output: &str, more: &str) -> Process {
         let socket = self.tmp.0.join("i3.sock");
         let config = self.tmp.0.join("i3.conf");
         fs::write(
             &config,
             format!(
                 "# i3 config file (v4)\nfont fixed\nipc-socket {}\n\
-                 bar {{\n  position bottom\n  tray_output {tray_output}\n  font fixed\n}}\n",
+                 bar {{\n  position bottom\n  tray_output {tray_output}\n  font fixed\n{more}}}\n",
                 socket.display()
             ),
         )
@@ -315,6 +323,8 @@ impl Session {
             .reply()
             .ok()?;
         Some(Seen {
+            window,
+            depth: size.depth,
             parent,
             x: at.dst_x.into(),
             y: at.dst_y.into(),
@@ -598,4 +608,206 @@ fn a_tray_killed_with_its_menu_open_lets_go_of_the_grabs() {
         session.x.flush().unwrap();
         (got == (xproto::GrabStatus::SUCCESS, xproto::GrabStatus::SUCCESS)).then_some(())
     });
+}
+
+/// The pixels of the icon as the screen shows them, as `0xrrggbb`.
+fn shown(session: &Session, icon: &Seen) -> Vec<u32> {
+    let image = session
+        .x
+        .get_image(
+            xproto::ImageFormat::Z_PIXMAP,
+            session.root,
+            icon.x.try_into().unwrap(),
+            icon.y.try_into().unwrap(),
+            icon.width.try_into().unwrap(),
+            icon.height.try_into().unwrap(),
+            !0,
+        )
+        .unwrap()
+        .reply()
+        .unwrap();
+    image
+        .data
+        .chunks(4)
+        .map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0]))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Xvfb, i3, i3bar and a built crabrandr"]
+fn the_icon_has_the_configured_colour_over_the_bar_without_a_compositor() {
+    let session = Session::start("colour");
+    session.config("tray_icon_color = \"#ff8000\"\n");
+    let _i3 = session.i3_with("screen", "  colors {\n    background #204060\n  }\n");
+    let _tray = session.tray("tray.log");
+    let icon = session.icon();
+    let seen = wait_until("the icon to be drawn", || {
+        let pixels = shown(&session, &icon);
+        pixels.contains(&0xff8000).then_some(pixels)
+    });
+    // Nothing of the icon's own black behind it: the bar's colour, in the corners and in
+    // the gap between the screens.
+    let at = |x: i32, y: i32| seen[(y * icon.width + x) as usize];
+    assert_eq!(at(0, 0), 0x204060, "{icon:?}");
+    assert_eq!(at(icon.width - 1, icon.height - 1), 0x204060, "{icon:?}");
+    assert!(!seen.contains(&0), "black pixels in {seen:x?}");
+    // Drawn once more (the bar resizes the icon, or the window is exposed): the same
+    // pixels, and not a second layer over the first.
+    session
+        .x
+        .configure_window(
+            icon.window,
+            &xproto::ConfigureWindowAux::new().width(icon.width as u32),
+        )
+        .unwrap();
+    session.x.flush().unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(shown(&session, &icon), seen);
+}
+
+/// What a stub tray manager of a test's own made: i3bar names the visual of the root window
+/// as its tray visual, so a stub is what offers one with an alpha channel.
+struct Stub {
+    icon: Seen,
+    _tray: Process,
+}
+
+impl Stub {
+    /// Takes the tray selection and offers a 32 bit visual; `compositor` says whether
+    /// anyone owns `_NET_WM_CM_S0`. With `bar`, the icon is put into a 32 bit window of that
+    /// background pixel, as a bar would, and mapped; else it is only mapped.
+    fn start(session: &Session, compositor: bool, bar: Option<u32>) -> Self {
+        let x = &session.x;
+        let new_window = || {
+            let window = x.generate_id().unwrap();
+            x.create_window(
+                0,
+                window,
+                session.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                0,
+                &xproto::CreateWindowAux::new(),
+            )
+            .unwrap();
+            window
+        };
+        let manager = new_window();
+        let visual = x.setup().roots[0]
+            .allowed_depths
+            .iter()
+            .filter(|d| d.depth == 32)
+            .flat_map(|d| &d.visuals)
+            .find(|v| v.class == xproto::VisualClass::TRUE_COLOR && v.red_mask == 0xff0000)
+            .expect("a 32 bit visual")
+            .visual_id;
+        x.change_property32(
+            xproto::PropMode::REPLACE,
+            manager,
+            session.atom("_NET_SYSTEM_TRAY_VISUAL"),
+            AtomEnum::VISUALID,
+            &[visual],
+        )
+        .unwrap();
+        let mut owners = vec![(manager, "_NET_SYSTEM_TRAY_S0")];
+        if compositor {
+            owners.push((new_window(), "_NET_WM_CM_S0"));
+        }
+        for (window, selection) in owners {
+            x.set_selection_owner(window, session.atom(selection), x11rb::CURRENT_TIME)
+                .unwrap();
+        }
+        x.flush().unwrap();
+        let tray = session.tray("tray.log");
+        let icon = wait_until("the icon window", || {
+            session.windows("crabrandr-tray").into_iter().next()
+        });
+        assert_eq!(icon.depth, 32, "{icon:?}");
+        if let Some(pixel) = bar {
+            let (parent, colormap) = (x.generate_id().unwrap(), x.generate_id().unwrap());
+            x.create_colormap(xproto::ColormapAlloc::NONE, colormap, session.root, visual)
+                .unwrap();
+            x.create_window(
+                32,
+                parent,
+                session.root,
+                0,
+                0,
+                40,
+                40,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                visual,
+                &xproto::CreateWindowAux::new()
+                    .border_pixel(0)
+                    .colormap(colormap)
+                    .background_pixel(pixel),
+            )
+            .unwrap();
+            x.reparent_window(icon.window, parent, 0, 0).unwrap();
+            x.map_window(parent).unwrap();
+        }
+        x.map_window(icon.window).unwrap();
+        x.flush().unwrap();
+        Self { icon, _tray: tray }
+    }
+
+    /// The icon window's own pixels as `0xaarrggbb`, once the icon is drawn in `colour`.
+    fn pixels(&self, session: &Session, colour: u32) -> Vec<u32> {
+        let icon = self.icon;
+        wait_until("the icon to be drawn", || {
+            let image = session
+                .x
+                .get_image(
+                    xproto::ImageFormat::Z_PIXMAP,
+                    icon.window,
+                    0,
+                    0,
+                    icon.width.try_into().unwrap(),
+                    icon.height.try_into().unwrap(),
+                    !0,
+                )
+                .unwrap()
+                .reply()
+                .ok()?;
+            let pixels: Vec<u32> = image
+                .data
+                .chunks(4)
+                .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
+                .collect();
+            pixels.contains(&colour).then_some(pixels)
+        })
+    }
+}
+
+#[test]
+#[ignore = "needs Xvfb, i3, i3bar and a built crabrandr"]
+fn with_a_compositor_the_icon_window_has_an_alpha_channel_and_a_clear_background() {
+    let session = Session::start("alpha");
+    session.config("tray_icon_color = \"#ff8000\"\n");
+    let stub = Stub::start(&session, true, None);
+    let pixels = stub.pixels(&session, 0xffff8000);
+    // Premultiplied, the alpha in the top byte: nothing at all in the corners, the colour
+    // itself on the strokes and a translucent glass.
+    assert_eq!(pixels[0], 0);
+    assert_eq!(pixels[pixels.len() - 1], 0);
+    assert!(pixels.iter().any(|p| p >> 24 == 56), "{pixels:x?}");
+}
+
+#[test]
+#[ignore = "needs Xvfb, i3, i3bar and a built crabrandr"]
+fn a_32_bit_tray_visual_without_a_compositor_shows_the_bar_behind_the_icon() {
+    let session = Session::start("flat32");
+    session.config("tray_icon_color = \"#ff8000\"\n");
+    let stub = Stub::start(&session, false, Some(0xff204060));
+    let pixels = stub.pixels(&session, 0xffff8000);
+    // The bar's pixel in the corners, and every pixel opaque: no alpha for a server
+    // without a compositor to misread.
+    assert_eq!(pixels[0], 0xff204060);
+    assert_eq!(pixels[pixels.len() - 1], 0xff204060);
+    assert!(pixels.iter().all(|p| p >> 24 == 0xff), "{pixels:x?}");
 }

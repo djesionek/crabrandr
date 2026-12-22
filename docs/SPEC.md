@@ -615,6 +615,25 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   prefers, which is not always the layout on screen), presets, saved profiles for this
   setup, pause/resume daemon, open editor.
 - **R-TRAY-2** The tray is optional and can be disabled in the config.
+- **R-TRAY-3** The icon is two monitors side by side, drawn by hand on the pixel grid for
+  16, 22, 24 and 32 pixels, not one bitmap scaled. The size is the largest of the four that
+  fits the icon window the bar gives (its height, or its width when that is less; 16 when
+  none fits), and the drawing is centred in the window. In a window narrower than 16
+  pixels (down to 7) the 16 drawing gives up glass columns, and in a window lower than 10
+  rows (down to 4) glass rows, never an outer stroke or the stand stem, so both monitors
+  stay closed, stay on their stand and the icon stays symmetrical; below 7 columns or 4 rows
+  it is cut at the edges. The colour is `tray_icon_color`
+  (§5), light grey by default; the background is transparent. Under a tray manager that
+  names a 32 bit visual with an alpha channel (`_NET_SYSTEM_TRAY_VISUAL`) and a running
+  compositing manager the window has that visual and the pixels carry alpha. Without a
+  compositor, which does not look at alpha, the window shows the bar's own background
+  (`ParentRelative`) and the program reads that back and blends the icon over it, so the
+  bar's colour shows around the glyph. Whether a compositor runs is looked at when the icon
+  docks; a compositor that starts or stops later is not noticed until the tray is restarted
+  (nothing is applied or lost by that, the icon only looks different). Where the bar paints a
+  focused output in another colour than `background`, the icon sits in a square of
+  `background` there.
+
 
 The icon is a process of its own, `crabrandr-gui tray`, which the daemon starts unless
 `tray = false`; it can also be started by hand, one per screen, and works without the daemon
@@ -678,6 +697,7 @@ lid_aware = true
 on_unknown_setup = "chooser"   # "chooser" | "preset:<name>" | "nothing"
 confirm_timeout_s = 15
 tray = true
+# tray_icon_color = "#e8e8e8"  # colour of the tray icon (R-TRAY-3): "#rrggbb"
 notifications = true           # desktop notifications for the daemon's failures (R-Q-6)
 # gui_scale = 1.5              # scale of the GUI windows and the tray menu (R-GUI-7); unset: Xft.dpi / 96, else 1
 
@@ -696,6 +716,8 @@ hook_timeout_s = 10
 most 180 (R-DMN-7); a value outside that is rejected with an error naming the key.
 `debounce_ms = 0` is valid and means no debounce. `gui_scale`, when present, is a number
 from 0.5 to 4 (an integer is fine); anything else is rejected with an error naming the key.
+`tray_icon_color`, when present, is a string `"#rrggbb"` (hex digits in either case); anything
+else is rejected with an error naming the key.
 
 ## 6. Quality requirements
 

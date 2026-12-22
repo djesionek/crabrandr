@@ -56,6 +56,8 @@ pub struct Session {
     pub settings: Settings,
     /// `gui_scale` of the configuration (R-GUI-7).
     pub gui_scale: Option<f64>,
+    /// `tray_icon_color` of the configuration (R-TRAY-3).
+    pub tray_icon_color: [u8; 3],
     /// The `[hooks]` table of the configuration (R-DMN-4).
     pub hooks: HooksConfig,
     pub connect: Connect,
@@ -104,6 +106,7 @@ impl Session {
             socket,
             settings: Settings::from_config(&config),
             gui_scale: config.gui_scale,
+            tray_icon_color: config.tray_icon_color,
             hooks: config.hooks,
             store_root,
             state_dir,

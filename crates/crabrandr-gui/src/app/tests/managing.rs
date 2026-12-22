@@ -49,6 +49,7 @@ impl Window {
             home: h.session.home.clone(),
             settings: h.session.settings.clone(),
             gui_scale: None,
+            tray_icon_color: crabrandr_core::config::DEFAULT_TRAY_ICON_COLOR,
             hooks: crabrandr_core::config::HooksConfig {
                 pre_apply: Vec::new(),
                 post_apply: Vec::new(),

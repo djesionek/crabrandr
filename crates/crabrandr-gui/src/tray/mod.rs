@@ -6,10 +6,11 @@
 //! are applied as the chooser applies them, and the daemon is paused and resumed as the
 //! CLI does it.
 //!
-//! [`menu`] holds the entries and their placement, [`dock`] the docking decisions and
-//! [`render`] the drawing; none of them needs a display.
+//! [`menu`] holds the entries and their placement, [`dock`] the docking decisions, [`icon`]
+//! the hand-drawn icon and [`render`] the drawing of the menu; none of them needs a display.
 
 pub mod dock;
+pub mod icon;
 pub mod menu;
 pub mod render;
 mod x11;

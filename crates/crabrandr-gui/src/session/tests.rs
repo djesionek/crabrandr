@@ -129,6 +129,7 @@ pub(crate) fn harness() -> Harness {
         home: Some(dir.path().join("home")),
         settings: Settings::default(),
         gui_scale: None,
+        tray_icon_color: crabrandr_core::config::DEFAULT_TRAY_ICON_COLOR,
         hooks: HooksConfig {
             pre_apply: vec!["before-apply".to_owned()],
             post_apply: Vec::new(),
