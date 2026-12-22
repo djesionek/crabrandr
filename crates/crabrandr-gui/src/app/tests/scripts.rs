@@ -621,3 +621,36 @@ async fn a_long_list_is_cut_and_says_by_how_much() {
     let after = bounds_of(&w.app, &[3, 0, 0, 0, 500]);
     assert!(after.height < script.height, "{after:?} {script:?}");
 }
+
+#[tokio::test]
+async fn the_dialogs_write_the_home_directory_as_a_tilde() {
+    let mut w = Window::new();
+    let home = w.h.dir.path().join("home").display().to_string();
+    w.write("desk.sh", PLAIN);
+    w.open(Kind::Import).await;
+    let shown = Shown::of(&w.app, WINDOW);
+    assert!(shown.has("Folder: ~/.screenlayout"), "{:?}", shown.texts());
+
+    w.script(Script::Path("~/gone.sh".to_owned())).await;
+    w.script(Script::Accept).await;
+    let why = w.app.dialog().unwrap().lines[0].clone();
+    assert!(why.starts_with("cannot read ~/gone.sh: "), "{why}");
+    assert!(!why.contains(&home), "{why}");
+    w.send(Message::Dismiss).await;
+
+    w.open(Kind::Export).await;
+    w.script(Script::Path("now".to_owned())).await;
+    w.script(Script::Accept).await;
+    assert_eq!(w.notes(), ["Wrote the script to ~/.screenlayout/now.sh."]);
+
+    // The home directory itself, and a folder that cannot be read.
+    w.script(Script::Up).await;
+    let shown = Shown::of(&w.app, WINDOW);
+    assert!(shown.has("Folder: ~"), "{:?}", shown.texts());
+    w.script(Script::Folder("missing".to_owned())).await;
+    let error = w.app.scripts().listing().unwrap().clone().unwrap_err();
+    assert!(
+        error.starts_with("cannot read the folder ~/missing: "),
+        "{error}"
+    );
+}

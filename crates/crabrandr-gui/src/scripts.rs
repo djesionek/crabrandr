@@ -180,6 +180,11 @@ impl Panel {
         &self.folder
     }
 
+    /// The folder as the dialog names it.
+    pub fn folder_shown(&self) -> String {
+        tilde(self.home.as_deref(), &self.folder.display().to_string())
+    }
+
     pub fn listing(&self) -> Option<&Result<Listing, String>> {
         self.items.as_ref()
     }
@@ -245,7 +250,8 @@ impl Panel {
             Message::Browsed(folder, items) => {
                 // Not of a folder left in the meantime.
                 if folder == self.folder {
-                    self.items = Some(items);
+                    let home = self.home.as_deref();
+                    self.items = Some(items.map_err(|why| tilde(home, &why)));
                 }
             }
             Message::Done(outcome) => self.done(outcome),
@@ -338,14 +344,15 @@ impl Panel {
         self.working = false;
         // Replacing is asked for anew each time, after a failure too.
         self.replace = false;
+        let home = self.home.as_deref();
         match outcome {
-            Ok(lines) => self.notes = lines,
+            Ok(lines) => self.notes = lines.iter().map(|line| tilde(home, line)).collect(),
             Err(failed) => {
                 let title = match self.kind {
                     Some(Kind::Export) => "Not exported",
                     _ => "Not imported",
                 };
-                self.failure = Some((title, failed.why));
+                self.failure = Some((title, tilde(home, &failed.why)));
                 self.notes = failed.warnings;
             }
         }
@@ -402,7 +409,7 @@ impl Panel {
                 .size(style::BODY)
         };
         let folder = row![
-            text(format!("Folder: {}", self.folder.display()))
+            text(format!("Folder: {}", self.folder_shown()))
                 .size(style::BODY)
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill),
@@ -466,6 +473,36 @@ impl Panel {
 
 /// The room around a button's label.
 const BUTTON: [f32; 2] = [6.0, 12.0];
+
+/// `text` with the home directory, where a path in it starts with that, written as `~`.
+fn tilde(home: Option<&Path>, text: &str) -> String {
+    let home = home.and_then(Path::to_str).unwrap_or_default();
+    let home = home.trim_end_matches('/');
+    // No home, or the root, which every path starts with.
+    if home.is_empty() {
+        return text.to_owned();
+    }
+    let quote = |c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(');
+    let mut shortened = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in text.match_indices(home) {
+        let mut after = text[at + home.len()..].chars();
+        // Not a part of a longer name, before or after.
+        let starts = text[..at].chars().next_back().is_none_or(quote);
+        let ends = match after.next() {
+            None => true,
+            Some('.') => after.next().is_none_or(char::is_whitespace),
+            Some(c) => quote(c) || matches!(c, '/' | ':' | ';' | ',' | ')'),
+        };
+        if starts && ends && at >= copied {
+            shortened.push_str(&text[copied..at]);
+            shortened.push('~');
+            copied = at + home.len();
+        }
+    }
+    shortened.push_str(&text[copied..]);
+    shortened
+}
 
 /// Whether `typed` can be the name of a new script: not a folder, and not only `.sh` or
 /// spaces.
@@ -628,5 +665,34 @@ pub fn perform(effect: Effect, session: &Arc<Session>) -> Task<Message> {
             }),
             done,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_home_directory_itself_is_written_as_a_tilde() {
+        let home = Some(Path::new("/h/ann"));
+        let short = |text| tilde(home, text);
+        assert_eq!(short("/h/ann"), "~");
+        assert_eq!(short("/h/ann/a.sh"), "~/a.sh");
+        assert_eq!(short("to /h/ann."), "to ~.");
+        assert_eq!(
+            short("cannot read /h/ann: `/h/ann/x` (/h/ann)"),
+            "cannot read ~: `~/x` (~)"
+        );
+        for other in [
+            "/h/anna/a.sh",
+            "/h/ann.old/a.sh",
+            "/mnt/h/ann/a.sh",
+            "h/ann",
+        ] {
+            assert_eq!(short(other), other);
+        }
+        assert_eq!(tilde(Some(Path::new("/")), "/h/ann"), "/h/ann");
+        assert_eq!(tilde(None, "/h/ann"), "/h/ann");
+        assert_eq!(tilde(Some(Path::new("/h/ann/")), "/h/ann/a"), "~/a");
     }
 }

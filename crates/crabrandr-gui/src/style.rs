@@ -168,6 +168,17 @@ impl Palette {
         }
     }
 
+    /// The fill and the line of an output in a drawing of the chooser; `internal` for the
+    /// laptop's panel, `selected` for the row in the accent colour.
+    pub fn tile(&self, selected: bool, internal: bool) -> (Color, Color) {
+        match (selected, internal) {
+            (false, false) => (self.output, self.output_line),
+            (false, true) => (self.muted, self.muted),
+            (true, false) => (self.accent_hover, self.on_accent),
+            (true, true) => (self.on_accent, self.on_accent),
+        }
+    }
+
     /// Laid over the part two outputs share.
     pub fn overlap(&self) -> Color {
         Color {
@@ -608,6 +619,23 @@ mod tests {
             ] {
                 let contrast = mark.relative_contrast(colors.window);
                 assert!(contrast >= 3.0, "{name}, {what}: {contrast:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_internal_panel_is_told_from_the_others_in_every_row() {
+        for (name, colors) in [("dark", DARK), ("light", LIGHT)] {
+            for (selected, row) in [(false, colors.surface), (true, colors.accent_fill)] {
+                let (internal, _) = colors.tile(selected, true);
+                let (external, _) = colors.tile(selected, false);
+                for (what, under) in [("the other fill", external), ("the row", row)] {
+                    let contrast = internal.relative_contrast(under);
+                    assert!(
+                        contrast >= 3.0,
+                        "{name}, selected: {selected}, {what}: {contrast:.2}"
+                    );
+                }
             }
         }
     }

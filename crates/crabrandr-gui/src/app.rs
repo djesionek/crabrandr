@@ -1771,9 +1771,14 @@ async fn answer(ask: Ask, control: Arc<Control>) -> Answer {
 }
 
 /// The main window: closing it is a message, so that a running trial is taken back first.
+/// Its WM_CLASS is what i3 rules match it by.
 fn window_settings() -> window::Settings {
     window::Settings {
         exit_on_close_request: false,
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "crabrandr-editor".to_owned(),
+            ..Default::default()
+        },
         ..window::Settings::default()
     }
 }
@@ -1870,6 +1875,21 @@ mod tests {
             }
         }
         messages
+    }
+
+    #[test]
+    fn the_window_has_a_class_for_i3_rules_at_every_scale() {
+        let program = application(Err("no session".to_owned()));
+        for settings in [
+            Program::window(&program).expect("a window"),
+            fitted(Some((1366, 768)), 2.0).0,
+        ] {
+            assert_eq!(
+                settings.platform_specific.application_id,
+                "crabrandr-editor"
+            );
+            assert!(!settings.exit_on_close_request);
+        }
     }
 
     #[tokio::test]

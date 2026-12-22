@@ -409,11 +409,18 @@ impl Panel {
             if let Some(note) = self.row_note(profile) {
                 about = about.push(text(note).size(style::SMALL).style(style::muted));
             }
-            let buttons = row![
+            let apply = Message::Apply(Entry::Profile(name.clone()));
+            // Only the profile in use stands out.
+            let apply = if profile.used {
                 button(text("Apply").size(style::BODY).font(style::BOLD))
                     .padding(BUTTON)
                     .style(style::primary)
-                    .on_press_maybe(free.then(|| Message::Apply(Entry::Profile(name.clone())))),
+                    .on_press_maybe(free.then_some(apply))
+            } else {
+                press("Apply", apply)
+            };
+            let buttons = row![
+                apply,
                 press("Rename", Message::Rename(name.clone())),
                 press("Duplicate", Message::Duplicate(name.clone())),
                 // Apart from the others.
@@ -457,10 +464,7 @@ impl Panel {
                     .size(style::BODY)
                     .wrapping(text::Wrapping::WordOrGlyph)
                     .width(Length::Fill),
-                button(text("Apply").size(style::BODY).font(style::BOLD))
-                    .padding(BUTTON)
-                    .style(style::primary)
-                    .on_press_maybe(free.then(|| Message::Apply(Entry::Layout(name.clone())))),
+                press("Apply", Message::Apply(Entry::Layout(name.clone()))),
             ]
             .spacing(style::PAD)
             .align_y(iced::Center);
