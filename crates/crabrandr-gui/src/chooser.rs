@@ -30,7 +30,7 @@ use iced::{
     window,
 };
 
-use crate::{app::theme_of, repaint, session::Session};
+use crate::{app::theme_of, repaint, screen, session::Session};
 
 /// The rows shown at once. The window cannot be resized, so a longer list scrolls with the
 /// selection.
@@ -609,9 +609,22 @@ fn scaled(
         .scale_factor(move |_| scale)
 }
 
-/// Opens the popup, drawn at `scale`, and runs until it closes.
-pub fn run(session: Result<Arc<Session>, String>, scale: f64) -> iced::Result {
-    scaled(session, Arc::new(move || start_editor(scale)), scale as f32).run()
+/// The scale the popup is drawn at on `screen`: `scale`, or less where it would be larger
+/// than the screen.
+fn fitted(screen: Option<(u32, u32)>, scale: f32) -> f32 {
+    screen::fixed(screen, window_settings().size, scale)
+}
+
+/// Opens the popup, drawn at `scale` or as much of it as `screen` (the size in pixels of
+/// the monitor it opens on) has room for, and runs until it closes. The editor it starts
+/// gets `scale` and finds its own room.
+pub fn run(
+    session: Result<Arc<Session>, String>,
+    scale: f64,
+    screen: Option<(u32, u32)>,
+) -> iced::Result {
+    let editor: Editor = Arc::new(move || start_editor(scale));
+    scaled(session, editor, fitted(screen, scale as f32)).run()
 }
 
 #[cfg(test)]

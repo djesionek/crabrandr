@@ -288,3 +288,105 @@ fn without_edits_a_layout_off_the_origin_is_shown_as_it_is() {
     assert!(followed.kept.is_empty() && followed.restored.is_empty());
     assert!(!editor.has_edits());
 }
+
+/// `monitor` offering only 1280x720, as it may for a moment after a dock comes back.
+fn smaller(mut monitor: Monitor) -> Monitor {
+    monitor.modes = vec![Mode {
+        width: 1280,
+        height: 720,
+        refresh: None,
+        interlaced: false,
+    }];
+    monitor
+}
+
+fn rotation_of(editor: &Editor, connector: &str) -> Rotation {
+    config_of(editor, connector).settings().unwrap().rotation
+}
+
+fn set_rotation(editor: &mut Editor, connector: &str, rotation: Rotation) {
+    edit(editor, connector, |config| {
+        if let OutputConfig::Enabled(settings) = config {
+            settings.rotation = rotation;
+        }
+    });
+}
+
+/// A monitor edited, gone, back offering something else and edited again: both edits are
+/// held, each comes back with what it was made under, and none is dropped.
+#[test]
+fn edits_made_while_older_ones_wait_drop_none_of_them() {
+    let mut editor = two();
+    set_rotation(&mut editor, "DP-1", Rotation::Left);
+    editor.follow(vec![on("eDP-1", 0, 0)]);
+    let other = vec![on("eDP-1", 0, 0), smaller(on("DP-1", 1920, 0))];
+    editor.follow(other.clone());
+    set_rotation(&mut editor, "DP-1", Rotation::Right);
+
+    // Read again as it is: the new edit is kept, the older one still waits.
+    let followed = editor.follow(other.clone());
+    assert_eq!(names(&followed.kept), ["DP-1"]);
+    assert_eq!(names(&followed.waiting), ["DP-1"]);
+    assert!(followed.superseded.is_empty());
+    assert_eq!(rotation_of(&editor, "DP-1"), Rotation::Right);
+    assert_eq!(editor.aside().count(), 1);
+
+    let followed = editor.follow(vec![on("eDP-1", 0, 0), on("DP-1", 1920, 0)]);
+    assert_eq!(names(&followed.restored), ["DP-1"]);
+    assert_eq!(rotation_of(&editor, "DP-1"), Rotation::Left);
+    assert_eq!(editor.aside().count(), 1);
+    assert!(followed.superseded.is_empty());
+
+    let followed = editor.follow(other);
+    assert_eq!(names(&followed.restored), ["DP-1"]);
+    assert_eq!(rotation_of(&editor, "DP-1"), Rotation::Right);
+}
+
+/// Set aside, because bringing them back would leave no output on, then edited anew under
+/// the same offer: the newer edits replace them, and that is reported.
+#[test]
+fn newer_edits_of_the_same_offer_replace_those_set_aside_and_that_is_reported() {
+    let mut editor = two();
+    edit(&mut editor, "DP-1", |config| {
+        *config = OutputConfig::Disabled
+    });
+    editor.follow(vec![on("eDP-1", 0, 0)]);
+    let mut panel_off = on("eDP-1", 0, 0);
+    panel_off.config = OutputConfig::Disabled;
+    let now = vec![panel_off, on("DP-1", 1920, 0)];
+    let followed = editor.follow(now.clone());
+    assert_eq!(names(&followed.waiting), ["DP-1"]);
+    set_rotation(&mut editor, "DP-1", Rotation::Left);
+
+    let followed = editor.follow(now);
+
+    assert_eq!(names(&followed.superseded), ["DP-1"]);
+    assert!(followed.is_news());
+    assert_eq!(editor.aside().count(), 0);
+    assert_eq!(rotation_of(&editor, "DP-1"), Rotation::Left);
+}
+
+/// The newer edits would leave no output on and are dropped: the older ones they would have
+/// replaced stay set aside.
+#[test]
+fn older_edits_are_not_replaced_by_newer_ones_that_are_dropped() {
+    let mut editor = two();
+    let mut older = on("DP-1", 1920, 0);
+    turned(&mut older.config);
+    editor.aside.push(older.clone());
+    edit(&mut editor, "DP-1", |config| {
+        *config = OutputConfig::Disabled
+    });
+    let mut panel_off = on("eDP-1", 0, 0);
+    panel_off.config = OutputConfig::Disabled;
+
+    let followed = editor.follow(vec![panel_off, on("DP-1", 1920, 0)]);
+
+    assert_eq!(
+        followed.dropped,
+        [(ConnectorName::new("DP-1"), Dropped::NothingOn)]
+    );
+    assert!(followed.superseded.is_empty());
+    assert_eq!(names(&followed.waiting), ["DP-1"]);
+    assert_eq!(editor.aside, [older]);
+}

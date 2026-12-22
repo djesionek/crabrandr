@@ -13,10 +13,11 @@ use crabrandr::protocol::{
 use crabrandr_core::{preset::Preset, store::ProfileStore};
 
 use super::{
+    Started,
     dock::{Dock, Step},
     icon::{SIZES, drawing, icon, size_for},
     menu::{Rect, entries, monitor_of, note, place, step},
-    render::{Renderer, argb_bytes, over_background, server_bytes},
+    render::{Layout, Renderer, argb_bytes, over_background, server_bytes},
     *,
 };
 use crate::{
@@ -52,7 +53,7 @@ fn the_menu_has_the_entries_of_r_tray_1() {
     assert_eq!(
         labels(&menu),
         [
-            "Profile of this setup: work",
+            "Preferred profile: work",
             "Mirror",
             "work",
             "desk",
@@ -585,13 +586,20 @@ fn one_editor_and_one_chooser_at_a_time() {
 
     // Closed ones are started anew.
     std::fs::write(dir.path().join("quit"), "").unwrap();
-    programs.editor.as_mut().unwrap().wait().unwrap();
+    ended(&programs.editor);
     programs.open(Program::Editor).unwrap();
     assert_eq!(started(dir.path(), 3).len(), 3);
-    programs.editor.as_mut().unwrap().wait().unwrap();
-    // The chooser may have been reaped by the start of the editor.
-    if let Some(chooser) = programs.chooser.as_mut() {
-        chooser.wait().unwrap();
+    ended(&programs.editor);
+    ended(&programs.chooser);
+}
+
+/// Waits until a started program has ended and been reaped.
+fn ended(program: &Option<Started>) {
+    let program = program.as_ref().expect("nothing was started");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while program.runs() {
+        assert!(Instant::now() < deadline, "the program did not end");
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -603,26 +611,21 @@ fn zombie(pid: u32) -> Option<bool> {
 }
 
 #[test]
-fn a_program_that_ended_is_reaped_by_the_next_start_of_either() {
+fn a_closed_editor_or_chooser_is_reaped_without_another_open() {
     let dir = TempDir::new();
     let script = fake_gui(dir.path());
     let mut programs = Programs::new(script, vec!["sh".into()]);
     programs.open(Program::Editor).unwrap();
-    started(dir.path(), 1);
-    let pid = programs.editor.as_ref().unwrap().id();
-    std::fs::write(dir.path().join("quit"), "").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while zombie(pid) != Some(true) {
-        assert!(Instant::now() < deadline, "the editor did not end");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
     programs.open(Program::Chooser).unwrap();
+    started(dir.path(), 2);
+    let pids = [&programs.editor, &programs.chooser].map(|p| p.as_ref().unwrap().pid);
 
-    assert_eq!(zombie(pid), None, "left as a zombie");
-    assert!(programs.editor.is_none());
-    if let Some(chooser) = programs.chooser.as_mut() {
-        chooser.wait().unwrap();
+    std::fs::write(dir.path().join("quit"), "").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while pids.iter().any(|&pid| zombie(pid).is_some()) {
+        assert!(Instant::now() < deadline, "left as zombies: {pids:?}");
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -826,6 +829,147 @@ fn a_narrow_or_low_window_keeps_the_stand_stem_above_the_feet() {
         assert!(
             stem.iter().all(|x| feet.contains(x)),
             "{width}x{height}: stem {stem:?} floats over feet {feet:?}"
+        );
+    }
+}
+
+/// A menu of every preset, twelve profiles, the row for the rest, pause and the editor.
+fn long_menu() -> Vec<menu::Entry> {
+    let mut items: Vec<Item> = Preset::ALL.iter().map(|&p| Item::Preset(p)).collect();
+    items.extend((0..20).map(|n| profile(&format!("p{n:02}"))));
+    entries(&choices(items), &Daemon::Running { paused: false }, false)
+}
+
+/// Where in a window of `size` showing the menu from `scroll` the pointer reaches `row`.
+fn reaches(layout: &Layout, size: (u32, u32), scroll: u32, row: usize) -> bool {
+    (0..size.1 as i32).any(|y| layout.row_in_window((5, y), size, scroll) == Some(row))
+}
+
+#[test]
+fn every_entry_of_a_menu_taller_than_the_monitor_can_be_reached() {
+    let menu = long_menu();
+    for dpi in [96.0, 144.0, 192.0, 384.0] {
+        let layout = renderer(dpi).layout(&menu);
+        for monitor in [(1366, 768), (1920, 1080), (800, 480)] {
+            let size = layout.window(monitor.0, monitor.1);
+            assert!(size.0 <= monitor.0 as u32 && size.1 <= monitor.1 as u32);
+
+            // By the wheel: every row is reached on the way down, and again on the way up.
+            for down in [true, false] {
+                let mut scroll = if down { 0 } else { layout.height - size.1 };
+                let mut missing: Vec<usize> = (0..menu.len()).collect();
+                for _ in 0..=menu.len() * 3 {
+                    missing.retain(|&row| !reaches(&layout, size, scroll, row));
+                    scroll = layout.scrolled(scroll, down, size.1);
+                }
+                assert_eq!(missing, [0usize; 0], "{dpi} {monitor:?} down={down}");
+                let end = if down { layout.height - size.1 } else { 0 };
+                assert_eq!(scroll, end);
+            }
+
+            // By the keys, both ways around: the selected row is shown whole.
+            for down in [true, false] {
+                let (mut selected, mut scroll) = (None, 0);
+                for _ in 0..menu.len() * 2 {
+                    selected = menu::step(&menu, selected, down);
+                    let row = selected.unwrap();
+                    scroll = layout.reveal(&menu, row, scroll, size.1);
+                    let (top, bottom) = layout.rows[row];
+                    assert!(
+                        scroll <= top && bottom <= scroll + size.1,
+                        "{dpi} {monitor:?} row {row} at {top}..{bottom}, shown from {scroll}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_keys_reach_both_ends_of_a_scrolled_menu() {
+    let menu = long_menu();
+    let layout = renderer(192.0).layout(&menu);
+    let size = layout.window(1366, 768);
+    assert!(layout.height > size.1);
+    let picks = |e: &menu::Entry| e.action.is_some();
+    let first = menu.iter().position(picks).unwrap();
+    let last = menu.iter().rposition(picks).unwrap();
+    // The header above the first and nothing below the last are shown with them.
+    assert_eq!(layout.reveal(&menu, first, 500, size.1), 0);
+    assert_eq!(
+        layout.reveal(&menu, last, 0, size.1),
+        layout.height - size.1
+    );
+}
+
+#[test]
+fn outside_the_window_there_is_no_row_however_far_the_menu_goes_on() {
+    let layout = renderer(96.0).layout(&long_menu());
+    let size = (layout.width, 200);
+    let row = layout.row_in_window((5, 199), size, 100);
+    assert_eq!(row, layout.row_at(299));
+    assert!(row.is_some());
+    for at in [(5, 200), (5, -1), (-1, 5), (layout.width as i32, 5)] {
+        assert_eq!(layout.row_in_window(at, size, 100), None, "{at:?}");
+    }
+}
+
+#[test]
+fn a_capped_menu_stays_on_the_monitor_near_every_edge() {
+    let menu = long_menu();
+    let monitor = rect(1920, 0, 1366, 768);
+    for dpi in [96.0, 144.0, 192.0] {
+        let size = renderer(dpi)
+            .layout(&menu)
+            .window(monitor.width, monitor.height);
+        let (width, height) = (size.0 as i32, size.1 as i32);
+        let (right, bottom) = (monitor.x + monitor.width, monitor.y + monitor.height);
+        for (x, y) in [
+            (monitor.x, monitor.y),
+            (right - 22, monitor.y),
+            (monitor.x, bottom - 22),
+            (right - 22, bottom - 22),
+        ] {
+            let icon = rect(x, y, 22, 22);
+            let (left, top) = menu::place(icon, width, height, monitor);
+            assert!(left >= monitor.x && left + width <= right, "{dpi} {icon:?}");
+            assert!(top >= monitor.y && top + height <= bottom, "{dpi} {icon:?}");
+        }
+    }
+}
+
+#[test]
+fn a_window_shows_its_part_of_the_menu_and_arrows_where_it_goes_on() {
+    let menu = long_menu();
+    let mut renderer = renderer(96.0);
+    let layout = renderer.layout(&menu);
+    let whole = renderer.menu(&menu, &layout, None).unwrap();
+    let (width, height) = (layout.width, 200);
+    let most = layout.height - height;
+    let same = renderer.visible(&whole, width, layout.height, 0).unwrap();
+    assert_eq!(same.data(), whole.data());
+
+    // The strip at the right edge, where no text goes, near the top and the bottom.
+    let arrows = |scroll: u32, shown: &tiny_skia::Pixmap| {
+        [0, height - 10].map(|from| {
+            (from..from + 10).any(|y| {
+                (width - 10..width - 2).any(|x| shown.pixel(x, y) != whole.pixel(x, y + scroll))
+            })
+        })
+    };
+    for (scroll, expected) in [
+        (0, [false, true]),
+        (50, [true, true]),
+        (most, [true, false]),
+    ] {
+        let shown = renderer.visible(&whole, width, height, scroll).unwrap();
+        assert_eq!((shown.width(), shown.height()), (width, height));
+        assert_eq!(arrows(scroll, &shown), expected, "from {scroll}");
+        // Left of them it is the menu from `scroll`.
+        assert!(
+            (0..height).all(|y| {
+                (0..width - 12).all(|x| shown.pixel(x, y) == whole.pixel(x, y + scroll))
+            })
         );
     }
 }

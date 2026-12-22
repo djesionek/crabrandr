@@ -972,3 +972,11 @@ fn the_editor_is_started_at_the_scale_of_the_popup() {
     let command = editor_command("crabrandr-gui".into(), 1.5);
     assert_eq!(command.get_args().collect::<Vec<_>>(), ["--scale=1.5"]);
 }
+
+#[test]
+fn the_popup_is_not_larger_than_its_screen() {
+    let side = window_settings().size.height;
+    let scale = fitted(Some((1366, 768)), 4.0);
+    assert!(side * scale <= 768.0, "{scale}");
+    assert_eq!(fitted(Some((1920, 1080)), 2.0), 2.0);
+}

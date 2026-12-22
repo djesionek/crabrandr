@@ -10,6 +10,13 @@ The first release. It lists what is in `master`. **Everything below is tested ag
 display, recorded RandR and i3 fixtures and, in CI, a private Xvfb with i3. Nothing has been
 accepted on real monitors, docks or laptop lids yet** (see "Known open").
 
+### Upgrading
+
+Restart the daemon after installing a new build (`systemctl --user restart crabrandr`, or
+stop it and start it again): the running one is still the old program. An old daemon answers
+the editor's Apply with `invalid_params`, as it does not know the `expect` field, and nothing
+is applied.
+
 ### Added
 
 - The GUI's scale follows `Xft.dpi`, else 1, and never the screen's millimetres; `gui_scale` in

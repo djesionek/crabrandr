@@ -610,6 +610,57 @@ fn a_tray_killed_with_its_menu_open_lets_go_of_the_grabs() {
     });
 }
 
+#[test]
+#[ignore = "needs Xvfb, i3 and i3bar"]
+fn a_row_wheeled_out_of_sight_with_the_pointer_elsewhere_is_not_picked_by_return() {
+    let session = Session::start("wheel");
+    // Taller than the screen at this scale, so that it scrolls.
+    session.config("gui_scale = 4.0\n");
+    let _i3 = session.i3("screen");
+    let _tray = session.tray("tray.log");
+    let menu = session.open_menu();
+    assert_eq!(menu.height, 720, "the menu does not scroll: {menu:?}");
+
+    // The pointer off the menu, the last row (the editor) by the keys, then the menu
+    // wheeled back to its top without the pointer moving.
+    assert!(menu.x > 0, "{menu:?}");
+    session.fake(xproto::MOTION_NOTIFY_EVENT, 0, 0, 0);
+    session.key(UP);
+    for _ in 0..40 {
+        session.fake(xproto::BUTTON_PRESS_EVENT, 4, 0, 0);
+        session.fake(xproto::BUTTON_RELEASE_EVENT, 4, 0, 0);
+    }
+    session.key(RETURN);
+    thread::sleep(SETTLE);
+    assert!(session.menu().is_some(), "an unseen row was picked");
+}
+
+/// Without a window manager a window keeps the size it asks for.
+#[test]
+#[ignore = "needs Xvfb"]
+fn no_window_is_larger_than_the_screen_it_opens_on() {
+    for (name, args) in [
+        ("editor", &["--scale", "4"][..]),
+        ("chooser", &["--scale", "4", "chooser"][..]),
+    ] {
+        let session = Session::start(name);
+        session.config("");
+        let _program = session.spawn(env!("CARGO_BIN_EXE_crabrandr-gui"), args, "gui.log");
+        // The only window shown; the editor's has no class to look for.
+        let window = wait_until("the window", || {
+            let tree = session.x.query_tree(session.root).unwrap().reply().unwrap();
+            tree.children
+                .into_iter()
+                .filter_map(|window| session.seen(window, session.root))
+                .find(|w| w.mapped)
+        });
+        assert!(
+            window.width <= 1280 && window.height <= 720,
+            "{name}: {window:?}"
+        );
+    }
+}
+
 /// The pixels of the icon as the screen shows them, as `0xrrggbb`.
 fn shown(session: &Session, icon: &Seen) -> Vec<u32> {
     let image = session
