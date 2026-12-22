@@ -17,7 +17,7 @@ const TOOLS: [&str; 13] = [
     "awk", "cat", "cksum", "cmp", "cp", "dd", "dirname", "id", "mkdir", "mktemp", "mv", "rm",
     "rmdir",
 ];
-const MORE_TOOLS: [&str; 3] = ["sed", "tail", "wc"];
+const MORE_TOOLS: [&str; 4] = ["chmod", "sed", "tail", "wc"];
 
 const CARGO: &str = r#"#!/bin/sh
 echo "cargo $*" >>"$LOG"
@@ -38,6 +38,7 @@ if [ "$verb" = install ]; then
     [ "$package" != "${FAIL_CARGO:-}" ] || exit 101
     mkdir -p "$root/bin"
     printf '%s %s\n' "$package" "${BUILD:-1}" >"$root/bin/$package"
+    chmod +x "$root/bin/$package"
     echo "$package" >>"$root/.crates.toml"
 else
     [ "$package" != "${FAIL_CARGO:-}" ] || exit 101
@@ -302,7 +303,7 @@ fn install_puts_everything_in_place_and_uninstall_takes_it_away_again() {
     assert_eq!(home.read(I3), "set $mod Mod4\n");
     assert_eq!(home.read(PROGRAM), "crabrandr 1\n");
     assert_eq!(home.read(GUI), "crabrandr-gui 1\n");
-    assert_eq!(home.read(DESKTOP), shipped("desktop/crabrandr.desktop"));
+    assert_eq!(home.read(DESKTOP), entry(&home.path(GUI)));
     for (source, installed) in ICONS {
         assert_eq!(
             fs::read(home.path(installed)).unwrap(),
@@ -336,6 +337,204 @@ fn install_puts_everything_in_place_and_uninstall_takes_it_away_again() {
     after.retain(|path, _| !path.starts_with(home.path(".cargo")));
     assert_eq!(after, before);
     assert!(!home.path(PROGRAM).exists() && !home.path(GUI).exists());
+}
+
+/// The shipped desktop file with the editor at `program`, which holds nothing that is escaped
+/// but perhaps a space.
+fn entry(program: &Path) -> String {
+    let program = program.to_str().unwrap();
+    let exec = if program.contains(' ') {
+        format!("\"{program}\"")
+    } else {
+        program.to_owned()
+    };
+    with_keys(&exec, program)
+}
+
+fn with_keys(exec: &str, try_exec: &str) -> String {
+    shipped("desktop/crabrandr.desktop")
+        .replace("\nExec=crabrandr-gui\n", &format!("\nExec={exec}\n"))
+        .replace(
+            "\nTryExec=crabrandr-gui\n",
+            &format!("\nTryExec={try_exec}\n"),
+        )
+}
+
+/// Runs `desktop-file-validate` on the installed entry, where there is one.
+fn validate(home: &Home) {
+    match Command::new("desktop-file-validate")
+        .arg(home.path(DESKTOP))
+        .output()
+    {
+        Ok(out) => assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("desktop-file-validate is not installed; not checked")
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn the_menu_entry_works_without_the_programs_on_path() {
+    for (name, root, escaped) in [
+        ("plain", "tools", "tools"),
+        ("space and percent", "my 50% tools", "my 50%% tools"),
+        ("shell characters", "a(b)&c#`d", "a(b)&c#\\\\`d"),
+    ] {
+        let mut home = Home::new(&format!("menu {name}"));
+        home.extra = vec![("CARGO_HOME", home.path(root).display().to_string())];
+        home.run(&["install"]);
+        let program = home.path(&format!("{root}/bin/crabrandr-gui"));
+        let text = home.read(DESKTOP);
+        // The scratch directory's own name holds a space, so Exec is always quoted here.
+        let exec = home.path(&format!("{escaped}/bin/crabrandr-gui"));
+        assert_eq!(
+            text,
+            with_keys(
+                &format!("\"{}\"", exec.display()),
+                program.to_str().unwrap()
+            ),
+            "{name}"
+        );
+        // The script's PATH does not hold the directory, so only the full path finds it.
+        let try_exec = text
+            .lines()
+            .find_map(|l| l.strip_prefix("TryExec="))
+            .unwrap();
+        let metadata = fs::metadata(try_exec).unwrap();
+        assert!(metadata.is_file() && metadata.permissions().mode() & 0o111 != 0);
+        validate(&home);
+        home.run(&["uninstall"]);
+        assert!(!home.path(DESKTOP).exists(), "{name}");
+    }
+}
+
+/// Quotes, backslashes and `$` do not reach the entry through `install`, as the unit cannot
+/// hold them, so the two functions of the script are run by themselves.
+#[test]
+fn desktop_values_are_escaped_as_the_specification_says() {
+    let script = fs::read_to_string(root().join("dist/local.sh")).unwrap();
+    let (_, from) = script.split_once("\ndesktop_string() {").unwrap();
+    let (functions, _) = from.split_once("\n# Writes the desktop file").unwrap();
+    let functions = format!("desktop_string() {{{functions}\n\"$1\" \"$2\"\n");
+    let home = Home::new("escaping");
+    for (path, exec, try_exec) in [
+        ("/a/b-1.2/c", "/a/b-1.2/c", "/a/b-1.2/c"),
+        ("/a b/c", r#""/a b/c""#, "/a b/c"),
+        ("/50%/c", "/50%%/c", "/50%/c"),
+        (r#"/a"b/c"#, r#""/a\\"b/c""#, r#"/a"b/c"#),
+        (r"/a\b/c", r#""/a\\\\b/c""#, r"/a\\b/c"),
+        ("/a$b/c", r#""/a\\$b/c""#, "/a$b/c"),
+        ("/a`b/c", r#""/a\\`b/c""#, "/a`b/c"),
+        ("/a'b;c/d", r#""/a'b;c/d""#, "/a'b;c/d"),
+    ] {
+        for (function, expected) in [("desktop_exec", exec), ("desktop_string", try_exec)] {
+            let out = home
+                .command("/bin/sh")
+                .args(["-c", &functions, "local.sh", function, path])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("{expected}\n"),
+                "{function} {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_entry_of_the_earlier_script_is_replaced_and_both_forms_are_removed() {
+    let old = shipped("desktop/crabrandr.desktop");
+    let home = Home::new("menu update");
+    home.run(&["install"]);
+    let new = home.read(DESKTOP);
+
+    // As an earlier install left it: the shipped entry, with its checksum in the record.
+    let sum = home
+        .command("/bin/sh")
+        .args(["-c", "cksum <\"$1\"", "sh"])
+        .arg(root().join("dist/desktop/crabrandr.desktop"))
+        .output()
+        .unwrap();
+    let record = ".local/share/crabrandr-local/installed";
+    let path = home.path(DESKTOP).display().to_string();
+    let lines: String = home
+        .read(record)
+        .lines()
+        .filter(|l| !l.ends_with(&path))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let line = format!(
+        "file\t{}\t{path}\n",
+        String::from_utf8(sum.stdout).unwrap().trim_end()
+    );
+    home.write(record, &(lines + &line));
+    home.write(DESKTOP, &old);
+    home.run(&["install"]);
+    assert_eq!(home.read(DESKTOP), new);
+
+    home.write(DESKTOP, &old);
+    home.run(&["uninstall"]);
+    assert!(!home.path(DESKTOP).exists());
+
+    // Neither needs the record: a copy made by hand, and one equal to the new entry.
+    for text in [&old, &new] {
+        home.write(DESKTOP, text);
+        home.write(PROGRAM, "by hand\n");
+        let output = home.run(&["uninstall"]);
+        assert!(!home.path(DESKTOP).exists(), "{output}");
+    }
+    home.write(DESKTOP, &old);
+    home.run(&["install"]);
+    assert_eq!(home.read(DESKTOP), new);
+
+    // Changed by the user, then equal to what would be written: not reported.
+    home.write(DESKTOP, "mine\n");
+    home.run(&["install"]);
+    home.write(DESKTOP, &new);
+    fs::remove_file(home.path(record)).unwrap();
+    let text = home.run(&["install"]);
+    assert!(!text.contains("kept "), "{text}");
+}
+
+#[test]
+fn a_path_with_an_equals_sign_leaves_the_entry_as_shipped() {
+    let mut home = Home::new("menu equals");
+    home.extra = vec![("CARGO_HOME", home.path("a=b").display().to_string())];
+    let text = home.run(&["install"]);
+    assert!(text.contains("runs crabrandr-gui by name"), "{text}");
+    assert_eq!(home.read(DESKTOP), shipped("desktop/crabrandr.desktop"));
+}
+
+#[test]
+fn install_says_what_dmenu_run_needs_only_when_the_programs_are_not_on_path() {
+    let mut home = Home::new("on path");
+    let bin = home.path(".cargo/bin").display().to_string();
+    home.write(".profile", "mine\n");
+    home.write(".bashrc", "mine\n");
+    let text = home.run(&["install"]);
+    for part in [
+        format!("{bin} is not on PATH"),
+        "dmenu_run and rofi -show run".to_owned(),
+        "before i3 starts".to_owned(),
+        "not only in the shell's rc file".to_owned(),
+    ] {
+        assert!(text.contains(&part), "{part}: {text}");
+    }
+    assert_eq!(home.read(".profile"), "mine\n");
+    assert_eq!(home.read(".bashrc"), "mine\n");
+
+    let tools = home.scratch.join("path").display().to_string();
+    for entry in [bin.clone(), format!("{bin}/")] {
+        home.extra = vec![("PATH", format!("{tools}:{entry}"))];
+        let text = home.run(&["install"]);
+        assert!(!text.contains("is not on PATH"), "{entry}: {text}");
+    }
 }
 
 #[test]

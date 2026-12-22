@@ -850,6 +850,14 @@ README). It never overwrites or removes a file the user made or changed.
   one the environment names. A directory cargo could not empty stays recorded.
 - **R-INST-2** While `crabrandr.service` is still active after `uninstall` (a package's unit,
   which is not stopped), the script does not advise killing `crabrandr` processes.
+- **R-INST-3** The installed desktop file names the installed `crabrandr-gui` by its full path
+  in `Exec` and `TryExec`, escaped as the Desktop Entry specification says; the shipped file is
+  not changed. A path with a `=` cannot be the program of `Exec`: the entry then stays as
+  shipped, and the script says so. An entry of an earlier install that was not changed is
+  replaced by `install` and removed by `uninstall`.
+- **R-INST-4** When the programs' directory is not on the `PATH` the script runs with,
+  `install` says that launchers which list the programs on `PATH` need it, set for the session
+  and not only in a shell's rc file. No shell or session file is edited.
 
 ## 5. Configuration
 
