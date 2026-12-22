@@ -666,8 +666,11 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   the daemon or the engine reports it, and reads the monitors again once it has ended
   (keeping the edits as above after a layout taken back; after a layout kept, saying what
   changed once they are read anew). After a trial that does not leave the layout from before
-  on screen, what was on trial counts as read, not as edits; edits made after it, before the
-  monitors are read back, are kept as above. "Save as new profile…" saves the layout on screen, not
+  on screen, a refused apply whose rollback failed or is unknown included, what was on trial
+  counts as read, not as edits, so that the next Apply does not send it again unasked; edits
+  made after it, before the monitors are read back, are kept as above. What the window says
+  under the canvas scrolls where it is more than a few lines, so that the canvas keeps its
+  room. "Save as new profile…" saves the layout on screen, not
   edits that were not applied, as a new profile for the monitors connected now, under a name
   the user types (R-PROF-9: a setup may have several profiles). The setup's other profiles
   are left as they are, and the new one is recorded as the setup's choice, counted once, as
@@ -680,7 +683,9 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
 - **R-TRAY-1** Tray icon with menu: the name of the setup's preferred profile (shown as
   "Preferred profile", as it is not always the layout on screen), presets, saved profiles for this
-  setup, pause/resume daemon, open editor.
+  setup, pause/resume daemon, open editor. A menu taller than its monitor scrolls, by the
+  wheel and the arrow keys; after a turn of the wheel only the row under the pointer is
+  selected, so that Return never picks a row moved out of sight.
 - **R-TRAY-2** The tray is optional and can be disabled in the config. 0.1 has no
   StatusNotifierItem support: a host that accepts only that shows no icon.
 - **R-TRAY-3** The icon is two monitors side by side, drawn by hand on the pixel grid for

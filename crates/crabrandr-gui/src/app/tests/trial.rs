@@ -423,6 +423,32 @@ fn after_a_refused_apply_that_could_not_roll_back_the_monitors_are_read_again() 
 }
 
 #[test]
+fn a_refused_apply_that_could_not_roll_back_leaves_no_edit_to_send_again() {
+    for rollback in [Rollback::Failed, Rollback::Unknown] {
+        let mut app = loaded();
+        let screen = app.editor().monitors().to_vec();
+        app.update(Message::Setting(Edit::Rotation(Rotation::Left)));
+        assert!(app.editor().has_edits());
+        app.update(Message::Apply);
+        let failure = Failure {
+            message: "gone".to_owned(),
+            detail: Some(ApplyFailure {
+                output: None,
+                step: None,
+                rollback,
+            }),
+            screen: None,
+        };
+        app.update(Message::Trial(Update::Refused(failure)));
+
+        app.update(Message::Reread(app.rereads, Ok(screen.clone())));
+
+        assert!(!app.editor().has_edits(), "{rollback:?}");
+        assert_eq!(app.editor().monitors(), screen, "{rollback:?}");
+    }
+}
+
+#[test]
 fn a_keep_that_fails_on_a_layout_taken_back_leaves_the_edits() {
     for ended in [Ended::TimedOut(Vec::new()), Ended::Reverted(Vec::new())] {
         let mut app = loaded();

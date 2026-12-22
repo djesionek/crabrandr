@@ -55,7 +55,7 @@ use iced::{
     keyboard::{self, Key as Pressed, key::Named},
     system,
     theme::Mode as Appearance,
-    widget::{Column, button, center, column, container, opaque, row, stack, text},
+    widget::{Column, button, center, column, container, opaque, row, scrollable, stack, text},
     window,
 };
 
@@ -563,6 +563,9 @@ impl App {
                     matches!(detail.rollback, Rollback::Failed | Rollback::Unknown)
                 });
                 if unsure {
+                    // What was on trial is no edit: the next apply must not send it
+                    // again unasked.
+                    self.editor.accept();
                     return self.read_back();
                 }
                 if moved {
@@ -998,8 +1001,12 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let notes = self.notes().into_iter().map(|note| text(note).into());
-        let column = if self.scripts.kind().is_some() {
+        let notes: Vec<Element<'_, Message>> = self
+            .notes()
+            .into_iter()
+            .map(|note| text(note).into())
+            .collect();
+        let mut column = if self.scripts.kind().is_some() {
             column![self.scripts.view().map(Message::Scripts)]
         } else if self.listing {
             self.list_view()
@@ -1021,9 +1028,14 @@ impl App {
             } else {
                 column
             }
+        };
+        // Only while there are notes, and no taller than leaves the rest its room: more of
+        // them than that scroll.
+        if !notes.is_empty() {
+            let notes = scrollable(Column::with_children(notes).spacing(8).width(Length::Fill));
+            column = column.push(container(notes).max_height(NOTES));
         }
-        .extend(notes)
-        .spacing(8);
+        let column = column.spacing(8);
         let base = container(column).padding(16).center(Length::Fill);
         let view: Element<'_, Message> = match &self.dialog {
             None => base.into(),
@@ -1213,6 +1225,9 @@ const STILL_SCRIPT: [&str; 2] = [
     "The import or export has not finished: the display may not answer.",
     "Close the window again to quit now; the file may then be missing or incomplete.",
 ];
+
+/// The most room, in logical pixels, the notes under the canvas take; more of them scroll.
+const NOTES: f32 = 64.0;
 
 /// What the dialog says about the record of a trial that leaves the screen unsure.
 fn record_line(record: trial::Record) -> &'static str {
@@ -1826,6 +1841,25 @@ mod tests {
         assert!(canvas.height > 600.0, "{canvas:?}");
         let note = rows[5].bounds();
         assert!(note.y + note.height <= 768.0 - 32.0, "{note:?}");
+    }
+
+    #[test]
+    fn many_notes_in_a_small_window_scroll_and_leave_the_canvas_its_room() {
+        let small = iced::Size::new(640.0, 480.0);
+        let mut app = started();
+        app.update(Message::Loaded(Ok(vec![monitor("eDP-1", 0)])));
+        app.outcome = (0..30).map(|i| format!("warning {i}")).collect();
+
+        let renderer = renderer();
+        let mut view = app.view();
+        let mut tree = Tree::new(view.as_widget());
+        let limits = Limits::new(iced::Size::ZERO, small);
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let rows = node.children()[1].children()[0].children();
+
+        let (canvas, notes) = (rows[2].bounds(), rows.last().unwrap().bounds());
+        assert!(canvas.height >= 80.0, "{canvas:?}");
+        assert!(notes.y + notes.height <= 480.0 - 16.0, "{notes:?}");
     }
 
     #[test]

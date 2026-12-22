@@ -848,20 +848,17 @@ impl Tray {
             .filter(|&row| menu.entries[row].action.is_some())
     }
 
-    /// Moves the menu by a row, `down` or up; the row then under the pointer, if it is on
-    /// the menu, is the selected one.
+    /// Moves the menu by a row, `down` or up; the row then under the pointer is the selected
+    /// one, else none is, so that Return never picks a row moved out of sight.
     fn scroll(&mut self, down: bool, pointer: Option<(i32, i32)>) -> anyhow::Result<()> {
         let Some(menu) = &mut self.menu else {
             return Ok(());
         };
         menu.scroll = menu.layout.scrolled(menu.scroll, down, menu.size.1);
-        let (width, height) = (menu.size.0 as i32, menu.size.1 as i32);
-        let over = pointer.filter(|&(x, y)| (0..width).contains(&x) && (0..height).contains(&y));
-        if let Some((x, y)) = over {
-            let row = self.row_at(x, y);
-            if let Some(menu) = &mut self.menu {
-                menu.selected = row;
-            }
+        // No row outside the window.
+        let row = pointer.and_then(|(x, y)| self.row_at(x, y));
+        if let Some(menu) = &mut self.menu {
+            menu.selected = row;
         }
         self.draw_menu()
     }
