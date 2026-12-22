@@ -488,7 +488,7 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   one the list was read for applies nothing and says so; the window stays open. Each row has
   its number key, its name (cut where it is too long) and, for a profile or preset, a small
   drawing of the arrangement it results in, in which the internal panel (R-PROF-8) has a fill
-  of its own. The window is as large as its content; errors,
+  of its own, which a larger output at the same place does not hide. The window is as large as its content; errors,
   notices and warnings beyond their room scroll. At most 10 rows are shown, and a longer list
   scrolls with the selection; on a short screen fewer are shown, so that there stays room for
   a message which arrives later, and the scale is lowered only where three rows and that
@@ -594,8 +594,10 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   on screen, not edits that were not applied; replacing the profile's layout is a box to
   tick for each import; an existing file is never overwritten. The window has its own file
   dialog, which starts in `~/.screenlayout`, lists folders and `*.sh` files and takes a
-  typed path. The dialog writes the home directory as `~`, in the folder shown and in what it
-  says was done or failed. Export adds `.sh` to a name without it, and creates `~/.screenlayout` when
+  typed path. The dialog writes the home directory as `~` in the folder shown, and in what it
+  says was done or failed in the path of the script or file asked for (and of its folder).
+  Any other path there is written in full: where a path ends in a message cannot be told, and
+  a folder beside the home directory must not be named as one in it. Export adds `.sh` to a name without it, and creates `~/.screenlayout` when
   writing there. Parser warnings are listed after an import. The window imports regular
   files only, not pipes or devices (the `import` command still reads them). It exports only
   to a path that ends in a file name: one that is `~`, ends in `/`, or whose last part is

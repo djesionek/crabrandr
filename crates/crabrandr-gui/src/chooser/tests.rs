@@ -1119,14 +1119,31 @@ fn a_drawing_fits_its_room_and_shows_both_outputs_of_a_mirror() {
             .collect();
         let tiles = tiles(&drawing, TILES);
         assert_eq!(tiles.len(), 2);
-        for tile in &tiles {
+        for (tile, _) in &tiles {
             assert!(tile.x >= 0.0 && tile.y >= 0.0, "{tile:?}");
             assert!(tile.x + tile.width <= TILES.width, "{tile:?}");
             assert!(tile.y + tile.height <= TILES.height, "{tile:?}");
         }
-        assert_ne!(tiles[0], tiles[1], "{drawing:?}");
+        assert_ne!(tiles[0].0, tiles[1].0, "{drawing:?}");
     }
     assert!(tiles(&[], TILES).is_empty());
+}
+
+#[test]
+fn a_panel_covered_by_a_larger_output_is_painted_after_it() {
+    let drawn = |w, h, internal| Drawn {
+        area: Rect { x: 0, y: 0, w, h },
+        internal,
+    };
+    let panel = drawn(1366, 768, true);
+    let monitor = drawn(1920, 1080, false);
+    for drawing in [[panel, monitor], [monitor, panel]] {
+        let order: Vec<Drawn> = tiles(&drawing, TILES)
+            .into_iter()
+            .map(|(_, drawn)| drawn)
+            .collect();
+        assert_eq!(order, [monitor, panel]);
+    }
 }
 
 #[test]

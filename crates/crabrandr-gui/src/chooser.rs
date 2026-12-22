@@ -696,9 +696,10 @@ struct Tiles<'a> {
 
 /// The outputs of `drawing` in a room of `size`, as large as fits, in the middle. One that
 /// covers the same as another before it, as in a mirror, is drawn a little inside it, so
-/// that both are seen.
-fn tiles(drawing: &[Drawn], size: Size) -> Vec<iced::Rectangle> {
-    let drawing: Vec<Rect> = drawing.iter().map(|drawn| drawn.area).collect();
+/// that both are seen. They come in the order to paint them in, the larger ones first, so
+/// that none hides another which it covers.
+fn tiles(drawn: &[Drawn], size: Size) -> Vec<(iced::Rectangle, Drawn)> {
+    let drawing: Vec<Rect> = drawn.iter().map(|drawn| drawn.area).collect();
     let x = drawing.iter().map(|r| r.x).min().unwrap_or(0);
     let y = drawing.iter().map(|r| r.y).min().unwrap_or(0);
     let across = drawing.iter().map(|r| r.right() - x).max().unwrap_or(1) as f32;
@@ -706,20 +707,24 @@ fn tiles(drawing: &[Drawn], size: Size) -> Vec<iced::Rectangle> {
     let scale = ((size.width - 2.0) / across.max(1.0)).min((size.height - 2.0) / down.max(1.0));
     let left = (size.width - across * scale) / 2.0;
     let top = (size.height - down * scale) / 2.0;
-    drawing
+    let mut tiles: Vec<_> = drawing
         .iter()
         .enumerate()
         .map(|(i, r)| {
             let below = drawing[..i].iter().filter(|other| *other == r).count();
             let inset = 3.5 * below as f32;
-            iced::Rectangle {
+            let tile = iced::Rectangle {
                 x: left + (r.x - x) as f32 * scale + inset,
                 y: top + (r.y - y) as f32 * scale + inset,
                 width: (r.w as f32 * scale - 2.0 * inset).max(1.0),
                 height: (r.h as f32 * scale - 2.0 * inset).max(1.0),
-            }
+            };
+            (tile, drawn[i])
         })
-        .collect()
+        .collect();
+    // Stable, so that of equal ones the inset one stays on top.
+    tiles.sort_by_key(|(_, drawn)| std::cmp::Reverse(drawn.area.w * drawn.area.h));
+    tiles
 }
 
 impl canvas::Program<Message> for Tiles<'_> {
@@ -735,10 +740,7 @@ impl canvas::Program<Message> for Tiles<'_> {
     ) -> Vec<canvas::Geometry> {
         let colors = style::of(theme);
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        for (tile, drawn) in tiles(self.drawing, bounds.size())
-            .into_iter()
-            .zip(self.drawing)
-        {
+        for (tile, drawn) in tiles(self.drawing, bounds.size()) {
             let (fill, line) = colors.tile(self.selected, drawn.internal);
             let path = canvas::Path::rounded_rectangle(tile.position(), tile.size(), 2.0.into());
             frame.fill(&path, fill);

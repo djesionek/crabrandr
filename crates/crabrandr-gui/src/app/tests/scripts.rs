@@ -654,3 +654,36 @@ async fn the_dialogs_write_the_home_directory_as_a_tilde() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn a_folder_beside_the_home_directory_is_not_written_as_a_tilde() {
+    let mut w = Window::new();
+    for name in ["home copy", "home (old)"] {
+        let beside = w.h.dir.path().join(name);
+        fs::create_dir_all(&beside).unwrap();
+        let beside = beside.display().to_string();
+
+        w.open(Kind::Import).await;
+        w.script(Script::Path(format!("{beside}/gone.sh"))).await;
+        w.script(Script::Accept).await;
+        let why = w.app.dialog().unwrap().lines[0].clone();
+        assert!(
+            why.starts_with(&format!("cannot read {beside}/gone.sh: ")),
+            "{why}"
+        );
+        w.send(Message::Dismiss).await;
+
+        w.open(Kind::Export).await;
+        w.script(Script::Path(format!("{beside}/now.sh"))).await;
+        w.script(Script::Accept).await;
+        assert_eq!(w.notes(), [format!("Wrote the script to {beside}/now.sh.")]);
+
+        w.script(Script::Up).await;
+        w.script(Script::Up).await;
+        w.script(Script::Folder(format!("../{name}"))).await;
+        let shown = Shown::of(&w.app, WINDOW);
+        let folder = w.app.scripts().folder_shown();
+        assert!(folder.ends_with(name), "{folder} {:?}", shown.texts());
+        assert!(!folder.starts_with('~'), "{folder}");
+    }
+}
