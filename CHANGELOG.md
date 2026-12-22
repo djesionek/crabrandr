@@ -12,6 +12,9 @@ accepted on real monitors, docks or laptop lids yet** (see "Known open").
 
 ### Added
 
+- The GUI's scale follows `Xft.dpi`, else 1, and never the screen's millimetres; `gui_scale` in
+  `config.toml` and `crabrandr-gui --scale` override it (R-GUI-7, #220).
+
 Layout model and storage (M1)
 
 - Monitor identity from EDID, the setup fingerprint and profiles stored per setup, with a

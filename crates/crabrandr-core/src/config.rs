@@ -38,8 +38,11 @@ pub struct HooksConfig {
 /// `confirm_timeout_s` and `timeout_secs` of a `trial_apply` (R-DMN-7).
 pub const MAX_CONFIRM_TIMEOUT_S: u64 = 180;
 
+/// The smallest and the largest `gui_scale` (R-GUI-7).
+pub const GUI_SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.5..=4.0;
+
 /// The whole configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub debounce_ms: u64,
     pub auto_save: bool,
@@ -49,6 +52,8 @@ pub struct Config {
     pub tray: bool,
     /// Desktop notifications for the daemon's failures (R-Q-6).
     pub notifications: bool,
+    /// Scale factor of the GUI windows and the tray menu; `None` follows `Xft.dpi` (R-GUI-7).
+    pub gui_scale: Option<f64>,
     pub restore: RestoreConfig,
     pub hooks: HooksConfig,
 }
@@ -63,6 +68,7 @@ impl Default for Config {
             confirm_timeout_s: 15,
             tray: true,
             notifications: true,
+            gui_scale: None,
             restore: RestoreConfig {
                 workspaces: true,
                 windows: true,
@@ -116,6 +122,7 @@ impl Config {
         set_confirm_timeout(root, &mut c.confirm_timeout_s)?;
         set_bool(root, "", "tray", &mut c.tray)?;
         set_bool(root, "", "notifications", &mut c.notifications)?;
+        set_gui_scale(root, &mut c.gui_scale)?;
         if let Some(item) = root.get("on_unknown_setup") {
             c.on_unknown_setup = parse_on_unknown(item)?;
         }
@@ -220,6 +227,25 @@ fn set_confirm_timeout(t: &Table, out: &mut u64) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn set_gui_scale(t: &Table, out: &mut Option<f64>) -> Result<(), ConfigError> {
+    if let Some(item) = t.get("gui_scale") {
+        let value = match item {
+            Item::Value(Value::Float(f)) => Some(*f.value()),
+            Item::Value(Value::Integer(i)) => Some(*i.value() as f64),
+            _ => None,
+        };
+        *out = Some(
+            value
+                .filter(|v| GUI_SCALE_RANGE.contains(v))
+                .ok_or_else(|| {
+                    // Keep the numbers in step with `GUI_SCALE_RANGE`.
+                    invalid("", "gui_scale", "a number from 0.5 to 4", item)
+                })?,
+        );
+    }
+    Ok(())
+}
+
 fn set_strings(
     t: &Table,
     prefix: &str,
@@ -263,6 +289,20 @@ fn parse_on_unknown(item: &Item) -> Result<OnUnknownSetup, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_scale_is_unset_by_default_and_read_as_a_number_in_range() {
+        assert_eq!(Config::default().gui_scale, None);
+        assert_eq!(
+            Config::parse("gui_scale = 1.5").unwrap().gui_scale,
+            Some(1.5)
+        );
+        assert_eq!(Config::parse("gui_scale = 2").unwrap().gui_scale, Some(2.0));
+        for bad in ["0", "0.4", "4.5", "-1", "\"2\"", "true", "nan"] {
+            let e = Config::parse(&format!("gui_scale = {bad}")).unwrap_err();
+            assert!(e.to_string().contains("`gui_scale`"), "{bad}: {e}");
+        }
+    }
 
     #[test]
     fn empty_text_gives_spec_defaults() {

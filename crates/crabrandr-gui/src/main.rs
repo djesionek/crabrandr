@@ -4,19 +4,26 @@ use std::{ffi::OsString, process::ExitCode, sync::Arc};
 
 use crabrandr::lid::LogindLidSource;
 use crabrandr_core::{backend::DisplayBackend, lid::LidSource};
-use crabrandr_gui::{app, chooser, session::Session, tray, watch};
+use crabrandr_gui::{app, chooser, scale, session::Session, tray, watch};
 use crabrandr_x11::X11Backend;
 
 fn main() -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let popup = match args.as_slice() {
+    let all: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let (cli_scale, args) = match scale::split_option(&all) {
+        Ok(split) => split,
+        Err(message) => {
+            eprintln!("crabrandr-gui: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let popup = match args {
         [] => false,
         [command] if command == "chooser" => true,
-        [command] if command == "tray" => return run_tray(),
+        [command] if command == "tray" => return run_tray(cli_scale),
         // Started by the editor itself, never by hand: no window (crabrandr_gui::watch).
         [command, rest @ ..] if command == watch::COMMAND => return watch_trial(rest),
         _ => {
-            eprintln!("usage: crabrandr-gui [chooser|tray]");
+            eprintln!("usage: crabrandr-gui [--scale <factor>] [chooser|tray]");
             return ExitCode::from(2);
         }
     };
@@ -29,10 +36,18 @@ fn main() -> ExitCode {
     let session = Session::from_env()
         .map(Arc::new)
         .map_err(|error| format!("{error:#}"));
+    // R-GUI-7: the toolkit's own scale, which can come from RandR's millimetres, is pinned
+    // to 1 and the chosen one is applied on top of it.
+    if let Some(error) = scale::pin_toolkit_scale() {
+        eprintln!("crabrandr-gui: cannot pin the toolkit's scale: {error}");
+    }
+    let config_scale = session.as_ref().ok().and_then(|session| session.gui_scale);
+    let factor = scale::current(cli_scale, config_scale);
+
     let result = if popup {
-        chooser::run(session)
+        chooser::run(session, factor)
     } else {
-        app::run(session)
+        app::run(session, factor)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -44,8 +59,8 @@ fn main() -> ExitCode {
 }
 
 /// The tray icon (R-TRAY-1). No window of its own, so nothing of iced is started.
-fn run_tray() -> ExitCode {
-    match tray::run(Session::from_env()) {
+fn run_tray(scale: Option<f64>) -> ExitCode {
+    match tray::run(Session::from_env(), scale) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("crabrandr-gui: {error:#}");

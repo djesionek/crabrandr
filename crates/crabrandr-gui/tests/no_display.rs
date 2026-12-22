@@ -50,8 +50,24 @@ fn unknown_arguments_are_refused() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            "usage: crabrandr-gui [chooser|tray]\n"
+            "usage: crabrandr-gui [--scale <factor>] [chooser|tray]\n"
         );
+    }
+}
+
+#[test]
+fn a_bad_scale_is_refused_before_anything_else() {
+    for args in [
+        &["--scale", "huge", "chooser"][..],
+        &["--scale=0"],
+        &["--scale"],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_crabrandr-gui"));
+        let output = command.env_clear().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with("crabrandr-gui: "), "{stderr}");
+        assert!(stderr.contains("scale"), "{stderr}");
     }
 }
 

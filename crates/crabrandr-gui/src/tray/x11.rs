@@ -32,6 +32,7 @@ use super::{
     menu::{self, Action, Entry, Rect},
     render::{self, Layout, Renderer},
 };
+use crate::scale;
 use crate::session::Session;
 
 x11rb::atom_manager! {
@@ -100,7 +101,11 @@ struct Tray {
     applying: Option<thread::JoinHandle<()>>,
 }
 
-pub(super) fn run(session: Arc<Session>, programs: Programs) -> anyhow::Result<()> {
+pub(super) fn run(
+    session: Arc<Session>,
+    programs: Programs,
+    scale: Option<f64>,
+) -> anyhow::Result<()> {
     let (x, screen) = x11rb::connect(None).context("cannot connect to the X server")?;
     let x = Arc::new(x);
     let atoms = Atoms::new(&x)?.reply()?;
@@ -138,7 +143,8 @@ pub(super) fn run(session: Arc<Session>, programs: Programs) -> anyhow::Result<(
         return Ok(());
     }
 
-    let renderer = Renderer::new(dpi(&x, root)?).context("no font to draw the menu with")?;
+    let renderer = Renderer::new(menu_dpi(&x, root, scale, session.gui_scale)?)
+        .context("no font to draw the menu with")?;
     let gc = x.generate_id()?;
     x.create_gc(gc, root, &CreateGCAux::new())?;
     // `MANAGER` messages go to the root window. Asked for before the owner is, so that a
@@ -182,8 +188,13 @@ fn intern(x: &RustConnection, name: &str) -> anyhow::Result<u32> {
     Ok(x.intern_atom(false, name.as_bytes())?.reply()?.atom)
 }
 
-/// `Xft.dpi` of the X resources, which desktops set for scaled screens; 96 without it.
-fn dpi(x: &RustConnection, root: Window) -> anyhow::Result<f32> {
+/// The DPI the menu is drawn for: 96 times the scale of R-GUI-7, the same as the windows'.
+fn menu_dpi(
+    x: &RustConnection,
+    root: Window,
+    cli: Option<f64>,
+    config: Option<f64>,
+) -> anyhow::Result<f32> {
     let resources = x
         .get_property(
             false,
@@ -194,10 +205,8 @@ fn dpi(x: &RustConnection, root: Window) -> anyhow::Result<f32> {
             1 << 16,
         )?
         .reply()?;
-    Ok(String::from_utf8_lossy(&resources.value)
-        .lines()
-        .find_map(|line| line.strip_prefix("Xft.dpi:")?.trim().parse().ok())
-        .unwrap_or(96.0))
+    let text = String::from_utf8_lossy(&resources.value);
+    Ok((scale::choose(cli, config, scale::xft_dpi(&text)) * 96.0) as f32)
 }
 
 impl Tray {

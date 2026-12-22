@@ -268,6 +268,7 @@ fn session_in(dir: &Path) -> Session {
             confirm_timeout: Duration::from_secs(180),
             ..Settings::default()
         },
+        gui_scale: None,
         hooks: Config::default().hooks,
         connect: Box::new(|| anyhow::bail!("no display yet")),
         lid: Box::new(|| None),
