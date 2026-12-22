@@ -1213,6 +1213,66 @@ fn a_duplicate_or_rename_after_a_delete_does_not_end_the_hold() {
     }
 }
 
+#[test]
+fn a_save_not_yet_seen_then_a_delete_and_duplicate_do_not_end_the_hold() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = with_a_second_profile(&wm).await;
+        wm.emit(WmEvent::WorkspacesChanged);
+        quiet().await;
+        let store = ProfileStore::new(daemon.dir.path().join("config"));
+        let snapshots = SnapshotStore::new(daemon.dir.path().join("state"));
+        // The daemon hears of none of the three before the next event.
+        choose(&store, &daemon.docked);
+        crabrandr_core::manage::delete_profile(&store, &snapshots, &daemon.docked).unwrap();
+        crabrandr_core::manage::duplicate_profile(&store, &snapshots, "zz-other", "aaa").unwrap();
+        arrange(&wm).await;
+
+        assert_eq!(wm.commands(), []);
+        assert_eq!(daemon.recorded_for("zz-other", "9"), None);
+        assert!(!set_aside(&daemon));
+
+        // A choice made from now on still ends it.
+        choose(&store, "zz-other");
+        arrange(&wm).await;
+        assert_eq!(wm.commands(), []);
+        assert!(set_aside(&daemon));
+    });
+}
+
+#[test]
+fn a_choice_file_that_was_unreadable_for_a_while_counts_no_choice() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = with_a_second_profile(&wm).await;
+        let store = ProfileStore::new(daemon.dir.path().join("config"));
+        let snapshots = SnapshotStore::new(daemon.dir.path().join("state"));
+        let path = daemon.dir.path().join("config/preferred.toml");
+        choose(&store, &daemon.docked);
+        arrange(&wm).await;
+        let readable = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, "[").unwrap();
+        arrange(&wm).await;
+
+        // Readable again, the same count, another name written by hand.
+        let other = readable.replace(&format!("\"{}\"", daemon.docked), "\"zz-other\"");
+        assert_ne!(other, readable);
+        std::fs::write(&path, other).unwrap();
+        crabrandr_core::manage::delete_profile(&store, &snapshots, &daemon.docked).unwrap();
+        // The delete dropped nothing: the file names the successor already.
+        arrange(&wm).await;
+
+        assert_eq!(wm.commands(), []);
+        assert!(!set_aside(&daemon));
+
+        // The count seen before is still known: a choice made now ends the hold.
+        choose(&store, "zz-other");
+        arrange(&wm).await;
+        assert_eq!(wm.commands(), []);
+        assert!(set_aside(&daemon));
+    });
+}
+
 /// A third profile of the docked setup, a copy of `zz-other`.
 fn add_another(store: &ProfileStore) {
     let mut profile = store.profiles().load("zz-other").unwrap().value;

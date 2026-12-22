@@ -126,26 +126,36 @@ pub struct WmConfig {
 struct Restored {
     name: String,
     setup: Fingerprint,
-    /// How often the user had chosen a profile for the setup, as last seen.
-    times_chosen: i64,
+    /// How often the user had chosen a profile for the setup, as last seen; `None` if
+    /// that was never readable.
+    times_chosen: Option<i64>,
     /// The time of the last display change or apply before the restore.
     at: Option<Instant>,
 }
 
 impl Restored {
-    fn of(profile: &ActiveProfile, at: Option<Instant>) -> Self {
+    /// Of `profile`, keeping the count `before` had for its setup when it cannot be read.
+    fn of(profile: &ActiveProfile, at: Option<Instant>, before: Option<&Self>) -> Self {
+        let known = before
+            .filter(|before| before.setup == profile.fingerprint)
+            .and_then(|before| before.times_chosen);
         Self {
             name: profile.name.clone(),
             setup: profile.fingerprint.clone(),
-            times_chosen: profile.times_chosen,
+            times_chosen: profile.times_chosen.or(known),
             at,
         }
     }
 
     /// Whether the user has since chosen `profile`. What a rename or duplicate records is
-    /// not counted.
+    /// not counted, also after a choice of another profile that was never seen.
     fn chosen_since(&self, profile: &ActiveProfile) -> bool {
-        profile.chosen.as_ref() == Some(&profile.name) && profile.times_chosen > self.times_chosen
+        profile.chosen.as_ref() == Some(&profile.name)
+            && self.times_chosen.is_some_and(|seen| {
+                profile
+                    .times_chosen
+                    .is_some_and(|now| now > seen.max(profile.kept_at))
+            })
     }
 }
 
@@ -355,7 +365,7 @@ impl WmLoop {
                 return None;
             }
             if tracking {
-                self.restored = Some(Restored::of(&profile, shown.1));
+                self.restored = Some(Restored::of(&profile, shown.1, self.restored.as_ref()));
             }
         }
         if tracking {
@@ -368,7 +378,7 @@ impl WmLoop {
             {
                 self.link.setup_changed();
             } else {
-                self.restored = Some(Restored::of(&profile, shown.1));
+                self.restored = Some(Restored::of(&profile, shown.1, self.restored.as_ref()));
                 self.dirty = false;
                 return self.record(&profile).await;
             }
@@ -612,7 +622,7 @@ impl WmLoop {
                 .restored
                 .as_ref()
                 .is_some_and(|last| last.name == profile.name && last.setup == profile.fingerprint);
-        self.restored = Some(Restored::of(profile, at));
+        self.restored = Some(Restored::of(profile, at, self.restored.as_ref()));
         let executed = if restarted {
             tracing::debug!(profile = %profile.name, "the window manager restarted");
             Ok(Vec::new())

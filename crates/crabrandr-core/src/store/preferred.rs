@@ -8,14 +8,19 @@
 //!
 //! [times_chosen]
 //! "<fingerprint>" = 3
+//!
+//! [kept_at]
+//! "<fingerprint>" = 3
 //! ```
 //!
 //! `times_chosen` counts the user's choices for a setup, so that a running daemon notices a
-//! choice that changes no name.
+//! choice that changes no name. `kept_at` is that count when crabrandr last
+//! [recorded](ProfileStore::keep_choice) a name of its own accord: the name in `setups` is
+//! the user's choice only if the count has grown since.
 
 use std::{fs, io, path::Path};
 
-use toml_edit::{DocumentMut, Item, TableLike, value};
+use toml_edit::{DocumentMut, Item, TableLike, Value};
 
 use super::{ProfileStore, StoreError, io_error, match_profile, write_atomic};
 use crate::model::{Fingerprint, Profile};
@@ -25,6 +30,7 @@ pub const PREFERRED_FILE: &str = "preferred.toml";
 
 const SETUPS: &str = "setups";
 const TIMES_CHOSEN: &str = "times_chosen";
+const KEPT_AT: &str = "kept_at";
 
 /// What [`ProfileStore::match_setup`] found.
 #[derive(Debug)]
@@ -80,9 +86,17 @@ impl ProfileStore {
     }
 
     /// How often the user has [chosen](Self::choose) a profile for the setup with
-    /// `fingerprint`; 0 also when the file of choices cannot be read.
-    pub fn times_chosen(&self, fingerprint: &Fingerprint) -> i64 {
-        read(&self.root).map_or(0, |doc| times_chosen(&doc, fingerprint))
+    /// `fingerprint`; `None` when the file of choices cannot be read.
+    pub fn times_chosen(&self, fingerprint: &Fingerprint) -> Option<i64> {
+        let doc = read(&self.root).ok()?;
+        Some(count(&doc, TIMES_CHOSEN, fingerprint))
+    }
+
+    /// [`times_chosen`](Self::times_chosen) as it was when a name was last
+    /// [kept](Self::keep_choice) for the setup; 0 if never, or when the file of choices
+    /// cannot be read.
+    pub fn kept_at(&self, fingerprint: &Fingerprint) -> i64 {
+        read(&self.root).map_or(0, |doc| count(&doc, KEPT_AT, fingerprint))
     }
 
     /// Remembers `name` as the profile the user chose for the setup with `fingerprint`,
@@ -91,15 +105,9 @@ impl ProfileStore {
     pub fn choose(&self, fingerprint: &Fingerprint, name: &str) -> Result<(), StoreError> {
         let mut doc = read(&self.root)?;
         chosen(&doc, fingerprint)?;
-        set(&mut doc, fingerprint, name);
-        // Something else under that name is the user's: left alone, and nothing counted.
-        if doc.get(TIMES_CHOSEN).is_none_or(Item::is_table_like) {
-            let times = times_chosen(&doc, fingerprint).saturating_add(1);
-            if doc.get(TIMES_CHOSEN).is_none() {
-                doc[TIMES_CHOSEN] = toml_edit::table();
-            }
-            doc[TIMES_CHOSEN][fingerprint.as_str()] = value(times);
-        }
+        set(&mut doc, SETUPS, fingerprint, name.into());
+        let times = count(&doc, TIMES_CHOSEN, fingerprint).saturating_add(1);
+        set(&mut doc, TIMES_CHOSEN, fingerprint, times.into());
         write(&self.root, &doc)
     }
 
@@ -110,20 +118,38 @@ impl ProfileStore {
         if chosen(&doc, fingerprint)?.as_deref() == Some(name) {
             return Ok(());
         }
-        set(&mut doc, fingerprint, name);
+        set(&mut doc, SETUPS, fingerprint, name.into());
+        let times = count(&doc, TIMES_CHOSEN, fingerprint);
+        if times > 0 {
+            set(&mut doc, KEPT_AT, fingerprint, times.into());
+        }
         write(&self.root, &doc)
     }
 }
 
-fn set(doc: &mut DocumentMut, fingerprint: &Fingerprint, name: &str) {
-    if doc.get(SETUPS).is_none() {
-        doc[SETUPS] = toml_edit::table();
+/// Sets the setup's entry in `table`. Something else than a table under that name is the
+/// user's and left alone.
+fn set(doc: &mut DocumentMut, table: &str, fingerprint: &Fingerprint, new: Value) {
+    if doc.get(table).is_none() {
+        doc[table] = toml_edit::table();
     }
-    doc[SETUPS][fingerprint.as_str()] = value(name);
+    if let Some(table) = doc.get_mut(table).and_then(Item::as_table_like_mut) {
+        put(table, fingerprint.as_str(), new);
+    }
 }
 
-fn times_chosen(doc: &DocumentMut, fingerprint: &Fingerprint) -> i64 {
-    doc.get(TIMES_CHOSEN)
+/// Sets `key` to `new`, keeping the comment on the line of the value it replaces.
+fn put(table: &mut dyn TableLike, key: &str, mut new: Value) {
+    if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
+        *new.decor_mut() = old.decor().clone();
+        *old = new;
+    } else {
+        table.insert(key, Item::Value(new));
+    }
+}
+
+fn count(doc: &DocumentMut, table: &str, fingerprint: &Fingerprint) -> i64 {
+    doc.get(table)
         .and_then(Item::as_table_like)
         .and_then(|table| table.get(fingerprint.as_str()))
         .and_then(Item::as_integer)
@@ -149,9 +175,7 @@ pub(super) fn follow(dir: &Path, from: &str, to: Option<&str>) {
     }
     for key in &keys {
         match to {
-            Some(to) => {
-                setups.insert(key, value(to));
-            }
+            Some(to) => put(setups, key, to.into()),
             None => {
                 setups.remove(key);
             }

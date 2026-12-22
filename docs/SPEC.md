@@ -185,8 +185,11 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   and neither do the daemon's own applies. The choices are kept in
   `$XDG_CONFIG_HOME/crabrandr/preferred.toml`, human-editable, as a `[setups]` table of
   `"<fingerprint>" = "<profile name>"`, beside a `[times_chosen]` count of the choices per
-  setup, which a running daemon reads (R-GUI-4). Renaming a profile through crabrandr moves the
-  choice with it, deleting one drops it. If the preferred profile is gone, unreadable or no
+  setup, which a running daemon reads (R-GUI-4). Where crabrandr records a name itself, as no
+  choice of the user's (a rename or duplicate that would else change the profile used, a layout
+  saved by the daemon), it notes the count it did so at in a `[kept_at]` table: only a count
+  above it makes that name the user's choice. Renaming a profile through crabrandr moves the
+  choice with it, deleting one drops it. A comment on a line crabrandr rewrites is kept. If the preferred profile is gone, unreadable or no
   longer of this setup (also after renaming its file by hand), or the file cannot be read
   (a link to a missing file or an entry that is not a name count as that), the first
   profile of the setup by name is used; `status` warns and the daemon logs it once. That
@@ -578,7 +581,8 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   across an i3 restart or reconnect too; the daemon logs it, and the notes of a delete say
   it. It also ends when the user chooses or saves the profile that took the place: its
   snapshot is then kept aside, what is on screen is recorded, and nothing moves. A rename or
-  duplicate is no such choice. A daemon that already holds recording and may move no windows
+  duplicate is no such choice, also after a choice the daemon had not seen. While the choice
+  file cannot be read the daemon counts nothing, and goes by the count it saw last. A daemon that already holds recording and may move no windows
   (paused, R-DMN-5) leaves the snapshot where it is; the choice takes effect once it may. A
   snapshot kept aside
   is `snapshots/<profile>.toml.aside-<n>` in the state directory; renamed back to

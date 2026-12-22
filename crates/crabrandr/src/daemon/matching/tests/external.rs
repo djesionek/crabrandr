@@ -201,7 +201,7 @@ fn a_layout_changed_by_hand_on_a_setup_without_a_profile_gets_one() {
             store(&dir).choice(&setup).as_deref(),
             Some(profile.as_str())
         );
-        assert_eq!(store(&dir).times_chosen(&setup), 0);
+        assert_eq!(store(&dir).times_chosen(&setup), Some(0));
         // `status` names the new profile.
         assert_eq!(daemon.setup().profile.as_deref(), Some(profile.as_str()));
     });
@@ -309,7 +309,7 @@ fn a_layout_saved_by_the_daemon_counts_no_choice_of_the_users() {
             "{external:?}"
         );
         assert_eq!(store(&dir).choice(&setup).as_deref(), Some("b-chosen"));
-        assert_eq!(store(&dir).times_chosen(&setup), 2);
+        assert_eq!(store(&dir).times_chosen(&setup), Some(2));
     });
 }
 
