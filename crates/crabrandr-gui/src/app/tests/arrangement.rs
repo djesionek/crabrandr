@@ -137,10 +137,32 @@ fn many_messages_scroll_and_leave_the_canvas_its_room() {
         let (canvas, messages) = (shown.part(CANVAS), shown.part(MESSAGES));
         assert!(canvas.height >= 80.0, "{canvas:?} in {size:?}");
         assert!(messages.y >= canvas.y + canvas.height, "{messages:?}");
-        assert!(messages.height <= NOTICES, "{messages:?}");
+        assert!(messages.height <= notices_room(size.height), "{messages:?}");
         assert!(messages.y + messages.height <= shown.part(BOTTOM).y);
         assert!(shown.text("warning 0").height > 15.0);
         assert_eq!(shown.text("warning 29").height, 0.0);
+    }
+}
+
+/// A large window gives the messages more room, up to a quarter of its height, and the
+/// question to answer before keeping is near the top (#234).
+#[test]
+fn a_large_window_shows_more_messages_and_the_question_first() {
+    let mut app = three();
+    begin(&mut app);
+    app.outcome = (0..30).map(|i| warning(format!("warning {i}"))).collect();
+    app.keeping = Some(profiles::Entry::Layout("wall".to_owned()));
+    app.profiles.listed(Ok(profiles::Listing {
+        on_keep: Some("keeping it replaces the profile `desk`".to_owned()),
+        ..profiles::Listing::default()
+    }));
+
+    let large = Shown::of(&app, iced::Size::new(1024.0, 1000.0));
+    assert!(large.part(MESSAGES).height > 2.0 * NOTICES);
+    let small = Shown::of(&app, iced::Size::new(640.0, 400.0));
+    let question = "Before you choose: keeping it replaces the profile `desk`.";
+    for shown in [&large, &small] {
+        assert!(shown.text(question).height > 15.0, "{:?}", shown.texts());
     }
 }
 

@@ -667,8 +667,10 @@ impl App {
                 });
                 if unsure {
                     // What was on trial is no edit: the next apply must not send it
-                    // again unasked.
-                    self.editor.accept();
+                    // again unasked. A saved profile on trial is none of the edits.
+                    if self.keeping.is_none() {
+                        self.editor.accept();
+                    }
                     return self.read_back();
                 }
                 if moved {
@@ -1086,6 +1088,12 @@ impl App {
             messages.push((Tone::Error, why.clone()));
         }
         messages.extend(self.unread.iter().map(|why| (Tone::Error, why.clone())));
+        // Next, so that it is in view when Keep is pressed.
+        if let (Trial::Running { .. }, Some(entry)) = (&self.trial, &self.keeping)
+            && let Some(note) = self.profiles.keep_note(entry)
+        {
+            messages.push(warning(format!("Before you choose: {note}.")));
+        }
         // Both read the monitors: what stopped both is said once.
         if let Some((_, Err(why))) = &self.in_use
             && self.unread.as_ref() != Some(why)
@@ -1110,11 +1118,6 @@ impl App {
         }));
         messages.extend(self.trial_notice.iter().cloned().map(warning));
         messages.extend(self.notice.iter().map(|note| (Tone::Info, note.clone())));
-        if let (Trial::Running { .. }, Some(entry)) = (&self.trial, &self.keeping)
-            && let Some(note) = self.profiles.keep_note(entry)
-        {
-            messages.push(warning(format!("Before you choose: {note}.")));
-        }
         messages.extend(self.outcome.iter().cloned());
         messages.extend(self.editor.messages());
         messages
@@ -1346,7 +1349,7 @@ impl App {
         let most = if compact(size) || (self.saving.is_open() && size.height < 600.0) {
             NOTICES_SMALL
         } else {
-            NOTICES
+            notices_room(size.height)
         };
         let messages = messages.into_iter().map(|(tone, message)| {
             let mark = match tone {
@@ -1523,6 +1526,11 @@ const SIDEBAR_WIDTH: f32 = 248.0;
 /// The most room, in logical pixels, the messages take, also in a window with little of it.
 const NOTICES: f32 = 104.0;
 const NOTICES_SMALL: f32 = 48.0;
+
+/// The most room of the messages in a window with room to spare: a quarter of its height.
+fn notices_room(height: f32) -> f32 {
+    (height / 4.0).max(NOTICES)
+}
 /// The same for "Save as new profile…".
 const QUESTION: f32 = 190.0;
 /// The room around a button's label.

@@ -745,7 +745,8 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   editor back to the layout on screen. It is active only while there are edits, asks nothing
   and is one step itself. It never changes the screen; it reads the monitors again, so that a
   change nobody reported shows too. While a trial is asked for or runs, all three do nothing. A
-  trial that was taken back or refused leaves the edits and the steps as they were. After a
+  trial that was taken back, or refused with the screen unchanged or restored, leaves the edits
+  and the steps as they were. After a
   layout was kept, or whenever the monitors, what they offer or the layout on screen are not
   as last read, the steps start anew: no step brings back an output or a mode that is gone.
   Edits set aside (R-GUI-8) are not touched by any of them.
