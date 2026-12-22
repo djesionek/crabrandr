@@ -48,9 +48,15 @@ use crate::{
     style::{self, Tone},
 };
 
-/// The rows shown at once. The window cannot be resized, so a longer list scrolls with the
-/// selection.
+/// The most rows shown at once. A longer list scrolls with the selection.
 const ROWS: usize = 10;
+
+/// The rows a short screen has to have room for, else the popup is drawn smaller.
+const LEAST_ROWS: usize = 3;
+
+/// The height kept free for messages, which may arrive once the window is open: where the
+/// screen is short of it, fewer rows are shown.
+const MESSAGE_ROOM: f32 = 120.0;
 
 /// The width of the window, in logical pixels.
 const WIDTH: f32 = 420.0;
@@ -472,18 +478,26 @@ impl Chooser {
     /// The rows of the list that are shown; none before there is a list to choose from.
     fn rows(&self) -> impl Iterator<Item = Entry<'_>> {
         let choosing = matches!(self.phase, Phase::Choosing | Phase::Busy);
-        let first = first_row(self.selected.unwrap_or(0), self.items.len());
+        let shown = self.shown_rows();
+        let first = first_row(self.selected.unwrap_or(0), self.items.len(), shown);
         self.items
             .iter()
             .enumerate()
             .skip(first)
-            .take(if choosing { ROWS } else { 0 })
+            .take(if choosing { shown } else { 0 })
             .map(|(index, item)| Entry {
                 number: (index < 9).then_some(index + 1),
                 label: item.label(),
                 selected: Some(index) == self.selected,
                 drawing: self.drawings.get(index).map_or(&[], Vec::as_slice),
             })
+    }
+
+    /// The rows the screen has room for beside [`MESSAGE_ROOM`], between one and [`ROWS`].
+    fn shown_rows(&self) -> usize {
+        let free = self.room - 2.0 * style::PAD - MESSAGE_ROOM;
+        // The cast saturates: an unknown screen has room for any number.
+        ((free / (ROW + style::TIGHT)) as usize).clamp(1, ROWS)
     }
 
     /// What the window shows.
@@ -719,11 +733,11 @@ impl canvas::Program<Message> for Tiles<'_> {
     }
 }
 
-/// The first of the [`ROWS`] rows shown, so that `selected` is among them.
-fn first_row(selected: usize, len: usize) -> usize {
+/// The first of the `shown` rows, so that `selected` is among them.
+fn first_row(selected: usize, len: usize, shown: usize) -> usize {
     selected
-        .saturating_sub(ROWS - 1)
-        .min(len.saturating_sub(ROWS))
+        .saturating_sub(shown - 1)
+        .min(len.saturating_sub(shown))
 }
 
 /// Starts the editor, which is this program without arguments, as a process of its own:
@@ -974,22 +988,22 @@ fn fitted(screen: Option<(u32, u32)>, size: Size, scale: f32) -> f32 {
     screen::fixed(screen, size, scale)
 }
 
-/// The largest the popup gets: a full list with all the room for messages.
-fn largest() -> Size {
-    let rows = ROWS as f32 * (ROW + style::TIGHT);
-    Size::new(WIDTH, 2.0 * style::PAD + rows + MESSAGES)
+/// The height of a popup with `rows` rows and [`MESSAGE_ROOM`] below them.
+fn with_messages(rows: usize) -> Size {
+    let rows = rows as f32 * (ROW + style::TIGHT);
+    Size::new(WIDTH, 2.0 * style::PAD + rows + MESSAGE_ROOM)
 }
 
 /// The scale of a popup that starts as `start`, and `start` held to the room the screen has
-/// for it at that scale.
+/// for it at that scale. The popup gives up rows before the scale does.
 fn fit(screen: Option<(u32, u32)>, mut start: Start, scale: f32) -> (Start, f32) {
-    // Without the list yet, any size may follow.
-    let size = if start.1.is_some() {
-        largest()
+    // Without the list yet, any number of rows may follow.
+    let rows = if start.1.is_some() {
+        LEAST_ROWS
     } else {
-        start.0.size()
+        start.0.items.len().min(LEAST_ROWS)
     };
-    let scale = fitted(screen, size, scale);
+    let scale = fitted(screen, with_messages(rows), scale);
     if let Some(screen) = screen {
         start.0.room = screen::room(screen).1 / scale;
     }

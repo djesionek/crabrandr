@@ -488,8 +488,11 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   one the list was read for applies nothing and says so; the window stays open. Each row has
   its number key, its name (cut where it is too long) and, for a profile or preset, a small
   drawing of the arrangement it results in. The window is as large as its content; errors,
-  notices and warnings beyond their room scroll. It opens once the list has been read, or
-  without it after 200 ms, and is then resized.
+  notices and warnings beyond their room scroll. At most 10 rows are shown, and a longer list
+  scrolls with the selection; on a short screen fewer are shown, so that there stays room for
+  a message which arrives later, and the scale is lowered only where three rows and that
+  room would not fit. It opens once the list has been read, or without it after 200 ms, and
+  is then resized.
 - **R-CHO-3** The chooser opens on `crabrandr chooser` (to be bound to a key in i3), from
   the tray icon, and automatically per R-DMN-2.
 - **R-CHO-4** A layout chosen in the chooser is saved as the profile for the setup

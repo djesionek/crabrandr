@@ -1002,7 +1002,7 @@ fn the_editor_is_started_at_the_scale_of_the_popup() {
 
 #[test]
 fn the_popup_is_not_larger_than_its_screen() {
-    let size = largest();
+    let size = with_messages(ROWS);
     let side = size.height;
     let scale = fitted(Some((1366, 768)), size, 4.0);
     assert!(side * scale <= 768.0, "{scale}");
@@ -1078,8 +1078,8 @@ fn the_window_is_as_large_as_what_it_shows() {
     }
 
     // Never more than the screen has room for.
-    failed.room = 100.0;
-    assert_eq!(height(&failed), 100.0);
+    failed.room = 80.0;
+    assert_eq!(height(&failed), 80.0);
 }
 
 #[test]
@@ -1175,14 +1175,55 @@ async fn a_list_that_takes_long_arrives_in_the_open_window() {
 }
 
 #[test]
-fn the_scale_fits_the_size_the_popup_opens_with() {
-    // Three rows fit a screen a full list would not at this scale.
-    let ((chooser, _), scale) = fit(Some((1366, 768)), (three(), None), 3.0);
-    assert_eq!(scale, 3.0);
+fn the_popup_gives_up_rows_before_its_scale() {
+    // Three rows and the room for messages fit at this scale; a full list does not.
+    let ((chooser, _), scale) = fit(Some((1366, 768)), (full(), None), 2.0);
+    assert_eq!(scale, 2.0);
+    let rows = chooser.rows().count();
+    assert!((LEAST_ROWS..ROWS).contains(&rows), "{rows}");
     assert!(chooser.size().height * scale <= 768.0);
-    assert!(chooser.room.is_finite());
-    // Without the list yet, a full one has to fit.
+    // Where not even they fit, the scale is lowered, with the list read or not.
     let (_, reading) = mpsc::channel();
-    let (_, scale) = fit(Some((1366, 768)), (Chooser::default(), Some(reading)), 3.0);
-    assert!(largest().height * scale <= 768.0, "{scale}");
+    for start in [(full(), None), (Chooser::default(), Some(reading))] {
+        let ((chooser, _), scale) = fit(Some((1366, 768)), start, 4.0);
+        assert!(scale < 4.0);
+        assert!(with_messages(LEAST_ROWS).height * scale <= 768.0, "{scale}");
+        assert!(chooser.size().height * scale <= 768.0);
+    }
+    // A screen of an unknown size takes them all.
+    let ((chooser, _), _) = fit(None, (full(), None), 2.0);
+    assert_eq!(chooser.rows().count(), ROWS);
+}
+
+fn full() -> Chooser {
+    let items: Vec<Item> = (0..14).map(|n| Item::Profile(format!("p{n:02}"))).collect();
+    listed(&items)
+}
+
+/// The height of the room for the messages, laid out as in the window.
+fn message_area(chooser: &Chooser) -> f32 {
+    let renderer = iced::Renderer::new(TEST_FONT, Pixels(16.0));
+    let mut view = chooser.view();
+    let mut tree = Tree::new(view.as_widget());
+    let limits = Limits::new(Size::ZERO, chooser.size());
+    let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let column = &node.children()[1].children()[0];
+    column.children()[chooser.rows().count()].bounds().height
+}
+
+#[test]
+fn an_error_after_opening_has_room_on_a_short_screen() {
+    let error = "the setup changed since the list was read, nothing applied: ".repeat(8);
+    for asked in [1.0, 1.5, 2.0, 3.0, 4.0] {
+        let ((mut chooser, _), scale) = fit(Some((1366, 768)), (full(), None), asked);
+        press(&mut chooser, Key::Up);
+        press(&mut chooser, Key::Enter);
+        chooser.update(Message::Applied(Err(error.clone())));
+        let area = message_area(&chooser);
+        assert!(area >= 100.0, "{area} at {asked}");
+        assert!(chooser.size().height * scale <= 768.0, "at {asked}");
+        assert_in_view(&chooser);
+        // The selection is still among the rows.
+        assert!(chooser.rows().any(|entry| entry.selected), "at {asked}");
+    }
 }
