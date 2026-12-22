@@ -330,8 +330,24 @@ fn ok_response_shapes() {
             json!({"id": 4, "result": {"saved": true}}),
         ),
         (
-            Response::ok(5, &TrialApplyResult { timeout_secs: 15 }),
+            Response::ok(
+                5,
+                &TrialApplyResult {
+                    timeout_secs: 15,
+                    panel_modes: Vec::new(),
+                },
+            ),
             json!({"id": 5, "result": {"timeout_secs": 15}}),
+        ),
+        (
+            Response::ok(
+                5,
+                &TrialApplyResult {
+                    timeout_secs: 15,
+                    panel_modes: vec!["eDP-1: replaced".into()],
+                },
+            ),
+            json!({"id": 5, "result": {"timeout_secs": 15, "panel_modes": ["eDP-1: replaced"]}}),
         ),
         (Response::ok(6, &Empty {}), json!({"id": 6, "result": {}})),
         (
@@ -742,4 +758,15 @@ fn a_client_survives_an_outcome_it_does_not_know() {
         );
     }
     server.join().unwrap();
+}
+
+/// A daemon older than `panel_modes` does not send it, and a result may hold fields this
+/// build does not know (compatibility rules 3 and 4).
+#[test]
+fn a_trial_result_is_read_with_and_without_the_fields_known() {
+    let old: TrialApplyResult = serde_json::from_value(json!({"timeout_secs": 15})).unwrap();
+    assert_eq!(old.panel_modes, Vec::<String>::new());
+    let newer: TrialApplyResult =
+        serde_json::from_value(json!({"timeout_secs": 15, "added_later": 1})).unwrap();
+    assert_eq!(newer.timeout_secs, 15);
 }

@@ -176,6 +176,33 @@ fn keep_confirms_the_trial() {
 }
 
 #[test]
+fn a_confirmation_does_not_say_again_what_the_start_said() {
+    let mut app = loaded();
+    app.update(Message::Apply);
+    app.update(Message::Trial(Update::Started {
+        control: Control::ended(),
+        deadline: Instant::now() + Duration::from_secs(15),
+        timeout_secs: 15,
+        warnings: vec!["eDP-1: replaced".to_owned()],
+    }));
+    let said = |app: &App| {
+        let notes = app.messages();
+        notes
+            .iter()
+            .filter(|(_, note)| note == "eDP-1: replaced")
+            .count()
+    };
+    assert_eq!(said(&app), 1);
+
+    app.update(Message::Ask(Ask::Keep));
+    let warnings = vec!["eDP-1: replaced".to_owned()];
+    app.update(Message::Answered(Ask::Keep, Ok(warnings)));
+    app.update(Message::Trial(Update::Ended(Ended::Confirmed)));
+
+    assert_eq!(said(&app), 1);
+}
+
+#[test]
 fn a_request_that_failed_while_the_trial_runs_can_be_made_again() {
     let mut app = loaded();
     running(&mut app, Instant::now() + Duration::from_secs(15));

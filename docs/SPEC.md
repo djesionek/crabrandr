@@ -114,8 +114,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   offered by the panel at hand (R-PROF-8), its preferred mode is used when a saved profile is
   applied; an unbound layout, a preset or the editor's layout gets no such replacement. The
   profile is not changed, also where it is saved again, and the user is told: a warning of
-  the apply or the confirmed trial, a line in the log, and for the daemon's own apply a
-  desktop notification. In the preferred mode's size
+  the apply, of a trial as it starts and again as it is confirmed, a line in the log, and
+  for the daemon's own apply a desktop notification. In the preferred mode's size
   (after rotation and scale) outputs wholly right of the panel move by the difference in
   width and outputs wholly below it by the difference in height. Which of them move is the
   first of these that neither adds an overlap, nor parts outputs that shared an edge or
@@ -404,12 +404,11 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   takes it back; when no try can (the revert failed with the display there) its layout
   stays. An apply or a revert that has not finished when the wait ends, a hanging display
   or hook say, is abandoned: the daemon logs it and exits. What is left behind: the record
-  of §7 case 11, if the apply had got as far as
-  changing the screen, or a trial was not yet taken back, which the next start or CLI apply
-  takes back; the screen as the
-  apply left it, possibly partly applied; a layout applied but not yet saved stays unsaved;
-  the socket file, which the next daemon replaces; a running hook process, unless the
-  service manager ends it. The lock is let go only by the end of the process.
+  of §7 case 11, if the apply had got as far as changing the screen, or a trial was not
+  yet taken back, which the next start or CLI apply takes back; the screen as the apply
+  left it, possibly partly applied; a layout applied but not yet saved stays unsaved; the
+  socket file, which the next daemon replaces; a running hook process, unless the service
+  manager ends it. The lock is let go only by the end of the process.
 
 ### 4.4 Window manager integration (i3)
 
@@ -451,6 +450,7 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   to be back within 30 s of announcing it, as the same process (the peer of the IPC
   socket): an i3 started anew, say after a failed restart, or one whose process cannot be
   told, is restored as usual, which while paused means not touched and not recorded.
+  A daemon that is not paused then records what that restore leaves, as after any restore.
 - **R-WM-4** Windows are matched by X11 window id: no two live windows share one, and it
   survives an i3 restart. Container ids are not used for matching, since i3 can give the
   container id of a closed window to a new one. If the window with a snapshot window's X11

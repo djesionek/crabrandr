@@ -74,7 +74,7 @@ applied.
 | `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>", "apply_bound_ms": n}` (`apply_bound_ms`: see Applies) |
 | `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool, "revert_pending": true (only while a revert is pending), "revert_failed": string (only after a trial that could not be taken back, until something is applied), "revert_asked": true (only with `revert_pending` or `revert_failed`, when a `revert` asked for it before the deadline)}` |
 | `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | an apply result (below) |
-| `trial_apply` | `{"target": <target>, "timeout_secs": n, "expect": [{"monitor": "<monitor id>", "connector": "..."}, ...]}` (`expect` optional) | `{"timeout_secs": n}`, the timeout the daemon uses: at least 1. `n` above 180 is refused with `invalid_params` |
+| `trial_apply` | `{"target": <target>, "timeout_secs": n, "expect": [{"monitor": "<monitor id>", "connector": "..."}, ...]}` (`expect` optional) | `{"timeout_secs": n}`, the timeout the daemon uses: at least 1. `n` above 180 is refused with `invalid_params`. `panel_modes` (only when there are any): see Applies |
 | `confirm` | `{}` | an apply result |
 | `revert` | `{}` | `{"warnings": [...]}`, `warnings` only when there are any |
 | `pause`, `resume` | `{}` | `{}` |
@@ -136,6 +136,12 @@ client whose wait runs out reports that the daemon may still apply, and does not
 itself. A daemon older than the field, or one with no display to apply to, does not send it;
 a client then estimates the wait as its usual timeout plus twice one share, with the hooks
 of its own configuration.
+
+A `trial_apply` of a saved profile whose internal panel mode is not offered puts the panel's
+preferred mode on trial (SPEC R-PROF-1). Its result then has `panel_modes`, an array of
+strings, one line per replaced mode, to be shown to the user at the start of the trial. The
+`confirm` of that trial repeats them among its `warnings`. A daemon older than the field
+never sends it.
 
 A target of kind `preset` answers `not_implemented`: the daemon does not make presets by name
 yet. `crabrandr preset` makes the layout itself and sends it as a `layout` target. A request that

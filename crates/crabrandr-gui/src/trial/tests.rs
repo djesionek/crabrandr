@@ -9,8 +9,14 @@ use crabrandr::protocol::{
     Call, ErrorBody, ErrorCode, HelloResult, PROTOCOL_VERSION, Request, Response, Target,
 };
 use crabrandr_core::{
-    backend::{ApplyStep, DisplayBackend, fake::Step},
-    model::{ConnectorName, OutputConfig, Position},
+    backend::{
+        ApplyStep, DisplayBackend,
+        fake::{FakeDisplay, Step},
+    },
+    model::{
+        Connection, ConnectorName, Mode as VideoMode, Output, OutputConfig, OutputSettings,
+        Position,
+    },
     store::ProfileStore,
 };
 use iced::futures::StreamExt;
@@ -1079,6 +1085,103 @@ async fn through_the_daemon_the_countdown_is_the_one_it_answered() {
         })]
     );
     assert!(h.display.applied().is_empty());
+}
+
+/// R-PROF-1: what the daemon says of a replaced panel mode is a warning of the start; a
+/// daemon that says nothing, as one older than the field, gives none.
+#[tokio::test]
+async fn through_the_daemon_a_replaced_panel_mode_is_said_as_the_trial_starts() {
+    let h = quiet();
+    let _daemon = Scripted::start(
+        h.session.socket.as_deref().unwrap(),
+        Box::new(|_| {
+            (
+                Ok(json!({"timeout_secs": 15, "panel_modes": ["eDP-1: replaced"]})),
+                Vec::new(),
+            )
+        }),
+    );
+    let mut updates = start_on(&h);
+
+    let (.., warnings) = started(next(&mut updates).await);
+
+    assert_eq!(warnings, ["eDP-1: replaced"]);
+}
+
+#[tokio::test]
+async fn through_an_older_daemon_no_panel_mode_is_said() {
+    let h = quiet();
+    let _daemon = trial_daemon(&h, 15, json!({}));
+    let mut updates = start_on(&h);
+
+    let (.., warnings) = started(next(&mut updates).await);
+
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn in_process_a_replaced_panel_mode_is_said_as_the_trial_starts() {
+    let mut h = quiet();
+    let mode = |width, height| VideoMode {
+        width,
+        height,
+        refresh: None,
+        interlaced: false,
+    };
+    let panel = OutputConfig::Enabled(OutputSettings {
+        mode: mode(1920, 1080).into(),
+        position: Position { x: 0, y: 0 },
+        rotation: Default::default(),
+        reflection: Default::default(),
+        scale: Default::default(),
+        primary: true,
+    });
+    h.display = FakeDisplay::new([Output {
+        connector: ConnectorName::new("eDP-1"),
+        connection: Connection::Connected,
+        modes: vec![mode(1920, 1080)],
+        preferred_mode: Some(mode(1920, 1080)),
+        current: panel,
+        edid: None,
+    }]);
+    let display = h.display.clone();
+    h.session.connect = Box::new(move || Ok(Box::new(display.backend())));
+    // A profile of this setup made on a laptop with a 2560x1440 panel.
+    let engine = Engine::new(
+        &h.session.store_root,
+        &h.session.state_dir,
+        h.session.settings.clone(),
+        Box::new(SystemClock),
+    );
+    let outputs = h.display.backend().query().unwrap();
+    engine.save_current(&outputs, None, Some("desk")).unwrap();
+    let store = ProfileStore::new(&h.session.store_root);
+    let mut stored = store.profiles().load("desk").unwrap();
+    for config in stored.value.layout.outputs.values_mut() {
+        if let OutputConfig::Enabled(settings) = config {
+            settings.mode = mode(2560, 1440).into();
+        }
+    }
+    store.profiles().save(&mut stored).unwrap();
+    let mut session = session_of(&h);
+    let display = h.display.clone();
+    session.connect = Box::new(move || Ok(Box::new(display.backend())));
+    let seen = editor::read(&session).unwrap();
+    let source = LayoutSource::Profile("desk".to_owned());
+    let mut updates = Box::pin(start_source(Arc::new(session), seen, source));
+
+    let (control, _, _, warnings) = started(next(&mut updates).await);
+
+    let [replaced, note] = &warnings[..] else {
+        panic!("{warnings:?}");
+    };
+    assert!(
+        replaced.starts_with("eDP-1: mode 2560x1440") && replaced.ends_with("unchanged"),
+        "{replaced}"
+    );
+    assert_eq!(note, NO_DAEMON_NOTE);
+    assert_eq!(control.revert(), Ok(Vec::new()));
+    ended(next(&mut updates).await);
 }
 
 #[tokio::test]

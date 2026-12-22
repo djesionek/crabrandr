@@ -809,7 +809,15 @@ impl App {
 
     fn answered(&mut self, ask: Ask, answer: Answer) -> Effect {
         match answer {
-            Ok(warnings) => self.outcome.extend(warnings.into_iter().map(warning)),
+            Ok(warnings) => {
+                // A confirmation repeats what the start of the trial already said, such as
+                // a panel mode replaced.
+                for note in warnings.into_iter().map(warning) {
+                    if !self.outcome.contains(&note) {
+                        self.outcome.push(note);
+                    }
+                }
+            }
             // The trial ended before the request arrived: how it ended is said by its end.
             Err(failure)
                 if ask == Ask::TakeBack

@@ -851,6 +851,34 @@ fn another_profile_preferred_over_a_restart_is_restored() {
     });
 }
 
+/// The name of the profile restored last may come to stand for another setup, as when
+/// that setup's profile takes it over after a lid change nobody reported. A restart then
+/// is not the empty restore of the arrangement restored before.
+#[test]
+fn the_same_profile_name_for_another_setup_is_restored_over_a_restart() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        let store = ProfileStore::new(daemon.dir.path().join("config"));
+        let mut other = store.profiles().load(&daemon.closed).unwrap().value;
+        other.name.clone_from(&daemon.docked);
+        store.profiles().delete(&daemon.docked).unwrap();
+        store.profiles().delete(&daemon.closed).unwrap();
+        store.profiles().create(other).unwrap();
+        assert_eq!(recorded_window(&daemon), "2", "the snapshot is kept");
+        daemon.lid_closed.store(true, SeqCst);
+
+        wm.show(&DOCKED, restarted_state(docked_state(), "1"));
+        restart(&wm);
+        quiet().await;
+
+        let commands = wm.commands();
+        assert!(commands.contains(&move_window_back()), "{commands:?}");
+    });
+}
+
 #[test]
 fn a_restart_while_a_restore_is_pending_restores_by_x11_window_id() {
     in_virtual_time(async {

@@ -1694,6 +1694,11 @@ impl Applies {
                     worker.trial_fingerprint = Some(started.fingerprint.to_string());
                     worker.asked_back = false;
                     worker.dropped = None;
+                    let panel_modes = started
+                        .panel_modes
+                        .iter()
+                        .map(|panel| RecordProblem::from(panel).to_string())
+                        .collect();
                     worker.kept = Some(KeptTrial {
                         record: ApplyRecord {
                             kind: RecordKind::Trial,
@@ -1702,7 +1707,11 @@ impl Applies {
                         },
                         deadline: started.deadline,
                     });
-                    Outcome::answer(Response::ok(id, &TrialApplyResult { timeout_secs }))
+                    let result = TrialApplyResult {
+                        timeout_secs,
+                        panel_modes,
+                    };
+                    Outcome::answer(Response::ok(id, &result))
                         .with(Event::TrialStarted { timeout_secs })
                 }
                 Err(error) => failed(id, &error),
