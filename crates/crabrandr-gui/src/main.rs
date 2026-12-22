@@ -4,7 +4,7 @@ use std::{ffi::OsString, process::ExitCode, sync::Arc};
 
 use crabrandr::lid::LogindLidSource;
 use crabrandr_core::{backend::DisplayBackend, lid::LidSource};
-use crabrandr_gui::{app, chooser, scale, session::Session, tray, watch};
+use crabrandr_gui::{app, chooser, scale, screen, session::Session, tray, watch};
 use crabrandr_x11::X11Backend;
 
 fn main() -> ExitCode {
@@ -46,10 +46,11 @@ fn main() -> ExitCode {
     let config_scale = session.as_ref().ok().and_then(|session| session.gui_scale);
     let factor = scale::current(cli_scale, config_scale);
 
+    let screen = screen::opening();
     let result = if popup {
-        chooser::run(session, factor)
+        chooser::run(session, factor, screen)
     } else {
-        app::run(session, factor)
+        app::run(session, factor, screen)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

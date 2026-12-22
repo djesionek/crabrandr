@@ -113,8 +113,9 @@ pub struct Editor {
     read: Vec<Monitor>,
     /// Edits kept across a change of the setup (R-GUI-8), marked on the canvas.
     carried: Vec<MonitorId>,
-    /// Edits of monitors that went away, set aside until the same monitor, offering the
-    /// same, is connected again (R-GUI-8).
+    /// Edits of monitors that went away or offer something else now, set aside until the
+    /// same monitor, offering the same, is connected again (R-GUI-8). At most one entry for
+    /// a monitor and what it offers.
     aside: Vec<Monitor>,
 }
 
@@ -135,6 +136,9 @@ pub struct Followed {
     pub restored: Vec<ConnectorName>,
     /// Outputs connected now whose edits stay set aside, as they do not fit it as it is.
     pub waiting: Vec<ConnectorName>,
+    /// Outputs whose edits set aside earlier are dropped, as the monitor, offering the
+    /// same, was edited anew.
+    pub superseded: Vec<ConnectorName>,
     /// Outputs whose edits are set aside or dropped, and why.
     pub dropped: Vec<(ConnectorName, Dropped)>,
 }
@@ -191,6 +195,7 @@ impl Followed {
         self.setup_changed
             || !self.restored.is_empty()
             || !self.waiting.is_empty()
+            || !self.superseded.is_empty()
             || !self.dropped.is_empty()
     }
 }
@@ -254,6 +259,15 @@ impl Editor {
         self.follow(self.read.clone())
     }
 
+    /// Takes what the editor shows as what was read, so that none of it counts as an edit:
+    /// for after a trial that leaves it on screen, or leaves the screen unknown. The next
+    /// reading ([`Editor::follow`]) then shows the screen.
+    pub fn accept(&mut self) {
+        self.read = self.monitors.clone();
+        self.drag = None;
+        self.carried.clear();
+    }
+
     /// Takes the monitors as read from the display again, keeping the edits not applied
     /// where they still fit (R-GUI-8). A monitor is known by its identity, whichever
     /// connector it is on now:
@@ -262,7 +276,9 @@ impl Editor {
     /// - the edits of a monitor that is gone, or offers other modes or capabilities now, are
     ///   set aside, and come back once it is connected offering what it did, however long
     ///   that takes while the window is open; until then they wait, and are named as
-    ///   waiting whenever the monitor is connected without fitting them;
+    ///   waiting whenever the monitor is connected without fitting them; edits of the same
+    ///   monitor made while it offers something else are held beside them, and newer ones
+    ///   made while it offers the same replace them, which is reported;
     /// - kept edits that would leave no output on are dropped; edits that would come back
     ///   so stay aside.
     ///
@@ -295,28 +311,37 @@ impl Editor {
                         Dropped::Gone
                     };
                     followed.dropped.push((edited.connector.clone(), why));
-                    set_aside.push(edited.monitor.clone());
-                    self.aside.retain(|a| a.monitor != edited.monitor);
+                    if let Some(older) = self.aside.iter().position(|a| fits(a, edited))
+                        && self.aside.remove(older).config != edited.config
+                    {
+                        followed.superseded.push(edited.connector.clone());
+                    }
+                    set_aside.push(edited.clone());
                     self.aside.push(edited.clone());
                 }
             }
         }
         let mut restored = Vec::new();
         let mut waiting = Vec::new();
+        // Set aside under what the monitor offers now, and edited anew under it: the newer
+        // edits win, if they are kept.
+        let mut replaced = Vec::new();
         self.aside.retain(|set| {
-            if set_aside.contains(&set.monitor) {
+            if set_aside.iter().any(|new| fits(new, set)) {
                 return true;
             }
             let Some(m) = next.iter_mut().find(|m| m.monitor == set.monitor) else {
                 return true;
             };
-            if kept.contains(&m.monitor) {
-                // Edited again since it came back: those edits are the newer ones.
-                return false;
-            }
             if !fits(m, set) {
-                waiting.push(m.connector.clone());
+                if !waiting.contains(&m.connector) {
+                    waiting.push(m.connector.clone());
+                }
                 return true;
+            }
+            if kept.contains(&m.monitor) {
+                replaced.push(set.clone());
+                return false;
             }
             if m.config != set.config {
                 m.config = set.config;
@@ -341,6 +366,22 @@ impl Editor {
             followed.kept.clear();
             kept.clear();
             restored.clear();
+            for set in replaced.drain(..) {
+                waiting.extend(
+                    next.iter()
+                        .filter(|m| m.monitor == set.monitor && !waiting.contains(&m.connector))
+                        .map(|m| m.connector.clone())
+                        .collect::<Vec<_>>(),
+                );
+                self.aside.push(set);
+            }
+        }
+        for set in replaced {
+            if let Some(m) = next.iter().find(|m| m.monitor == set.monitor)
+                && m.config != set.config
+            {
+                followed.superseded.push(m.connector.clone());
+            }
         }
         followed.restored = restored
             .iter()

@@ -191,10 +191,10 @@ fn a_change_during_a_trial_leaves_the_trial_and_its_layout_alone() {
 
 #[test]
 fn after_a_trial_during_which_the_monitors_changed_they_are_read_again() {
-    for (ended, expected) in [
-        (Ended::Reverted(Vec::new()), "reread"),
-        (Ended::TimedOut(Vec::new()), "reread"),
-        (Ended::Confirmed, "reload"),
+    for ended in [
+        Ended::Reverted(Vec::new()),
+        Ended::TimedOut(Vec::new()),
+        Ended::Confirmed,
     ] {
         let mut app = docked();
         app.update(Message::Apply);
@@ -208,10 +208,7 @@ fn after_a_trial_during_which_the_monitors_changed_they_are_read_again() {
 
         let effect = app.update(Message::Trial(Update::Ended(ended.clone())));
 
-        match expected {
-            "reread" => assert!(matches!(effect, Effect::Reread(_)), "{ended:?}: {effect:?}"),
-            _ => assert!(matches!(effect, Effect::Reload), "{ended:?}: {effect:?}"),
-        }
+        assert!(matches!(effect, Effect::Reread(_)), "{ended:?}: {effect:?}");
         // Without a change, a layout taken back leaves the edits as they are.
         let mut app = docked();
         app.update(Message::Apply);
@@ -411,8 +408,8 @@ fn edits_set_aside_survive_a_layout_kept_meanwhile() {
         warnings: Vec::new(),
     }));
     let effect = app.update(Message::Trial(Update::Ended(Ended::Confirmed)));
-    assert!(matches!(effect, Effect::Reload), "{effect:?}");
-    app.update(Message::Loaded(Ok(undocked())));
+    assert!(matches!(effect, Effect::Reread(_)), "{effect:?}");
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
     assert_eq!(app.editor().aside().count(), 1);
 
     app.update(Message::Reread(
@@ -495,7 +492,7 @@ fn a_trial_kept_while_the_monitors_changed_says_the_change_after_it() {
 
     app.update(Message::Trial(Update::Ended(Ended::Confirmed)));
     assert!(!said(&app, "during the trial"), "{:?}", app.notes());
-    app.update(Message::Loaded(Ok(undocked())));
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
 
     assert!(
         said(&app, "The connected monitors changed (gone: DP-1)"),
@@ -557,4 +554,144 @@ fn closing_waits_for_a_save_under_way() {
     ]))));
 
     assert!(matches!(effect, Effect::Exit), "{effect:?}");
+}
+
+/// DP-1 as it comes back with fewer modes than before.
+fn fewer_modes() -> Vec<Monitor> {
+    let mut dp = monitor("DP-1", 1920);
+    dp.modes[0].height = 1200;
+    vec![monitor("eDP-1", 0), dp]
+}
+
+/// Edited, gone, back offering something else: the window says the edits stay set aside,
+/// and says which are the older ones once the output is edited again.
+#[test]
+fn edits_that_do_not_fit_the_monitor_are_said_to_stay_set_aside() {
+    let mut app = docked();
+    turn(&mut app, 1);
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
+
+    app.update(Message::Reread(app.rereads, Ok(fewer_modes())));
+    assert!(
+        said(
+            &app,
+            "Your edits of DP-1 stay set aside: they do not fit the monitor"
+        ),
+        "{:?}",
+        app.notes()
+    );
+
+    app.update(Message::Setting(Edit::Select(1)));
+    app.update(Message::Setting(Edit::Rotation(Rotation::Inverted)));
+    app.update(Message::Reread(app.rereads, Ok(fewer_modes())));
+    assert!(
+        said(&app, "Your earlier edits of DP-1 stay set aside"),
+        "{:?}",
+        app.notes()
+    );
+    assert!(!said(&app, "Your edits of DP-1 stay"), "{:?}", app.notes());
+    assert_eq!(app.editor().aside().count(), 1);
+}
+
+#[test]
+fn edits_replaced_by_newer_ones_are_said_to_be_dropped() {
+    let lines = change_notice(&Followed {
+        superseded: vec![ConnectorName::new("DP-1")],
+        ..Followed::default()
+    });
+    assert_eq!(
+        lines,
+        [
+            "Your earlier edits of DP-1, set aside, are dropped: those you made since take \
+             their place."
+        ]
+    );
+}
+
+/// The reading asked for at the start arrives after a later one: it is older and changes
+/// nothing, not even by failing.
+#[test]
+fn the_first_reading_asked_for_does_not_replace_a_newer_one() {
+    let mut app = started();
+    app.update(Message::Follow(follow::Event::Changed));
+    app.update(Message::Reread(app.rereads, Ok(undocked())));
+
+    app.update(Message::Loaded(Ok(vec![
+        monitor("eDP-1", 0),
+        monitor("DP-1", 1920),
+    ])));
+    assert_eq!(app.editor().monitors(), undocked());
+    app.update(Message::Loaded(Err("too late".to_owned())));
+    assert!(!said(&app, "too late"), "{:?}", app.notes());
+}
+
+/// While a later reading is still on its way, the first one is the only one there is.
+#[test]
+fn the_first_reading_counts_while_a_later_one_is_on_its_way() {
+    let mut app = started();
+    app.update(Message::Follow(follow::Event::Changed));
+
+    app.update(Message::Loaded(Ok(undocked())));
+    assert_eq!(app.editor().monitors(), undocked());
+
+    app.update(Message::Reread(app.rereads, Err("gone".to_owned())));
+    assert_eq!(app.editor().monitors(), undocked());
+}
+
+fn keep(app: &mut App) -> u64 {
+    on_trial(app);
+    match app.update(Message::Trial(Update::Ended(Ended::Confirmed))) {
+        Effect::Reread(number) => number,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// After Keep the monitors are read back; a change reported meanwhile asks again, and the
+/// older answer, arriving late, replaces nothing.
+#[test]
+fn a_reading_after_keep_that_arrives_late_does_not_replace_a_newer_one() {
+    let mut app = docked();
+    let back = keep(&mut app);
+    let Effect::Reread(change) = app.update(Message::Follow(follow::Event::Changed)) else {
+        panic!("not read again");
+    };
+    app.update(Message::Reread(change, Ok(undocked())));
+
+    app.update(Message::Reread(
+        back,
+        Ok(vec![monitor("eDP-1", 0), monitor("DP-1", 1920)]),
+    ));
+
+    assert_eq!(app.editor().monitors(), undocked());
+}
+
+/// What was kept is no edit, even when the monitor it was made for is gone by the time the
+/// screen is read back.
+#[test]
+fn a_kept_layout_is_no_edit_when_the_screen_is_read_back() {
+    let mut app = docked();
+    turn(&mut app, 1);
+    let number = keep(&mut app);
+
+    app.update(Message::Reread(number, Ok(undocked())));
+
+    assert_eq!(app.editor().aside().count(), 0);
+    assert!(!said(&app, "Your edits"), "{:?}", app.notes());
+}
+
+/// An edit made after Keep and before the screen is read back is not dropped by that.
+#[test]
+fn an_edit_made_before_the_screen_is_read_back_after_keep_is_kept() {
+    let mut app = docked();
+    let number = keep(&mut app);
+    turn(&mut app, 1);
+
+    app.update(Message::Reread(
+        number,
+        Ok(vec![monitor("eDP-1", 0), monitor("DP-1", 1920)]),
+    ));
+
+    let config = app.editor().monitors()[1].config;
+    assert_eq!(config.settings().unwrap().rotation, Rotation::Left);
+    assert!(app.editor().has_edits());
 }

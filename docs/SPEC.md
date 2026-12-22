@@ -571,7 +571,13 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   so that the two scales never multiply) so that it does not multiply with this one. Only
   `Xft.dpi` is read, the last line of it winning; a scale that a desktop sets only through
   XSETTINGS is not followed (winit would have), and gives 1 (reading XSETTINGS is a possible
-  follow-up). At the largest scale, 4, a window can exceed a small screen: a known limit.
+  follow-up). No window is larger than the screen it opens on: the monitor of the focused
+  window (i3 opens new windows on its output), else the one under the pointer, else the
+  first, less 8 pixels across and 48 down for the window manager's frame. The editor, 1024
+  by 768 logical pixels where there is room, becomes smaller, down to 640 by 480; only
+  where even that does not fit at the chosen scale is its scale lowered. The chooser, of a
+  fixed size, is drawn at a lower scale. The tray menu scrolls (R-TRAY-1). A monitor that
+  cannot be read leaves size and scale as asked.
   The chooser's editor gets the chooser's scale. The
   daemon starts the chooser and the tray without options. A chooser started with `--scale`
   starts the editor with the same.
@@ -624,7 +630,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   dock coming or going, is one change, reported once 300 ms pass without another (at most
   2 s after the first). Each time the events are subscribed to, at the start too, the
   monitors are read again, as a change may have been missed. Only the reading asked for last
-  counts; one that arrives before the window's first reading is taken as that. After a
+  counts; one that arrives before the window's first reading is taken as that, and the first
+  reading, should it arrive after a later one, replaces nothing. After a
   reading the window says under the canvas, without a dialog, which monitors are gone, new or
   offer other modes, and what became of the edits. When the events cannot be had it says so
   and subscribes again every 5 s. A layout made for other monitors is never applied: every
@@ -645,8 +652,10 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
     connected again offering what it did, on any connector and however late its modes
     arrive, while the window is open. A layout applied meanwhile does not drop them (it
     did not touch that monitor). While the monitor is connected and does not fit them, the
-    window says they stay set aside. Nothing set aside is dropped without a word: only
-    closing the window drops it;
+    window says they stay set aside. Edits of that monitor made meanwhile, under what it
+    offers then, are held beside them. Nothing set aside is dropped without a word: only
+    closing the window drops it, or newer edits of the same monitor offering the same
+    replacing it, which is said;
   - kept edits that would leave no output on are dropped, which is said even when the
     setup itself did not change; edits that would come back so stay set aside.
   Only kept or returned edits move the layout: should it then no longer start at 0,0, it is
@@ -656,7 +665,9 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   the trial began, says nothing of it once the trial has ended, says how it ended only as
   the daemon or the engine reports it, and reads the monitors again once it has ended
   (keeping the edits as above after a layout taken back; after a layout kept, saying what
-  changed once they are read anew). "Save as new profile…" saves the layout on screen, not
+  changed once they are read anew). After a trial that does not leave the layout from before
+  on screen, what was on trial counts as read, not as edits; edits made after it, before the
+  monitors are read back, are kept as above. "Save as new profile…" saves the layout on screen, not
   edits that were not applied, as a new profile for the monitors connected now, under a name
   the user types (R-PROF-9: a setup may have several profiles). The setup's other profiles
   are left as they are, and the new one is recorded as the setup's choice, counted once, as
@@ -667,8 +678,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
 ### 4.7 Tray
 
-- **R-TRAY-1** Tray icon with menu: the name of the setup's profile (the one the setup
-  prefers, which is not always the layout on screen), presets, saved profiles for this
+- **R-TRAY-1** Tray icon with menu: the name of the setup's preferred profile (shown as
+  "Preferred profile", as it is not always the layout on screen), presets, saved profiles for this
   setup, pause/resume daemon, open editor.
 - **R-TRAY-2** The tray is optional and can be disabled in the config. 0.1 has no
   StatusNotifierItem support: a host that accepts only that shows no icon.
@@ -696,8 +707,10 @@ The icon is a process of its own, `crabrandr-gui tray`, which the daemon starts 
 `tray = false`; it can also be started by hand, one per screen, and works without the daemon
 (pause/resume is then greyed out). A right click opens the menu and a left click the chooser
 (R-CHO-3). The menu lists at most 12 saved profiles and says how many more there are, so
-that it stays shorter than a monitor; the chooser lists them all. Picking a preset or profile
-does what picking it in the chooser does. A failure or warning is shown as a popup at the
+that it stays short; the chooser lists them all. Picking a preset or profile
+does what picking it in the chooser does. A menu taller than the monitor, as at a large
+scale, is as high as the monitor and scrolls, by the wheel and with the arrow keys, with an
+arrow at the edge where it goes on. A failure or warning is shown as a popup at the
 icon. Without a tray the icon waits for one. Under the systemd unit the icon ends with the
 daemon's service; started any other way it is not tied to the daemon, so it outlives it, and
 `tray = false` with a restart of the daemon does not remove one that runs: end it by hand.

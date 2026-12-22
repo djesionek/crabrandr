@@ -18,8 +18,9 @@ mod x11;
 use std::{
     ffi::OsString,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::Arc,
+    thread::{self, JoinHandle},
 };
 
 use anyhow::Context;
@@ -114,8 +115,23 @@ pub struct Programs {
     program: PathBuf,
     /// The command it is started through ([`crabrandr::chooser::scope_wrapper`]).
     wrapper: Vec<OsString>,
-    editor: Option<Child>,
-    chooser: Option<Child>,
+    editor: Option<Started>,
+    chooser: Option<Started>,
+}
+
+/// A program that was started. A thread waits for it, so that it is reaped as soon as it
+/// ends and not left a zombie until something is opened again.
+#[derive(Debug)]
+struct Started {
+    #[cfg(test)]
+    pid: u32,
+    reaper: JoinHandle<()>,
+}
+
+impl Started {
+    fn runs(&self) -> bool {
+        !self.reaper.is_finished()
+    }
 }
 
 impl Programs {
@@ -128,25 +144,13 @@ impl Programs {
         }
     }
 
-    /// Starts `what`, unless the one started before still runs. A program that has ended
-    /// is reaped here, whichever of the two is asked for, so that none stays a zombie
-    /// until its own next start.
+    /// Starts `what`, unless the one started before still runs.
     pub fn open(&mut self, what: Program) -> Result<(), String> {
-        for child in [&mut self.editor, &mut self.chooser] {
-            if child
-                .as_mut()
-                .is_some_and(|running| !matches!(running.try_wait(), Ok(None)))
-            {
-                *child = None;
-            }
-        }
         let (child, args, name) = match what {
             Program::Editor => (&mut self.editor, &[][..], "editor"),
             Program::Chooser => (&mut self.chooser, &["chooser"][..], "chooser"),
         };
-        if let Some(running) = child
-            && matches!(running.try_wait(), Ok(None))
-        {
+        if child.as_ref().is_some_and(Started::runs) {
             return Ok(());
         }
         let mut command = match self.wrapper.split_first() {
@@ -157,12 +161,19 @@ impl Programs {
                 command
             }
         };
-        let started = command
+        let mut started = command
             .args(args)
             .stdin(Stdio::null())
             .spawn()
             .map_err(|error| format!("cannot start the {name}: {error}"))?;
-        *child = Some(started);
+        *child = Some(Started {
+            #[cfg(test)]
+            pid: started.id(),
+            reaper: thread::spawn(move || {
+                // Fails only if it was waited for already, and nobody else does.
+                let _ = started.wait();
+            }),
+        });
         Ok(())
     }
 }

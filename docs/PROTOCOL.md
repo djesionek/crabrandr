@@ -61,6 +61,12 @@ b}`. The daemon picks the highest version in both ranges and returns it as `vers
 ranges do not meet, the error is `unsupported_version` with `data` `{"min": x, "max": y}`,
 the range the daemon speaks. Both are 1 today.
 
+**After an upgrade, restart the daemon** (`systemctl --user restart crabrandr`, or stop it
+and start it again). The daemon keeps running the old program until then, while the editor
+and the CLI are already the new ones. A daemon older than a new param refuses it: one from
+before `expect` answers the editor's `trial_apply` with `invalid_params`, and nothing is
+applied.
+
 ## Methods
 
 | Method | Params | Result |

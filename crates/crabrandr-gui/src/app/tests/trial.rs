@@ -317,7 +317,7 @@ fn a_window_closing_while_keeping_hears_whether_the_layout_was_saved() {
             if kept {
                 assert!(matches!(effect, Effect::Exit), "{effect:?}");
             } else {
-                assert!(matches!(effect, Effect::Reload), "{effect:?}");
+                assert!(matches!(effect, Effect::Reread(_)), "{effect:?}");
                 let dialog = app.dialog().unwrap();
                 assert_eq!(dialog.title, "Not kept");
                 assert_eq!(dialog.lines, ["the profile was not saved"]);
@@ -417,7 +417,7 @@ fn after_a_refused_apply_that_could_not_roll_back_the_monitors_are_read_again() 
             screen: None,
         };
         let effect = app.update(Message::Trial(Update::Refused(failure)));
-        assert_eq!(matches!(effect, Effect::Reload), reads, "{rollback:?}");
+        assert_eq!(matches!(effect, Effect::Reread(_)), reads, "{rollback:?}");
         assert_eq!(app.dialog().unwrap().title, "Apply failed");
     }
 }
@@ -529,7 +529,7 @@ fn a_window_asked_to_close_stays_when_the_trial_was_not_surely_kept_or_taken_bac
 
         let effect = app.update(Message::Trial(Update::Ended(ended.clone())));
 
-        assert!(matches!(effect, Effect::Reload), "{ended:?}: {effect:?}");
+        assert!(matches!(effect, Effect::Reread(_)), "{ended:?}: {effect:?}");
         let dialog = app.dialog().expect("a dialog");
         let title = match ended {
             Ended::Unknown => "Trial ended",
@@ -611,7 +611,7 @@ fn after(ended: Ended) -> (Vec<String>, Option<Dialog>, bool, App) {
     let effect = app.update(Message::Trial(Update::Ended(ended)));
     assert!(matches!(app.trial(), Trial::None));
     let reload = match effect {
-        Effect::Reload => true,
+        Effect::Reread(_) => true,
         Effect::Nothing => false,
         other => panic!("{other:?}"),
     };
@@ -904,7 +904,8 @@ async fn escape_or_closing_puts_the_layout_before_back_through_the_program() {
         if let OutputConfig::Enabled(settings) = &mut moved[0].config {
             settings.position.x = 100;
         }
-        let _ = program.update(&mut app, Message::Loaded(Ok(moved)));
+        let asked = app.rereads;
+        let _ = program.update(&mut app, Message::Reread(asked, Ok(moved)));
 
         let mut trial = into_stream(program.update(&mut app, Message::Apply)).unwrap();
         let Some(Action::Output(message)) = trial.next().await else {
@@ -953,7 +954,8 @@ async fn keep_through_the_program_keeps_the_layout() {
     if let OutputConfig::Enabled(settings) = &mut moved[0].config {
         settings.position.x = 100;
     }
-    let _ = program.update(&mut app, Message::Loaded(Ok(moved)));
+    let asked = app.rereads;
+    let _ = program.update(&mut app, Message::Reread(asked, Ok(moved)));
     let mut trial = into_stream(program.update(&mut app, Message::Apply)).unwrap();
     let Some(Action::Output(message)) = trial.next().await else {
         panic!("no message");

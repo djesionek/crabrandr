@@ -98,6 +98,10 @@ struct Menu {
     layout: Layout,
     selected: Option<usize>,
     listing: Listing,
+    /// The window's width and height, at most the monitor's.
+    size: (u32, u32),
+    /// How far down the menu the window starts.
+    scroll: u32,
 }
 
 struct Tray {
@@ -568,7 +572,11 @@ impl Tray {
         };
         let pixmap = self
             .renderer
-            .menu(&menu.entries, &menu.layout, menu.selected);
+            .menu(&menu.entries, &menu.layout, menu.selected)
+            .and_then(|whole| {
+                let (width, height) = menu.size;
+                self.renderer.visible(&whole, width, height, menu.scroll)
+            });
         match pixmap {
             Some(pixmap) => {
                 let setup = self.x.setup();
@@ -736,8 +744,9 @@ impl Tray {
             return Ok(());
         };
         let layout = self.renderer.layout(&entries);
-        let (width, height) = (layout.width as i32, layout.height as i32);
         let monitor = menu::monitor_of(icon, &self.monitors()?).context("no monitor")?;
+        let size = layout.window(monitor.width, monitor.height);
+        let (width, height) = (i32::try_from(size.0)?, i32::try_from(size.1)?);
         let (left, top) = menu::place(icon, width, height, monitor);
         let window = self.x.generate_id()?;
         let black = self.x.setup().roots[self.screen].black_pixel;
@@ -776,6 +785,8 @@ impl Tray {
             layout,
             selected: None,
             listing,
+            size,
+            scroll: 0,
         });
         // Without the pointer a click elsewhere could not close it: then there is no menu.
         if !self.grab(window)? {
@@ -832,10 +843,27 @@ impl Tray {
 
     fn row_at(&self, x: i32, y: i32) -> Option<usize> {
         let menu = self.menu.as_ref()?;
-        let inside = (0..menu.layout.width as i32).contains(&x);
         menu.layout
-            .row_at(y)
-            .filter(|&row| inside && menu.entries[row].action.is_some())
+            .row_in_window((x, y), menu.size, menu.scroll)
+            .filter(|&row| menu.entries[row].action.is_some())
+    }
+
+    /// Moves the menu by a row, `down` or up; the row then under the pointer, if it is on
+    /// the menu, is the selected one.
+    fn scroll(&mut self, down: bool, pointer: Option<(i32, i32)>) -> anyhow::Result<()> {
+        let Some(menu) = &mut self.menu else {
+            return Ok(());
+        };
+        menu.scroll = menu.layout.scrolled(menu.scroll, down, menu.size.1);
+        let (width, height) = (menu.size.0 as i32, menu.size.1 as i32);
+        let over = pointer.filter(|&(x, y)| (0..width).contains(&x) && (0..height).contains(&y));
+        if let Some((x, y)) = over {
+            let row = self.row_at(x, y);
+            if let Some(menu) = &mut self.menu {
+                menu.selected = row;
+            }
+        }
+        self.draw_menu()
     }
 
     fn select(&mut self, row: Option<usize>) -> anyhow::Result<()> {
@@ -848,20 +876,34 @@ impl Tray {
         }
     }
 
-    fn pressed_in_menu(&mut self, event: ButtonPressEvent) -> anyhow::Result<()> {
-        // The wheel does nothing.
-        if event.detail > 3 {
+    /// Selects `row` and moves the menu so that it is seen.
+    fn reveal(&mut self, row: usize) -> anyhow::Result<()> {
+        let Some(menu) = &mut self.menu else {
             return Ok(());
-        }
+        };
+        menu.selected = Some(row);
+        menu.scroll = menu
+            .layout
+            .reveal(&menu.entries, row, menu.scroll, menu.size.1);
+        self.draw_menu()
+    }
+
+    fn pressed_in_menu(&mut self, event: ButtonPressEvent) -> anyhow::Result<()> {
         let (x, y) = (i32::from(event.event_x), i32::from(event.event_y));
+        match event.detail {
+            1..=3 => {}
+            // The wheel, which moves a menu taller than the monitor.
+            4 | 5 => return self.scroll(event.detail == 5, Some((x, y))),
+            _ => return Ok(()),
+        }
         let Some(menu) = &self.menu else {
             return Ok(());
         };
         let size = Rect {
             x: 0,
             y: 0,
-            width: menu.layout.width as i32,
-            height: menu.layout.height as i32,
+            width: menu.size.0 as i32,
+            height: menu.size.1 as i32,
         };
         // A menu with nothing to pick is a message: any click dismisses it.
         if !size.contains(x, y) || menu.entries.iter().all(|e| e.action.is_none()) {
@@ -881,8 +923,11 @@ impl Tray {
         match mapping.keysyms.first().copied() {
             Some(ESCAPE) => self.close_menu(),
             Some(key @ (UP | DOWN)) => {
-                let row = menu::step(&menu.entries, menu.selected, key == DOWN);
-                self.select(row)
+                match menu::step(&menu.entries, menu.selected, key == DOWN) {
+                    Some(row) => self.reveal(row),
+                    // A message: the keys move it.
+                    None => self.scroll(key == DOWN, None),
+                }
             }
             Some(RETURN | KEYPAD_ENTER | SPACE) => match menu.selected {
                 Some(row) => self.activate(row),

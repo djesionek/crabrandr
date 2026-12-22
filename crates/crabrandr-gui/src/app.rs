@@ -62,7 +62,7 @@ use iced::{
 use crate::{
     chooser::{blocking, detached},
     editor::{self, Dropped, Edit, Editor, Followed, Input, Monitor},
-    follow, profiles, repaint, saving, scripts,
+    follow, profiles, repaint, saving, screen, scripts,
     session::{Mode, Session},
     trial::{self, Answer, Control, Ended, Failure, Update},
 };
@@ -89,7 +89,8 @@ pub enum Message {
     Probed(Result<Mode, String>),
     /// The system's light or dark preference, at the start and on every change.
     AppearanceChanged(Appearance),
-    /// The connected monitors, read at the start and after a trial.
+    /// The connected monitors, read at the start. Every later reading is a
+    /// [`Message::Reread`].
     Loaded(Result<Vec<Monitor>, String>),
     /// The pointer on the canvas.
     Canvas(Input),
@@ -152,12 +153,10 @@ pub enum Effect {
     List,
     /// Change the saved profiles.
     Change(profiles::Change),
-    /// Read the monitors and the profile list again.
-    ReloadAll,
+    /// [`Effect::Reread`] and the profile list.
+    ReloadAll(u64),
     /// Keep or take back the trial.
     Ask(Ask, Arc<Control>),
-    /// Read the monitors again.
-    Reload,
     /// Read the monitors again, keeping the edits where they fit (R-GUI-8); the number
     /// goes back with the answer.
     Reread(u64),
@@ -239,10 +238,8 @@ pub struct App {
     /// The monitors changed while a trial was asked for or ran: they are read again once
     /// it has ended.
     moved_in_trial: bool,
-    /// The monitors changed during a trial that was kept: what changed is said once they
-    /// are read anew.
-    tell_after_load: bool,
-    /// The monitors were read once: before that, a re-read is the first reading.
+    /// The monitors were read once: before that, a re-read is the first reading, and
+    /// after it the reading made at the start comes too late to count.
     loaded: bool,
     /// The number of the last [`Effect::Reread`] asked for.
     rereads: u64,
@@ -285,7 +282,6 @@ impl App {
             notice: Vec::new(),
             trial_notice: Vec::new(),
             moved_in_trial: false,
-            tell_after_load: false,
             loaded: false,
             rereads: 0,
             saving: saving::Panel::default(),
@@ -297,6 +293,8 @@ impl App {
             Message::Probed(Ok(mode)) => self.connection = Connection::Ready(mode),
             Message::Probed(Err(error)) => self.connection = Connection::Failed(error),
             Message::AppearanceChanged(appearance) => self.appearance = appearance,
+            // A reading asked for later has arrived already: this one is older.
+            Message::Loaded(_) if self.loaded => {}
             Message::Loaded(Ok(monitors)) => self.loaded(monitors),
             Message::Loaded(Err(error)) => self.unread = Some(error),
             // The layout on trial is what the editor shows: it stays as it is.
@@ -369,34 +367,32 @@ impl App {
         Effect::Nothing
     }
 
+    /// Asks for the monitors to be read again after a trial, and for the profile list if
+    /// it is shown: a kept trial may have saved a profile or changed which one is used.
+    fn read_back(&mut self) -> Effect {
+        match self.reread_effect() {
+            Effect::Reread(number) if self.listing => Effect::ReloadAll(number),
+            effect => effect,
+        }
+    }
+
     /// Asks for the monitors to be read again.
     fn reread_effect(&mut self) -> Effect {
         self.rereads += 1;
         Effect::Reread(self.rereads)
     }
 
-    /// The monitors read anew, after a trial or at the start: edits not applied are
-    /// dropped, those set aside kept (R-GUI-8).
+    /// The first reading of the monitors.
     fn loaded(&mut self, monitors: Vec<Monitor>) {
         self.unread = None;
-        let before = self.loaded.then(|| self.editor.monitors().to_vec());
         self.loaded = true;
-        let mut followed = self.editor.load(monitors);
-        if std::mem::take(&mut self.tell_after_load)
-            && let Some(before) = before
-        {
-            let between = Followed::between(&before, self.editor.monitors());
-            followed.setup_changed = between.setup_changed;
-            followed.came = between.came;
-            followed.went = between.went;
-            followed.changed = between.changed;
-        }
+        let followed = self.editor.load(monitors);
         if followed.is_news() {
             self.after_change(&followed);
         }
     }
 
-    /// The monitors read again after the display changed (R-GUI-8).
+    /// The monitors read again, after the display changed or after a trial (R-GUI-8).
     fn reread(&mut self, monitors: Vec<Monitor>) -> Effect {
         self.unread = None;
         if !self.loaded {
@@ -567,11 +563,7 @@ impl App {
                     matches!(detail.rollback, Rollback::Failed | Rollback::Unknown)
                 });
                 if unsure {
-                    return if self.listing {
-                        Effect::ReloadAll
-                    } else {
-                        Effect::Reload
-                    };
+                    return self.read_back();
                 }
                 if moved {
                     return self.reread_effect();
@@ -624,6 +616,10 @@ impl App {
                     self.keep_open();
                 }
                 let reload = self.ended(ended);
+                if reload {
+                    // What the trial showed is no longer an edit, whenever it is read.
+                    self.editor.accept();
+                }
                 let moved = std::mem::take(&mut self.moved_in_trial);
                 if self.closing && keeping {
                     self.keep_unanswered = Some(reload);
@@ -635,13 +631,7 @@ impl App {
                     return Effect::Nothing;
                 }
                 if !self.closing && reload {
-                    self.tell_after_load = moved;
-                    // A kept trial may have saved a profile or changed which one is used.
-                    return if self.listing {
-                        Effect::ReloadAll
-                    } else {
-                        Effect::Reload
-                    };
+                    return self.read_back();
                 }
                 // Taken back while the monitors changed: the edits are kept where they fit.
                 if !self.closing && moved {
@@ -804,10 +794,8 @@ impl App {
             Effect::Exit
         } else if !reload {
             Effect::Nothing
-        } else if self.listing {
-            Effect::ReloadAll
         } else {
-            Effect::Reload
+            self.read_back()
         }
     }
 
@@ -1136,11 +1124,27 @@ fn change_notice(followed: &Followed) -> Vec<String> {
             names(&followed.restored)
         ));
     }
-    if !followed.waiting.is_empty() {
+    // Beside edits of the same output that are kept or back, those waiting are older ones.
+    let (older, waiting): (Vec<_>, Vec<_>) = followed
+        .waiting
+        .iter()
+        .cloned()
+        .partition(|c| followed.kept.contains(c) || followed.restored.contains(c));
+    for (whose, outputs) in [("Your", waiting), ("Your earlier", older)] {
+        if !outputs.is_empty() {
+            lines.push(format!(
+                "{whose} edits of {} stay set aside: they do not fit the monitor as it is \
+                 connected now. They come back once it offers what it did, while this window is \
+                 open.",
+                names(&outputs)
+            ));
+        }
+    }
+    if !followed.superseded.is_empty() {
         lines.push(format!(
-            "Your edits of {} stay set aside: they do not fit the monitor as it is connected \
-             now. They come back once it offers what it did, while this window is open.",
-            names(&followed.waiting)
+            "Your earlier edits of {}, set aside, are dropped: those you made since take their \
+             place.",
+            names(&followed.superseded)
         ));
     }
     let dropped = |why: Dropped| -> Vec<ConnectorName> {
@@ -1315,12 +1319,6 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
             ),
             Err(error) => Task::done(Message::Saved(Err(error.clone()))),
         },
-        Effect::Reload => match session {
-            Ok(session) => {
-                Task::perform(blocking(Arc::clone(session), editor::read), Message::Loaded)
-            }
-            Err(_) => Task::none(),
-        },
         Effect::StartSaved { seen, entry } => match session {
             Ok(session) => Task::run(
                 trial::start_source(Arc::clone(session), seen, entry.source()),
@@ -1349,8 +1347,8 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
             ),
             Err(error) => Task::done(Message::Changed(Err(error.clone()))),
         },
-        Effect::ReloadAll => Task::batch([
-            perform(Effect::Reload, session),
+        Effect::ReloadAll(number) => Task::batch([
+            perform(Effect::Reread(number), session),
             perform(Effect::List, session),
         ]),
     }
@@ -1399,9 +1397,25 @@ fn scaled(
     application(session).scale_factor(move |_| scale)
 }
 
-/// Opens the window, drawn at `scale`, and runs until it is closed.
-pub fn run(session: Result<Arc<Session>, String>, scale: f64) -> iced::Result {
-    scaled(session, scale as f32).run()
+/// The window and the scale it is drawn at on `screen`, which it is not larger than.
+fn fitted(screen: Option<(u32, u32)>, scale: f32) -> (window::Settings, f32) {
+    let (size, scale) = screen::editor(screen, scale);
+    let settings = window::Settings {
+        size,
+        ..window_settings()
+    };
+    (settings, scale)
+}
+
+/// Opens the window, drawn at `scale` or as much of it as `screen` (the size in pixels of
+/// the monitor it opens on) has room for, and runs until it is closed.
+pub fn run(
+    session: Result<Arc<Session>, String>,
+    scale: f64,
+    screen: Option<(u32, u32)>,
+) -> iced::Result {
+    let (window, scale) = fitted(screen, scale as f32);
+    scaled(session, scale).window(window).run()
 }
 
 #[cfg(test)]
@@ -1475,6 +1489,17 @@ mod tests {
             Program::scale_factor(&program, &app, window::Id::unique()),
             1.5
         );
+    }
+
+    #[test]
+    fn the_main_window_is_not_larger_than_its_screen() {
+        let (window, scale) = fitted(Some((1366, 768)), 2.0);
+        assert!(window.size.width * scale <= 1366.0, "{window:?} {scale}");
+        assert!(window.size.height * scale <= 768.0, "{window:?} {scale}");
+        // Still a window whose closing is asked about.
+        assert!(!window.exit_on_close_request);
+        let (window, scale) = fitted(None, 2.0);
+        assert_eq!((window.size, scale), (iced::Size::new(1024.0, 768.0), 2.0));
     }
 
     #[tokio::test]

@@ -20,7 +20,8 @@ const LINE: (u8, u8, u8) = (0x55, 0x55, 0x55);
 const FOREGROUND: (u8, u8, u8) = (0xee, 0xee, 0xee);
 const DIM: (u8, u8, u8) = (0x99, 0x99, 0x99);
 
-/// Where the rows of a menu are.
+/// Where the rows of a menu are. A menu taller than the monitor has a window as high as the
+/// monitor, which shows the menu from `scroll` pixels down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub width: u32,
@@ -36,6 +37,66 @@ impl Layout {
         self.rows
             .iter()
             .position(|&(top, bottom)| (top..bottom).contains(&y))
+    }
+
+    /// The width and height of the menu's window on a monitor of this size.
+    pub fn window(&self, monitor_width: i32, monitor_height: i32) -> (u32, u32) {
+        let fit = |menu: u32, monitor: i32| menu.min(u32::try_from(monitor).unwrap_or(0).max(1));
+        (
+            fit(self.width, monitor_width),
+            fit(self.height, monitor_height),
+        )
+    }
+
+    /// The row at `x`, `y` of a window of this size showing the menu from `scroll`.
+    pub fn row_in_window(
+        &self,
+        (x, y): (i32, i32),
+        (width, height): (u32, u32),
+        scroll: u32,
+    ) -> Option<usize> {
+        let inside = |v: i32, size: u32| u32::try_from(v).is_ok_and(|v| v < size);
+        if !inside(x, width) || !inside(y, height) {
+            return None;
+        }
+        self.row_at(y.saturating_add_unsigned(scroll))
+    }
+
+    /// `scroll` moved by one row, `down` or up, in a window `height` pixels high.
+    pub fn scrolled(&self, scroll: u32, down: bool, height: u32) -> u32 {
+        let row = self.rows.first().map_or(0, |&(top, bottom)| bottom - top);
+        let moved = if down {
+            scroll.saturating_add(row)
+        } else {
+            scroll.saturating_sub(row)
+        };
+        moved.min(self.height.saturating_sub(height))
+    }
+
+    /// The scroll nearest to `scroll` that shows `row` of `entries` whole, with a row to
+    /// spare on each side. The first and the last row that can be picked take the menu to
+    /// its end, so that the rows only read beyond them are shown too.
+    pub fn reveal(&self, entries: &[Entry], row: usize, scroll: u32, height: u32) -> u32 {
+        let most = self.height.saturating_sub(height);
+        let Some(&(top, bottom)) = self.rows.get(row) else {
+            return scroll.min(most);
+        };
+        let picks = |e: &Entry| e.action.is_some();
+        let (from, to) = if entries.iter().position(picks) == Some(row) {
+            (0, bottom)
+        } else if entries.iter().rposition(picks) == Some(row) {
+            (top, self.height)
+        } else {
+            let spare = bottom - top;
+            (top.saturating_sub(spare), bottom + spare)
+        };
+        // The row itself before its surroundings, should the window hold less than both.
+        scroll
+            .max(to.saturating_sub(height))
+            .min(from)
+            .max(bottom.saturating_sub(height))
+            .min(top)
+            .min(most)
     }
 }
 
@@ -162,6 +223,53 @@ impl Renderer {
         fill(&mut pixmap, width - 1.0, 0.0, 1.0, height, LINE);
         Some(pixmap)
     }
+}
+
+impl Renderer {
+    /// What a window of `width` by `height` shows of `menu` from `scroll`, with an arrow at
+    /// the right edge wherever the menu goes on.
+    pub fn visible(&self, menu: &Pixmap, width: u32, height: u32, scroll: u32) -> Option<Pixmap> {
+        let (width, height) = (width.min(menu.width()), height.min(menu.height()));
+        let scroll = scroll.min(menu.height() - height);
+        let mut shown = Pixmap::new(width, height)?;
+        let (from, to) = (menu.pixels(), shown.pixels_mut());
+        for (y, line) in to.chunks_mut(width as usize).enumerate() {
+            let start = (scroll as usize + y) * menu.width() as usize;
+            line.copy_from_slice(&from[start..start + width as usize]);
+        }
+        let (wide, high) = (self.px(8.0) as f32, self.px(5.0) as f32);
+        let left = width as f32 - wide - self.px(2.0) as f32;
+        if scroll > 0 {
+            let base = self.px(2.0) as f32 + high;
+            arrow(&mut shown, left, wide, base, base - high);
+        }
+        if scroll + height < menu.height() {
+            let base = height as f32 - self.px(2.0) as f32 - high;
+            arrow(&mut shown, left, wide, base, base + high);
+        }
+        Some(shown)
+    }
+}
+
+/// A triangle `wide` pixels across from `left`, its base at `base` and its point at `tip`.
+fn arrow(pixmap: &mut Pixmap, left: f32, wide: f32, base: f32, tip: f32) {
+    let mut path = PathBuilder::new();
+    path.move_to(left, base);
+    path.line_to(left + wide, base);
+    path.line_to(left + wide / 2.0, tip);
+    path.close();
+    let Some(path) = path.finish() else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(opaque(FOREGROUND));
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
 }
 
 /// The pixels as the server takes them for a 24 bit deep window with 32 bits a pixel.
