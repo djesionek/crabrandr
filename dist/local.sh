@@ -436,8 +436,8 @@ add_block() {
         print_lines
         return 0
     fi
-    if [ ! -f "$cfg" ]; then
-        say "left $cfg alone: not a regular file"
+    if [ ! -f "$cfg" ] || [ ! -r "$cfg" ]; then
+        say "left $cfg alone: not a readable regular file"
         print_lines
         return 0
     fi
@@ -508,6 +508,145 @@ remove_block() { # config
     fi
     if starts_outside_block "$cfg"; then
         say "$cfg still starts crabrandr in a line of your own"
+    fi
+}
+
+# Prints the lines of an i3 config that set up monitors, as "run", and its include lines, as
+# "include": kind, a tab, then file:line: text. i3 reads it the same way: `set` variables are
+# replaced, a line ending in a backslash goes on in the next one, a comment line does not.
+# A command is looked at where the shell would find a program, so a mere mention of xrandr
+# does not count. Only reads.
+monitor_lines() { # config
+    FILE=$1 LC_ALL=C awk '
+        # Whether the words of one simple command run a program that sets up monitors.
+        function runs(argv, n,    i, word, base, shell) {
+            for (i = 1; i <= n; i++) {
+                word = argv[i]
+                if (word ~ /^[A-Za-z_][A-Za-z_0-9]*=/) continue
+                if (word ~ /^-/) {
+                    if (shell && word ~ /^-[a-z]*c[a-z]*$/) return i < n && line_runs(argv[i + 1])
+                    continue
+                }
+                if (word ~ /^[0-9]+[.0-9]*[smhd]?$/) continue
+                base = word
+                sub(/.*\//, "", base)
+                if (base ~ /^(sh|bash|dash|zsh)$/) { shell = 1; continue }
+                if (base ~ /^([.!{]|source|exec|env|nohup|setsid|nice|ionice|timeout|time|command|if|then|elif|else|while|do)$/)
+                    continue
+                return base == "xrandr" || base == "autorandr" || word ~ /(^|\/)\.screenlayout\/./
+            }
+            return 0
+        }
+        # Whether a shell command line runs one.
+        function line_runs(text,    i, c, quote, word, open, n, argv) {
+            for (i = 1; i <= length(text); i++) {
+                c = substr(text, i, 1)
+                if (quote != "") {
+                    if (c == quote) quote = ""
+                    else if (quote == "\"" && c == "\\" && substr(text, i + 1, 1) ~ /["\\$`]/)
+                        word = word substr(text, ++i, 1)
+                    else word = word c
+                } else if (c == "\"" || c == "\047") { quote = c; open = 1 }
+                else if (c == "\\") { word = word substr(text, ++i, 1); open = 1 }
+                else if (c ~ /[ \t;&|()`]/) {
+                    if (open) argv[++n] = word
+                    word = ""
+                    open = 0
+                    if (c !~ /[ \t]/) {
+                        if (runs(argv, n)) return 1
+                        n = 0
+                    }
+                } else if (c == "#" && !open) break
+                else { word = word c; open = 1 }
+            }
+            if (open) argv[++n] = word
+            return runs(argv, n)
+        }
+        # A command that i3 reads as one quoted string, without the quotes.
+        function unquoted(text,    i, c, out) {
+            if (text !~ /^"/) return text
+            for (i = 2; i <= length(text); i++) {
+                c = substr(text, i, 1)
+                if (c == "\\" && substr(text, i + 1, 1) ~ /["\\]/) c = substr(text, ++i, 1)
+                else if (c == "\"") return substr(text, i + 1) ~ /^[ \t]*$/ ? out : text
+                out = out c
+            }
+            return text
+        }
+        # The text with the variables replaced, the longest name that fits first.
+        function expanded(text,    out, name, best) {
+            out = ""
+            while (text != "") {
+                best = ""
+                if (substr(text, 1, 1) == "$")
+                    for (name in value)
+                        if (length(name) > length(best) &&
+                            tolower(substr(text, 1, length(name))) == name) best = name
+                if (best == "") {
+                    out = out substr(text, 1, 1)
+                    text = substr(text, 2)
+                } else {
+                    out = out value[best]
+                    text = substr(text, length(best) + 1)
+                }
+            }
+            return out
+        }
+        function add(text) {
+            lines[++count] = text
+            number[count] = first
+            if (tolower(text) ~ /^[ \t]*set[ \t]+\$/) {
+                sub(/^[ \t]*[^ \t]+[ \t]+/, "", text)
+                if (match(text, /[ \t]+/))
+                    value[tolower(substr(text, 1, RSTART - 1))] = unquoted(substr(text, RSTART + RLENGTH))
+            }
+        }
+        {
+            sub(/\r$/, "")
+            if (!joining) {
+                first = NR
+                if ($0 ~ /^[ \t]*#/) next
+            }
+            joining = /\\$/
+            if (joining) joined = joined substr($0, 1, length($0) - 1)
+            else { add(joined $0); joined = "" }
+        }
+        END {
+            if (joining) add(joined)
+            for (i = 1; i <= count; i++) {
+                text = lines[i]
+                sub(/^[ \t]+/, "", text)
+                at = ENVIRON["FILE"] ":" number[i] ": " text
+                if (tolower(text) ~ /^include[ \t]/) print "include\t" at
+                if (tolower(text) !~ /^exec(_always)?[ \t]/) continue
+                command = expanded(text)
+                sub(/^[^ \t]+[ \t]+/, "", command)
+                if (tolower(command) ~ /^--no-startup-id[ \t]/) sub(/^[^ \t]+[ \t]+/, "", command)
+                if (line_runs(unquoted(command))) print "run\t" at
+            }
+        }' <"$1"
+}
+
+# Says which lines of the i3 config may undo what crabrandr sets up: not every command that
+# runs xrandr sets something, so what they do is put as a condition. Changes none of them.
+warn_monitor_lines() {
+    cfg=$(i3_config)
+    [ -n "$cfg" ] || return 0
+    if [ ! -f "$cfg" ] || [ ! -r "$cfg" ]; then
+        say "did not check $cfg for lines that set up monitors: it cannot be read"
+        return 0
+    fi
+    monitor_lines "$cfg" >"$work/monitors"
+    if [ -n "$(sed -n '/^run/p' "$work/monitors")" ]; then
+        say "These lines of the i3 config run xrandr, autorandr or a screen layout script:"
+        sed -n 's/^run./    /p' "$work/monitors"
+        say "i3 runs them by itself (exec_always again on every reload). Those that set up" \
+            "outputs then undo the layout or primary output set in crabrandr, and with auto_save" \
+            "the daemon saves theirs as the profile; remove or comment out those."
+    fi
+    if [ -n "$(sed -n '/^include/p' "$work/monitors")" ]; then
+        say "Not checked for such lines: the files that these lines include."
+        sed -n 's/^include./    /p' "$work/monitors"
     fi
 }
 
@@ -617,6 +756,7 @@ do_install() {
         print_lines
     fi
     path_advice
+    warn_monitor_lines
 }
 
 do_uninstall() {

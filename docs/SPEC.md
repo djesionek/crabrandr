@@ -861,6 +861,18 @@ README). It never overwrites or removes a file the user made or changed.
   says that instead. If `crabrandr-gui` on that `PATH` is the installed file (a link to it,
   say), `install` says nothing; if it is another file, it names the one those launchers start.
   No shell or session file is edited.
+- **R-INST-5** `install`, dry runs included, names with file and line number the `exec` and
+  `exec_always` lines of the i3 config that run `xrandr`, `autorandr` or a script in
+  `.screenlayout/`; it changes none of them. A line that only asks (`xrandr --query`) or sets
+  what crabrandr does not manage is named too, so the script says that those of the named
+  lines that set up outputs undo the layout or the primary output, and advises removing only
+  those. Not named: a command run through a wrapper script elsewhere, after `cd` into
+  `.screenlayout/` (`cd ~/.screenlayout && ./desk.sh`), with `env -u VAR` or `exec -a name`,
+  behind a leading redirection (`>/dev/null xrandr`), or inside a quoted substitution
+  (`echo "$(xrandr --auto)"`). The config
+  is the one of `$XDG_CONFIG_HOME/i3/config` and `~/.i3/config` that exists, in that order.
+  Included files are not read: the `include` lines are named as not checked. A config that
+  cannot be read is named as not checked.
 
 ## 5. Configuration
 

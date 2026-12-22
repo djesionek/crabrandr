@@ -1232,3 +1232,170 @@ fn shellcheck_is_clean() {
         Err(error) => panic!("{error}"),
     }
 }
+
+/// Lines that run one of the programs: each must be named.
+const MONITOR_LINES: [&str; 16] = [
+    "exec_always --no-startup-id xrandr --output DP-1 --primary",
+    "exec --no-startup-id autorandr --change",
+    "  exec_always ~/.screenlayout/desk.sh",
+    "exec sh \"$HOME/.screenlayout/my desk.sh\"",
+    "exec_always \"sleep 1 && xrandr --output DP-1 --auto\"",
+    "exec --no-startup-id /usr/bin/xrandr --dpi 96",
+    "exec_always --no-startup-id sh -c 'sleep 2; autorandr -c'",
+    "exec_always --no-startup-id \"bash -lc \\\"xrandr --auto\\\"\"",
+    "Exec_Always XRANDR_X=1 nohup xrandr --auto &",
+    "exec_always (sleep 2; xrandr --auto)",
+    "exec_always $screens --primary",
+    "exec_always $layout",
+    "exec_always . ~/.screenlayout/desk.sh",
+    "exec timeout 5s xrandr --auto",
+    "exec picom; xrandr --auto",
+    "\texec_always\txrandr",
+];
+
+/// Lines that do not: none may be named.
+const OTHER_LINES: [&str; 14] = [
+    "# exec_always xrandr --auto",
+    "   \t# exec --no-startup-id autorandr -c",
+    "exec --no-startup-id xrandr-applet",
+    "exec --no-startup-id notify-send xrandr",
+    "exec notify-send 'layout; xrandr was run'",
+    "exec_always --no-startup-id feh --bg-fill ~/.screenlayout.png",
+    "exec cat ~/.screenlayout/desk.sh",
+    "exec picom # xrandr",
+    "exec picom # ; xrandr",
+    "bindsym $mod+x exec xrandr --auto",
+    "set $screens xrandr --output DP-1",
+    "set $layout ~/.screenlayout/desk.sh",
+    "for_window [class=\"xrandr\"] floating enable",
+    "exec_always --no-startup-id autorandr-launcher",
+];
+
+/// The heading above the named lines.
+const NAMED: &str = "run xrandr, autorandr or a screen layout script:";
+
+fn assert_named(text: &str, config: &Path, number: usize, line: &str) {
+    let named = format!("    {}:{number}: {}\n", config.display(), line.trim_start());
+    assert!(text.contains(&named), "{named:?} not in: {text}");
+}
+
+#[test]
+fn install_names_the_i3_lines_that_set_up_monitors_and_changes_none() {
+    for (name, config) in [("monitors", I3), ("monitors old", ".i3/config")] {
+        let home = Home::new(name);
+        let lines: Vec<&str> = OTHER_LINES.iter().chain(&MONITOR_LINES).copied().collect();
+        // No final newline.
+        home.write(config, &lines.join("\n"));
+        let before = home.snapshot();
+        let dry: [&[&str]; 2] = [&["install", "--dry-run"], &["install", "--i3", "--dry-run"]];
+        for args in dry {
+            let text = home.run(args);
+            assert!(text.contains(NAMED), "{text}");
+            assert_eq!(home.snapshot(), before);
+        }
+        for args in [&["install"][..], &["install", "--i3"]] {
+            let text = home.run(args);
+            assert!(text.contains("every reload"), "{text}");
+            for (index, line) in MONITOR_LINES.iter().enumerate() {
+                let number = OTHER_LINES.len() + index + 1;
+                assert_named(&text, &home.path(config), number, line);
+            }
+            for number in 1..=OTHER_LINES.len() {
+                let at = format!("{}:{number}:", home.path(config).display());
+                assert!(!text.contains(&at), "{at} {text}");
+            }
+            assert!(!text.contains("Not checked"), "{text}");
+            assert!(home.read(config).starts_with(&lines.join("\n")));
+        }
+    }
+}
+
+#[test]
+fn lines_that_change_nothing_are_not_said_to_set_up_monitors() {
+    let home = Home::new("monitor queries");
+    let lines = [
+        "exec xrandr --query | grep primary",
+        "exec xrandr --listmonitors",
+        "exec autorandr --list",
+        "exec command -v xrandr",
+        "exec xrandr --dpi 96",
+    ];
+    home.write(I3, &lines.join("\n"));
+    let text = home.run(&["install"]);
+    assert!(text.contains(NAMED), "{text}");
+    for (index, line) in lines.iter().enumerate() {
+        assert_named(&text, &home.path(I3), index + 1, line);
+    }
+    // What the lines do, and the advice to remove them, hold only for those that set up outputs.
+    assert!(!text.contains("set up monitors"), "{text}");
+    assert!(
+        text.contains("Those that set up outputs then undo"),
+        "{text}"
+    );
+    assert!(text.contains("remove or comment out those."), "{text}");
+    assert!(!text.contains("remove them"), "{text}");
+}
+
+#[test]
+fn a_config_without_such_a_line_gets_no_warning() {
+    for (name, config) in [
+        ("no config", None),
+        ("empty config", Some(String::new())),
+        ("harmless config", Some(OTHER_LINES.join("\n") + "\n")),
+    ] {
+        let home = Home::new(name);
+        if let Some(config) = &config {
+            home.write(I3, config);
+        }
+        for args in [&["install"][..], &["install", "--i3"], &["install", "--i3"]] {
+            let text = home.run(args);
+            assert!(!text.contains(NAMED), "{name}: {text}");
+            assert!(!text.contains("ot check"), "{name}: {text}");
+        }
+    }
+}
+
+#[test]
+fn continued_lines_links_and_includes_are_named_as_i3_reads_them() {
+    let home = Home::new("monitor link");
+    home.write(
+        "dot files/i3",
+        "# not continued \\\nexec_always xrandr --auto\r\n\
+         exec_always --no-startup-id \\\n    autorandr -c\n\
+         include config.d/*.conf\n  include $HOME/`hostname`.conf\n# include other\n",
+    );
+    fs::create_dir_all(home.path(".config/i3")).unwrap();
+    symlink(home.path("dot files/i3"), home.path(I3)).unwrap();
+    // An included file is not read, and a second config that i3 does not read is not either.
+    home.write(".config/i3/config.d/a.conf", "exec xrandr --auto\n");
+    home.write(".i3/config", "exec xrandr --auto\n");
+    let text = home.run(&["install"]);
+    let config = home.path(I3);
+    assert_named(&text, &config, 2, "exec_always xrandr --auto");
+    assert_named(
+        &text,
+        &config,
+        3,
+        "exec_always --no-startup-id     autorandr -c",
+    );
+    assert!(text.contains("Not checked"), "{text}");
+    assert_named(&text, &config, 5, "include config.d/*.conf");
+    assert_named(&text, &config, 6, "include $HOME/`hostname`.conf");
+    for never in [":7:", "a.conf", ".i3/config"] {
+        assert!(!text.contains(never), "{never}: {text}");
+    }
+}
+
+#[test]
+fn a_config_that_cannot_be_read_is_named_as_not_checked() {
+    let home = Home::new("monitor unreadable");
+    home.write(I3, "exec_always xrandr --auto\n");
+    fs::set_permissions(home.path(I3), fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it whatever its mode, but the script refuses to run as root anyway.
+    for args in [&["install"][..], &["install", "--i3"]] {
+        let text = home.run(args);
+        assert!(text.contains("did not check"), "{text}");
+    }
+    fs::set_permissions(home.path(I3), fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(home.read(I3), "exec_always xrandr --auto\n");
+}
