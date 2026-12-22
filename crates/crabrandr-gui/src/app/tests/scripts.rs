@@ -27,9 +27,9 @@ const SCRIPT: &str = "#!/bin/sh\n\
 const PLAIN: &str = "xrandr --output DP-1 --mode 1920x1080 --pos 0x0 --primary\n";
 
 // Where the parts of the dialog lie in the window.
-const ACCEPT: [usize; 3] = [0, 7, 0];
-const EXPORT_ACCEPT: [usize; 3] = [0, 5, 0];
-const REPLACE: [usize; 2] = [0, 6];
+const ACCEPT: [usize; 2] = [7, 0];
+const EXPORT_ACCEPT: [usize; 2] = [5, 0];
+const REPLACE: [usize; 1] = [6];
 
 struct Window {
     h: Harness,
@@ -113,7 +113,15 @@ impl Window {
 
     /// A click in the window, and everything it asks for.
     async fn press(&mut self, path: &[usize]) {
-        let at = bounds_of(&self.app, path).center();
+        self.press_at(bounds_of(&self.app, path).center()).await;
+    }
+
+    async fn press_text(&mut self, label: &str) {
+        let at = Shown::of(&self.app, WINDOW).text(label).center();
+        self.press_at(at).await;
+    }
+
+    async fn press_at(&mut self, at: iced::Point) {
         let button = mouse::Button::Left;
         let mut messages = Vec::new();
         let mut renderer = renderer();
@@ -172,10 +180,10 @@ async fn an_import_from_the_window_shows_the_parser_warnings() {
     w.write("desk.sh", SCRIPT);
 
     // The "Import script…" button, the script in the list, the Import button.
-    w.press(&[4, 2]).await;
+    w.press_text("Import script…").await;
     assert_eq!(w.app.scripts().kind(), Some(Kind::Import));
     assert_eq!(w.app.scripts().folder(), w.folder());
-    w.press(&[0, 3, 0, 0]).await;
+    w.press(&[3, 0, 0]).await;
     assert_eq!(w.app.scripts().path(), "desk.sh");
     w.press(&ACCEPT).await;
 
@@ -190,6 +198,8 @@ async fn an_import_from_the_window_shows_the_parser_warnings() {
     let profiles = w.profiles();
     assert_eq!(profiles.len(), 1, "{profiles:?}");
     assert_eq!(profiles[0].1, 100);
+    // The top bar names it.
+    assert_eq!(w.app.profile_line(), profiles[0].0);
     assert_eq!(
         w.h.display.backend().query().unwrap()[0]
             .current
@@ -266,7 +276,7 @@ async fn an_export_writes_the_screen_as_a_script_arandr_opens() {
     w.app
         .update(Message::Loaded(Ok(vec![monitor("DP-1", 500)])));
 
-    w.press(&[4, 3]).await;
+    w.press_text("Export script…").await;
     assert_eq!(w.app.scripts().kind(), Some(Kind::Export));
     w.script(Script::Path("mine".to_owned())).await;
     w.press(&EXPORT_ACCEPT).await;
@@ -607,7 +617,7 @@ async fn a_long_list_is_cut_and_says_by_how_much() {
     let notes = w.app.scripts().list_notes();
     assert_eq!(notes, ["2 more not shown: type the path."]);
     // After the 500th script comes the note, a line of text lower than a button.
-    let script = bounds_of(&w.app, &[0, 3, 0, 499]);
-    let after = bounds_of(&w.app, &[0, 3, 0, 500]);
+    let script = bounds_of(&w.app, &[3, 0, 499]);
+    let after = bounds_of(&w.app, &[3, 0, 500]);
     assert!(after.height < script.height, "{after:?} {script:?}");
 }

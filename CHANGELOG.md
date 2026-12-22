@@ -19,6 +19,9 @@ is applied.
 
 ### Added
 
+- The editor has a new look: the settings of the selected output in a sidebar, messages in one
+  place, a bar with Apply, or the countdown of a trial, that always stays in view, and the
+  profile in use as the title; in light and dark (SPEC §4.6, #230).
 - The GUI's scale follows `Xft.dpi`, else 1, and never the screen's millimetres; `gui_scale` in
   `config.toml` and `crabrandr-gui --scale` override it (R-GUI-7, #220).
 

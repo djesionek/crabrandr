@@ -144,6 +144,15 @@ pub fn list(session: &Session) -> anyhow::Result<Listing> {
     })
 }
 
+/// The name of the profile the setup connected now uses (R-PROF-9); `None` when it has none.
+pub fn in_use(session: &Session) -> anyhow::Result<Option<String>> {
+    let store = ProfileStore::new(&session.store_root);
+    let profiles = store.profiles().list().context("cannot read profiles")?;
+    let setup = current(session)?.fingerprint.fingerprint;
+    let found = store.match_setup(profiles.items.iter().map(|s| &s.value), &setup);
+    Ok(found.profile.map(|profile| profile.name.clone()))
+}
+
 /// Carries out `change` on the files; the lines are what the user should know although it
 /// was done.
 pub fn change(session: &Session, change: &Change) -> anyhow::Result<Vec<String>> {

@@ -26,7 +26,7 @@ use iced::{
     widget::{Column, button, checkbox, row, text, text_input},
 };
 
-use crate::session::Session;
+use crate::{session::Session, style};
 
 /// What [`save`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +126,9 @@ pub struct Request {
     pub name: String,
     pub replace: Option<String>,
 }
+
+/// The text field, for whoever looks for it by name.
+pub const NAME: &str = "profile name";
 
 /// The question under the editor's buttons.
 #[derive(Debug, Default)]
@@ -227,49 +230,61 @@ impl Panel {
     }
 
     /// The question; `free` as for [`Panel::update`], `edits` whether the editor holds
-    /// edits not applied.
+    /// edits not applied. What came of it ([`Panel::notes`]) is the window's to show.
     pub fn view(&self, free: bool, edits: bool) -> Element<'_, Message> {
         let free = free && !self.working;
-        let mut column = Column::new().spacing(8);
-        if !self.open {
-            return column
-                .extend(self.notes.iter().map(|n| text(n.as_str()).into()))
-                .into();
-        }
-        column = column.push(text(
-            "Save the layout on screen as a new profile for the monitors connected now. Their \
-             other profiles stay as they are; the new one is used for them from now on.",
-        ));
+        let mut column = Column::new().spacing(style::GAP);
+        column = column.push(
+            text(
+                "Save the layout on screen as a new profile for the monitors connected now. \
+                 Their other profiles stay as they are; the new one is used for them from now \
+                 on.",
+            )
+            .size(style::SMALL),
+        );
         if edits {
-            column = column.push(text(
-                "Edits not applied are not part of it: Apply and Keep saves them.",
-            ));
+            column = column.push(
+                text("Edits not applied are not part of it: Apply and Keep saves them.")
+                    .size(style::SMALL)
+                    .style(style::reason),
+            );
         }
         if let Some(profile) = &self.asks {
             column = column
-                .push(text(format!(
-                    "These monitors have a profile called `{profile}` already: replace its \
-                     layout with the one on screen, or choose another name."
-                )))
+                .push(
+                    text(format!(
+                        "These monitors have a profile called `{profile}` already: replace its \
+                         layout with the one on screen, or choose another name."
+                    ))
+                    .size(style::SMALL)
+                    .style(style::reason),
+                )
                 .push(
                     checkbox(self.replace)
                         .label(format!("Replace the layout of `{profile}`"))
+                        .text_size(style::BODY)
                         .on_toggle_maybe(free.then_some(Message::Replace)),
                 );
         }
         let ready = free && !self.name.trim().is_empty() && (self.asks.is_none() || self.replace);
-        column = column.push(
-            row![
-                text_input("name of the profile", &self.name)
-                    .on_input_maybe(free.then_some(Message::Name))
-                    .on_submit_maybe(ready.then_some(Message::Accept)),
-                button("Save").on_press_maybe(ready.then_some(Message::Accept)),
-                button("Cancel").on_press_maybe(free.then_some(Message::Cancel)),
-            ]
-            .spacing(8),
-        );
         column
-            .extend(self.notes.iter().map(|n| text(n.as_str()).into()))
+            .push(
+                row![
+                    text_input("name of the profile", &self.name)
+                        .id(NAME)
+                        .style(style::input)
+                        .size(style::BODY)
+                        .on_input_maybe(free.then_some(Message::Name))
+                        .on_submit_maybe(ready.then_some(Message::Accept)),
+                    button(text("Save").size(style::BODY))
+                        .style(style::secondary)
+                        .on_press_maybe(ready.then_some(Message::Accept)),
+                    button(text("Cancel").size(style::BODY))
+                        .style(style::secondary)
+                        .on_press_maybe(free.then_some(Message::Cancel)),
+                ]
+                .spacing(style::GAP),
+            )
             .into()
     }
 }

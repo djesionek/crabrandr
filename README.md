@@ -17,6 +17,10 @@ scripts around it.
 
 ![The editor with three made-up monitors](docs/images/editor.png)
 
+It follows the system's light or dark preference:
+
+![The same in the dark appearance](docs/images/editor-dark.png)
+
 - [Command line](docs/CLI.md) and the [man pages](dist/man)
 - [Specification](docs/SPEC.md)
 - [Roadmap](docs/ROADMAP.md)

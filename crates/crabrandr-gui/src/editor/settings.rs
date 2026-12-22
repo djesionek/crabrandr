@@ -13,11 +13,12 @@ use crabrandr_core::model::{
     Scale,
 };
 use iced::{
-    Element,
-    widget::{button, checkbox, column, pick_list, row, text},
+    Element, Length,
+    widget::{Column, button, pick_list, row, text, toggler},
 };
 
 use super::{Editor, Input, Monitor, rect};
+use crate::style;
 
 /// The scale factors offered, each for both directions.
 pub(super) const SCALES: [f64; 8] = [0.5, 0.75, 0.8, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -394,86 +395,114 @@ impl Editor {
         }
     }
 
-    /// One button per connected output, the disabled ones too, and the settings of the
-    /// selected one.
-    pub fn panel(&self) -> Element<'_, Edit> {
-        let outputs = row(self.monitors.iter().enumerate().map(|(i, monitor)| {
+    /// One button per connected output, the disabled ones too: the canvas shows no output
+    /// that is off, and of mirrored ones only one can be pressed there.
+    pub fn outputs(&self) -> Element<'_, Edit> {
+        row(self.monitors.iter().enumerate().map(|(i, monitor)| {
             let mut name = monitor.connector.to_string();
             if !monitor.config.is_enabled() {
                 name.push_str(" (off)");
             }
-            let style = if i == self.selected {
-                button::primary
-            } else {
-                button::secondary
-            };
-            button(text(name))
-                .style(style)
+            button(text(name).size(style::SMALL))
+                .padding([3, 10])
+                .style(style::tab(i == self.selected))
                 .on_press(Edit::Select(i))
                 .into()
         }))
-        .spacing(8)
-        .wrap();
-        let Some(monitor) = self.selected() else {
-            return outputs.into();
-        };
+        .spacing(style::GAP)
+        .wrap()
+        .vertical_spacing(style::TIGHT)
+        .into()
+    }
 
-        let enabled = checkbox(monitor.config.is_enabled())
-            .label("Enabled")
-            .on_toggle_maybe(self.can_toggle().then_some(Edit::Enabled));
-        let mut settings = row![enabled].spacing(16).align_y(iced::Center);
-        if let Some(current) = monitor.config.settings() {
-            let resolution = Resolution::of(current.mode);
-            let rates = monitor.rates(resolution);
-            settings = settings
-                .push(list(
-                    "Resolution",
-                    monitor.resolutions(),
-                    resolution,
-                    |r| r.to_string(),
-                    Edit::Resolution,
-                ))
-                .push(list(
-                    "Rate",
-                    rates.clone(),
-                    current.mode.refresh,
-                    move |rate| rate_label(rate, &rates),
-                    Edit::Refresh,
-                ))
-                .push(list(
-                    "Rotation",
-                    monitor.rotations(current),
-                    current.rotation,
-                    rotation_label,
-                    Edit::Rotation,
-                ))
-                .push(list(
-                    "Reflection",
-                    monitor.reflections(current),
-                    current.reflection,
-                    reflection_label,
-                    Edit::Reflection,
-                ))
-                .push(list(
-                    "Scale",
-                    monitor.scales(current),
-                    monitor.shown_scale(current),
-                    scale_label,
-                    Edit::Scale,
-                ))
-                .push(
-                    checkbox(current.primary)
-                        .label("Primary")
-                        .on_toggle(Edit::Primary),
-                );
-        }
-        let mut panel = column![outputs, settings.wrap()].spacing(8);
+    /// The settings of the selected output: its name and whether it is enabled, then one
+    /// row each.
+    pub fn settings(&self) -> Element<'_, Edit> {
+        let mut panel = Column::new().spacing(style::GAP + 2.0);
+        let Some(monitor) = self.selected() else {
+            return panel.into();
+        };
+        panel = panel.push(
+            row![
+                text(monitor.connector.as_str())
+                    .size(style::TITLE)
+                    .font(style::BOLD)
+                    .width(Length::Fill),
+                text("Enabled").size(style::SMALL).style(style::muted),
+                toggler(monitor.config.is_enabled())
+                    .size(SWITCH)
+                    .style(style::switch)
+                    .on_toggle_maybe(self.can_toggle().then_some(Edit::Enabled)),
+            ]
+            .spacing(style::GAP)
+            .align_y(iced::Center),
+        );
         if let Some(reason) = self.toggle_blocked() {
-            panel = panel.push(text(reason));
+            panel = panel.push(text(reason).size(style::SMALL).style(style::reason));
         }
-        panel.into()
+        let Some(current) = monitor.config.settings() else {
+            return panel.into();
+        };
+        let resolution = Resolution::of(current.mode);
+        let rates = monitor.rates(resolution);
+        panel
+            .push(list(
+                "Resolution",
+                monitor.resolutions(),
+                resolution,
+                |r| r.to_string(),
+                Edit::Resolution,
+            ))
+            .push(list(
+                "Rate",
+                rates.clone(),
+                current.mode.refresh,
+                move |rate| rate_label(rate, &rates),
+                Edit::Refresh,
+            ))
+            .push(list(
+                "Rotation",
+                monitor.rotations(current),
+                current.rotation,
+                rotation_label,
+                Edit::Rotation,
+            ))
+            .push(list(
+                "Reflection",
+                monitor.reflections(current),
+                current.reflection,
+                reflection_label,
+                Edit::Reflection,
+            ))
+            .push(list(
+                "Scale",
+                monitor.scales(current),
+                monitor.shown_scale(current),
+                scale_label,
+                Edit::Scale,
+            ))
+            .push(
+                row![
+                    text("Primary output")
+                        .size(style::BODY)
+                        .style(style::muted)
+                        .width(Length::Fill),
+                    toggler(current.primary)
+                        .size(SWITCH)
+                        .style(style::switch)
+                        .on_toggle(Edit::Primary),
+                ]
+                .spacing(style::GAP)
+                .align_y(iced::Center),
+            )
+            .into()
     }
 }
+
+/// The height of a switch.
+const SWITCH: f32 = 20.0;
+/// The room for the names of the settings, so that the lists line up.
+const NAMES: f32 = 80.0;
 
 /// A named drop-down list showing `current`.
 fn list<'a, T: Clone + PartialEq + 'a>(
@@ -490,10 +519,17 @@ fn list<'a, T: Clone + PartialEq + 'a>(
     let selected = choice(current);
     let choices: Vec<Choice<T>> = values.into_iter().map(choice).collect();
     row![
-        text(name),
-        pick_list(choices, Some(selected), move |c: Choice<T>| edit(c.value)),
+        text(name)
+            .size(style::BODY)
+            .style(style::muted)
+            .width(NAMES),
+        pick_list(choices, Some(selected), move |c: Choice<T>| edit(c.value))
+            .text_size(style::BODY)
+            .style(style::list)
+            .menu_style(style::list_menu)
+            .width(Length::Fill),
     ]
-    .spacing(4)
+    .spacing(style::GAP)
     .align_y(iced::Center)
     .into()
 }

@@ -6,11 +6,11 @@
 //! half of a dropdown's vertically centred value. Old pixels stay there until a resize.
 //!
 //! It takes any canvas drawing that is not cached to have changed, whatever it holds. So
-//! [`whole`] puts one the size of the window under the view, which draws nothing that can
+//! [`whole`] puts one that spans the window under the view, which draws nothing that can
 //! be seen, and all of the window is repainted whenever a frame is drawn.
 
 use iced::{
-    Color, Element, Length, Point, Rectangle, Renderer, Theme, mouse,
+    Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse,
     widget::{Stack, canvas},
 };
 
@@ -39,7 +39,14 @@ impl<Message> canvas::Program<Message> for Unseen {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::TRANSPARENT);
+        // What is repainted are the bounds of the drawing: two corners span the window as well
+        // as a fill of all of it, which would be the dearest thing in a frame.
+        let corners = canvas::Path::new(|path| {
+            let dot = Size::new(1.0, 1.0);
+            path.rectangle(Point::ORIGIN, dot);
+            path.rectangle(Point::new(bounds.width - 1.0, bounds.height - 1.0), dot);
+        });
+        frame.fill(&corners, Color::TRANSPARENT);
         vec![frame.into_geometry()]
     }
 }

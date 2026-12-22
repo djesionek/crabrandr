@@ -2,7 +2,7 @@ use crabrandr_core::{
     backend::fake::FakeDisplay,
     model::{Connection, EdidHash, Mode, Output, RequestedMode, Rotation, Scale},
 };
-use iced::{Font, Pixels, widget::canvas::Program as _};
+use iced::{Color, Font, Pixels, widget::canvas::Program as _};
 use iced_core::{
     layout::Limits,
     renderer::{Headless, Style},
@@ -757,3 +757,20 @@ fn overlaps_and_gaps_are_drawn_in_red() {
 mod settings;
 
 mod following;
+
+/// Two lines, or three as with a rotated output or edits kept, from tiny to large.
+#[test]
+fn the_primary_mark_covers_no_line_of_the_label() {
+    for lines in [2, 3] {
+        for height in 10..400 {
+            let area = Rectangle::new(Point::new(50.0, 50.0), Size::new(60.0, height as f32));
+            let label = LabelSize::of(area, lines).height;
+            let (top, bottom) = (area.center_y() - label / 2.0, area.center_y() + label / 2.0);
+            let badge = badge(area, lines);
+            assert!(
+                badge.y + badge.height <= top || badge.y >= bottom,
+                "{lines} lines, {height} high: {badge:?}, label from {top} to {bottom}"
+            );
+        }
+    }
+}
