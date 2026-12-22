@@ -17,9 +17,10 @@ use x11rb::{
         Event,
         randr::ConnectionExt as _,
         xproto::{
-            AtomEnum, ButtonPressEvent, ChangeWindowAttributesAux, ClientMessageEvent,
-            ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, GrabMode,
-            GrabStatus, ImageFormat, ImageOrder, PropMode, StackMode, Window, WindowClass,
+            AtomEnum, BackPixmap, ButtonPressEvent, ChangeWindowAttributesAux, ClientMessageEvent,
+            ColormapAlloc, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux,
+            EventMask, GrabMode, GrabStatus, ImageFormat, ImageOrder, PropMode, StackMode,
+            VisualClass, Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -29,6 +30,7 @@ use x11rb::{
 use super::{
     Listing, Program, Programs,
     dock::{Dock, Step},
+    icon as glyph,
     menu::{self, Action, Entry, Rect},
     render::{self, Layout, Renderer},
 };
@@ -40,6 +42,7 @@ x11rb::atom_manager! {
         MANAGER,
         _NET_SYSTEM_TRAY_OPCODE,
         _XEMBED_INFO,
+        _NET_SYSTEM_TRAY_VISUAL,
         _NET_WM_NAME,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_POPUP_MENU,
@@ -66,10 +69,27 @@ enum Done {
     Performed(Result<Vec<String>, String>),
 }
 
+/// How the icon's background is transparent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backdrop {
+    /// A window with an alpha channel, in a bar that has a compositor: the pixels carry
+    /// their alpha.
+    Alpha,
+    /// Without a compositor the alpha channel is not looked at. The window takes the
+    /// bar's background (`ParentRelative`), which is read back, and the icon is blended
+    /// over it by the program.
+    Blended,
+}
+
 struct Icon {
     window: Window,
     width: u16,
     height: u16,
+    /// A graphics context for the window's depth.
+    gc: u32,
+    depth: u8,
+    backdrop: Backdrop,
+    colormap: Option<u32>,
 }
 
 struct Menu {
@@ -87,6 +107,10 @@ struct Tray {
     root: Window,
     /// `_NET_SYSTEM_TRAY_S<screen>`.
     selection: u32,
+    /// `_NET_WM_CM_S<screen>`, owned by a compositing manager.
+    compositor: u32,
+    /// Colour of the icon (R-TRAY-3).
+    colour: [u8; 3],
     /// Owns `_CRABRANDR_TRAY_S<screen>` and takes the wake-up messages.
     own: Window,
     gc: u32,
@@ -106,6 +130,7 @@ pub(super) fn run(
     programs: Programs,
     scale: Option<f64>,
 ) -> anyhow::Result<()> {
+    let colour = session.tray_icon_color;
     let (x, screen) = x11rb::connect(None).context("cannot connect to the X server")?;
     let x = Arc::new(x);
     let atoms = Atoms::new(&x)?.reply()?;
@@ -154,6 +179,7 @@ pub(super) fn run(
         &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
     )?;
     let selection = intern(&x, &format!("_NET_SYSTEM_TRAY_S{screen}"))?;
+    let compositor = intern(&x, &format!("_NET_WM_CM_S{screen}"))?;
 
     let mut tray = Tray {
         x,
@@ -161,6 +187,8 @@ pub(super) fn run(
         screen,
         root,
         selection,
+        compositor,
+        colour,
         own,
         gc,
         dock: Dock::default(),
@@ -249,6 +277,19 @@ impl Tray {
                 if Some(event.window) == icon && event.parent != self.root =>
             {
                 self.dock.embedded();
+                // A window takes its parent's background only when their depths agree,
+                // which is certain only once it has been put into the bar.
+                let blended = self
+                    .icon
+                    .as_ref()
+                    .is_some_and(|icon| icon.backdrop == Backdrop::Blended);
+                if blended {
+                    self.x.change_window_attributes(
+                        event.window,
+                        &ChangeWindowAttributesAux::new()
+                            .background_pixmap(u32::from(BackPixmap::PARENT_RELATIVE)),
+                    )?;
+                }
             }
             // Handed back to the root window: the tray is closing or drops its icons.
             Event::ReparentNotify(event)
@@ -310,6 +351,10 @@ impl Tray {
                 Step::Drop => {
                     if let Some(icon) = self.icon.take() {
                         self.x.destroy_window(icon.window)?;
+                        self.x.free_gc(icon.gc)?;
+                        if let Some(colormap) = icon.colormap {
+                            self.x.free_colormap(colormap)?;
+                        }
                     }
                 }
                 Step::Dock(manager) => self.dock_with(manager)?,
@@ -331,24 +376,62 @@ impl Tray {
             return Ok(());
         }
         let window = self.x.generate_id()?;
-        let screen = &self.x.setup().roots[self.screen];
-        self.x.create_window(
-            COPY_DEPTH_FROM_PARENT,
-            window,
-            self.root,
-            0,
-            0,
-            ICON,
-            ICON,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            0,
-            &CreateWindowAux::new()
-                .background_pixel(screen.black_pixel)
-                .event_mask(
-                    EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::STRUCTURE_NOTIFY,
-                ),
-        )?;
+        let events = EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::STRUCTURE_NOTIFY;
+        // The window has the visual the tray manager names with `_NET_SYSTEM_TRAY_VISUAL`
+        // (System Tray protocol), else the root's.
+        let (depth, backdrop, colormap) = match self.tray_visual(manager)? {
+            Some((depth, visual)) => {
+                let colormap = self.x.generate_id()?;
+                self.x
+                    .create_colormap(ColormapAlloc::NONE, colormap, self.root, visual)?;
+                let backdrop = if depth == 32 && self.composited()? {
+                    Backdrop::Alpha
+                } else {
+                    Backdrop::Blended
+                };
+                let aux = CreateWindowAux::new()
+                    .border_pixel(0)
+                    .background_pixel(0)
+                    .colormap(colormap)
+                    .event_mask(events);
+                self.x.create_window(
+                    depth,
+                    window,
+                    self.root,
+                    0,
+                    0,
+                    ICON,
+                    ICON,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    visual,
+                    &aux,
+                )?;
+                (depth, backdrop, Some(colormap))
+            }
+            None => {
+                let depth = self.x.setup().roots[self.screen].root_depth;
+                let aux = CreateWindowAux::new()
+                    .background_pixel(0)
+                    .event_mask(events);
+                self.x.create_window(
+                    COPY_DEPTH_FROM_PARENT,
+                    window,
+                    self.root,
+                    0,
+                    0,
+                    ICON,
+                    ICON,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    0,
+                    &aux,
+                )?;
+                (depth, Backdrop::Blended, None)
+            }
+        };
+        let gc = self.x.generate_id()?;
+        self.x.create_gc(gc, window, &CreateGCAux::new())?;
         self.name(window)?;
         // Version 0, and mapped by the tray.
         self.x.change_property32(
@@ -370,6 +453,10 @@ impl Tray {
             window,
             width: ICON,
             height: ICON,
+            gc,
+            depth,
+            backdrop,
+            colormap,
         });
         Ok(())
     }
@@ -392,14 +479,87 @@ impl Tray {
         Ok(())
     }
 
+    /// The depth and id of the visual that the tray manager names with
+    /// `_NET_SYSTEM_TRAY_VISUAL`, when it is a 24 or 32 bit one with the usual masks that
+    /// this screen has and is not the root's own.
+    fn tray_visual(&self, manager: Window) -> anyhow::Result<Option<(u8, u32)>> {
+        let property = self
+            .x
+            .get_property(
+                false,
+                manager,
+                self.atoms._NET_SYSTEM_TRAY_VISUAL,
+                AtomEnum::VISUALID,
+                0,
+                1,
+            )?
+            .reply();
+        let Some(id) = property
+            .ok()
+            .and_then(|p| p.value32().and_then(|mut v| v.next()))
+        else {
+            return Ok(None);
+        };
+        let screen = &self.x.setup().roots[self.screen];
+        let found = screen
+            .allowed_depths
+            .iter()
+            .filter(|d| matches!(d.depth, 24 | 32))
+            .flat_map(|d| d.visuals.iter().map(move |v| (d.depth, v)))
+            .find(|(_, v)| {
+                v.visual_id == id
+                    && v.visual_id != screen.root_visual
+                    && v.class == VisualClass::TRUE_COLOR
+                    && (v.red_mask, v.green_mask, v.blue_mask) == (0xff0000, 0xff00, 0xff)
+            });
+        Ok(found.map(|(depth, v)| (depth, v.visual_id)))
+    }
+
+    /// A compositing manager runs, so that alpha is taken into account.
+    fn composited(&self) -> anyhow::Result<bool> {
+        let owner = self.x.get_selection_owner(self.compositor)?.reply()?.owner;
+        Ok(owner != NONE)
+    }
+
     fn draw_icon(&mut self) -> anyhow::Result<()> {
         let Some(icon) = &self.icon else {
             return Ok(());
         };
-        match render::icon(u32::from(icon.width), u32::from(icon.height)) {
-            Some(pixmap) => self.put(icon.window, &pixmap),
-            None => Ok(()),
-        }
+        let Some(pixmap) = glyph::icon(u32::from(icon.width), u32::from(icon.height), self.colour)
+        else {
+            return Ok(());
+        };
+        let msb = self.x.setup().image_byte_order == ImageOrder::MSB_FIRST;
+        let bytes = match icon.backdrop {
+            Backdrop::Alpha => render::argb_bytes(pixmap.pixels(), msb),
+            Backdrop::Blended => {
+                // Paints the bar's background again and reads it, so that what is drawn
+                // over it is blended with the bar and not with an earlier drawing.
+                self.x
+                    .clear_area(false, icon.window, 0, 0, icon.width, icon.height)?;
+                let behind = self
+                    .x
+                    .get_image(
+                        ImageFormat::Z_PIXMAP,
+                        icon.window,
+                        0,
+                        0,
+                        icon.width,
+                        icon.height,
+                        !0,
+                    )?
+                    .reply()
+                    .map(|image| image.data)
+                    .unwrap_or_default();
+                let flat = render::over_background(pixmap.pixels(), &behind, msb);
+                if icon.depth == 32 {
+                    render::argb_bytes(&flat, msb)
+                } else {
+                    render::server_bytes(&flat, msb)
+                }
+            }
+        };
+        self.put(icon.window, icon.gc, icon.depth, pixmap.width(), &bytes)
     }
 
     fn draw_menu(&mut self) -> anyhow::Result<()> {
@@ -410,28 +570,37 @@ impl Tray {
             .renderer
             .menu(&menu.entries, &menu.layout, menu.selected);
         match pixmap {
-            Some(pixmap) => self.put(menu.window, &pixmap),
+            Some(pixmap) => {
+                let setup = self.x.setup();
+                let depth = setup.roots[self.screen].root_depth;
+                let bytes = render::server_bytes(
+                    pixmap.pixels(),
+                    setup.image_byte_order == ImageOrder::MSB_FIRST,
+                );
+                self.put(menu.window, self.gc, depth, pixmap.width(), &bytes)
+            }
             None => Ok(()),
         }
     }
 
-    /// Draws `pixmap` at the window's top left, in as many requests as the server's limit
-    /// on their length asks for.
-    fn put(&self, window: Window, pixmap: &tiny_skia::Pixmap) -> anyhow::Result<()> {
-        let setup = self.x.setup();
-        let bytes = render::server_bytes(
-            pixmap.pixels(),
-            setup.image_byte_order == ImageOrder::MSB_FIRST,
-        );
-        let line = pixmap.width() as usize * 4;
+    /// Draws `bytes`, rows `width` pixels wide as the server takes them, at the window's
+    /// top left, in as many requests as the server's limit on their length asks for.
+    fn put(
+        &self,
+        window: Window,
+        gc: u32,
+        depth: u8,
+        width: u32,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        let line = width as usize * 4;
         let rows = (self.x.maximum_request_bytes().saturating_sub(64) / line).max(1);
-        let depth = setup.roots[self.screen].root_depth;
         for (index, strip) in bytes.chunks(rows * line).enumerate() {
             self.x.put_image(
                 ImageFormat::Z_PIXMAP,
                 window,
-                self.gc,
-                u16::try_from(pixmap.width())?,
+                gc,
+                u16::try_from(width)?,
                 u16::try_from(strip.len() / line)?,
                 0,
                 i16::try_from(index * rows)?,

@@ -19,8 +19,6 @@ const HIGHLIGHT: (u8, u8, u8) = (0x28, 0x55, 0x77);
 const LINE: (u8, u8, u8) = (0x55, 0x55, 0x55);
 const FOREGROUND: (u8, u8, u8) = (0xee, 0xee, 0xee);
 const DIM: (u8, u8, u8) = (0x99, 0x99, 0x99);
-/// The bar behind the icon: i3bar's default background.
-const BAR: (u8, u8, u8) = (0, 0, 0);
 
 /// Where the rows of a menu are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,24 +164,6 @@ impl Renderer {
     }
 }
 
-/// The icon at `width` by `height`: two screens side by side.
-pub fn icon(width: u32, height: u32) -> Option<Pixmap> {
-    let mut pixmap = Pixmap::new(width, height)?;
-    pixmap.fill(opaque(BAR));
-    let side = width.min(height) as f32;
-    let (x, y) = ((width as f32 - side) / 2.0, (height as f32 - side) / 2.0);
-    let mut part = |left: f32, top: f32, w: f32, h: f32| {
-        let (left, top) = (x + left * side, y + top * side);
-        fill(&mut pixmap, left, top, w * side, h * side, FOREGROUND);
-    };
-    for left in [0.06, 0.53] {
-        part(left, 0.22, 0.41, 0.42);
-        part(left + 0.155, 0.64, 0.10, 0.10);
-        part(left + 0.08, 0.74, 0.25, 0.08);
-    }
-    Some(pixmap)
-}
-
 /// The pixels as the server takes them for a 24 bit deep window with 32 bits a pixel.
 pub fn server_bytes(pixels: &[PremultipliedColorU8], most_significant_first: bool) -> Vec<u8> {
     pixels
@@ -195,6 +175,60 @@ pub fn server_bytes(pixels: &[PremultipliedColorU8], most_significant_first: boo
             } else {
                 value.to_le_bytes()
             }
+        })
+        .collect()
+}
+
+/// The premultiplied pixels as the server takes them for a 32 bit deep window that has an
+/// alpha channel (an ARGB visual).
+pub fn argb_bytes(pixels: &[PremultipliedColorU8], most_significant_first: bool) -> Vec<u8> {
+    pixels
+        .iter()
+        .flat_map(|p| {
+            let value = u32::from(p.alpha()) << 24
+                | u32::from(p.red()) << 16
+                | u32::from(p.green()) << 8
+                | u32::from(p.blue());
+            if most_significant_first {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            }
+        })
+        .collect()
+}
+
+/// The pixels laid over `background`, the bytes the server gave for the window's own area
+/// (a window with 32 bits a pixel): opaque pixels. Where there is no usable background the
+/// pixels go over black.
+pub fn over_background(
+    pixels: &[PremultipliedColorU8],
+    background: &[u8],
+    most_significant_first: bool,
+) -> Vec<PremultipliedColorU8> {
+    let usable = background.len() == pixels.len() * 4;
+    pixels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let under = match background.get(i * 4..i * 4 + 4) {
+                Some(&[a, b, c, d]) if usable => {
+                    let bytes = [a, b, c, d];
+                    if most_significant_first {
+                        u32::from_be_bytes(bytes)
+                    } else {
+                        u32::from_le_bytes(bytes)
+                    }
+                }
+                _ => 0,
+            };
+            let rest = 255 - u32::from(p.alpha());
+            let mix = |over: u8, shift: u32| {
+                (u32::from(over) + (under >> shift & 0xff) * rest / 255).min(255) as u8
+            };
+            let (r, g, b) = (mix(p.red(), 16), mix(p.green(), 8), mix(p.blue(), 0));
+            PremultipliedColorU8::from_rgba(r, g, b, 255)
+                .unwrap_or(PremultipliedColorU8::TRANSPARENT)
         })
         .collect()
 }

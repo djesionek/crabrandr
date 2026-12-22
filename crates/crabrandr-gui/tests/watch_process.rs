@@ -269,6 +269,7 @@ fn session_in(dir: &Path) -> Session {
             ..Settings::default()
         },
         gui_scale: None,
+        tray_icon_color: crabrandr_core::config::DEFAULT_TRAY_ICON_COLOR,
         hooks: Config::default().hooks,
         connect: Box::new(|| anyhow::bail!("no display yet")),
         lid: Box::new(|| None),

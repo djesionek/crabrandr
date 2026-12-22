@@ -41,6 +41,10 @@ pub const MAX_CONFIRM_TIMEOUT_S: u64 = 180;
 /// The smallest and the largest `gui_scale` (R-GUI-7).
 pub const GUI_SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.5..=4.0;
 
+/// The colour of the tray icon unless `tray_icon_color` says another: light grey, for the
+/// dark bars of i3bar and most other bars (R-TRAY-3).
+pub const DEFAULT_TRAY_ICON_COLOR: [u8; 3] = [0xe8, 0xe8, 0xe8];
+
 /// The whole configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -50,6 +54,8 @@ pub struct Config {
     pub on_unknown_setup: OnUnknownSetup,
     pub confirm_timeout_s: u64,
     pub tray: bool,
+    /// Colour of the tray icon, red, green and blue (R-TRAY-3).
+    pub tray_icon_color: [u8; 3],
     /// Desktop notifications for the daemon's failures (R-Q-6).
     pub notifications: bool,
     /// Scale factor of the GUI windows and the tray menu; `None` follows `Xft.dpi` (R-GUI-7).
@@ -67,6 +73,7 @@ impl Default for Config {
             on_unknown_setup: OnUnknownSetup::Chooser,
             confirm_timeout_s: 15,
             tray: true,
+            tray_icon_color: DEFAULT_TRAY_ICON_COLOR,
             notifications: true,
             gui_scale: None,
             restore: RestoreConfig {
@@ -121,6 +128,7 @@ impl Config {
         set_bool(root, "", "lid_aware", &mut c.lid_aware)?;
         set_confirm_timeout(root, &mut c.confirm_timeout_s)?;
         set_bool(root, "", "tray", &mut c.tray)?;
+        set_tray_icon_color(root, &mut c.tray_icon_color)?;
         set_bool(root, "", "notifications", &mut c.notifications)?;
         set_gui_scale(root, &mut c.gui_scale)?;
         if let Some(item) = root.get("on_unknown_setup") {
@@ -246,6 +254,26 @@ fn set_gui_scale(t: &Table, out: &mut Option<f64>) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn set_tray_icon_color(t: &Table, out: &mut [u8; 3]) -> Result<(), ConfigError> {
+    if let Some(item) = t.get("tray_icon_color") {
+        *out = item
+            .as_str()
+            .and_then(parse_color)
+            .ok_or_else(|| invalid("", "tray_icon_color", "a colour like \"#e8e8e8\"", item))?;
+    }
+    Ok(())
+}
+
+/// `#rrggbb`, in either case of hex digits.
+fn parse_color(text: &str) -> Option<[u8; 3]> {
+    let digits = text.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let part = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
+    Some([part(0)?, part(2)?, part(4)?])
+}
+
 fn set_strings(
     t: &Table,
     prefix: &str,
@@ -301,6 +329,27 @@ mod tests {
         for bad in ["0", "0.4", "4.5", "-1", "\"2\"", "true", "nan"] {
             let e = Config::parse(&format!("gui_scale = {bad}")).unwrap_err();
             assert!(e.to_string().contains("`gui_scale`"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn tray_icon_color_is_light_grey_by_default_and_read_as_hex() {
+        assert_eq!(Config::default().tray_icon_color, [0xe8, 0xe8, 0xe8]);
+        assert_eq!(Config::parse("").unwrap().tray_icon_color, [0xe8; 3]);
+        let c = Config::parse("tray_icon_color = \"#10Ff80\"").unwrap();
+        assert_eq!(c.tray_icon_color, [0x10, 0xff, 0x80]);
+        for bad in [
+            "\"fff\"",
+            "\"#fff\"",
+            "\"#12345\"",
+            "\"#1234567\"",
+            "\"#gg0000\"",
+            "\"#é12345\"",
+            "16777215",
+            "true",
+        ] {
+            let e = Config::parse(&format!("tray_icon_color = {bad}")).unwrap_err();
+            assert!(e.to_string().contains("`tray_icon_color`"), "{bad}: {e}");
         }
     }
 

@@ -79,6 +79,7 @@ fn session_of(h: &Harness) -> Session {
         home: h.session.home.clone(),
         settings: h.session.settings.clone(),
         gui_scale: None,
+        tray_icon_color: crabrandr_core::config::DEFAULT_TRAY_ICON_COLOR,
         hooks: h.session.hooks.clone(),
         connect: Box::new(move || Ok(Box::new(display.backend()))),
         lid: Box::new(|| None),

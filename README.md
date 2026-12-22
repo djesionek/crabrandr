@@ -206,6 +206,7 @@ on_unknown_setup = "chooser"   # or "nothing", or "preset:<name>", e.g. "preset:
 confirm_timeout_s = 15         # the editor's countdown, 1 to 180
 notifications = true           # desktop notifications when the daemon fails at something
 tray = true                    # the daemon starts the tray icon; false: no icon
+# tray_icon_color = "#e8e8e8"  # colour of the tray icon, "#rrggbb"; the default suits dark bars
 # gui_scale = 1.5              # size of the windows and the tray menu, 0.5 to 4; not set: Xft.dpi / 96, else 1
 
 [restore]                      # i3 only
@@ -235,6 +236,17 @@ tray without options, so for them the file is what counts. `WINIT_X11_SCALE_FACT
 Only `Xft.dpi` is read (the last line of it wins); a scale that your desktop sets only through
 XSETTINGS (for example with `xsettingsd`) is not followed and gives 1: set `gui_scale` then.
 At scale 4 a window can be larger than a small screen.
+
+### Tray icon
+
+The icon is two monitors, drawn by hand for 16, 22, 24 and 32 pixels; the bar decides which
+by the size of the icon window it gives. The background is transparent, so the bar's colour
+shows around it. For a light bar set `tray_icon_color` to a dark colour, for example
+`"#333333"`. Enlarged previews of the four sizes are in [docs/tray-icon](docs/tray-icon). The
+colour is read when the tray starts; restart the daemon (or the tray) after a change.
+Without a compositor the icon takes the bar's `background` colour, so on the focused output,
+when i3bar draws `focused_background` in a different colour, the icon sits in a square of
+`background`; that is a limit of i3bar's tray, which only offers its parent's background.
 
 ### Hooks
 
