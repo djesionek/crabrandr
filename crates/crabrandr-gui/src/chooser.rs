@@ -43,7 +43,7 @@ use iced::{
 use crate::{
     app::theme_of,
     geometry::Rect,
-    repaint, screen,
+    icon, repaint, screen,
     session::Session,
     style::{self, Tone},
     tray::menu,
@@ -964,6 +964,7 @@ pub fn window_settings(size: Size) -> window::Settings {
         resizable: false,
         position: window::Position::Default,
         exit_on_close_request: false,
+        icon: icon::window_icon(),
         platform_specific: window::settings::PlatformSpecific {
             application_id: "crabrandr-chooser".to_owned(),
             ..Default::default()

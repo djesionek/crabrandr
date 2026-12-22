@@ -83,7 +83,7 @@ use crate::{
     chooser::{blocking, detached},
     daemon,
     editor::{self, Dropped, Edit, Editor, Followed, Input, Monitor},
-    follow, profiles, repaint, saving, screen, scripts,
+    follow, icon, profiles, repaint, saving, screen, scripts,
     session::{Mode, Session},
     style::{self, Tone},
     trial::{self, Answer, Control, Ended, Failure, Update},
@@ -1948,6 +1948,7 @@ async fn answer(ask: Ask, control: Arc<Control>) -> Answer {
 fn window_settings() -> window::Settings {
     window::Settings {
         exit_on_close_request: false,
+        icon: icon::window_icon(),
         platform_specific: window::settings::PlatformSpecific {
             application_id: "crabrandr-editor".to_owned(),
             ..Default::default()
@@ -2063,6 +2064,7 @@ mod tests {
                 "crabrandr-editor"
             );
             assert!(!settings.exit_on_close_request);
+            assert!(settings.icon.is_some());
         }
     }
 

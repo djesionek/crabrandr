@@ -17,6 +17,7 @@ pub mod daemon;
 pub mod editor;
 pub mod follow;
 pub mod geometry;
+mod icon;
 pub mod profiles;
 mod repaint;
 pub mod saving;

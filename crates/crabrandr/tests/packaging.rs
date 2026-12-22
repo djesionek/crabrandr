@@ -49,12 +49,19 @@ fn files(dir: &Path, base: &Path, into: &mut BTreeSet<String>) {
 }
 
 #[test]
-fn the_pkgbuild_installs_binaries_unit_desktop_entry_and_man_pages() {
+fn the_pkgbuild_installs_binaries_unit_desktop_entry_icons_and_man_pages() {
     let dir = Scratch::new("pkgbuild");
     let (src, pkg) = (dir.0.join("src"), dir.0.join("pkg"));
     let tree = src.join(format!("crabrandr-{}", env!("CARGO_PKG_VERSION")));
     fs::create_dir_all(tree.join("target/release")).unwrap();
-    for shared in ["dist", "docs", "README.md", "LICENSE-MIT", "LICENSE-APACHE"] {
+    for shared in [
+        "crates",
+        "dist",
+        "docs",
+        "README.md",
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
+    ] {
         symlink(
             root().join(shared).canonicalize().unwrap(),
             tree.join(shared),
@@ -81,6 +88,10 @@ fn the_pkgbuild_installs_binaries_unit_desktop_entry_and_man_pages() {
         "usr/bin/crabrandr-gui",
         "usr/lib/systemd/user/crabrandr.service",
         "usr/share/applications/crabrandr.desktop",
+        "usr/share/icons/hicolor/scalable/apps/crabrandr.svg",
+        "usr/share/icons/hicolor/16x16/apps/crabrandr.png",
+        "usr/share/icons/hicolor/24x24/apps/crabrandr.png",
+        "usr/share/icons/hicolor/32x32/apps/crabrandr.png",
         "usr/share/doc/crabrandr/README.md",
         "usr/share/doc/crabrandr/CLI.md",
         "usr/share/licenses/crabrandr/LICENSE-MIT",
@@ -105,8 +116,37 @@ fn the_pkgbuild_installs_binaries_unit_desktop_entry_and_man_pages() {
             .any(|l| l == "ExecStart=/usr/bin/crabrandr daemon")
     );
     let entry = fs::read_to_string(pkg.join("usr/share/applications/crabrandr.desktop")).unwrap();
-    for line in ["[Desktop Entry]", "Type=Application", "Exec=crabrandr-gui"] {
+    for line in [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Exec=crabrandr-gui",
+        "Icon=crabrandr",
+    ] {
         assert!(entry.lines().any(|l| l == line), "{line}");
+    }
+    for (source, installed) in [
+        ("logo.svg", "scalable/apps/crabrandr.svg"),
+        ("16x16.png", "16x16/apps/crabrandr.png"),
+        ("24x24.png", "24x24/apps/crabrandr.png"),
+        ("32x32.png", "32x32/apps/crabrandr.png"),
+    ] {
+        assert_eq!(
+            fs::read(pkg.join("usr/share/icons/hicolor").join(installed)).unwrap(),
+            fs::read(root().join("crates/crabrandr-gui/icons").join(source)).unwrap(),
+            "{installed}"
+        );
+    }
+}
+
+/// The PNG files are there and have the size their name says.
+#[test]
+fn the_png_icons_have_the_sizes_of_their_names() {
+    for size in [16u32, 24, 32] {
+        let file = format!("crates/crabrandr-gui/icons/{size}x{size}.png");
+        let png = fs::read(root().join(&file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{file}");
+        let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+        assert_eq!((side(16), side(20)), (size, size), "{file}");
     }
 }
 
