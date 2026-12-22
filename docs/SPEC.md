@@ -608,6 +608,34 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   screen had to be lit, the editor says that what the screen shows is not known for sure,
   and whether the record of the trial stays for the next recovery. Only a take-back whose
   rollback restored the trial's layout reports that layout as still shown.
+- **R-GUI-8** The editor follows a change of the monitors while it is open (#219). It
+  learns of one from the display system's own change events (RandR, R-X11-4), on a
+  connection of its own, with or without a daemon: they report every change, the daemon's
+  applies and other programs' included. The monitors are not polled; a burst of events, such as a
+  dock coming or going, is one change, reported once 300 ms pass without another (at most
+  2 s after the first). It then reads the monitors again and says under the canvas, without
+  a dialog, which monitors are gone, new or offer other modes. When the events cannot be had
+  it says so and subscribes again every 5 s, then reads the monitors. A layout made for other
+  monitors is never applied: every apply reads the monitors again first and applies nothing
+  if they differ from those the editor shows, and the engine refuses a layout naming a
+  monitor that is not connected. Edits not applied when the monitors change (a choice the
+  owner may reverse; asking first was the other option): an output still connected and
+  offering the same keeps its edits, which are then marked on the canvas and named under it;
+  an output gone loses them, which is said, and they come back, marked, if the same monitor
+  offering the same is connected again while the window is open and the edits were not
+  replaced by a new reading meanwhile (an apply); an output that offers other modes or
+  settings now, or sits on another connector, loses them, which is said; edits that would
+  leave no output on are all dropped, which is said. When none can be kept, that is said
+  too. A layout that no longer starts at 0,0 is moved there. While a trial is asked for or
+  runs, a change leaves the trial, its countdown and the layout shown alone: the window
+  says what changed and that the trial goes on, says how it ended only as the daemon or the
+  engine reports it, and reads the monitors again once it has ended (keeping the edits as
+  above after a layout taken back). "Save as new profile…" saves the layout on screen,
+  not edits that were not applied, for the monitors connected now, under a name the user
+  types, through the step `crabrandr save <name>` takes (R-PROF-7). When those monitors
+  have a profile already, saving would put the layout into it and rename it: nothing is
+  written until the user ticks a box that agrees to replace that very profile, and the
+  agreement is dropped when the monitors change. A name another profile has is refused.
 
 ### 4.7 Tray
 

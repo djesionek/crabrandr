@@ -823,6 +823,44 @@ async fn a_setup_that_changed_since_it_was_read_is_not_applied() {
     assert!(h.display.applied().is_empty());
 }
 
+/// An undock between the editor's reading and its apply (R-GUI-8): the layout made for
+/// the docked setup is not applied to the setup without the dock, whichever monitors it
+/// names.
+#[tokio::test]
+async fn a_layout_made_before_an_undock_is_not_applied_after_it() {
+    let h = quiet();
+    let dock = ConnectorName::new("HDMI-1");
+    let mode = crabrandr_core::model::Mode {
+        width: 1280,
+        height: 720,
+        refresh: None,
+        interlaced: false,
+    };
+    h.display.connect(crabrandr_core::model::Output {
+        connector: dock.clone(),
+        connection: crabrandr_core::model::Connection::Connected,
+        modes: vec![mode],
+        preferred_mode: Some(mode),
+        current: OutputConfig::Disabled,
+        edid: None,
+    });
+    let session = Arc::new(session_of(&h));
+    let (seen, docked) = edited(&session);
+    assert_eq!(seen.len(), 2);
+    h.display.disconnect(&dock);
+    let mut undocked = docked.clone();
+    undocked.outputs.retain(|id, _| *id == seen[0].monitor);
+
+    for layout in [docked, undocked] {
+        let mut updates = Box::pin(start(Arc::clone(&session), seen.clone(), layout));
+        match next(&mut updates).await {
+            Update::SetupChanged(monitors) => assert_eq!(monitors.len(), 1),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(h.display.applied().is_empty());
+}
+
 #[test]
 fn only_the_setup_counts_as_a_change_not_the_settings() {
     let h = quiet();
