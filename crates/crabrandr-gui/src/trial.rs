@@ -52,8 +52,8 @@ use crabrandr::{
     apply_lock,
     client::{self, Client, Refused, Route, error_message, recovery_notes},
     engine::{
-        ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport,
-        RevertReason, SystemClock, TrialEnd,
+        ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecordProblem,
+        RecoveryReport, RevertReason, SystemClock, TrialEnd,
     },
     protocol::{
         ApplyFailure, ErrorCode, Event, ExpectedMonitor, PAUSE_WAIT, Rollback, TrialOutcome,
@@ -528,7 +528,7 @@ fn through_daemon(
     requests.set_hook_wait(client::hook_wait(&session.hooks, &session.store_root));
     let answered = match requests.trial_apply_expecting(target, timeout_secs, Some(expected(seen)))
     {
-        Ok(answer) => answer.timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
+        Ok(answer) => answer,
         Err(error) => {
             return match error.downcast_ref::<Refused>().map(|r| r.0.code) {
                 Some(ErrorCode::SetupChanged) => changed_meanwhile(session, out),
@@ -544,15 +544,16 @@ fn through_daemon(
             };
         }
     };
+    let timeout_secs = answered.timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
     send(
         out,
         Update::Started {
             control: Arc::new(Control {
                 way: Way::Daemon(std::sync::Mutex::new(requests)),
             }),
-            deadline: Instant::now() + Duration::from_secs(answered.into()),
-            timeout_secs: answered,
-            warnings: Vec::new(),
+            deadline: Instant::now() + Duration::from_secs(timeout_secs.into()),
+            timeout_secs,
+            warnings: answered.panel_modes,
         },
     );
     send(out, Update::Ended(wait_for_end(&mut watcher)));
@@ -732,15 +733,18 @@ fn in_process_guarded(
         ),
     };
     let timeout = Duration::from_secs(timeout_secs.into());
-    let deadline = match engine.trial_apply_for(backend, &request, timeout) {
-        Ok(started) => started.deadline,
+    let started = match engine.trial_apply_for(backend, &request, timeout) {
+        Ok(started) => started,
         Err(EngineError::SetupChanged) => return changed_meanwhile(session, out),
         Err(error) => return refused(Failure::of_engine(&error)),
     };
+    let deadline = started.deadline;
     if let Some(guard) = guard.as_mut() {
         guard.until(session, deadline);
     }
     let mut warnings = warnings;
+    let panel_modes = started.panel_modes.iter();
+    warnings.extend(panel_modes.map(|panel| RecordProblem::from(panel).to_string()));
     warnings.push(NO_DAEMON_NOTE.to_owned());
     let (commands, received) = mpsc::channel();
     let (done, finished) = mpsc::channel::<()>();

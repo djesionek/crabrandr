@@ -243,6 +243,11 @@ pub struct RevertResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialApplyResult {
     pub timeout_secs: u32,
+    /// Stored modes the panel does not offer, for which its preferred mode is on trial
+    /// (R-PROF-1), one line each for the client to show. Absent when there are none, and
+    /// from a daemon older than the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panel_modes: Vec<String>,
 }
 
 /// The result of a method with nothing to report: `{}`.

@@ -28,10 +28,10 @@
 //! whether the layout on screen is one the daemon did not make (SPEC §7 case 10,
 //! [`Applies::external_candidate`]). If it is, and no change is reported for another
 //! `debounce_ms` (at least [`STAY_MIN`]), the loop has it saved as the setup's profile
-//! ([`Applies::save_external`], with `auto_save`, R-PROF-7). A change reported in between drops it; the burst that
-//! change starts is checked on its own. A burst with an event seen while paused is never
-//! saved (R-DMN-5). While a trial runs or its revert is pending the check waits, like a
-//! look.
+//! ([`Applies::save_external`], with `auto_save`, R-PROF-7). A change reported in between
+//! drops it; the burst that change starts is checked on its own. A burst with an event seen
+//! while paused is never saved (R-DMN-5). While a trial runs or its revert is pending the
+//! check waits, like a look.
 //!
 //! The fingerprint it last saw is kept whatever the look led to: applied, already shown,
 //! paused, no profile, or a failed apply. So the events a failed apply and its rollback

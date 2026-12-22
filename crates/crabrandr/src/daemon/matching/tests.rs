@@ -1299,6 +1299,47 @@ fn a_change_during_a_trial_is_applied_once_the_trial_has_ended() {
     });
 }
 
+#[test]
+fn a_change_settled_during_a_reverted_trial_is_applied_by_pause_then_resume() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let display = laptop_only();
+    display.backend().apply(&extended_resolved()).unwrap();
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(display_config(dir.path(), &display)).await;
+        let look = daemon.look().await;
+        assert!(matches!(look, Ok(Matched::AlreadyShown { .. })), "{look:?}");
+
+        let params = TrialApplyParams {
+            target: Target::Layout {
+                layout: small_panel(),
+            },
+            timeout_secs: 60,
+            expect: None,
+        };
+        daemon.applies.trial_apply(1, params).await;
+        display.connect(monitor_2());
+        daemon.quiet().await;
+
+        // In force before the look that waits for the revert, so that look is held.
+        daemon.pause.pause(PAUSE_WAIT).await.unwrap();
+        daemon.applies.revert(2).await;
+        let look = daemon.look().await;
+        assert!(
+            matches!(look, Err(AutoApplyError::Engine(EngineError::NotStarted))),
+            "{look:?}"
+        );
+        // The revert's own changes settle: nothing is applied while paused.
+        daemon.no_apply().await;
+        assert_eq!(display.applied().len(), 3, "the test's, trial and revert");
+        assert!(!shows(&display, &three_resolved()));
+
+        daemon.pause.resume().unwrap();
+        daemon.applied(&profiles.both).await;
+        assert!(shows(&display, &three_resolved()));
+    });
+}
+
 /// Connects to `display` once `fails` tries failed, recording when each try was made.
 fn flaky_connect(
     config: &mut DisplayConfig,

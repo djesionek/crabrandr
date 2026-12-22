@@ -14,7 +14,7 @@ use crabrandr_core::{
         ApplyStep,
         fake::{FakeDisplay, Step},
     },
-    model::{ConnectorName, Layout, OutputConfig, ResolvedLayout},
+    model::{ConnectorName, Layout, MonitorId, OutputConfig, ResolvedLayout},
     recovery::{self, JOURNAL_FILE},
     store::ProfileStore,
 };
@@ -27,7 +27,7 @@ use crate::{
     protocol::{ErrorCode, PAUSE_WAIT},
     testutil::{
         HookRecorder, TempDir, TestDaemon, display_config, extended, extended_resolved,
-        laptop_only, laptop_resolved,
+        laptop_only, laptop_resolved, mode,
     },
 };
 
@@ -254,6 +254,47 @@ fn a_trial_is_saved_only_once_confirmed() {
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert!(shows(&display, &extended_resolved()));
         assert_eq!(daemon.events(), Vec::<Value>::new());
+    });
+}
+
+/// R-PROF-1: the client hears at the start of a trial that a panel mode was replaced, and
+/// again with the confirmation.
+#[test]
+fn a_trial_of_a_profile_with_a_missing_panel_mode_says_so_as_it_starts() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        let answer = daemon.apply(extended()).await;
+        let name = answer["result"]["profile"].as_str().unwrap().to_owned();
+        // As made on a laptop with a 2560x1440 panel.
+        let profiles = ProfileStore::new(dir.path().join("config"));
+        let mut stored = profiles.profiles().load(&name).unwrap();
+        for (id, config) in &mut stored.value.layout.outputs {
+            if let OutputConfig::Enabled(settings) = config {
+                if *id == MonitorId::Internal {
+                    settings.mode = mode(2560, 1440).into();
+                } else {
+                    settings.position.x = 2560;
+                }
+            }
+        }
+        profiles.profiles().save(&mut stored).unwrap();
+
+        let params = TrialApplyParams {
+            target: Target::Profile { name },
+            timeout_secs: 15,
+            expect: None,
+        };
+        let answer = json_of(daemon.applies.trial_apply(2, params).await);
+        let line = "eDP-1: mode 2560x1440 at 60 Hz is not offered, so the panel's preferred \
+                    mode 1920x1080 at 60 Hz was used; the profile is unchanged";
+        assert_eq!(
+            answer["result"],
+            json!({"timeout_secs": 15, "panel_modes": [line]})
+        );
+        let answer = json_of(daemon.applies.confirm(3).await);
+        assert_eq!(answer["result"]["warnings"], json!([line]));
     });
 }
 
