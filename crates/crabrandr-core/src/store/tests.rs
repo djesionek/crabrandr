@@ -934,6 +934,15 @@ fn a_name_recorded_without_a_choice_keeps_the_count_it_was_recorded_at() {
 }
 
 #[test]
+fn a_choice_counts_also_after_the_counts_were_removed_by_hand() {
+    let (tmp, store) = two_for_one_setup();
+    let setup = Fingerprint::new("fp");
+    fs::write(tmp.0.join(PREFERRED_FILE), "[kept_at]\nfp = 7\n").unwrap();
+    store.choose(&setup, "work").unwrap();
+    assert!(store.times_chosen(&setup).unwrap() > store.kept_at(&setup));
+}
+
+#[test]
 fn an_unreadable_file_of_choices_has_no_count() {
     let (tmp, store) = two_for_one_setup();
     let setup = Fingerprint::new("fp");

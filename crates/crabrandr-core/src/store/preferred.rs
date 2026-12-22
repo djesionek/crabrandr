@@ -106,7 +106,12 @@ impl ProfileStore {
         let mut doc = read(&self.root)?;
         chosen(&doc, fingerprint)?;
         set(&mut doc, SETUPS, fingerprint, name.into());
-        let times = count(&doc, TIMES_CHOSEN, fingerprint).saturating_add(1);
+        let before = count(&doc, TIMES_CHOSEN, fingerprint);
+        // Only an edit by hand leaves it above the count; this choice must count anyway.
+        if count(&doc, KEPT_AT, fingerprint) > before {
+            set(&mut doc, KEPT_AT, fingerprint, before.into());
+        }
+        let times = before.saturating_add(1);
         set(&mut doc, TIMES_CHOSEN, fingerprint, times.into());
         write(&self.root, &doc)
     }

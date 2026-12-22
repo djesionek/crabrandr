@@ -1273,6 +1273,52 @@ fn a_choice_file_that_was_unreadable_for_a_while_counts_no_choice() {
     });
 }
 
+#[test]
+fn a_choice_ends_the_hold_also_if_the_choice_file_was_unreadable_at_the_restore() {
+    // Whether the daemon saw the count between the repair and the first choice.
+    for seen_before in [true, false] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let daemon = with_a_second_profile(&wm).await;
+            let store = ProfileStore::new(daemon.dir.path().join("config"));
+            let snapshots = SnapshotStore::new(daemon.dir.path().join("state"));
+            let path = daemon.dir.path().join("config/preferred.toml");
+            std::fs::write(&path, "[").unwrap();
+            // A restore of the docked setup that never saw a count.
+            daemon.display.disconnect(&ConnectorName::new(DOCK));
+            wm.show(&UNDOCKED, evacuated_state());
+            wm.emit(WmEvent::OutputsChanged);
+            quiet().await;
+            daemon.display.connect(monitor(false));
+            wm.show(&DOCKED, docked_state());
+            wm.emit(WmEvent::OutputsChanged);
+            quiet().await;
+            let moved = wm.commands();
+
+            std::fs::remove_file(&path).unwrap();
+            crabrandr_core::manage::delete_profile(&store, &snapshots, &daemon.docked).unwrap();
+            if seen_before {
+                arrange(&wm).await;
+            }
+            choose(&store, "zz-other");
+            arrange(&wm).await;
+            // A first choice made while no count was known only gives the count.
+            assert_eq!(set_aside(&daemon), seen_before);
+            if !seen_before {
+                choose(&store, "zz-other");
+                arrange(&wm).await;
+            }
+
+            assert!(set_aside(&daemon), "seen before: {seen_before}");
+            assert_eq!(
+                daemon.recorded_for("zz-other", "9"),
+                Some(external_monitor())
+            );
+            assert_eq!(wm.commands(), moved);
+        });
+    }
+}
+
 /// A third profile of the docked setup, a copy of `zz-other`.
 fn add_another(store: &ProfileStore) {
     let mut profile = store.profiles().load("zz-other").unwrap().value;

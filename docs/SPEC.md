@@ -188,14 +188,14 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   setup, which a running daemon reads (R-GUI-4). Where crabrandr records a name itself, as no
   choice of the user's (a rename or duplicate that would else change the profile used, a layout
   saved by the daemon), it notes the count it did so at in a `[kept_at]` table: only a count
-  above it makes that name the user's choice. Renaming a profile through crabrandr moves the
-  choice with it, deleting one drops it. A comment on a line crabrandr rewrites is kept. If the preferred profile is gone, unreadable or no
-  longer of this setup (also after renaming its file by hand), or the file cannot be read
-  (a link to a missing file or an entry that is not a name count as that), the first
-  profile of the setup by name is used; `status` warns and the daemon logs it once. That
-  fallback is used to apply, never to save over (R-PROF-7). A choice file that cannot be
-  read is never overwritten; the apply warns that the choice was not remembered. The
-  chooser lists the setup's profile first, so that it is the preselected one.
+  above it makes that name the user's choice. Renaming a profile through crabrandr moves the choice
+  with it, deleting one drops it. A comment on a line crabrandr rewrites is kept. If the preferred
+  profile is gone, unreadable or no longer of this setup (also after renaming its file by hand), or
+  the file cannot be read (a link to a missing file or an entry that is not a name count as that),
+  the first profile of the setup by name is used; `status` warns and the daemon logs it once. That
+  fallback is used to apply, never to save over (R-PROF-7). A choice file that cannot be read is
+  never overwritten; the apply warns that the choice was not remembered. The chooser lists the
+  setup's profile first, so that it is the preselected one.
 
 ### 4.3 Daemon
 
@@ -515,10 +515,10 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has none;
   whether a daemon runs (looked for every 2 s while the window is open; every apply looks
   again); the Profiles button. The name is read with the monitors and again after whatever the
-  window did that may change it. A profile changed by another program shows once the monitors change. When
-  the name cannot be read, the reason is among the messages. The button is off while a trial
-  starts or runs, as nothing in the list can be used then; a trial started from the list leaves
-  the list open.
+  window did that may change it. A profile changed by another program shows once the monitors
+  change. When the name cannot be read, the reason is among the messages. The button is off while a
+  trial starts or runs, as nothing in the list can be used then; a trial started from the list
+  leaves the list open.
 - *Canvas,* with the free room, on a grid of dots. Above it one button per connected output,
   those that are off too, selects it. The selected output has a border and tint in the accent
   colour (blue), the primary one a "Primary" mark inside it, smaller or left out where there
@@ -581,18 +581,18 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   across an i3 restart or reconnect too; the daemon logs it, and the notes of a delete say
   it. It also ends when the user chooses or saves the profile that took the place: its
   snapshot is then kept aside, what is on screen is recorded, and nothing moves. A rename or
-  duplicate is no such choice, also after a choice the daemon had not seen. While the choice
-  file cannot be read the daemon counts nothing, and goes by the count it saw last. A daemon that already holds recording and may move no windows
-  (paused, R-DMN-5) leaves the snapshot where it is; the choice takes effect once it may. A
-  snapshot kept aside
-  is `snapshots/<profile>.toml.aside-<n>` in the state directory; renamed back to
-  `<profile>.toml` it is read again. A rename
-  or duplicate that fails after setting a snapshot aside says where it is. Apply is
-  a trial (R-GUI-3) of the saved profile by name. A confirmed profile of the connected
-  setup is remembered and not rewritten (R-PROF-9). A confirmed profile of another setup,
-  and a confirmed unbound layout (R-MIG-3), is saved for the connected setup (R-PROF-7),
-  replacing the layout of the profile that setup uses; the list says which before Apply,
-  and the window says it again beside Keep.
+  duplicate is no such choice, also after a choice the daemon had not seen. While the choice file
+  cannot be read the daemon counts nothing, and goes by the count it saw last; if it has seen none,
+  the first it reads is where it starts from, so a choice made before that ends nothing and has to
+  be made again. A daemon that already holds recording and may move no windows (paused, R-DMN-5)
+  leaves the snapshot where it is; the choice takes effect once it may. A snapshot kept aside is
+  `snapshots/<profile>.toml.aside-<n>` in the state directory; renamed back to `<profile>.toml` it
+  is read again. A rename or duplicate that fails after setting a snapshot aside says where it is.
+  Apply is a trial (R-GUI-3) of the saved profile by name. A confirmed profile of the connected
+  setup is remembered and not rewritten (R-PROF-9). A confirmed profile of another setup, and a
+  confirmed unbound layout (R-MIG-3), is saved for the connected setup (R-PROF-7), replacing the
+  layout of the profile that setup uses; the list says which before Apply, and the window says it
+  again beside Keep.
 - **R-GUI-5** Import an ARandR script as layout; export the current layout as ARandR script.
   Both do what `import` and `export` do (R-MIG-1 to R-MIG-3): the current layout is the one
   on screen, not edits that were not applied; replacing the profile's layout is a box to

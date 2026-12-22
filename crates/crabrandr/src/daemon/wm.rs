@@ -408,10 +408,12 @@ impl WmLoop {
             Ok(None) => true,
             Ok(Some(stored)) if !held && self.last.as_ref() == Some(&stored.snapshot) => true,
             Ok(Some(_)) => {
-                let chosen = self
-                    .restored
-                    .as_ref()
-                    .is_some_and(|last| last.chosen_since(profile));
+                let chosen = self.restored.as_mut().is_some_and(|last| {
+                    let chosen = last.chosen_since(profile);
+                    // Never readable so far: the first count seen is where it starts from.
+                    last.times_chosen = last.times_chosen.or(profile.times_chosen);
+                    chosen
+                });
                 chosen
                     && (self.link.tracker().is_tracking()
                         || self.link.may_move(&profile.fingerprint))
