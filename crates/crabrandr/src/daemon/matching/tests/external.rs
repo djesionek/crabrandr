@@ -609,6 +609,19 @@ fn nothing_is_saved_while_a_profile_file_cannot_be_read() {
         );
         daemon.nothing_saved().await;
         assert_eq!(store_files(&dir), before);
+
+        // It is not retried once the cause is gone, not even at a change event.
+        std::fs::remove_file(dir.path().join("config/profiles/broken.toml")).unwrap();
+        display.swap_edid(&ConnectorName::new("DP-1"), edid(1));
+        daemon.nothing_saved().await;
+        assert_eq!(layout_of(&dir, &profiles.docked), extended());
+        // The next change is saved.
+        display.backend().apply(&small_beside_resolved()).unwrap();
+        let external = daemon.external().await;
+        assert!(
+            saved(&external, &profiles.docked, SaveKind::Replaced),
+            "{external:?}"
+        );
     });
 }
 
@@ -751,6 +764,29 @@ fn a_change_made_during_a_trial_waits_for_its_end() {
     });
 }
 
+#[test]
+fn a_lid_closing_before_the_change_stayed_saves_nothing() {
+    let dir = TempDir::new();
+    let profiles = save_profiles(&dir);
+    let display = laptop_only();
+    let mut config = display_config(dir.path(), &display);
+    let (mut lid, changes) = super::lid::Lid::open(&mut config);
+    in_virtual_time(async {
+        let mut daemon = Daemon::start_watching(config, Some(changes)).await;
+        daemon.applied(&profiles.docked).await;
+        daemon.no_apply().await;
+        daemon.nothing_saved().await;
+        let before = store_files(&dir);
+
+        display.backend().apply(&mirrored_resolved()).unwrap();
+        // Settled, and not yet stayed; the display says nothing about the lid.
+        tokio::time::sleep(DEBOUNCE + DEBOUNCE / 2).await;
+        lid.set(LidReading::Lid(LidState::Closed));
+        daemon.nothing_saved().await;
+        assert_eq!(store_files(&dir), before);
+    });
+}
+
 // --- What is a layout worth saving ------------------------------------------------------
 
 #[test]
@@ -838,7 +874,8 @@ fn by_monitor(layout: &ResolvedLayout) -> Layout {
 
 /// Random sequences of changes by hand (some stay, some are changed again or paused over
 /// before they stayed), applies a client asked for without saving, trials taken back or
-/// timed out, pause and resume, the monitor plugged out and in, and change events that
+/// timed out, pause and resume, the monitor plugged out and in (also coming back without
+/// the mode its profile wants, so that the look applies nothing), and change events that
 /// change nothing. The invariant: the profile only ever holds its first
 /// layout or a layout made by hand that stayed on screen, unpaused, for the debounce time
 /// twice over; no other profile is made.
@@ -858,7 +895,12 @@ fn a_profile_changes_only_after_a_layout_made_by_hand_stayed() {
     // The least a change can have stayed when it is saved: it settled `DEBOUNCE` after it
     // was seen, and stayed `DEBOUNCE` more.
     let stayed_after = 2 * DEBOUNCE;
+    // The monitor without the mode its profile wants: the look applies nothing.
+    let mut small_monitor = monitor_1();
+    small_monitor.modes = vec![mode(1280, 720)];
+    small_monitor.preferred_mode = Some(mode(1280, 720));
     let mut saves = 0;
+    let mut replugs_applying_nothing = 0;
     for seed in 1..=32 {
         let dir = TempDir::new();
         let profiles = save_profiles(&dir);
@@ -883,7 +925,7 @@ fn a_profile_changes_only_after_a_layout_made_by_hand_stayed() {
             let mut shown: Option<(ResolvedLayout, Instant)> = None;
             let mut steps = Vec::new();
             for _ in 0..30 {
-                let action = random.below(8);
+                let action = random.below(9);
                 steps.push(action);
                 match action {
                     0 | 1 => {
@@ -938,6 +980,27 @@ fn a_profile_changes_only_after_a_layout_made_by_hand_stayed() {
                         shown = None;
                     }
                     7 => display.swap_edid(&ConnectorName::new("DP-1"), edid(1)),
+                    8 => {
+                        while daemon.looks.try_recv().is_ok() {}
+                        display.disconnect(&ConnectorName::new("DP-1"));
+                        display.connect(small_monitor.clone());
+                        shown = None;
+                        tokio::time::sleep(3 * DEBOUNCE).await;
+                        // What the replug left is not the user's, whatever is heard next.
+                        display.swap_edid(&ConnectorName::new("DP-1"), edid(1));
+                        tokio::time::sleep(3 * DEBOUNCE).await;
+                        let mut failed = false;
+                        while let Ok(look) = daemon.looks.try_recv() {
+                            assert!(
+                                !matches!(look, Ok(Matched::Applied { .. })),
+                                "seed {seed}, steps {steps:?}: applied {look:?}"
+                            );
+                            failed |= look.is_err();
+                        }
+                        replugs_applying_nothing += u32::from(failed);
+                        display.disconnect(&ConnectorName::new("DP-1"));
+                        display.connect(monitor_1());
+                    }
                     _ => {}
                 }
                 tokio::time::sleep(random.wait()).await;
@@ -968,4 +1031,8 @@ fn a_profile_changes_only_after_a_layout_made_by_hand_stayed() {
         });
     }
     assert!(saves > 0, "the sequences saved nothing at all");
+    assert!(
+        replugs_applying_nothing > 0,
+        "no replug's look failed to apply"
+    );
 }

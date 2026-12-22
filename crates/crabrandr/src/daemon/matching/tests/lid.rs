@@ -30,7 +30,7 @@ impl LidSource for ScriptedLid {
 }
 
 /// The test's end of a [`ScriptedLid`] that is being watched.
-struct Lid {
+pub(super) struct Lid {
     state: Arc<Mutex<LidReading>>,
     script: std_mpsc::Sender<Result<LidReading, LidError>>,
     /// Tells when the watcher thread has passed a change on, so no virtual time passes
@@ -40,7 +40,7 @@ struct Lid {
 
 impl Lid {
     /// Watches a lid that is open, and has `config` read it.
-    fn open(config: &mut DisplayConfig) -> (Self, LidChanges) {
+    pub(super) fn open(config: &mut DisplayConfig) -> (Self, LidChanges) {
         let state = Arc::new(Mutex::new(OPENED));
         let (script, receiver) = std_mpsc::channel();
         let source = ScriptedLid {
@@ -64,7 +64,7 @@ impl Lid {
         (lid, changes)
     }
 
-    fn set(&mut self, reading: LidReading) {
+    pub(super) fn set(&mut self, reading: LidReading) {
         *self.state.lock().unwrap() = reading;
         self.script.send(Ok(reading)).unwrap();
         let started = std::time::Instant::now();

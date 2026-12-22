@@ -37,8 +37,8 @@
 //! saves nothing while a record of an apply is in place, while a profile file cannot be
 //! read, or when the setup has several profiles and the preferred one cannot be followed
 //! (R-PROF-7, R-PROF-9); otherwise it replaces the layout of the setup's preferred profile,
-//! or creates one. A layout that could not be saved is taken as known too: the next change
-//! is tried again.
+//! or creates one. A layout that could not be saved is taken as known too and not retried:
+//! the next change is tried.
 //!
 //! Being conservative is the rule throughout: when the daemon cannot tell what is on
 //! screen, it takes what it finds next as known and saves nothing.

@@ -292,9 +292,12 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   `resume` that ends on a setup the user keeps leads to no apply. A change that settled
   while a trial ran was not looked at then: after a trial that ended by a revert, a look
   waits for its end. A pause made before that look holds it, and `resume` runs it: the
-  profile of the connected setup is applied over the reverted layout. A monitor with nothing to do that is unplugged and plugged again within the
-  debounce while paused gets nothing back on `resume`. All applies, automatic or asked for,
-  run one at a time.
+  profile of the connected setup is applied over the reverted layout. A monitor with nothing
+  to do that is unplugged and plugged again within the debounce while paused gets nothing
+  back on `resume`. On `resume` the daemon takes the layout on screen as known (§7 case 10).
+  That takes a moment, longer while an apply the user asked for is running, and a change made
+  by hand in between is taken as known too: it is not saved. All applies, automatic or asked
+  for, run one at a time.
   Paused means hands off the windows too (R-WM): the daemon moves none for a change seen
   while paused, neither after the debounce nor later on `resume`, and it drops a restore
   that comes due or is cut off while paused. Nor does it record what is on screen then:
@@ -508,8 +511,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
 - *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has none;
   whether a daemon runs (looked for every 2 s while the window is open; every apply looks
-  again); the Profiles button. The name is read with the monitors and again after whatever the window did
-  that may change it. A profile changed by another program shows once the monitors change. When
+  again); the Profiles button. The name is read with the monitors and again after whatever the
+  window did that may change it. A profile changed by another program shows once the monitors change. When
   the name cannot be read, the reason is among the messages. The button is off while a trial
   starts or runs, as nothing in the list can be used then; a trial started from the list leaves
   the list open.
@@ -617,8 +620,8 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   first, less 8 pixels across and 48 down for the window manager's frame. The editor, 1024
   by 768 logical pixels where there is room, becomes smaller, down to 640 by 480; only
   where even that does not fit at the chosen scale is its scale lowered. The chooser, whose
-  size is that of its content, is drawn at a lower scale. The tray menu scrolls (R-TRAY-1). A monitor that
-  cannot be read leaves size and scale as asked.
+  size is that of its content, is drawn at a lower scale. The tray menu scrolls (R-TRAY-1). A
+  monitor that cannot be read leaves size and scale as asked.
   The chooser's editor gets the chooser's scale. The
   daemon starts the chooser and the tray without options. A chooser started with `--scale`
   starts the editor with the same.
@@ -926,7 +929,9 @@ else is rejected with an error naming the key.
     showing a mode it does not offer, and a change seen while paused (R-DMN-5). A change
     seen during a trial is looked at once the trial is over. Any other layout made outside
     that is not saved (`auto_save = false` included) is not looked at again; the next
-    change is.
+    change is. So a change that could not be saved (a profile file that cannot be read, a
+    preferred profile that cannot be followed, a failed write) is not retried: removing the
+    cause saves nothing by itself; change the layout again or run `crabrandr save`.
 11. crabrandr dies during an apply (killed, crashed, or the connection to the display
     system is lost) → the screen may show part of the new layout, possibly with no output
     lit, and the display system cannot tell. Before every apply crabrandr writes a small
