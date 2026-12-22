@@ -68,7 +68,7 @@ the range the daemon speaks. Both are 1 today.
 | `hello` | `{"min_version": n, "max_version": n}` | `{"version": n, "daemon": "<crabrandr version>", "apply_bound_ms": n}` (`apply_bound_ms`: see Applies) |
 | `status` | `{}` | `{"setup": null or {"fingerprint", "profile", "connectors"}, "paused": bool, "paused_since": unix seconds (only while paused), "trial": bool, "revert_pending": true (only while a revert is pending), "revert_failed": string (only after a trial that could not be taken back, until something is applied), "revert_asked": true (only with `revert_pending` or `revert_failed`, when a `revert` asked for it before the deadline)}` |
 | `apply` | `{"target": <target>, "save": bool}` (`save` defaults to false) | an apply result (below) |
-| `trial_apply` | `{"target": <target>, "timeout_secs": n}` | `{"timeout_secs": n}`, the timeout the daemon uses: at least 1. `n` above 180 is refused with `invalid_params` |
+| `trial_apply` | `{"target": <target>, "timeout_secs": n, "expect": [{"monitor": "<monitor id>", "connector": "..."}, ...]}` (`expect` optional) | `{"timeout_secs": n}`, the timeout the daemon uses: at least 1. `n` above 180 is refused with `invalid_params` |
 | `confirm` | `{}` | an apply result |
 | `revert` | `{}` | `{"warnings": [...]}`, `warnings` only when there are any |
 | `pause`, `resume` | `{}` | `{}` |
@@ -91,7 +91,14 @@ there are none.
 `trial_apply` applies one without saving: `confirm` keeps and saves it as `apply` would,
 `revert` takes it back, and the daemon takes it back by itself once `timeout_secs` passed.
 The limit for `timeout_secs` is 180 seconds: a longer one is refused with `invalid_params`,
-the message names the limit, and no trial starts. A
+the message names the limit, and no trial starts. `expect`, when given, lists the
+connected monitors the layout was made for, each on its connector (R-GUI-8): right before the
+apply, after any `pre_apply` hook, the daemon reads the outputs, and when the connected
+monitors or their connectors differ from `expect` in any way (one more, one less, one moved),
+nothing is applied, no trial starts and the answer is `setup_changed`. A monitor or connector
+named twice in `expect` is refused with `invalid_params`. Without `expect` nothing is checked,
+as before the field existed. A daemon older than the field refuses it with `invalid_params`
+(compatibility rule 1), so a client that sends it applies nothing on such a daemon. A
 `confirm` that arrives at or after that deadline is too late: the trial is taken back and the
 answer is `invalid_state`. One trial runs at a time, and no other apply runs beside it:
 `apply` and `trial_apply` during a trial, and `confirm` or `revert` without one, fail with
@@ -253,7 +260,8 @@ descriptors while accepting, it logs the failure, waits 100 ms and keeps serving
 
 `bad_request`, `line_too_long`, `unknown_method`, `invalid_params`, `unsupported_version`
 (`data`: supported range), `hello_required`, `not_implemented`, `invalid_state`,
-`apply_failed` (`data`: apply failure), `too_many_connections`, `internal`.
+`apply_failed` (`data`: apply failure), `too_many_connections`, `setup_changed` (the
+connected monitors are not those of `expect`; nothing was applied), `internal`.
 
 ## What the daemon does today
 

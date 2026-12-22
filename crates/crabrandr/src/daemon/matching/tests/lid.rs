@@ -223,6 +223,7 @@ fn a_lid_change_during_a_trial_waits_until_the_trial_ends() {
         let params = TrialApplyParams {
             target: Target::Layout { layout: extended() },
             timeout_secs: 60,
+            expect: None,
         };
         let response = daemon.applies.trial_apply(1, params).await;
         assert!(

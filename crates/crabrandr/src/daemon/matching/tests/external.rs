@@ -350,6 +350,7 @@ fn an_unconfirmed_trial_is_never_saved_nor_its_revert() {
         let params = TrialApplyParams {
             target: Target::Layout { layout: mirrored() },
             timeout_secs: 60,
+            expect: None,
         };
         let response = daemon.applies.trial_apply(1, params).await;
         assert!(
@@ -385,6 +386,7 @@ fn a_trial_taken_back_by_revert_is_not_saved() {
         let params = TrialApplyParams {
             target: Target::Layout { layout: mirrored() },
             timeout_secs: 60,
+            expect: None,
         };
         daemon.applies.trial_apply(1, params).await;
         tokio::time::sleep(2 * DEBOUNCE + POLL).await;
@@ -732,6 +734,7 @@ fn a_change_made_during_a_trial_waits_for_its_end() {
         let params = TrialApplyParams {
             target: Target::Layout { layout: mirrored() },
             timeout_secs: 60,
+            expect: None,
         };
         daemon.applies.trial_apply(1, params).await;
         tokio::time::sleep(2 * DEBOUNCE).await;
@@ -909,6 +912,7 @@ fn a_profile_changes_only_after_a_layout_made_by_hand_stayed() {
                                 layout: by_monitor(layout),
                             },
                             timeout_secs: 1 + random.below(2) as u32,
+                            expect: None,
                         };
                         daemon.applies.trial_apply(1, params).await;
                         shown = None;

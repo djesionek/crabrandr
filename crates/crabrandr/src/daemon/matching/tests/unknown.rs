@@ -303,6 +303,7 @@ fn a_preset_waits_for_a_trial_to_end() {
                 layout: small_panel(),
             },
             timeout_secs: 60,
+            expect: None,
         };
         daemon.applies.trial_apply(1, params).await;
         assert!(daemon.applies.trial_running());

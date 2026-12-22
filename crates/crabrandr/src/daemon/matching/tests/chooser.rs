@@ -254,6 +254,7 @@ fn a_setup_plugged_in_during_a_trial_gets_the_chooser_after_it() {
                 layout: small_panel(),
             },
             timeout_secs: 60,
+            expect: None,
         };
         daemon.applies.trial_apply(1, params).await;
         display.connect(monitor_1());
@@ -293,6 +294,7 @@ fn a_pause_or_a_trial_that_came_after_the_look_holds_the_chooser_back() {
                 layout: small_panel(),
             },
             timeout_secs: 60,
+            expect: None,
         };
         applies.trial_apply(1, params).await;
         assert_eq!(matching.offer_chooser(false), Offer::Trial);
@@ -351,6 +353,7 @@ async fn pick(daemon: &Daemon, how: Pick) {
             let params = TrialApplyParams {
                 target,
                 timeout_secs: 60,
+                expect: None,
             };
             ok(daemon.applies.trial_apply(1, params).await);
             ok(daemon.applies.confirm(2).await);
@@ -408,6 +411,7 @@ async fn begin_trial(applies: &Applies) {
             layout: small_panel(),
         },
         timeout_secs: 60,
+        expect: None,
     };
     applies.trial_apply(1, params).await;
 }

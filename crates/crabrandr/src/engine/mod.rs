@@ -39,7 +39,7 @@ mod migrate;
 pub use migrate::{ExportError, ImportError, Imported, ImportedAs, UnmatchedReason};
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     time::{Duration, Instant},
 };
@@ -52,8 +52,8 @@ use crabrandr_core::{
     identity::{MonitorIdentity, identify},
     lid::LidReading,
     model::{
-        Connection, ConnectorName, Fingerprint, Hooks, Layout, Output, OutputConfig, Profile,
-        RequestedMode, ResolveError, ResolvedLayout, Setup, SetupError,
+        Connection, ConnectorName, Fingerprint, Hooks, Layout, MonitorId, Output, OutputConfig,
+        Profile, RequestedMode, ResolveError, ResolvedLayout, Setup, SetupError,
     },
     panel::{self, PanelMode},
     preset::{self, Preset, PresetError, PresetMonitor},
@@ -134,6 +134,10 @@ pub struct ApplyRequest {
     /// What the lid source reported; `None` when it could not be read, which counts as no
     /// lid (R-PROF-3).
     pub lid: Option<LidReading>,
+    /// The connected monitors, each on its connector, the layout was made for (R-GUI-8).
+    /// When the outputs read right before the apply (after any `pre_apply` hook) show
+    /// others, nothing is applied: [`EngineError::SetupChanged`]. `None`: not checked.
+    pub expect: Option<BTreeMap<MonitorId, ConnectorName>>,
 }
 
 /// Whether and where an applied layout was saved (R-PROF-7).
@@ -529,6 +533,9 @@ pub enum EngineError {
     TrialInProgress,
     #[error("no trial apply is in progress")]
     NoTrial,
+    /// The connected monitors are not those of [`ApplyRequest::expect`]. Nothing changed.
+    #[error("the connected monitors changed since the layout was made; nothing was applied")]
+    SetupChanged,
     /// The profile or layout to apply could not be read. Nothing changed.
     #[error(transparent)]
     Source(StoreError),
@@ -1081,6 +1088,7 @@ impl Engine {
             source,
             save: false,
             lid,
+            expect: None,
         }))
     }
 
@@ -1525,6 +1533,11 @@ impl Engine {
             LayoutSource::Layout(layout) => (layout.clone(), None, None),
         };
         let (setup, identities) = fingerprint(outputs, request.lid, self.settings.lid_aware)?;
+        if let Some(expect) = &request.expect
+            && !setup.setup.monitors().eq(expect.iter())
+        {
+            return Err(EngineError::SetupChanged);
+        }
         let mut target = layout.resolve(&setup.setup).map_err(EngineError::Resolve)?;
         // Only a stored profile: any other layout was made for the monitors at hand.
         let mut panel_modes = Vec::new();

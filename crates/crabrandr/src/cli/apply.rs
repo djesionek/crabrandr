@@ -137,6 +137,7 @@ pub(super) fn apply_through_engine(
         source: what.source,
         save: what.save,
         lid: env.lid,
+        expect: None,
     };
     let outcome = route.apply(&request, direct).map_err(|error| {
         // The daemon's message is the engine's, as the in-process apply reports it.

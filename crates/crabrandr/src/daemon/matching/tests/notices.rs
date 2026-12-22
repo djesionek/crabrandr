@@ -107,6 +107,7 @@ fn a_trial_that_cannot_be_taken_back_is_told() {
         let params = TrialApplyParams {
             target: Target::Layout { layout: extended() },
             timeout_secs: 5,
+            expect: None,
         };
         daemon.applies.trial_apply(1, params).await;
         assert_eq!(received.try_recv().ok(), None);
@@ -174,6 +175,7 @@ fn a_confirmed_trial_makes_the_next_failure_news() {
         let params = TrialApplyParams {
             target: Target::Layout { layout: extended() },
             timeout_secs: 30,
+            expect: None,
         };
         daemon.applies.trial_apply(1, params).await;
         let response = daemon.applies.confirm(2).await;

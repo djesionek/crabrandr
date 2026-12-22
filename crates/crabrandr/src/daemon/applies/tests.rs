@@ -105,6 +105,7 @@ impl Daemon {
         let params = TrialApplyParams {
             target: Target::Layout { layout: extended() },
             timeout_secs,
+            expect: None,
         };
         json_of(self.applies.trial_apply(2, params).await)
     }
@@ -1125,6 +1126,7 @@ fn the_copy_in_memory_is_of_the_trial_that_is_running() {
         let params = TrialApplyParams {
             target: Target::Layout { layout: laptop() },
             timeout_secs: 10,
+            expect: None,
         };
         daemon.applies.trial_apply(4, params).await;
         daemon.events();
@@ -2165,6 +2167,7 @@ fn request(layout: Layout) -> ApplyRequest {
         source: LayoutSource::Layout(layout),
         save: true,
         lid: None,
+        expect: None,
     }
 }
 
@@ -3135,6 +3138,7 @@ fn stopping_takes_back_the_trial_of_the_apply_it_waited_for() {
         let params = TrialApplyParams {
             target: Target::Layout { layout: extended() },
             timeout_secs: 60,
+            expect: None,
         };
         let running = tokio::spawn(async move { applies.trial_apply(1, params).await });
         while !entered.load(SeqCst) {
@@ -3324,5 +3328,88 @@ fn a_revert_that_itself_takes_back_an_early_pending_trial_succeeds() {
                 .is_none_or(|w| w == &json!([]))
         );
         assert_reverted_early(&mut daemon, &display).await;
+    });
+}
+
+/// `trial_apply` with `expect` (R-GUI-8): what the client saw of [`laptop_only`].
+fn seen_expect() -> Vec<ExpectedMonitor> {
+    vec![
+        ExpectedMonitor {
+            monitor: crabrandr_core::model::MonitorId::Internal,
+            connector: ConnectorName::new("eDP-1"),
+        },
+        ExpectedMonitor {
+            monitor: crate::testutil::external_monitor(),
+            connector: ConnectorName::new("DP-1"),
+        },
+    ]
+}
+
+async fn trial_expecting(daemon: &Daemon, expect: Option<Vec<ExpectedMonitor>>) -> Value {
+    let params = TrialApplyParams {
+        target: Target::Layout { layout: extended() },
+        timeout_secs: 15,
+        expect,
+    };
+    json_of(daemon.applies.trial_apply(2, params).await)
+}
+
+#[test]
+fn a_trial_for_the_monitors_the_client_saw_starts() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        let answer = trial_expecting(&daemon, Some(seen_expect())).await;
+        assert_eq!(answer["result"]["timeout_secs"], 15, "{answer}");
+        assert!(shows(&display, &extended_resolved()));
+    });
+}
+
+/// A monitor plugged in after the client read the monitors: the layout made without it
+/// would switch it off, so nothing is applied.
+#[test]
+fn a_trial_for_monitors_no_longer_connected_answers_setup_changed() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    display.connect(crabrandr_core::model::Output {
+        connector: ConnectorName::new("DP-2"),
+        connection: crabrandr_core::model::Connection::Connected,
+        modes: vec![crate::testutil::mode(1920, 1080)],
+        preferred_mode: Some(crate::testutil::mode(1920, 1080)),
+        current: OutputConfig::Disabled,
+        edid: Some(crate::testutil::edid(2)),
+    });
+    in_virtual_time(async {
+        let mut daemon = Daemon::start(&dir, &display).await;
+        let answer = trial_expecting(&daemon, Some(seen_expect())).await;
+        assert_eq!(error_code(&answer), "setup_changed", "{answer}");
+        assert!(display.applied().is_empty());
+        assert!(!journal_exists(&dir));
+        assert!(daemon.events().is_empty());
+        // No trial runs: another may start.
+        let answer = trial_expecting(&daemon, None).await;
+        assert_eq!(answer["result"]["timeout_secs"], 15, "{answer}");
+    });
+}
+
+#[test]
+fn an_expect_that_names_a_monitor_or_connector_twice_is_invalid() {
+    let dir = TempDir::new();
+    let display = laptop_only();
+    in_virtual_time(async {
+        let daemon = Daemon::start(&dir, &display).await;
+        let mut twice = seen_expect();
+        twice.push(ExpectedMonitor {
+            monitor: crate::testutil::external_monitor(),
+            connector: ConnectorName::new("DP-2"),
+        });
+        let mut same_connector = seen_expect();
+        same_connector[1].connector = ConnectorName::new("eDP-1");
+        for expect in [twice, same_connector] {
+            let answer = trial_expecting(&daemon, Some(expect)).await;
+            assert_eq!(error_code(&answer), "invalid_params", "{answer}");
+        }
+        assert!(display.applied().is_empty());
     });
 }

@@ -85,6 +85,7 @@
 //! trial behind it otherwise is `invalid_state`.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -97,7 +98,7 @@ use crabrandr_core::{
     backend::{ApplyError, BackendError, DisplayBackend, EventReceiver},
     config::{HooksConfig, MAX_CONFIRM_TIMEOUT_S},
     lid::LidReading,
-    model::Fingerprint,
+    model::{ConnectorName, Fingerprint, MonitorId},
     recovery::{ApplyRecord, RecordKind},
 };
 use tokio::{
@@ -119,9 +120,9 @@ use crate::{
     },
     hooks::ProcessRunner,
     protocol::{
-        Actor, ApplyFailure, ApplyParams, ApplyResult, ErrorCode, Event, PAUSE_WAIT, Response,
-        RevertResult, SaveKind, SetupStatus, Target, TrialApplyParams, TrialApplyResult,
-        TrialOutcome,
+        Actor, ApplyFailure, ApplyParams, ApplyResult, ErrorCode, Event, ExpectedMonitor,
+        PAUSE_WAIT, Response, RevertResult, SaveKind, SetupStatus, Target, TrialApplyParams,
+        TrialApplyResult, TrialOutcome,
     },
 };
 
@@ -1250,6 +1251,7 @@ impl Applies {
                 source,
                 save: params.save,
                 lid,
+                expect: None,
             };
             let result = engine.apply(backend, &request);
             // It lit an output, which may be off again before anything looks.
@@ -1356,7 +1358,12 @@ impl Applies {
                         || pause.permit(),
                     ),
                     Automatic::Layout { source, save } => {
-                        let request = ApplyRequest { source, save, lid };
+                        let request = ApplyRequest {
+                            source,
+                            save,
+                            lid,
+                            expect: None,
+                        };
                         let result = engine.apply_gated(backend, &request, || pause.permit());
                         MatchAttempt {
                             setup: None,
@@ -1628,6 +1635,10 @@ impl Applies {
             Ok(source) => source,
             Err(response) => return response,
         };
+        let expect = match params.expect.map(expected_setup).transpose() {
+            Ok(expect) => expect,
+            Err(message) => return Response::error(Some(id), ErrorCode::InvalidParams, message),
+        };
         let timeout = Duration::from_secs(params.timeout_secs.into()).max(MIN_CONFIRM_TIMEOUT);
         let timeout_secs = u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX);
         self.request(id, move |worker| {
@@ -1640,6 +1651,7 @@ impl Applies {
                 source,
                 save: true,
                 lid,
+                expect,
             };
             let result = engine.trial_apply_for(backend, &request, timeout);
             worker.forget_last_trial(&result);
@@ -2080,8 +2092,33 @@ fn setup_status(setup: SeenSetup) -> SetupStatus {
     }
 }
 
+/// The `expect` of `trial_apply` as the engine takes it; a monitor or connector named
+/// twice is refused, as no setup has that.
+fn expected_setup(
+    expect: Vec<ExpectedMonitor>,
+) -> Result<BTreeMap<MonitorId, ConnectorName>, String> {
+    let mut setup = BTreeMap::new();
+    let mut connectors = BTreeSet::new();
+    for ExpectedMonitor { monitor, connector } in expect {
+        if !connectors.insert(connector.clone()) {
+            return Err(format!("`expect` names connector {connector} twice"));
+        }
+        if setup.insert(monitor.clone(), connector).is_some() {
+            return Err(format!("`expect` names monitor {monitor} twice"));
+        }
+    }
+    Ok(setup)
+}
+
 fn failed(id: u64, error: &EngineError) -> Outcome {
     let failure = match error {
+        EngineError::SetupChanged => {
+            return Outcome::answer(Response::error(
+                Some(id),
+                ErrorCode::SetupChanged,
+                error.to_string(),
+            ));
+        }
         EngineError::TrialInProgress | EngineError::NoTrial | EngineError::NotStarted => {
             return Outcome::answer(Response::error(
                 Some(id),

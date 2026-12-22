@@ -247,6 +247,7 @@ fn request(source: LayoutSource) -> ApplyRequest {
         source,
         save: true,
         lid: OPEN,
+        expect: None,
     }
 }
 
@@ -2535,6 +2536,7 @@ mod matching {
     }
 }
 
+mod expect;
 mod migrate;
 
 mod panel_mode;

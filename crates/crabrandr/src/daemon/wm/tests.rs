@@ -263,6 +263,7 @@ fn save_profile_with(
         source: LayoutSource::Layout(layout),
         save: true,
         lid: Some(LidReading::Lid(lid)),
+        expect: None,
     };
     match engine
         .apply(&mut display.backend(), &request)
@@ -634,6 +635,7 @@ fn nothing_is_restored_during_a_trial_that_is_then_reverted() {
         let params = TrialApplyParams {
             target: Target::Layout { layout },
             timeout_secs: 30,
+            expect: None,
         };
         let response = daemon.applies.trial_apply(1, params).await;
         assert!(matches!(response, Response::Ok { .. }), "{response:?}");
@@ -1442,6 +1444,7 @@ fn a_recovery_at_start_is_not_taken_for_the_users_apply() {
             source: LayoutSource::Layout(extended()),
             save: false,
             lid: Some(LidReading::Lid(LidState::Open)),
+            expect: None,
         };
         engine
             .trial_apply(&mut display.backend(), &request)
@@ -1736,6 +1739,7 @@ fn a_confirmed_trial_while_paused_is_followed_by_a_restore() {
         let params = TrialApplyParams {
             target: Target::Layout { layout: extended() },
             timeout_secs: 30,
+            expect: None,
         };
         let response = daemon.applies.trial_apply(1, params).await;
         assert!(matches!(response, Response::Ok { .. }), "{response:?}");

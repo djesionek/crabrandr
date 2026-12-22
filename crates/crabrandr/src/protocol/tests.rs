@@ -177,11 +177,38 @@ fn trial_apply_request() {
             call: Call::TrialApply(TrialApplyParams {
                 target: Target::Profile { name: "p".into() },
                 timeout_secs: 15,
+                expect: None,
             }),
         },
         json!({"id": 6, "method": "trial_apply",
                "params": {"target": {"kind": "profile", "name": "p"}, "timeout_secs": 15}}),
     );
+}
+
+#[test]
+fn trial_apply_request_with_the_monitors_expected() {
+    request_shape(
+        Request {
+            id: 6,
+            call: Call::TrialApply(TrialApplyParams {
+                target: Target::Profile { name: "p".into() },
+                timeout_secs: 15,
+                expect: Some(vec![ExpectedMonitor {
+                    monitor: MonitorId::Internal,
+                    connector: ConnectorName::new("eDP-1"),
+                }]),
+            }),
+        },
+        json!({"id": 6, "method": "trial_apply",
+               "params": {"target": {"kind": "profile", "name": "p"}, "timeout_secs": 15,
+                          "expect": [{"monitor": "internal", "connector": "eDP-1"}]}}),
+    );
+    // A field unknown inside `expect` is refused, as everywhere in `params`.
+    let line = json!({"id": 6, "method": "trial_apply",
+        "params": {"target": {"kind": "profile", "name": "p"}, "timeout_secs": 15,
+                   "expect": [{"monitor": "internal", "connector": "eDP-1", "x": 1}]}})
+    .to_string();
+    assert!(parse_request(&line).is_err());
 }
 
 #[test]
@@ -196,6 +223,7 @@ fn every_method_name_is_listed() {
         Call::TrialApply(TrialApplyParams {
             target: Target::Profile { name: "p".into() },
             timeout_secs: 1,
+            expect: None,
         }),
         Call::Confirm(NoParams {}),
         Call::Revert(NoParams {}),
@@ -376,6 +404,7 @@ fn error_codes_have_stable_names() {
         (InvalidState, "invalid_state"),
         (ApplyFailed, "apply_failed"),
         (TooManyConnections, "too_many_connections"),
+        (SetupChanged, "setup_changed"),
         (Internal, "internal"),
         (Unknown, "unknown"),
     ];

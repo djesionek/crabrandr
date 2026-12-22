@@ -55,7 +55,9 @@ use crabrandr::{
         ApplyRequest, Engine, EngineError, LayoutSource, RecordOutcome, RecoveryReport,
         RevertReason, SystemClock, TrialEnd,
     },
-    protocol::{ApplyFailure, Event, PAUSE_WAIT, Rollback, TrialOutcome},
+    protocol::{
+        ApplyFailure, ErrorCode, Event, ExpectedMonitor, PAUSE_WAIT, Rollback, TrialOutcome,
+    },
 };
 use crabrandr_core::{
     backend::{ApplyError, BackendError},
@@ -449,9 +451,40 @@ fn run(session: &Session, seen: &[Monitor], source: LayoutSource, out: &Out) {
     }
     let timeout_secs = requested_timeout(session);
     match client::route(session.socket.as_deref()) {
-        Ok(Route::Daemon(requests)) => through_daemon(session, requests, source, timeout_secs, out),
-        Ok(Route::Direct) => in_process(session, source, timeout_secs, out),
+        Ok(Route::Daemon(requests)) => {
+            through_daemon(session, requests, source, seen, timeout_secs, out);
+        }
+        Ok(Route::Direct) => in_process(session, source, seen, timeout_secs, out),
         Err(error) => refused(Failure::plain(format!("{error:#}"))),
+    }
+}
+
+/// The monitors of `seen`, each on its connector: what the daemon or the engine checks
+/// right before the apply, after any `pre_apply` hook (R-GUI-8).
+pub(crate) fn expected(seen: &[Monitor]) -> Vec<ExpectedMonitor> {
+    let mut expect: Vec<ExpectedMonitor> = seen
+        .iter()
+        .map(|m| ExpectedMonitor {
+            monitor: m.monitor.clone(),
+            connector: m.connector.clone(),
+        })
+        .collect();
+    expect.sort();
+    expect
+}
+
+/// The daemon or the engine found other monitors than those the layout was made for, and
+/// applied nothing: they are read again, for the editor to show.
+fn changed_meanwhile(session: &Session, out: &Out) {
+    match editor::read(session) {
+        Ok(now) => send(out, Update::SetupChanged(now)),
+        Err(error) => send(
+            out,
+            Update::Refused(Failure::plain(format!(
+                "the connected monitors changed right before the apply, so nothing was \
+                 applied, and they cannot be read again: {error:#}"
+            ))),
+        ),
     }
 }
 
@@ -470,6 +503,7 @@ fn through_daemon(
     session: &Session,
     mut requests: Client,
     source: LayoutSource,
+    seen: &[Monitor],
     timeout_secs: u32,
     out: &Out,
 ) {
@@ -492,9 +526,23 @@ fn through_daemon(
         }
     };
     requests.set_hook_wait(client::hook_wait(&session.hooks, &session.store_root));
-    let answered = match requests.trial_apply(target, timeout_secs) {
+    let answered = match requests.trial_apply_expecting(target, timeout_secs, Some(expected(seen)))
+    {
         Ok(answer) => answer.timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
-        Err(error) => return send(out, Update::Refused(Failure::of_client(&error))),
+        Err(error) => {
+            return match error.downcast_ref::<Refused>().map(|r| r.0.code) {
+                Some(ErrorCode::SetupChanged) => changed_meanwhile(session, out),
+                Some(ErrorCode::InvalidParams) => send(
+                    out,
+                    Update::Refused(Failure::plain(format!(
+                        "{}; nothing was applied. The daemon may be older than this window, \
+                         and cannot check the monitors right before the apply: restart it",
+                        Failure::of_client(&error).message
+                    ))),
+                ),
+                _ => send(out, Update::Refused(Failure::of_client(&error))),
+            };
+        }
     };
     send(
         out,
@@ -616,13 +664,19 @@ pub(crate) fn helper_bound(session: &Session, timeout: Duration) -> Duration {
     timeout.saturating_add(longest_apply(session).saturating_mul(3))
 }
 
-fn in_process(session: &Session, source: LayoutSource, timeout_secs: u32, out: &Out) {
+fn in_process(
+    session: &Session,
+    source: LayoutSource,
+    seen: &[Monitor],
+    timeout_secs: u32,
+    out: &Out,
+) {
     let timeout = Duration::from_secs(timeout_secs.into());
     let mut guard = Guard::take(session, timeout, out);
     if guard.is_none() {
         return;
     }
-    in_process_guarded(session, source, timeout_secs, out, &mut guard);
+    in_process_guarded(session, source, seen, timeout_secs, out, &mut guard);
     // Whatever returned, the trial needs no taking back by the helper: it never started, or
     // it has ended.
     if let Some(guard) = guard {
@@ -633,6 +687,7 @@ fn in_process(session: &Session, source: LayoutSource, timeout_secs: u32, out: &
 fn in_process_guarded(
     session: &Session,
     source: LayoutSource,
+    seen: &[Monitor],
     timeout_secs: u32,
     out: &Out,
     guard: &mut Option<Guard>,
@@ -669,10 +724,17 @@ fn in_process_guarded(
         source,
         save: true,
         lid: (session.lid)(),
+        expect: Some(
+            expected(seen)
+                .into_iter()
+                .map(|m| (m.monitor, m.connector))
+                .collect(),
+        ),
     };
     let timeout = Duration::from_secs(timeout_secs.into());
     let deadline = match engine.trial_apply_for(backend, &request, timeout) {
         Ok(started) => started.deadline,
+        Err(EngineError::SetupChanged) => return changed_meanwhile(session, out),
         Err(error) => return refused(Failure::of_engine(&error)),
     };
     if let Some(guard) = guard.as_mut() {
