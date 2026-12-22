@@ -44,6 +44,7 @@ const POLL: Duration = Duration::from_millis(10);
 const QUIET: Duration = Duration::from_secs(10);
 const OPEN: Option<LidReading> = Some(LidReading::Lid(LidState::Open));
 
+mod again;
 mod chooser;
 mod external;
 mod lid;

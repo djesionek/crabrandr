@@ -340,6 +340,14 @@ pub enum NoLayout {
     PresetRefused { preset: Preset, error: PresetError },
 }
 
+/// Which try of the apply for a setup a look makes.
+enum Try<'a> {
+    /// The first, unless the setup is one of these.
+    First(&'a [Fingerprint]),
+    /// Another one for this setup, after an apply that failed: the `pre_apply` hooks ran.
+    Again(&'a Fingerprint),
+}
+
 /// What [`Engine::apply_matching_gated`] sets out to apply.
 enum Wanted {
     Profile(String),
@@ -833,14 +841,40 @@ impl Engine {
         held_back: impl Fn() -> bool,
         gate: impl FnOnce() -> Option<G>,
     ) -> MatchAttempt {
+        self.try_matching(backend, lid, Try::First(unchanged_from), held_back, gate)
+    }
+
+    /// Tries once more what [`apply_matching_gated`](Self::apply_matching_gated) failed at on
+    /// `setup` with a [retryable](ApplyError::is_retryable) error. To the user it is still
+    /// that apply, so its `pre_apply` hooks do not run again; the `post_apply` hooks run when
+    /// it works. The profile is read anew. On another setup nothing is applied
+    /// ([`Matched::SetupChanged`], [`Matched::SetupChangedBeforePreset`]).
+    pub fn retry_matching_gated<G>(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+        setup: &Fingerprint,
+        held_back: impl Fn() -> bool,
+        gate: impl FnOnce() -> Option<G>,
+    ) -> MatchAttempt {
+        self.try_matching(backend, lid, Try::Again(setup), held_back, gate)
+    }
+
+    fn try_matching<G>(
+        &mut self,
+        backend: &mut dyn DisplayBackend,
+        lid: Option<LidReading>,
+        which: Try<'_>,
+        held_back: impl Fn() -> bool,
+        gate: impl FnOnce() -> Option<G>,
+    ) -> MatchAttempt {
         let mut attempt = MatchAttempt {
             setup: None,
             unavailable: None,
             started: false,
             result: Ok(Matched::SameSetup),
         };
-        attempt.result =
-            self.match_and_apply(backend, lid, unchanged_from, held_back, gate, &mut attempt);
+        attempt.result = self.match_and_apply(backend, lid, which, held_back, gate, &mut attempt);
         attempt
     }
 
@@ -848,7 +882,7 @@ impl Engine {
         &mut self,
         backend: &mut dyn DisplayBackend,
         lid: Option<LidReading>,
-        unchanged_from: &[Fingerprint],
+        which: Try<'_>,
         held_back: impl Fn() -> bool,
         gate: impl FnOnce() -> Option<G>,
         attempt: &mut MatchAttempt,
@@ -879,7 +913,7 @@ impl Engine {
             connectors,
             profile: profile.clone(),
         });
-        if unchanged_from.contains(&fingerprint) {
+        if matches!(which, Try::First(unchanged_from) if unchanged_from.contains(&fingerprint)) {
             return Ok(Matched::SameSetup);
         }
         let listing = listing.map_err(EngineError::Source)?;
@@ -896,6 +930,16 @@ impl Engine {
                 }
             },
         };
+        let first = match which {
+            Try::First(_) => true,
+            Try::Again(setup) if *setup == fingerprint => false,
+            Try::Again(_) => {
+                return Ok(match wanted {
+                    Wanted::Profile(profile) => Matched::SetupChanged { profile },
+                    Wanted::Preset(preset) => Matched::SetupChangedBeforePreset { preset },
+                });
+            }
+        };
         // Twice at most: a profile that asks for a mode its monitor does not offer gives
         // way to what an unknown setup gets (SPEC §7 case 5).
         loop {
@@ -905,7 +949,8 @@ impl Engine {
             };
             let mut prepared = self.prepare_for(&outputs, &request)?;
             let shown = recovery::shows(&outputs, &prepared.target);
-            let run_hooks = attempt.unavailable.is_none()
+            let run_hooks = first
+                && attempt.unavailable.is_none()
                 && self
                     .hooks
                     .has_any(HookEvent::PreApply, prepared.profile_hooks.as_ref());
