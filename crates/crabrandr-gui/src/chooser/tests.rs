@@ -393,10 +393,10 @@ fn fixed_lines(chooser: &Chooser) -> Vec<Rectangle> {
     let column = &node.children()[1].children()[0];
     let screen = chooser.screen();
     let lines = column.children();
-    // Rows stand for what heads them.
+    // Rows stand for what heads them; under them, how many more there are.
     let above = match chooser.rows().count() {
         0 => screen.head.len(),
-        rows => rows,
+        rows => rows + usize::from(screen.more.is_some()),
     };
     assert_eq!(lines.len(), above + 1 + screen.foot.len());
     let offset = iced::Vector::new(column.bounds().x, column.bounds().y);
@@ -557,14 +557,111 @@ fn a_failed_choice_is_shown_and_another_can_be_made() {
 fn a_long_list_scrolls_with_the_selection() {
     let items: Vec<Item> = (0..14).map(|n| Item::Profile(format!("p{n:02}"))).collect();
     let mut chooser = listed(&items);
-    assert_eq!(chooser.screen().lines().len(), ROWS);
-    assert_eq!(chooser.screen().lines()[0], "▶ 1  Profile: p00");
+    assert_eq!(chooser.screen().head.len(), ROWS);
+    assert_eq!(chooser.screen().head[0], "▶ 1  Profile: p00");
 
     press(&mut chooser, Key::Up);
-    let lines = chooser.screen().lines();
+    let lines = chooser.screen().head;
     assert_eq!(lines.len(), ROWS);
     assert_eq!(lines[0], "  5  Profile: p04");
     assert_eq!(lines[ROWS - 1], "▶    Profile: p13");
+}
+
+#[test]
+fn a_cut_list_says_how_many_rows_are_hidden_above_and_below() {
+    // 15 entries with the editor, ten of them shown.
+    let mut chooser = full();
+    let more = |chooser: &Chooser| chooser.screen().more;
+    assert_eq!(more(&chooser).as_deref(), Some("↓ 4 more"));
+    assert_in_view(&chooser);
+    for _ in 0..ROWS {
+        press(&mut chooser, Key::Down);
+    }
+    assert_eq!(more(&chooser).as_deref(), Some("↑ 1 more · ↓ 3 more"));
+    assert_in_view(&chooser);
+    for _ in 0..3 {
+        press(&mut chooser, Key::Down);
+    }
+    assert_eq!(more(&chooser).as_deref(), Some("↑ 4 more"));
+    // A list that fits has nothing to say, and no line for it.
+    assert_eq!(more(&three()), None);
+    assert_eq!(
+        three().size().height,
+        2.0 * style::PAD + 3.0 * (ROW + style::TIGHT)
+    );
+}
+
+/// A room worked out from a screen and a scale can miss what it is made for by a rounding.
+#[test]
+fn a_room_a_hair_short_of_a_row_still_shows_it() {
+    for rows in LEAST_ROWS..ROWS {
+        let mut chooser = full();
+        chooser.room = with_messages(rows, true).height - 0.0001;
+        assert_eq!(chooser.rows().count(), rows);
+        chooser.room = with_messages(rows, true).height - 0.5;
+        assert_eq!(chooser.rows().count(), rows - 1);
+    }
+}
+
+/// Where `task` moves a window that is at `at`.
+async fn moved(task: Task<Message>, at: Point) -> Vec<Point> {
+    let mut moves = Vec::new();
+    let mut tasks = vec![task];
+    while let Some(task) = tasks.pop() {
+        let Some(mut actions) = iced_runtime::task::into_stream(task) else {
+            continue;
+        };
+        while let Some(action) = actions.next().await {
+            use iced_runtime::window::Action as Window;
+            match action {
+                Action::Window(Window::GetOldest(reply)) => {
+                    reply.send(Some(window::Id::unique())).unwrap();
+                }
+                Action::Window(Window::GetPosition(_, reply)) => reply.send(Some(at)).unwrap(),
+                Action::Window(Window::Move(_, to)) => moves.push(to),
+                _ => {}
+            }
+        }
+    }
+    moves
+}
+
+/// i3 centred the small window; with the error of a choice it is higher than what is left
+/// below it, so it moves up, and only then (#237).
+#[tokio::test]
+async fn a_window_that_would_grow_below_its_screen_is_moved_up() {
+    let monitor = menu::Rect {
+        x: 1920,
+        y: 0,
+        width: 1366,
+        height: 768,
+    };
+    let place = Place {
+        monitor,
+        scale: 1.5,
+    };
+    for (top, moves) in [(100.0, false), (600.0, true)] {
+        let program = application(
+            Err("no session".to_owned()),
+            Arc::new(|| Ok(())),
+            None,
+            Some(place),
+        );
+        let (mut chooser, _) = program.boot();
+        let listed = Message::Listed(Err("it broke, and here is why. ".repeat(12)));
+        let task = program.update(&mut chooser, listed);
+        let height = chooser.size().height * place.scale;
+        let to = moved(task, Point::new(2400.0, top)).await;
+        if moves {
+            let [to] = to[..] else {
+                panic!("{to:?}");
+            };
+            assert_eq!(to.x, 2400.0);
+            assert!(to.y < top && to.y + height <= 768.0, "{to:?} {height}");
+        } else {
+            assert_eq!(to, [], "at {top}, {height} high");
+        }
+    }
 }
 
 #[test]
@@ -670,7 +767,7 @@ fn program(
         Ok(())
     });
     (
-        application(Ok(Arc::new(session)), editor, None),
+        application(Ok(Arc::new(session)), editor, None, None),
         display,
         dir,
     )
@@ -941,6 +1038,7 @@ async fn without_a_session_the_reason_and_the_editor_are_shown() {
         Err("cannot load config.toml".to_owned()),
         Arc::new(|| Ok(())),
         None,
+        None,
     );
     let (mut chooser, boot) = Program::boot(&program);
     drive(&program, &mut chooser, boot).await;
@@ -955,6 +1053,7 @@ fn the_popup_is_drawn_at_the_chosen_scale() {
         Arc::new(|| Ok(())),
         None,
         1.25,
+        None,
     );
     let (chooser, _) = program.boot();
     let scale = Program::scale_factor(&program, &chooser, window::Id::unique());
@@ -964,7 +1063,13 @@ fn the_popup_is_drawn_at_the_chosen_scale() {
 #[test]
 fn the_fixed_size_of_the_popup_grows_with_the_scale() {
     // iced scales `size` itself, so the limits are the ones that must follow it.
-    let program = scaled(Err("no session".to_owned()), Arc::new(|| Ok(())), None, 1.5);
+    let program = scaled(
+        Err("no session".to_owned()),
+        Arc::new(|| Ok(())),
+        None,
+        1.5,
+        None,
+    );
     let settings = Program::window(&program).expect("a window");
     assert_eq!(settings.size, Size::new(420.0, 420.0));
     assert_eq!(settings.min_size, Some(Size::new(630.0, 630.0)));
@@ -973,7 +1078,12 @@ fn the_fixed_size_of_the_popup_grows_with_the_scale() {
 
 #[test]
 fn the_window_is_one_i3_floats_and_centres() {
-    let program = application(Err("no session".to_owned()), Arc::new(|| Ok(())), None);
+    let program = application(
+        Err("no session".to_owned()),
+        Arc::new(|| Ok(())),
+        None,
+        None,
+    );
     let settings = Program::window(&program).expect("a window");
     // A fixed size floats the window.
     assert!(!settings.resizable);
@@ -1002,7 +1112,7 @@ fn the_editor_is_started_at_the_scale_of_the_popup() {
 
 #[test]
 fn the_popup_is_not_larger_than_its_screen() {
-    let size = with_messages(ROWS);
+    let size = with_messages(ROWS, false);
     let side = size.height;
     let scale = fitted(Some((1366, 768)), size, 4.0);
     assert!(side * scale <= 768.0, "{scale}");
@@ -1158,7 +1268,8 @@ fn the_window_is_as_large_as_what_it_shows() {
     let many: Vec<Item> = (0..30).map(|n| Item::Profile(format!("{n}"))).collect();
     let full = listed(&many);
     let rows = ROWS as f32 * (ROW + style::TIGHT);
-    assert_eq!(height(&full), 2.0 * style::PAD + rows);
+    // And the line that says there are more.
+    assert_eq!(height(&full), 2.0 * style::PAD + rows + LINE + style::TIGHT);
 
     let mut failed = self::three();
     press(&mut failed, Key::Enter);
@@ -1220,7 +1331,12 @@ async fn resized(task: Task<Message>) -> Vec<Size> {
 
 #[tokio::test]
 async fn the_window_is_resized_when_what_it_shows_asks_for_it() {
-    let program = application(Err("no session".to_owned()), Arc::new(|| Ok(())), None);
+    let program = application(
+        Err("no session".to_owned()),
+        Arc::new(|| Ok(())),
+        None,
+        None,
+    );
     let (mut chooser, _) = program.boot();
     let listed = Message::Listed(Err("it broke".to_owned()));
     let task = program.update(&mut chooser, listed);
@@ -1240,7 +1356,12 @@ fn a_list_read_in_time_sizes_the_window_it_opens_in() {
     let size = start.0.size();
     assert_eq!(start.0.items().len(), Preset::ALL.len() + 1);
     assert!(size.height < UNLISTED, "{size:?}");
-    let program = application(Err("unused".to_owned()), Arc::new(|| Ok(())), Some(start));
+    let program = application(
+        Err("unused".to_owned()),
+        Arc::new(|| Ok(())),
+        Some(start),
+        None,
+    );
     let settings = Program::window(&program).expect("a window");
     assert_eq!(settings.size, size);
     let (chooser, _) = program.boot();
@@ -1259,7 +1380,7 @@ async fn a_list_that_takes_long_arrives_in_the_open_window() {
     let start = read_first(&session, read_ahead(&session), Duration::from_millis(1));
     assert!(start.1.is_some());
     assert_eq!(start.0.size(), Size::new(WIDTH, UNLISTED));
-    let program = application(session, Arc::new(|| Ok(())), Some(start));
+    let program = application(session, Arc::new(|| Ok(())), Some(start), None);
     let (mut chooser, task) = program.boot();
     assert!(chooser.items().is_empty());
     drive(&program, &mut chooser, task).await;
@@ -1279,7 +1400,10 @@ fn the_popup_gives_up_rows_before_its_scale() {
     for start in [(full(), None), (Chooser::default(), Some(reading))] {
         let ((chooser, _), scale) = fit(Some((1366, 768)), start, 4.0);
         assert!(scale < 4.0);
-        assert!(with_messages(LEAST_ROWS).height * scale <= 768.0, "{scale}");
+        assert!(
+            with_messages(LEAST_ROWS, true).height * scale <= 768.0,
+            "{scale}"
+        );
         assert!(chooser.size().height * scale <= 768.0);
     }
     // A screen of an unknown size takes them all.
@@ -1300,7 +1424,9 @@ fn message_area(chooser: &Chooser) -> f32 {
     let limits = Limits::new(Size::ZERO, chooser.size());
     let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
     let column = &node.children()[1].children()[0];
-    column.children()[chooser.rows().count()].bounds().height
+    // After the rows and the line that says there are more.
+    let above = chooser.rows().count() + usize::from(chooser.screen().more.is_some());
+    column.children()[above].bounds().height
 }
 
 #[test]

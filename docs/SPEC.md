@@ -496,10 +496,12 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   drawing of the arrangement it results in, in which the internal panel (R-PROF-8) has a fill
   of its own, which a larger output at the same place does not hide. The window is as large as its content; errors,
   notices and warnings beyond their room scroll. At most 10 rows are shown, and a longer list
-  scrolls with the selection; on a short screen fewer are shown, so that there stays room for
+  scrolls with the selection, and a line under it says how many rows are hidden above and
+  below; on a short screen fewer are shown, so that there stays room for
   a message which arrives later, and the scale is lowered only where three rows and that
   room would not fit. It opens once the list has been read, or without it after 200 ms, and
-  is then resized.
+  is then resized. A window that would then end below its monitor is moved up. Keys typed
+  before the window opens go where the focus still is.
 - **R-CHO-3** The chooser opens on `crabrandr chooser` (to be bound to a key in i3), from
   the tray icon, and automatically per R-DMN-2.
 - **R-CHO-4** A layout chosen in the chooser is saved as the profile for the setup

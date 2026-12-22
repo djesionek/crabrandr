@@ -51,7 +51,7 @@ fn main() -> ExitCode {
     let screen = screen::opening();
     let result = match ahead {
         Some(ahead) => chooser::run(session, factor, screen, ahead),
-        None => app::run(session, factor, screen),
+        None => app::run(session, factor, screen.and_then(screen::size_of)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

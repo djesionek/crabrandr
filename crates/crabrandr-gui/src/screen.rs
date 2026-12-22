@@ -57,6 +57,20 @@ pub fn fixed(screen: Option<(u32, u32)>, size: Size, scale: f32) -> f32 {
     screen.map_or(scale, |screen| at_most(scale, size, room(screen)))
 }
 
+/// Where the top of a window at `at`, to be made `height` pixels high, has to move so that
+/// it ends above the bottom of `monitor`; `None` where it fits, or is not on that monitor
+/// at all. A window of a given position grows downward only.
+pub fn lifted(monitor: Rect, at: (f32, f32), height: f32) -> Option<f32> {
+    if !monitor.contains(at.0 as i32, at.1 as i32) {
+        return None;
+    }
+    let top = monitor.y as f32;
+    // As much is left below as the window manager's frame may take, or a bar.
+    let bottom = (monitor.y + monitor.height) as f32 - (FRAME.1 / 2) as f32;
+    let fitting = (bottom - height).floor().max(top);
+    (fitting < at.1).then_some(fitting)
+}
+
 /// The monitor a new window opens on: the one holding `focused`, else `pointer`, else the
 /// first.
 fn pick(
@@ -72,9 +86,17 @@ fn pick(
         .copied()
 }
 
-/// The size in pixels of the monitor a window opens on now; `None` when the display cannot
+/// The size of a monitor in pixels.
+pub fn size_of(monitor: Rect) -> Option<(u32, u32)> {
+    Some((
+        u32::try_from(monitor.width).ok()?,
+        u32::try_from(monitor.height).ok()?,
+    ))
+}
+
+/// The monitor a window opens on now, in root window pixels; `None` when the display cannot
 /// tell.
-pub fn opening() -> Option<(u32, u32)> {
+pub fn opening() -> Option<Rect> {
     let (x, screen) = RustConnection::connect(None).ok()?;
     let root = x.setup().roots.get(screen)?.root;
     let monitors: Vec<Rect> = x
@@ -96,11 +118,7 @@ pub fn opening() -> Option<(u32, u32)> {
         .ok()
         .and_then(|cookie| cookie.reply().ok())
         .map(|p| (p.root_x.into(), p.root_y.into()));
-    let found = pick(&monitors, focused(&x, root), pointer)?;
-    Some((
-        u32::try_from(found.width).ok()?,
-        u32::try_from(found.height).ok()?,
-    ))
+    pick(&monitors, focused(&x, root), pointer)
 }
 
 /// The centre of the window that has the focus, as the window manager names it.

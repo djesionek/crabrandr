@@ -31,7 +31,7 @@ use crabrandr_core::{
     store::ProfileStore,
 };
 use iced::{
-    Application, Element, Length, Program, Size, Subscription, Task, Theme,
+    Application, Element, Length, Point, Program, Size, Subscription, Task, Theme,
     futures::channel::oneshot,
     keyboard::{self, Key as Pressed, key::Named},
     system,
@@ -46,6 +46,7 @@ use crate::{
     repaint, screen,
     session::Session,
     style::{self, Tone},
+    tray::menu,
 };
 
 /// The most rows shown at once. A longer list scrolls with the selection.
@@ -333,6 +334,8 @@ struct Entry<'a> {
 pub struct Screen {
     /// The heading or the list, always in view.
     pub head: Vec<String>,
+    /// How many rows of the list are not shown above and below, when some are not.
+    pub more: Option<String>,
     /// Errors, notices and warnings, as long as they are: cut off where the window's room
     /// for them ends.
     pub body: Vec<String>,
@@ -343,7 +346,8 @@ pub struct Screen {
 impl Screen {
     /// All of it, one line each.
     pub fn lines(self) -> Vec<String> {
-        [self.head, self.body, self.foot].concat()
+        let more = self.more.into_iter().collect();
+        [self.head, more, self.body, self.foot].concat()
     }
 }
 
@@ -514,8 +518,28 @@ impl Chooser {
     /// The rows the screen has room for beside [`MESSAGE_ROOM`], between one and [`ROWS`].
     fn shown_rows(&self) -> usize {
         let free = self.room - 2.0 * style::PAD - MESSAGE_ROOM;
-        // The cast saturates: an unknown screen has room for any number.
-        ((free / (ROW + style::TIGHT)) as usize).clamp(1, ROWS)
+        // The hair added keeps a quotient that is whole from being rounded down to one
+        // less. The cast saturates: an unknown screen has room for any number.
+        let fitting = |free: f32| (((free + 0.001) / (ROW + style::TIGHT)) as usize).clamp(1, ROWS);
+        let rows = fitting(free);
+        if rows < self.items.len() {
+            // A list that is cut takes a line to say so.
+            fitting(free - LINE - style::TIGHT)
+        } else {
+            rows
+        }
+    }
+
+    /// What says how many rows are hidden, above and below those shown.
+    fn more(&self) -> Option<String> {
+        let shown = self.shown_rows();
+        let hidden = self.items.len().checked_sub(shown).filter(|&n| n > 0)?;
+        let above = first_row(self.selected.unwrap_or(0), self.items.len(), shown);
+        let below = hidden - above;
+        let above = (above > 0).then(|| format!("↑ {above} more"));
+        let below = (below > 0).then(|| format!("↓ {below} more"));
+        let parts: Vec<String> = above.into_iter().chain(below).collect();
+        Some(parts.join(" · "))
     }
 
     /// What the window shows.
@@ -539,6 +563,7 @@ impl Chooser {
                     let number = entry.number.map_or(" ".to_owned(), |n| n.to_string());
                     format!("{mark} {number}  {}", entry.label)
                 }));
+                screen.more = self.more();
                 screen.body.extend(self.error.iter().cloned());
                 screen.body.extend(self.notices.iter().cloned());
             }
@@ -560,10 +585,11 @@ impl Chooser {
         if self.phase == Phase::Listing {
             return Size::new(WIDTH, UNLISTED.min(self.room));
         }
-        let body = self.screen().body;
+        let Screen { body, more, .. } = self.screen();
         let rows = self.rows().count();
         // Above the rows: what is said of a list not there yet, or of warnings.
-        let lines = 2 * usize::from(matches!(self.phase, Phase::Done(_)));
+        let lines =
+            2 * usize::from(matches!(self.phase, Phase::Done(_))) + usize::from(more.is_some());
         let messages = if body.is_empty() {
             0.0
         } else {
@@ -580,7 +606,12 @@ impl Chooser {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let Screen { head, body, foot } = self.screen();
+        let Screen {
+            head,
+            more,
+            body,
+            foot,
+        } = self.screen();
         // One line each, however long, so that their height is known.
         let fixed = |line: String| {
             container(text(line).size(style::BODY).wrapping(text::Wrapping::None))
@@ -608,6 +639,13 @@ impl Chooser {
             .height(Length::Fill);
         let column = column(head.into_iter().map(fixed))
             .extend(rows)
+            .extend(more.map(|more| {
+                container(text(more).size(style::SMALL).style(style::muted))
+                    .height(LINE)
+                    .width(Length::Fill)
+                    .align_x(iced::Center)
+                    .into()
+            }))
             .push(body)
             .extend(foot.into_iter().map(fixed))
             .spacing(style::TIGHT);
@@ -946,11 +984,36 @@ fn window_settings_at(size: Size, scale: f32) -> window::Settings {
     }
 }
 
+/// The monitor the popup opens on and the scale it is drawn at.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    monitor: menu::Rect,
+    scale: f32,
+}
+
+/// Moves the window up where one of `size` would end below its monitor: it grows downward
+/// only, and i3 centred it when it was smaller.
+fn lift(place: Place, size: Size) -> Task<Message> {
+    let height = size.height * place.scale;
+    window::oldest().and_then(move |id| {
+        window::position(id).then(move |at| {
+            let Some(at) = at else {
+                return Task::none();
+            };
+            match screen::lifted(place.monitor, (at.x, at.y), height) {
+                Some(y) => window::move_to(id, Point::new(at.x, y)),
+                None => Task::none(),
+            }
+        })
+    })
+}
+
 /// Everything iced is told about the popup. Building it opens nothing.
 fn application(
     session: Result<Arc<Session>, String>,
     editor: Editor,
     start: Option<Start>,
+    place: Option<Place>,
 ) -> Application<impl Program<State = Chooser, Message = Message, Theme = Theme>> {
     let booted = session.clone();
     let size = start
@@ -973,7 +1036,8 @@ fn application(
             match shown.lock() {
                 Ok(mut shown) if *shown != size => {
                     *shown = size;
-                    Task::batch([resize(size), task])
+                    let lift = place.map_or_else(Task::none, |place| lift(place, size));
+                    Task::batch([lift, resize(size), task])
                 }
                 _ => task,
             }
@@ -993,11 +1057,13 @@ fn scaled(
     editor: Editor,
     start: Option<Start>,
     scale: f32,
+    monitor: Option<menu::Rect>,
 ) -> Application<impl Program<State = Chooser, Message = Message, Theme = Theme>> {
     let size = start
         .as_ref()
         .map_or_else(|| Chooser::default().size(), |(chooser, _)| chooser.size());
-    application(session, editor, start)
+    let place = monitor.map(|monitor| Place { monitor, scale });
+    application(session, editor, start, place)
         .window(window_settings_at(size, scale))
         .scale_factor(move |_| scale)
 }
@@ -1008,10 +1074,12 @@ fn fitted(screen: Option<(u32, u32)>, size: Size, scale: f32) -> f32 {
     screen::fixed(screen, size, scale)
 }
 
-/// The height of a popup with `rows` rows and [`MESSAGE_ROOM`] below them.
-fn with_messages(rows: usize) -> Size {
+/// The height of a popup with `rows` rows, the line that says there are more when the list
+/// is `cut`, and [`MESSAGE_ROOM`] below them.
+fn with_messages(rows: usize, cut: bool) -> Size {
     let rows = rows as f32 * (ROW + style::TIGHT);
-    Size::new(WIDTH, 2.0 * style::PAD + rows + MESSAGE_ROOM)
+    let more = if cut { LINE + style::TIGHT } else { 0.0 };
+    Size::new(WIDTH, 2.0 * style::PAD + rows + more + MESSAGE_ROOM)
 }
 
 /// The scale of a popup that starts as `start`, and `start` held to the room the screen has
@@ -1023,7 +1091,8 @@ fn fit(screen: Option<(u32, u32)>, mut start: Start, scale: f32) -> (Start, f32)
     } else {
         start.0.items.len().min(LEAST_ROWS)
     };
-    let scale = fitted(screen, with_messages(rows), scale);
+    let cut = start.1.is_some() || rows < start.0.items.len();
+    let scale = fitted(screen, with_messages(rows, cut), scale);
     if let Some(screen) = screen {
         start.0.room = screen::room(screen).1 / scale;
     }
@@ -1036,13 +1105,14 @@ fn fit(screen: Option<(u32, u32)>, mut start: Start, scale: f32) -> (Start, f32)
 pub fn run(
     session: Result<Arc<Session>, String>,
     scale: f64,
-    screen: Option<(u32, u32)>,
+    monitor: Option<menu::Rect>,
     ahead: Ahead,
 ) -> iced::Result {
+    let screen = monitor.and_then(screen::size_of);
     let editor: Editor = Arc::new(move || start_editor(scale));
     let start = read_first(&session, ahead, LIST_WAIT);
     let (start, drawn) = fit(screen, start, scale as f32);
-    scaled(session, editor, Some(start), drawn).run()
+    scaled(session, editor, Some(start), drawn, monitor).run()
 }
 
 #[cfg(test)]
