@@ -87,7 +87,8 @@ pub fn scope_wrapper() -> Vec<OsString> {
 }
 
 /// Starts the tray icon (`crabrandr-gui tray`, R-TRAY-1) on the session's display and does
-/// not wait for it. It stays in the daemon's service and ends with it. Without a display
+/// not wait for it. Under the systemd unit it stays in the daemon's service and ends with it;
+/// started any other way it is not tied to the daemon and outlives it. Without a display
 /// there is nothing to start; one that runs already makes the new one leave.
 pub fn start_tray(enabled: bool) {
     let display = std::env::var_os("DISPLAY");

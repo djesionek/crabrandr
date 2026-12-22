@@ -496,10 +496,12 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   drawing of the arrangement it results in, in which the internal panel (R-PROF-8) has a fill
   of its own, which a larger output at the same place does not hide. The window is as large as its content; errors,
   notices and warnings beyond their room scroll. At most 10 rows are shown, and a longer list
-  scrolls with the selection; on a short screen fewer are shown, so that there stays room for
+  scrolls with the selection, and a line under it says how many rows are hidden above and
+  below; on a short screen fewer are shown, so that there stays room for
   a message which arrives later, and the scale is lowered only where three rows and that
   room would not fit. It opens once the list has been read, or without it after 200 ms, and
-  is then resized.
+  is then resized. A window that would then end below its monitor is moved up. Keys typed
+  before the window opens go where the focus still is.
 - **R-CHO-3** The chooser opens on `crabrandr chooser` (to be bound to a key in i3), from
   the tray icon, and automatically per R-DMN-2.
 - **R-CHO-4** A layout chosen in the chooser is saved as the profile for the setup
@@ -627,8 +629,8 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   again, whatever the environment says; when that restart fails, the program does not start,
   so that the two scales never multiply) so that it does not multiply with this one. Only
   `Xft.dpi` is read, the last line of it winning; a scale that a desktop sets only through
-  XSETTINGS is not followed (winit would have), and gives 1 (reading XSETTINGS is a possible
-  follow-up). No window is larger than the screen it opens on: the monitor of the focused
+  XSETTINGS is not followed (winit would have), and gives 1: it is not read in 0.1, and
+  `gui_scale` or `--scale` set the scale there. No window is larger than the screen it opens on: the monitor of the focused
   window (i3 opens new windows on its output), else the one under the pointer, else the
   first, less 8 pixels across and 48 down for the window manager's frame. The editor, 1024
   by 768 logical pixels where there is room, becomes smaller, down to 640 by 480; only
@@ -745,7 +747,8 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   editor back to the layout on screen. It is active only while there are edits, asks nothing
   and is one step itself. It never changes the screen; it reads the monitors again, so that a
   change nobody reported shows too. While a trial is asked for or runs, all three do nothing. A
-  trial that was taken back or refused leaves the edits and the steps as they were. After a
+  trial that was taken back, or refused with the screen unchanged or restored, leaves the edits
+  and the steps as they were. After a
   layout was kept, or whenever the monitors, what they offer or the layout on screen are not
   as last read, the steps start anew: no step brings back an output or a mode that is gone.
   Edits set aside (R-GUI-8) are not touched by any of them.
@@ -758,7 +761,10 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   wheel and the arrow keys; after a turn of the wheel only the row under the pointer is
   selected, so that Return never picks a row moved out of sight.
 - **R-TRAY-2** The tray is optional and can be disabled in the config. 0.1 has no
-  StatusNotifierItem support: a host that accepts only that shows no icon.
+  StatusNotifierItem support: a host that accepts only that shows no icon. No test covers how
+  the icon and menu look on a real bar; to be checked there: a transparent bar, a scaled and a
+  multi-monitor one, trays other than i3bar, a compositor that starts after the tray, and the
+  icon's proportions at 16, 22 and 24 pixels.
 - **R-TRAY-3** The icon is two monitors side by side, drawn by hand on the pixel grid for
   16, 22, 24 and 32 pixels, not one bitmap scaled. The size is the largest of the four that
   fits the icon window the bar gives (its height, or its width when that is less; 16 when
@@ -983,7 +989,9 @@ else is rejected with an error naming the key.
     until the trial has ended, and the daemon from before its recovery at start until it
     exits. An apply in a process that finds the lock held applies nothing and says that
     another crabrandr process is applying a layout; a daemon that finds it held at start
-    waits until it is let go, and only then runs its recovery and serves clients; a stop
+    waits until it is let go, and only then runs its recovery and serves clients; once
+    that has lasted a second or more, it answers whatever a client asks with an error that
+    says why, and serves the client once it has the lock (R-DMN-7). A stop
     of the daemon during that wait ends it, as the wait for an engine call does. A lock
     that cannot be taken for another reason than being held (such as a file system
     without `flock`) is never taken for free: an apply in the CLI's or the editor's own

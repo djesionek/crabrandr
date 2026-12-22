@@ -140,6 +140,15 @@ pub fn pinned_command(
     Some(command)
 }
 
+/// What to say when [`pin_toolkit_scale`] failed: it needs `/proc`, which is not said by
+/// the error itself.
+pub fn pin_failure(error: &std::io::Error) -> String {
+    format!(
+        "cannot start again from /proc/self/exe to pin the toolkit's scale (is /proc \
+         mounted?): {error}"
+    )
+}
+
 /// Starts this program again with winit's scale pinned to 1, as the environment cannot be
 /// changed from inside the process (no `unsafe`, R-Q-5). Returns only when that failed:
 /// the caller must not go on, or the toolkit's scale and the chosen one would multiply.

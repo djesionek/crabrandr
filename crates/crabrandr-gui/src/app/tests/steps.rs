@@ -381,6 +381,73 @@ fn a_reset_takes_what_was_said_of_the_edits_along() {
     assert!(notes[0].contains("gone: DP-1"), "{notes:?}");
 }
 
+/// A drag of DP-1 on the canvas, far down, still held.
+fn hold_dp_1(app: &mut App) {
+    let canvas = (800.0, 600.0);
+    let at = app.editor().scene(canvas).boxes[1].area.center();
+    let at = (at.x.into(), at.y.into());
+    app.update(Message::Canvas(Input::Press { at, canvas }));
+    app.update(Message::Canvas(move_to(10.0, 500.0)));
+    assert!(app.editor().can_undo(), "no drag is under way");
+}
+
+fn move_to(x: f64, y: f64) -> Input {
+    Input::Move {
+        at: (x, y),
+        snap: false,
+    }
+}
+
+/// Where the drag of [`hold_dp_1`] leaves the outputs once it is let go.
+fn released(mut app: App) -> crabrandr_core::model::Layout {
+    hold_dp_1(&mut app);
+    app.update(Message::Canvas(Input::Release));
+    app.editor().layout()
+}
+
+#[test]
+fn a_redo_during_a_drag_ends_the_drag_which_leaves_nothing_to_redo() {
+    let mut app = edited();
+    let dragged = released(edited());
+    hold_dp_1(&mut app);
+
+    app.update(Message::Back(Back::Redo));
+    app.update(Message::Canvas(move_to(700.0, 10.0)));
+
+    assert_eq!(app.editor().layout(), dragged);
+    assert!(!app.editor().can_redo());
+}
+
+#[test]
+fn a_reset_during_a_drag_ends_it_and_is_a_step_after_it() {
+    let mut app = loaded();
+    let read = app.editor().layout();
+    let dragged = released(loaded());
+    hold_dp_1(&mut app);
+
+    app.update(Message::Back(Back::Reset));
+    app.update(Message::Canvas(move_to(700.0, 10.0)));
+
+    assert_eq!(app.editor().layout(), read);
+    app.update(Message::Back(Back::Undo));
+    assert_eq!(app.editor().layout(), dragged);
+}
+
+/// Narrower than one line of the bottom bar's buttons needs, they go on a second line.
+#[test]
+fn the_bottom_bar_wraps_instead_of_squeezing_its_buttons() {
+    let app = edited();
+    let full = Shown::of(&app, WINDOW);
+    let size = iced::Size::new(260.0, 390.0);
+    let shown = Shown::of(&app, size);
+    for label in ["Reset", "Save as new profile…", "Apply"] {
+        let (seen, whole) = (shown.text(label), full.text(label));
+        let less = (whole.width - seen.width).max(whole.height - seen.height);
+        assert!(less < 0.1, "{label}: {seen:?}");
+    }
+    assert!(shown.text("Apply").y > shown.text("Reset").y);
+}
+
 /// Whole and pressable at 640x480 pixels, at scale 1 and 2.
 #[test]
 fn apply_and_reset_are_whole_in_a_small_window() {

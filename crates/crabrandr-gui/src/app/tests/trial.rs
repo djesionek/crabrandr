@@ -449,6 +449,37 @@ fn after_a_refused_apply_that_could_not_roll_back_the_monitors_are_read_again() 
     }
 }
 
+/// What was on trial was the saved profile, so the edits in the editor are not what to
+/// forget (#234).
+#[test]
+fn a_saved_profile_refused_without_a_rollback_leaves_the_edits() {
+    for rollback in [Rollback::Failed, Rollback::Unknown] {
+        let mut app = loaded();
+        let screen = app.editor().monitors().to_vec();
+        app.update(Message::Setting(Edit::Rotation(Rotation::Left)));
+        let edited = app.editor().layout();
+        let wall = profiles::Entry::Layout("wall".to_owned());
+        let effect = app.update(Message::Profiles(profiles::Message::Apply(wall)));
+        assert!(matches!(effect, Effect::StartSaved { .. }), "{effect:?}");
+        let failure = Failure {
+            message: "gone".to_owned(),
+            detail: Some(ApplyFailure {
+                output: None,
+                step: None,
+                rollback,
+            }),
+            screen: None,
+        };
+        let effect = app.update(Message::Trial(Update::Refused(failure)));
+        assert!(matches!(effect, Effect::Reread(_)), "{effect:?}");
+
+        app.update(Message::Reread(app.rereads, Ok(screen.clone())));
+
+        assert!(app.editor().has_edits(), "{rollback:?}");
+        assert_eq!(app.editor().layout(), edited, "{rollback:?}");
+    }
+}
+
 #[test]
 fn a_refused_apply_that_could_not_roll_back_leaves_no_edit_to_send_again() {
     for rollback in [Rollback::Failed, Rollback::Unknown] {

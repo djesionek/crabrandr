@@ -91,3 +91,22 @@ fn a_window_opens_on_the_monitor_of_the_focus_else_of_the_pointer() {
     assert_eq!(pick(&monitors, None, None), Some(monitors[0]));
     assert_eq!(pick(&[], right, left), None);
 }
+
+#[test]
+fn a_window_is_lifted_only_as_far_as_its_growth_needs() {
+    let monitor = Rect {
+        x: 1920,
+        y: 200,
+        width: 1366,
+        height: 768,
+    };
+    let at = |y| (2000.0, y);
+    // Room left below: 968 - 24 = 944.
+    assert_eq!(lifted(monitor, at(300.0), 644.0), None);
+    assert_eq!(lifted(monitor, at(300.0), 645.0), Some(299.0));
+    assert_eq!(lifted(monitor, at(600.0), 400.0), Some(544.0));
+    // Never above the monitor.
+    assert_eq!(lifted(monitor, at(300.0), 900.0), Some(200.0));
+    // A window that is not on that monitor is left where it is.
+    assert_eq!(lifted(monitor, (100.0, 300.0), 900.0), None);
+}
