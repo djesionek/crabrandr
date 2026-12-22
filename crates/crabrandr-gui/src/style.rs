@@ -7,7 +7,7 @@
 
 use iced::{
     Background, Border, Color, Font, Theme, border, font,
-    widget::{button, container, overlay::menu, pick_list, scrollable, text, toggler},
+    widget::{button, container, overlay::menu, pick_list, scrollable, text, text_input, toggler},
 };
 
 /// The space around a bar's or panel's content.
@@ -206,6 +206,10 @@ impl Palette {
                 self.muted_on_output(),
                 shared(self.tint),
             ),
+            ("typed text", self.text, self.window),
+            ("typed text, marked", self.text, self.tint),
+            ("example in a text field", self.muted, self.window),
+            ("text field that cannot be used", self.muted, self.control),
             ("Primary badge", self.on_accent, self.accent_fill),
             ("message", self.text, self.info_tint),
             ("good news", self.text, self.good_tint),
@@ -409,6 +413,25 @@ pub fn list(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
     }
 }
 
+/// A text field on a panel.
+pub fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let colors = of(theme);
+    let (fill, line, value) = match status {
+        text_input::Status::Active => (colors.window, colors.control_line, colors.text),
+        text_input::Status::Hovered => (colors.window, colors.muted, colors.text),
+        text_input::Status::Focused { .. } => (colors.window, colors.accent, colors.text),
+        text_input::Status::Disabled => (colors.control, colors.control_line, colors.muted),
+    };
+    text_input::Style {
+        background: fill.into(),
+        border: outlined(line),
+        icon: colors.muted,
+        placeholder: colors.muted,
+        value,
+        selection: colors.tint,
+    }
+}
+
 /// What a [`list`] opens.
 pub fn list_menu(theme: &Theme) -> menu::Style {
     let colors = of(theme);
@@ -464,6 +487,35 @@ mod tests {
             for (what, text, under) in palette.texts() {
                 let contrast = text.relative_contrast(under);
                 assert!(contrast >= 4.5, "{name}, {what}: {contrast:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_field_can_be_read_in_every_state() {
+        use text_input::Status;
+        for theme in [Theme::Dark, Theme::Light] {
+            for status in [
+                Status::Active,
+                Status::Hovered,
+                Status::Focused { is_hovered: false },
+                Status::Disabled,
+            ] {
+                let field = input(&theme, status);
+                let Background::Color(fill) = field.background else {
+                    panic!("{field:?}");
+                };
+                for (what, text, under) in [
+                    ("typed", field.value, fill),
+                    ("marked", field.value, field.selection),
+                    ("example", field.placeholder, fill),
+                ] {
+                    let contrast = text.relative_contrast(under);
+                    assert!(
+                        contrast >= 4.5,
+                        "{theme:?}, {status:?}, {what}: {contrast:.2}"
+                    );
+                }
             }
         }
     }

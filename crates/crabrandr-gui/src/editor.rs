@@ -762,14 +762,16 @@ fn rounded(area: Rectangle, radius: f32) -> canvas::Path {
     canvas::Path::rounded_rectangle(area.position(), size, radius.into())
 }
 
-/// Where the "Primary" mark of an output goes: its top left corner, or across its lower edge
-/// where it is too low to have room for the mark above its name.
-fn badge(area: Rectangle) -> Rectangle {
+/// Where the "Primary" mark of an output with a label of so many lines goes: its top left
+/// corner, or across its lower edge where there is no room for the mark above the label; lower
+/// still where it would cover the label's last line.
+fn badge(area: Rectangle, lines: usize) -> Rectangle {
     let (width, height) = (56.0, 18.0);
-    let y = if area.height >= 90.0 {
+    let label = LabelSize::of(area, lines).height;
+    let y = if (area.height - label) / 2.0 >= 8.0 + height {
         area.y + 8.0
     } else {
-        area.y + area.height - height / 2.0
+        (area.y + area.height - height / 2.0).max(area.center_y() + label / 2.0)
     };
     let x = if area.width >= width + 16.0 {
         area.x + 8.0
@@ -784,14 +786,38 @@ fn badge(area: Rectangle) -> Rectangle {
     }
 }
 
+/// The text sizes of a label and the height of all its lines.
+struct LabelSize {
+    name: f32,
+    small: f32,
+    height: f32,
+}
+
+impl LabelSize {
+    /// The room of a line for its text size.
+    const LINE: f32 = 1.35;
+
+    fn of(area: Rectangle, lines: usize) -> Self {
+        let name = (area.height / 6.0).clamp(10.0, 17.0);
+        let small = (name - 3.0).max(10.0);
+        Self {
+            name,
+            small,
+            height: (name + small * lines.saturating_sub(1) as f32) * Self::LINE,
+        }
+    }
+}
+
 /// Writes an output's label in the middle of `area`: its first line, the name, in bold and
 /// the others smaller below.
 fn write_label(frame: &mut canvas::Frame, area: Rectangle, content: &str, colors: &style::Palette) {
     let lines: Vec<&str> = content.lines().collect();
-    let name = (area.height / 6.0).clamp(10.0, 17.0);
-    let small = (name - 3.0).max(10.0);
-    let (first, rest) = (name * 1.35, small * 1.35);
-    let height = first + rest * lines.len().saturating_sub(1) as f32;
+    let LabelSize {
+        name,
+        small,
+        height,
+    } = LabelSize::of(area, lines.len());
+    let (first, rest) = (name * LabelSize::LINE, small * LabelSize::LINE);
     let mut top = area.center_y() - height / 2.0;
     for (i, line) in lines.into_iter().enumerate() {
         let (size, room, color, font) = if i == 0 {
@@ -923,7 +949,11 @@ impl canvas::Program<Input> for Canvas<'_> {
             write_label(&mut frame, *area, content, colors);
         }
         for shape in scene.boxes.iter().filter(|shape| shape.primary) {
-            let badge = badge(shape.area);
+            let label = scene.labels.iter().find(|(area, _)| *area == shape.area);
+            let badge = badge(
+                shape.area,
+                label.map_or(0, |(_, text)| text.lines().count()),
+            );
             frame.fill(&rounded(badge, badge.height / 2.0), colors.accent_fill);
             frame.fill_text(canvas::Text {
                 content: "Primary".to_owned(),

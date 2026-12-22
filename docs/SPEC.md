@@ -502,7 +502,10 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has none;
   whether a daemon ran at the start (it is looked for once; every apply looks again); the
   Profiles button. The name is read with the monitors and again after whatever the window did
-  that may change it. A profile changed by another program shows once the monitors change.
+  that may change it. A profile changed by another program shows once the monitors change. When
+  the name cannot be read, the reason is among the messages. The button is off while a trial
+  starts or runs, as nothing in the list can be used then; a trial started from the list leaves
+  the list open.
 - *Canvas,* with the free room, on a grid of dots. Above it one button per connected output,
   those that are off too, selects it. The selected output has a border and tint in the accent
   colour (blue), the primary one a "Primary" mark; overlaps, gaps and the outputs they concern
@@ -518,10 +521,10 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
 The bars always stay in view; the middle gives way. In a window narrower than 600 or lower than
 400 logical pixels, such as one tiled small on a scaled screen, the canvas, the settings, the
-daemon's state, import and export are below each other and scroll. Light and dark follow the
-system; without a preference it is light. Text has a contrast of at least 4.5:1 in both.
-Colours, spacing and text sizes are in one module (`crabrandr-gui`, `style`), which every window
-is to use.
+daemon's state, import and export are below each other and scroll; "Save as new profile…" opens
+at the top of them and is scrolled to. Light and dark follow the system; without a preference it
+is light. Text has a contrast of at least 4.5:1 in both. Colours, spacing and text sizes are in
+one module (`crabrandr-gui`, `style`), which every window is to use.
 
 - **R-GUI-1** Canvas showing all outputs to scale; drag to position, with snapping to edges
   of other outputs.

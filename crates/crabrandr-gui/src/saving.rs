@@ -127,6 +127,9 @@ pub struct Request {
     pub replace: Option<String>,
 }
 
+/// The text field, for whoever looks for it by name.
+pub const NAME: &str = "profile name";
+
 /// The question under the editor's buttons.
 #[derive(Debug, Default)]
 pub struct Panel {
@@ -268,6 +271,8 @@ impl Panel {
             .push(
                 row![
                     text_input("name of the profile", &self.name)
+                        .id(NAME)
+                        .style(style::input)
                         .size(style::BODY)
                         .on_input_maybe(free.then_some(Message::Name))
                         .on_submit_maybe(ready.then_some(Message::Accept)),

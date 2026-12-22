@@ -3,7 +3,7 @@
 use crabrandr_core::store::ProfileStore;
 
 use super::*;
-use crate::{saving, trial::NO_DAEMON_NOTE};
+use crate::{repaint::tests::Surface, saving, trial::NO_DAEMON_NOTE};
 
 /// 1024x768 and 640x480 pixels, each drawn at scale 1, 1.5 and 2: the logical sizes.
 fn sizes() -> Vec<iced::Size> {
@@ -230,6 +230,143 @@ fn the_question_of_a_save_fits_beside_the_rest_at_every_size() {
     in_view(&Shown::of(&app, small), "Cancel", small);
 }
 
+/// "Save as new profile…" at its tallest: with edits, a long name and "replace?".
+fn asking() -> App {
+    let mut app = three();
+    app.update(Message::Setting(Edit::Scale(Scale::uniform(2.0).unwrap())));
+    assert!(app.editor().has_edits());
+    let long = "a name of many words ".repeat(12).trim().to_owned();
+    app.update(Message::Save(saving::Message::Open));
+    app.update(Message::Save(saving::Message::Name(long.clone())));
+    app.update(Message::Save(saving::Message::Accept));
+    app.update(Message::Saved(Ok(saving::Outcome::Asks(long))));
+    app
+}
+
+#[test]
+fn the_sidebar_scrolls_to_its_last_setting_beside_the_question_of_a_save() {
+    let app = asking();
+    let size = iced::Size::new(640.0, 480.0);
+    let mut cache = Cache::new();
+    let before = Shown::kept(&app, size, &mut cache);
+    assert_eq!(
+        before.text("Primary output").height,
+        0.0,
+        "no need to scroll"
+    );
+    in_view(&before, "Apply", size);
+
+    scroll_down(&app, size, &mut cache, before.part(SIDEBAR).center());
+
+    let after = Shown::kept(&app, size, &mut cache);
+    in_view(&after, "Primary output", size);
+    in_view(&after, "Apply", size);
+}
+
+/// However long it is, the question of a save leaves the canvas its room.
+#[test]
+fn a_tall_question_scrolls_and_leaves_the_canvas_its_room() {
+    let shown = Shown::of(&asking(), iced::Size::new(640.0, 480.0));
+    let canvas = shown.part(CANVAS);
+    assert!(canvas.height >= 60.0, "{canvas:?}");
+}
+
+/// A small window has the question at the top of what scrolls.
+#[tokio::test]
+async fn opening_the_question_of_a_save_shows_it_in_a_small_window_scrolled_down() {
+    let session = Ok(Arc::new(harness().session));
+    for size in sizes().into_iter().filter(|size| compact(*size)) {
+        let mut app = three();
+        let mut cache = Cache::new();
+        let middle = iced::Point::new(size.width / 2.0, size.height / 2.0);
+        scroll_down(&app, size, &mut cache, middle);
+        let down = Shown::kept(&app, size, &mut cache);
+        assert_eq!(down.text("eDP-1").height, 0.0, "not scrolled in {size:?}");
+
+        let effect = app.update(Message::Save(saving::Message::Open));
+        // The window is laid out anew before what was asked for is carried out.
+        Shown::kept(&app, size, &mut cache);
+        let mut actions = iced_runtime::task::into_stream(perform(effect, &session)).unwrap();
+        while let Some(action) = actions.next().await {
+            let Action::Widget(mut operation) = action else {
+                panic!("unexpected action");
+            };
+            in_window(&app, size, &mut cache, |window, renderer| {
+                window.operate(renderer, operation.as_mut());
+            });
+        }
+
+        let shown = Shown::kept(&app, size, &mut cache);
+        let (_, question) = shown
+            .texts
+            .iter()
+            .find(|(text, _)| text.starts_with("Save the layout on screen"))
+            .unwrap();
+        assert!(question.height > 30.0, "{question:?} in {size:?}");
+    }
+}
+
+/// As drawn, not only as the style has it: with the toolkit's own the text is too pale.
+#[test]
+fn the_empty_name_field_of_a_save_can_be_read() {
+    let mut app = three();
+    app.update(Message::Save(saving::Message::Open));
+    let field = Shown::of(&app, WINDOW).part(saving::NAME);
+    let inside = Rectangle {
+        x: field.x + 2.0,
+        y: field.y + 2.0,
+        width: field.width - 4.0,
+        height: field.height - 4.0,
+    };
+    for (theme, colors) in [(Theme::Light, style::LIGHT), (Theme::Dark, style::DARK)] {
+        let mut surface = Surface::themed(iced::Size::new(1024, 768), theme.clone());
+        surface.present(app.view());
+        let best = surface
+            .part(inside)
+            .into_iter()
+            .map(|p| iced::Color::from_rgb8(p.red(), p.green(), p.blue()))
+            .map(|color| color.relative_contrast(colors.window))
+            .fold(1.0, f32::max);
+        assert!(best >= 4.5, "{theme:?}: {best:.2}");
+    }
+}
+
+/// The list cannot be used beside a trial, so a trial started in the editor stays there.
+#[test]
+fn the_profiles_are_not_opened_while_a_trial_runs() {
+    let mut app = three();
+    app.update(Message::Apply);
+    click_text(&mut app, "Profiles…");
+    assert!(!app.listing(), "while it starts");
+    begin(&mut app);
+    // The button itself is off: a click on it says nothing.
+    let at = Shown::of(&app, WINDOW).text("Profiles…").center();
+    let button = mouse::Button::Left;
+    let mut messages = Vec::new();
+    in_window(&app, WINDOW, &mut Cache::new(), |window, renderer| {
+        let _ = window.update(
+            &[
+                iced::Event::Mouse(mouse::Event::ButtonPressed(button)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(button)),
+            ],
+            mouse::Cursor::Available(at),
+            renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+    });
+    assert!(messages.is_empty(), "{messages:?}");
+    assert!(matches!(
+        app.update(Message::ShowProfiles(true)),
+        Effect::Nothing
+    ));
+    assert!(!app.listing());
+
+    app.update(Message::Trial(Update::Ended(Ended::Reverted(Vec::new()))));
+    click_text(&mut app, "Profiles…");
+    assert!(app.listing());
+}
+
 #[test]
 fn a_long_profile_name_leaves_the_bar_its_buttons() {
     let mut app = three();
@@ -254,6 +391,11 @@ fn only_the_last_answer_on_the_profile_in_use_counts() {
     assert_eq!(app.profile_line(), "No profile for this setup");
     app.update(Message::InUse(second, Err("unreadable".to_owned())));
     assert_eq!(app.profile_line(), "Profile not known");
+    // And why, once: what kept the monitors from being read too is said of them.
+    let why = "Which profile is in use is not known: unreadable".to_owned();
+    assert!(app.messages().contains(&(Tone::Error, why.clone())));
+    app.unread = Some("unreadable".to_owned());
+    assert!(!app.notes().contains(&why));
 }
 
 /// The name follows the start, a save, a rename and a new reading of the monitors.

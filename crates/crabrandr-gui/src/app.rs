@@ -66,8 +66,8 @@ use iced::{
     system,
     theme::Mode as Appearance,
     widget::{
-        Column, Space, button, center, column, container, opaque, responsive, row, scrollable,
-        stack, text,
+        Column, Space, button, center, column, container, opaque, operation, responsive, row,
+        scrollable, stack, text,
     },
     window,
 };
@@ -179,6 +179,8 @@ pub enum Effect {
     Reread(u64),
     /// Save the layout on screen as a profile (R-GUI-8).
     Save(saving::Request),
+    /// Scroll to "Save as new profile…", which a small window has at its top.
+    ShowQuestion,
     /// Close the window.
     Exit,
     /// Quit without waiting for what still runs.
@@ -337,6 +339,8 @@ impl App {
             Message::Tick(now) => self.tick(now),
             Message::CloseRequested => return self.close(),
             Message::Dismiss => self.dialog = None,
+            // Nothing in the list can be used beside a trial; one started there stays in it.
+            Message::ShowProfiles(true) if self.busy() => {}
             Message::ShowProfiles(show) => {
                 self.listing = show;
                 if show {
@@ -369,8 +373,12 @@ impl App {
             Message::Reread(_, Ok(monitors)) => return self.reread(monitors),
             Message::Save(message) => {
                 let free = !self.busy() && !self.closing;
+                let opens = matches!(message, saving::Message::Open);
                 if let Some(request) = self.saving.update(message, free) {
                     return Effect::Save(request);
+                }
+                if opens {
+                    return Effect::ShowQuestion;
                 }
             }
             Message::Saved(outcome) => {
@@ -1001,6 +1009,15 @@ impl App {
             messages.push((Tone::Error, why.clone()));
         }
         messages.extend(self.unread.iter().map(|why| (Tone::Error, why.clone())));
+        // Both read the monitors: what stopped both is said once.
+        if let Some((_, Err(why))) = &self.in_use
+            && self.unread.as_ref() != Some(why)
+        {
+            messages.push((
+                Tone::Error,
+                format!("Which profile is in use is not known: {why}"),
+            ));
+        }
         // While the question is open, what is said of it is why it was not saved.
         let tone = if self.saving.is_open() {
             Tone::Error
@@ -1132,6 +1149,7 @@ impl App {
             );
         }
         scrollable(parts)
+            .id(STACKED)
             .style(style::scroll)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1186,9 +1204,10 @@ impl App {
         if !compact(size) {
             bar = bar.push(self.chip());
         }
-        bar = bar
-            .push(Space::new().width(Length::Fill))
-            .push(plain("Profiles…").on_press(Message::ShowProfiles(true)));
+        bar = bar.push(Space::new().width(Length::Fill)).push(
+            plain("Profiles…")
+                .on_press_maybe((!self.busy()).then_some(Message::ShowProfiles(true))),
+        );
         container(bar)
             .padding([style::GAP, style::PAD])
             .style(style::surface)
@@ -1341,6 +1360,7 @@ const SIDEBAR: &str = "sidebar";
 const CANVAS: &str = "canvas";
 const MESSAGES: &str = "messages";
 const BOTTOM: &str = "bottom";
+const STACKED: &str = "stacked";
 
 const SIDEBAR_WIDTH: f32 = 248.0;
 /// The most room, in logical pixels, the messages take, also in a window with little of it.
@@ -1623,6 +1643,7 @@ fn perform(effect: Effect, session: &Result<Arc<Session>, String>) -> Task<Messa
     match effect {
         Effect::Nothing => Task::none(),
         Effect::Exit => iced::exit(),
+        Effect::ShowQuestion => operation::snap_to(STACKED, operation::RelativeOffset::START),
         // Not `iced::exit`: dropping a running trial waits for it, which is what hangs. The
         // helper of an in-process trial sees this process gone and takes it back.
         Effect::Abandon => {
@@ -1906,6 +1927,34 @@ mod tests {
         iced::Renderer::new(iced::Font::with_name("Fira Sans"), iced::Pixels(16.0))
     }
 
+    /// Does something with the window that is kept in `cache`.
+    fn in_window(
+        app: &App,
+        size: iced::Size,
+        cache: &mut Cache,
+        act: impl FnOnce(&mut UserInterface<'_, Message, Theme, iced::Renderer>, &mut iced::Renderer),
+    ) {
+        let mut renderer = renderer();
+        let before = std::mem::take(cache);
+        let mut window = UserInterface::build(app.view(), size, before, &mut renderer);
+        act(&mut window, &mut renderer);
+        *cache = window.into_cache();
+    }
+
+    /// Turns the wheel far down, with the pointer at `at`.
+    fn scroll_down(app: &App, size: iced::Size, cache: &mut Cache, at: iced::Point) {
+        let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -5000.0 };
+        in_window(app, size, cache, |window, renderer| {
+            let _ = window.update(
+                &[iced::Event::Mouse(mouse::Event::WheelScrolled { delta })],
+                mouse::Cursor::Available(at),
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+        });
+    }
+
     /// What a window shows: its texts and its named parts, each with the part of it that can
     /// be seen, which is empty for what is scrolled away or past the window's edge.
     #[derive(Default)]
@@ -1921,13 +1970,18 @@ mod tests {
 
     impl Shown {
         fn of(app: &App, size: iced::Size) -> Self {
-            let mut renderer = renderer();
-            let mut window = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
+            Self::kept(app, size, &mut Cache::new())
+        }
+
+        /// The same in a window that is `cache` from before, scrolled as it was left.
+        fn kept(app: &App, size: iced::Size, cache: &mut Cache) -> Self {
             let mut shown = Self {
                 clip: Some(Rectangle::with_size(size)),
                 ..Self::default()
             };
-            window.operate(&renderer, &mut shown);
+            in_window(app, size, cache, |window, renderer| {
+                window.operate(renderer, &mut shown);
+            });
             shown
         }
 
@@ -1988,6 +2042,15 @@ mod tests {
             _: &mut dyn widget::operation::Scrollable,
         ) {
             self.entering = Some((bounds, translation));
+        }
+
+        fn text_input(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: Rectangle,
+            _: &mut dyn widget::operation::TextInput,
+        ) {
+            self.container(id, bounds);
         }
 
         fn text(&mut self, _: Option<&widget::Id>, bounds: Rectangle, text: &str) {

@@ -198,6 +198,8 @@ async fn an_import_from_the_window_shows_the_parser_warnings() {
     let profiles = w.profiles();
     assert_eq!(profiles.len(), 1, "{profiles:?}");
     assert_eq!(profiles[0].1, 100);
+    // The top bar names it.
+    assert_eq!(w.app.profile_line(), profiles[0].0);
     assert_eq!(
         w.h.display.backend().query().unwrap()[0]
             .current
