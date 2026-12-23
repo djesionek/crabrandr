@@ -1,9 +1,9 @@
 # crabrandr — Specification
 
-Status: **draft 0.1** (2026-12-18). Nothing is implemented yet.
-This document is the source for the later GitHub project: every requirement has an ID
+Status: **0.1**. Version 0.1.0 is prepared and not released yet.
+This document is the source of truth for what crabrandr does: every requirement has an ID
 (`R-…`) so issues and milestones can reference it. See [ROADMAP.md](ROADMAP.md) for the
-order of work.
+order of work and where it stands.
 
 ## 1. What crabrandr is
 
@@ -164,8 +164,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   restored is the layout with the replacement. A monitor without a usable EDID
   (missing, shorter than the base block, bad header) is identified by `fallback:<hash>`,
   the lowercase hex SHA-256 of `fallback`, a zero byte, the connector name, a zero byte and
-  the preferred mode as `<w>x<h>@<millihertz>` (`i` after the height if interlaced, or
-  `none`); that identity is low-confidence, which
+  the preferred mode as `<w>x<h>@<millihertz>` (`i` after the height if interlaced, no
+  `@` part for a mode without a refresh rate, `none` without a preferred mode); that identity is low-confidence, which
   follows from the id itself. A bad base-block checksum alone does not make an EDID
   unusable, and the full raw bytes are hashed; a backend should re-read the EDID once on a
   bad checksum so transient corruption does not create a new identity.
@@ -433,8 +433,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   again, also when that try could not finish (say the outputs could not be queried after
   it). A record that
   cannot be read for another reason (an I/O error, say no permission) may heal, so it is
-  tried again, but a minute of tries (30) at most, then the trial ends the same way and the
-  record is left where it is. A trial whose revert was asked for before the deadline is
+  tried again, but for a minute at most, counted from the first try that found it so, then
+  the trial ends the same way and the record is left where it is. A trial whose revert was asked for before the deadline is
   never reported as timed out, however late it is taken back or if it cannot be. Neither is one
   the daemon began to take back before the deadline: taken back, however late, it is reported
   as reverted. A revert whose own reaching of the display takes back a pending trial succeeds.
@@ -641,8 +641,8 @@ script dialog and the message boxes are made of the same panels, buttons and spa
   output being enabled gets its preferred mode, right of the others and level with the
   rightmost one. Rates that read alike at two decimals (60.00 Hz) are written with three.
   An output that cannot be switched on or off says why under its Enabled switch.
-- **R-GUI-3** Apply with a confirmation countdown: the new layout is reverted after 15 s
-  unless the user confirms. A window asked to close takes a running trial back and closes
+- **R-GUI-3** Apply with a confirmation countdown: the new layout is reverted after
+  `confirm_timeout_s` (§5; 15 s by default) unless the user confirms. A window asked to close takes a running trial back and closes
   once it has ended. It stays open if the trial ends other than kept or taken back, so
   that this can be read; so it does if the apply is refused or fails, the monitors turn
   out changed, or a Keep or take-back fails. A Keep not yet answered when the trial ends
@@ -885,14 +885,14 @@ Subcommands of `crabrandr`:
 |---|---|
 | `status` | Current setup, fingerprint, matching profile, daemon state |
 | `list` | Saved profiles; marks the one matching the current setup |
-| `apply <name>` | Apply a saved profile or an unbound layout (R-MIG-3) |
-| `preset <name>` | Apply a preset |
+| `apply <name> [--no-save]` | Apply a saved profile or an unbound layout (R-MIG-3) |
+| `preset <name> [--no-save]` | Apply a preset |
 | `save [name]` | Save the current layout as profile for the current setup |
 | `chooser` | Open the chooser popup |
 | `import <script.sh\|-> [--name <n>] [--replace]` / `export [profile] [-o <file>]` | ARandR script conversion; `-` reads standard input |
-| `daemon` | Run the daemon in the foreground |
+| `daemon [--log-level <level>]` | Run the daemon in the foreground |
 | `pause` / `resume` | Control automatic applying |
-| `debug dump` | Write the complete RandR state to a file, for bug reports and test fixtures. Also records the screen size in pixels and millimetres and its allowed range. Contains no hostname, user name or paths. Monitor serial numbers are removed from the EDIDs unless `--no-redact` is given, and extension blocks are dropped. |
+| `debug dump [--no-redact] [-o <file>]` | Write the complete RandR state to a file, for bug reports and test fixtures. Also records the screen size in pixels and millimetres and its allowed range. Contains no hostname, user name or paths. Monitor serial numbers are removed from the EDIDs unless `--no-redact` is given, and extension blocks are dropped. |
 
 - **R-CLI-1** Every command supports `--json` for machine-readable output.
 - **R-CLI-2** Exit code 0 on success, non-zero with a one-line error on stderr otherwise.
@@ -993,8 +993,9 @@ else is rejected with an error naming the key.
   profile match, excluding the time RandR itself needs for the mode switch.
 - **R-Q-3** `crabrandr-core` has unit tests for fingerprinting, matching, presets and ARandR
   parse/emit, including round-trip tests (import → export → import yields the same layout).
-- **R-Q-4** Backend and WM integration are tested against recorded fixtures (RandR state
-  dumps, i3 tree dumps) so CI needs no X server; one integration job runs under Xvfb + i3.
+- **R-Q-4** Backend and WM integration are tested against fixtures in the repository (RandR
+  state dumps, i3 tree dumps), built by hand, so these tests need no X server; one
+  integration job runs under Xvfb + i3.
 - **R-Q-5** No `unsafe` in the workspace's own code.
 - **R-Q-6** Every failure that changes nothing on screen is reported to the user (stderr
   for CLI, desktop notification for the daemon, dialog in the GUI).
@@ -1150,7 +1151,7 @@ else is rejected with an error naming the key.
     part of what it notes. An output the user keeps on while it
     reads as disconnected (a projector whose detection is broken, say) is switched off at
     the next look at a changed setup that gets no layout.
-## 8. Open questions
+## 8. Open and settled questions
 
 None is open.
 
@@ -1179,7 +1180,7 @@ screenshots and synthetic clicks.
 
 A required bridge would be one more program for the user to install and keep running.
 
-**What M6-02 has to handle:**
+**What the spike left for the tray (M6-02), which the tray does:**
 
 - Ask for the current owner of the `_NET_SYSTEM_TRAY_S0` selection first and dock with it.
   Only when there is none, wait for the `MANAGER` client message that announces one.
@@ -1199,7 +1200,7 @@ A required bridge would be one more program for the user to install and keep run
   i3bar.
 
 **Dependencies:** `x11rb` (MIT OR Apache-2.0), and for the text `cosmic-text`
-(MIT OR Apache-2.0) and `tiny-skia` (BSD-3-Clause). All are in the lock file already.
+(MIT OR Apache-2.0) and `tiny-skia` (BSD-3-Clause), dependencies of `crabrandr-gui`.
 
 **If StatusNotifierItem is wanted later:** it can share the menu's entries. `ksni` is
 licensed under the Unlicense, which `deny.toml` does not allow yet, so ask before adding

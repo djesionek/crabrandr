@@ -6,8 +6,8 @@ only listed so that the owner can re-check them.
 
 ## Before the first release
 
-- **owner** — The hardware acceptance issues (#25, #40, #52, #57, #63, #66) are open; decide
-  whether 0.1 waits for them. `CHANGELOG.md` says they are open. Decide this first.
+- **owner** — The last hardware acceptance issue (#66) is open; decide whether 0.1 waits for
+  it. `CHANGELOG.md` says it is open. Decide this first.
 - **owner** — Publishing makes the source public. A crate on crates.io can be downloaded by
   anyone and cannot be deleted, only yanked, even while this repository is private.
 - **owner** — The PKGBUILD downloads the tag from GitHub without credentials, so the

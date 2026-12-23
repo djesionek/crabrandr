@@ -439,3 +439,13 @@ Each problem:
 | `kind` | string | `profile` or `layout`. |
 | `name` | string | File name without extension. |
 | `error` | string | What is wrong, one line. |
+
+## `debug dump`
+
+`crabrandr debug dump [--no-redact] [-o <file>]` writes the RandR state (outputs, CRTCs,
+modes, EDIDs, screen size) as JSON, for bug reports and test fixtures. It needs a reachable X
+display and only reads it. The file is `crabrandr-dump.json` in the current directory, or the
+one named with `-o` (also `--output`); `-o -` writes to standard output. An existing file is
+never overwritten. Monitor serial numbers are removed from the EDIDs, and extension blocks
+dropped, unless `--no-redact` is given; do not attach an unredacted dump to a public issue.
+`-h` or `--help` prints the usage.

@@ -252,7 +252,8 @@ Events, `{"event": "<name>", ...}`:
 
 **Apply failures (R-X11-3).** The `data` of an `apply_failed` error and the fields of an
 `apply_failed` event: `output` (connector, or null when the failure belongs to no output),
-`step` (the step that failed, or null for a layout refused before any step) and `rollback`:
+`step` (the step that failed: `disable`, `screen_size`, `scale`, `configure` or `primary`;
+null for a layout refused before any step) and `rollback`:
 `not_needed` (refused before anything changed), `succeeded` (a step failed, the previous
 layout is back), `failed` (restoring failed too, the layout may be partly applied) or
 `unknown` (the connection to the display was lost during the apply).

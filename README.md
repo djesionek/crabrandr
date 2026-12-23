@@ -12,15 +12,18 @@ scripts around it.
 - **i3 restore** — workspaces and windows go back to the screens they were on.
 - **Quick chooser** — extend / mirror / external only, one keypress away.
 
-> **Status:** not released yet (version 0.1.0 is prepared; see [the
-> changelog](CHANGELOG.md)). The command line, daemon, editor, chooser, ARandR import and
-> export, i3 restore and the tray icon are in place. The tests run against a fake display;
-> the ones under Xvfb with i3 run in CI once the repository is public. **On real hardware it
-> has been tried on one laptop with docks, under i3 with the `modesetting` driver:** undock
-> and re-dock, the lid closed while docked, a dock that had refused a configure, a driver that
-> refuses to resize the screen, and window restore. **Not tried:** other drivers, other window
-> managers and a longer time of daily use. So keep a way back when you try it (a known-good
-> `xrandr` command, for example).
+> **Status:** not released yet (version 0.1.0 is prepared; see [the changelog](CHANGELOG.md)).
+> The command line, daemon, editor, chooser, ARandR import and export, i3 restore and the tray
+> icon are in place. The tests run against a fake display, and the ones under Xvfb with i3 run
+> in CI. **On real hardware it has been tried on one laptop with docks, under i3 with the
+> `modesetting` driver:** undock and re-dock, a known setup getting its layout by itself, the
+> panel coming back when undocked while it was off, the lid closed while docked, pause and
+> resume, the chooser on a setup without a profile (the choice is remembered) and from a key
+> binding with the keyboard, a dock that had refused a configure, a driver that refuses to
+> resize the screen, and workspace and window restore; and, in the editor, position, primary
+> output, on/off, rotation, reflection, resolution, refresh rate and scale. **Not tried:**
+> other drivers, other window managers and a longer time of daily use. So keep a way back when
+> you try it (a known-good `xrandr` command, for example).
 
 ![The editor with three made-up monitors](docs/images/editor.png)
 
