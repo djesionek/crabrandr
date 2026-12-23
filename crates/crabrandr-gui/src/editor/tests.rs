@@ -695,7 +695,12 @@ pub(crate) fn use_the_bundled_font() {
 
 /// The canvas as the window would draw it, without a window: RGBA rows.
 fn pixels(editor: &Editor) -> Vec<u8> {
-    let size = iced::Size::new(CANVAS.0 as f32, CANVAS.1 as f32);
+    pixels_at(editor, CANVAS, 1.0)
+}
+
+/// [`pixels`] of a canvas of this size in a window at this scale.
+pub(crate) fn pixels_at(editor: &Editor, canvas: (f64, f64), scale: f32) -> Vec<u8> {
+    let size = iced::Size::new(canvas.0 as f32, canvas.1 as f32);
     use_the_bundled_font();
     let mut renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
     let mut view = editor.view();
@@ -713,8 +718,8 @@ fn pixels(editor: &Editor) -> Vec<u8> {
         mouse::Cursor::Unavailable,
         &Rectangle::with_size(size),
     );
-    let size = iced::Size::new(size.width as u32, size.height as u32);
-    renderer.screenshot(size, 1.0, Color::WHITE)
+    let size = iced::Size::new((size.width * scale) as u32, (size.height * scale) as u32);
+    renderer.screenshot(size, scale, Color::WHITE)
 }
 
 fn pixel(image: &[u8], (x, y): (f32, f32)) -> [u8; 3] {
@@ -763,14 +768,17 @@ mod following;
 /// Two lines, or three as with a rotated output or edits kept, from tiny to large.
 #[test]
 fn the_primary_mark_stays_inside_its_output_and_covers_no_line_of_the_label() {
-    for lines in [2, 3] {
+    for lines in [2usize, 3] {
         let mut sizes = std::collections::BTreeSet::new();
         for (width, height) in (10..400).flat_map(|n| [(60, n), (n, 300), (n, n)]) {
             let size = Size::new(width as f32, height as f32);
             let area = Rectangle::new(Point::new(50.0, 50.0), size);
-            let label = LabelSize::of(area, lines).height;
+            // The name and the smaller lines below it, as high as the usual sizes make them.
+            let name = (area.height / 6.0).clamp(10.0, 17.0);
+            let small = (name - 3.0).max(10.0);
+            let label = (name + small * (lines - 1) as f32) * 1.35;
             let top = area.center_y() - label / 2.0;
-            let Some(Badge { area: badge, .. }) = badge(area, lines) else {
+            let Some(Badge { area: badge, .. }) = badge(area, label) else {
                 sizes.insert(None);
                 continue;
             };
@@ -789,4 +797,138 @@ fn the_primary_mark_stays_inside_its_output_and_covers_no_line_of_the_label() {
             [None, Some(40), Some(56)]
         );
     }
+}
+
+/// A portrait output between two others: `mode` turned by `rotation` and scaled.
+fn portrait(mode: (u32, u32), scale: f64, rotation: Rotation, primary: bool) -> Editor {
+    let turned = OutputSettings {
+        rotation,
+        scale: Scale::uniform(scale).unwrap(),
+        primary,
+        ..settings(2560, 0, mode.0, mode.1)
+    };
+    let right = 2560 + footprint(&turned).0 as i32;
+    let side = |name: &str, x| monitor(name, OutputConfig::Enabled(settings(x, 0, 2560, 1440)));
+    editor([
+        side("eDP-1", 0),
+        monitor("DisplayPort-1", OutputConfig::Enabled(turned)),
+        side("HDMI-1", right),
+    ])
+}
+
+/// The window's scales, with the canvas each leaves of the same screen pixels, and a smaller
+/// window.
+const SCALES: [(f32, (f64, f64)); 6] = [
+    (1.0, (900.0, 500.0)),
+    (1.5, (600.0, 333.0)),
+    (2.0, (450.0, 250.0)),
+    (1.0, (500.0, 300.0)),
+    (1.5, (333.0, 200.0)),
+    (2.0, (250.0, 150.0)),
+];
+
+/// Modes that all cover 1440x2560 of the screen, or 1080x1920.
+const SAME_BOX: [[((u32, u32), f64); 2]; 2] = [
+    [((2560, 1440), 1.0), ((5120, 2880), 0.5)],
+    [((1920, 1080), 1.0), ((1280, 720), 1.5)],
+];
+
+/// A portrait output named `name` under two others, which stay where they are on the canvas
+/// however the name is written.
+fn named(name: &str, mirrored: bool, rotation: Rotation) -> Editor {
+    let turned = OutputSettings {
+        rotation,
+        primary: true,
+        ..settings(0, 0, 2560, 1440)
+    };
+    let side = |name: &str, x| monitor(name, OutputConfig::Enabled(settings(x, 0, 2560, 1440)));
+    let mut monitors = vec![
+        monitor(name, OutputConfig::Enabled(turned)),
+        side("HDMI-1", 1440),
+    ];
+    if mirrored {
+        monitors.push(monitor("DisplayPort-2", OutputConfig::Enabled(turned)));
+    }
+    editor(monitors)
+}
+
+#[test]
+fn the_text_of_a_portrait_output_stays_inside_its_box() {
+    // Every pixel of an output's label and mark, found by drawing the scene with and
+    // without them, is in its box and clear of the edges.
+    // The smaller mark keeps 2 from the edge, and its outline is smoothed over a pixel.
+    const CLEAR: f32 = label::PADDING / 2.0 - 0.5;
+    let mut written = 0;
+    for (scale, (width, height)) in SCALES {
+        // From this window down to half of it, so that the boxes pass through many widths.
+        for step in 0..8 {
+            let less = 1.0 - f64::from(step) / 14.0;
+            let canvas = ((width * less).floor(), (height * less).floor());
+            for (name, mirrored) in [
+                ("DisplayPort-1", false),
+                ("DisplayPort-1-1", false),
+                ("DisplayPort-1", true),
+            ] {
+                let rotation = [Rotation::Left, Rotation::Right][step as usize % 2];
+                let editor = named(name, mirrored, rotation);
+                let area = editor.scene(canvas).labels[0].0;
+                assert!(area.height > area.width);
+                let with = pixels_at(&editor, canvas, scale);
+                UNWRITTEN.set(Some(0));
+                let without = pixels_at(&editor, canvas, scale);
+                UNWRITTEN.set(None);
+                let inner = inset(area, CLEAR);
+                let across = (canvas.0 as f32 * scale) as usize;
+                for (i, (a, b)) in with.chunks(4).zip(without.chunks(4)).enumerate() {
+                    if a == b {
+                        continue;
+                    }
+                    let x = ((i % across) as f32 + 0.5) / scale;
+                    let y = ((i / across) as f32 + 0.5) / scale;
+                    assert!(
+                        inner.contains(Point::new(x, y)),
+                        "{name}, mirrored {mirrored}, at {scale} on {canvas:?}: text at \
+                         {x},{y}, not inside {inner:?} of {area:?}"
+                    );
+                    written += 1;
+                }
+            }
+        }
+    }
+    assert!(written > 0, "the two never differ: no text was compared");
+}
+
+#[test]
+fn an_output_too_small_for_its_name_has_no_primary_mark() {
+    let canvas = (450.0, 250.0);
+    let primary = portrait((2560, 1440), 1.0, Rotation::Left, true);
+    let other = portrait((2560, 1440), 1.0, Rotation::Left, false);
+    let (area, content) = primary.scene(canvas).labels.remove(1);
+    assert!(fitted(area, &content).is_empty(), "the name fits {area:?}");
+    assert!(
+        badge(area, 0.0).is_some(),
+        "no room for the mark in {area:?}"
+    );
+    assert_eq!(
+        pixels_at(&primary, canvas, 2.0),
+        pixels_at(&other, canvas, 2.0)
+    );
+}
+
+#[test]
+fn every_line_of_a_portrait_output_is_narrower_than_its_box() {
+    use_the_bundled_font();
+    let mut broken = false;
+    for (_, canvas) in SCALES {
+        for pair in SAME_BOX {
+            let editor = portrait(pair[0].0, pair[0].1, Rotation::Left, true);
+            for (area, content) in editor.scene(canvas).labels {
+                let lines = fitted(area, &content);
+                broken |= lines.len() > content.lines().count();
+                assert!(lines.iter().all(|line| super::width(line) <= area.width));
+                assert!(label::height(&lines) <= area.height);
+            }
+        }
+    }
+    assert!(broken, "no line was broken: the boxes are all wide");
 }

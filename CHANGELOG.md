@@ -40,6 +40,8 @@ is applied.
   on a dock move to the left, is made once more in the order of `xrandr`: every output off, the
   size, then one output at a time. The log then lists what was lit and whether it fits
   (R-X11-3, #270).
+- In the editor, the text of an output no longer runs into its neighbours, as with portrait
+  monitors: it is broken, shortened or left out to stay inside its box (R-GUI-1, #269).
 
 Layout model and storage (M1)
 
