@@ -16,9 +16,10 @@
 //!   the server answered `FAILED` to a configure, the error is
 //!   [retryable](ApplyError::is_retryable), and [`route`](crate::route) tries another way;
 //! - [`ApplyError::RollbackFailed`] when undoing was refused too (for a refused screen size,
-//!   see below), or the connection went
-//!   away while undoing; the reason for that comes after the refused step's. Undoing
-//!   stops there, so the layout is partly applied. A [`Sender`] that lost its connection
+//!   see below), or the connection went away while undoing; the reason for that, the first if
+//!   there are several, comes after the refused step's. The layout is partly applied. After a
+//!   refusal the rest is still undone, so that no output stays dark because of another one;
+//!   a lost connection ends it. A [`Sender`] that lost its connection
 //!   says so in [`SendError::ConnectionLost`], and the caller must treat the connection
 //!   as gone: [`X11Backend`](crate::X11Backend) does;
 //! - [`ApplyError::Backend`] with [`BackendError::ConnectionLost`] when the connection
@@ -60,11 +61,18 @@
 //! A driver can also refuse a screen size for reasons of its own, as some do while a CRTC
 //! that was moved is lit. When that happens to an undo, the rest is undone in the order of
 //! [`plan_dark`](crate::plan::plan_dark) instead: every lit CRTC is turned off, the screen gets
-//! its size from before, and every CRTC that was on, and the primary output, are set as they
-//! were. If the server refuses the size even then, outputs are lit again all the same, so the
-//! screen does not stay dark (R-X11-5): as before the apply if that fits the size the screen
-//! has, else as they were when the apply failed, or, when none was lit then, each one from before
-//! that fits at 0,0. That is still a [`ApplyError::RollbackFailed`].
+//! its size from before, and every CRTC that was on is set as it was. (The primary output is
+//! the last request of every plan, so it has not changed when something is undone.) If the
+//! server refuses the size even then, outputs are lit again all the same: as before the apply
+//! if that fits the size the screen has, else as they were when the apply failed. That is still
+//! a [`ApplyError::RollbackFailed`]. When an undo before the size was refused already, the
+//! layout before cannot be had, and what is lit is not turned off for it.
+//!
+//! When undoing failed and no connected output is lit after it, the screen must not stay dark
+//! if any output can be lit (R-X11-5). Until one is, these are tried at the size the screen has:
+//! the layout before, if it fits; every output of the layout before at 0,0, then where it was, if it fits there; the layout that was asked for; every
+//! output of that at 0,0. Nothing else is made up here: an output or a mode of neither layout is for the apply engine to choose (see
+//! below). So the screen stays dark only when the driver refuses every one of them.
 //!
 //! # If the process dies mid-sequence
 //!
@@ -101,7 +109,7 @@ use x11rb::protocol::randr;
 
 use crate::plan::{CrtcConfig, Filter, PlannedRequest, Request, millimetres};
 use crate::shown::{Shown, bare_reach};
-use crate::state::{CrtcInfo, RandrState, ScreenInfo};
+use crate::state::{RandrState, ScreenInfo};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -207,7 +215,9 @@ pub(crate) fn execute_telling<S: Sender + ?Sized>(
                     reason,
                     retryable: false,
                 };
-                return Err(roll_back(sender, failed, &undo, tracker, screen, tell));
+                return Err(roll_back(
+                    sender, failed, &undo, tracker, screen, plan, tell,
+                ));
             }
             Err(SendError::Failed) => {
                 tell(&tracker.refusal(sender, planned, FAILED, false));
@@ -217,7 +227,9 @@ pub(crate) fn execute_telling<S: Sender + ?Sized>(
                     reason: FAILED.into(),
                     retryable: planned.step == ApplyStep::Configure,
                 };
-                return Err(roll_back(sender, failed, &undo, tracker, screen, tell));
+                return Err(roll_back(
+                    sender, failed, &undo, tracker, screen, plan, tell,
+                ));
             }
         }
     }
@@ -234,51 +246,50 @@ struct Failed<'a> {
 
 /// Undoes the requests sent before `failed` was refused, last first, and says how that went.
 /// `undo` holds, per request sent, the requests that undo it, `tracker` what the server has
-/// now, `screen` the screen before the apply.
+/// now, `screen` the screen before the apply, `plan` all requests of the apply.
 fn roll_back<S: Sender + ?Sized>(
     sender: &mut S,
     failed: Failed<'_>,
     undo: &[Vec<PlannedRequest>],
-    mut tracker: Tracker<'_>,
+    tracker: Tracker<'_>,
     screen: &ScreenInfo,
-    mut tell: impl FnMut(&Refusal<'_>),
+    plan: &[PlannedRequest],
+    tell: impl FnMut(&Refusal<'_>),
 ) -> ApplyError {
+    let before = Tracker::new(tracker.state, screen);
+    let reached = tracker.clone();
+    let mut undoing = Undoing {
+        sender,
+        tracker,
+        tell,
+        failure: None,
+    };
+    // A lost connection is in `failure` and nothing more can be sent.
+    let _: Result<(), Lost> = undoing.undo(undo, &before, &reached).and_then(|()| {
+        if undoing.failure.is_some() && !undoing.tracker.shows_something() {
+            undoing.light_something(&before, plan)
+        } else {
+            Ok(())
+        }
+    });
     let Failed {
         planned: failed,
         reason,
         retryable,
     } = failed;
-    let reached = tracker.clone();
-    for request in undo.iter().rev().flatten() {
-        let Err(error) = sender.send(&request.request) else {
-            tracker.record(&request.request);
-            continue;
-        };
-        let mut rollback_reason = undo_failure(request, &error);
-        if let SendError::Refused(why) = &error {
-            tell(&tracker.refusal(sender, request, why, true));
-            if request.step == ApplyStep::ScreenSize {
-                match restore_dark(sender, &mut tracker, &reached, screen, &mut tell) {
-                    Ok(()) => break,
-                    Err(then) => {
-                        rollback_reason =
-                            format!("{rollback_reason}; with every output off first: {then}");
-                    }
-                }
-            }
-        }
-        return ApplyError::RollbackFailed {
+    match undoing.failure {
+        None => ApplyError::StepFailed {
+            output: failed.output.clone(),
+            step: failed.step,
+            reason,
+            retryable,
+        },
+        Some(rollback_reason) => ApplyError::RollbackFailed {
             output: failed.output.clone(),
             step: failed.step,
             reason,
             rollback_reason,
-        };
-    }
-    ApplyError::StepFailed {
-        output: failed.output.clone(),
-        step: failed.step,
-        reason,
-        retryable,
+        },
     }
 }
 
@@ -297,78 +308,136 @@ fn undo_failure(request: &PlannedRequest, error: &SendError) -> String {
     format!("undoing step '{}'{on}: {why}", request.step)
 }
 
-/// Puts everything back as it was before the apply, on a screen of `screen`, whatever the
-/// server has now: every CRTC off, the size, then the CRTCs one by one and the primary output.
-/// `reached` is what the server had when the apply failed; see the module docs for what is lit
-/// when the size is refused again. The error is the first failure; what comes after it is still
-/// sent, unless the connection is lost, so that outputs are lit.
-fn restore_dark<S: Sender + ?Sized>(
-    sender: &mut S,
-    tracker: &mut Tracker<'_>,
-    reached: &Tracker<'_>,
-    screen: &ScreenInfo,
-    tell: &mut impl FnMut(&Refusal<'_>),
-) -> Result<(), String> {
-    let before = Tracker::new(tracker.state, screen);
-    let mut first = None;
-    // `Err` when the connection is lost; `Ok(false)` when the request was refused.
-    let mut send =
-        |tracker: &mut Tracker<'_>, request: &PlannedRequest| match sender.send(&request.request) {
-            Ok(()) => {
-                tracker.record(&request.request);
-                Ok(true)
-            }
-            Err(error) => {
-                let why = undo_failure(request, &error);
-                match &error {
-                    SendError::ConnectionLost(_) => {
-                        return Err(match first.take() {
-                            Some(first) => format!("{first}; {why}"),
-                            None => why,
-                        });
-                    }
-                    SendError::Refused(reason) => {
-                        tell(&tracker.refusal(sender, request, reason, true));
-                    }
-                    SendError::Failed => tell(&tracker.refusal(sender, request, FAILED, true)),
-                }
-                first.get_or_insert(why);
-                Ok(false)
-            }
-        };
+/// The connection was lost while undoing.
+struct Lost;
 
-    for shown in tracker.lit() {
-        let request = PlannedRequest {
-            step: ApplyStep::Disable,
-            output: tracker.first_name(&shown.config),
-            request: Request::SetCrtcConfig(off(shown.config.crtc)),
+/// A rollback under way.
+struct Undoing<'s, 'a, S: ?Sized, T> {
+    sender: &'s mut S,
+    /// What the server has now.
+    tracker: Tracker<'a>,
+    tell: T,
+    /// Why the layout before is not back: the first refusal, and a lost connection.
+    failure: Option<String>,
+}
+
+impl<S: Sender + ?Sized, T: FnMut(&Refusal<'_>)> Undoing<'_, '_, S, T> {
+    /// Sends `request` and says whether the server carried it out; notes and tells a refusal.
+    fn send(&mut self, request: &PlannedRequest) -> Result<bool, Lost> {
+        let Err(error) = self.sender.send(&request.request) else {
+            self.tracker.record(&request.request);
+            return Ok(true);
         };
-        send(tracker, &request)?;
+        let why = undo_failure(request, &error);
+        let reason = match &error {
+            SendError::ConnectionLost(_) => {
+                self.failure = Some(match self.failure.take() {
+                    Some(first) => format!("{first}; {why}"),
+                    None => why,
+                });
+                return Err(Lost);
+            }
+            SendError::Refused(reason) => reason,
+            SendError::Failed => FAILED,
+        };
+        (self.tell)(&self.tracker.refusal(self.sender, request, reason, true));
+        self.failure.get_or_insert(why);
+        Ok(false)
     }
-    let resized = send(tracker, &before.set_size())?;
-    let (width, height, ..) = tracker.screen;
-    let target = if resized || before.fits(width, height) {
-        &before
-    } else if !reached.lit().is_empty() {
-        reached
-    } else {
-        &before.at_origin(width, height)
-    };
-    for crtc in &target.crtcs {
+
+    /// Sends `undo`, last first. A refused one does not keep the others from being sent; for
+    /// a refused screen size see the module docs.
+    fn undo(
+        &mut self,
+        undo: &[Vec<PlannedRequest>],
+        before: &Tracker<'_>,
+        reached: &Tracker<'_>,
+    ) -> Result<(), Lost> {
+        for request in undo.iter().rev().flatten() {
+            let whole = self.failure.is_none();
+            if self.send(request)? || request.step != ApplyStep::ScreenSize || !whole {
+                continue;
+            }
+            let size = self.failure.take().unwrap_or_default();
+            let restored = self.restore_dark(before, reached);
+            self.failure = self
+                .failure
+                .take()
+                .map(|then| format!("{size}; with every output off first: {then}"));
+            return restored;
+        }
+        Ok(())
+    }
+
+    /// Puts everything back as it was `before` the apply, whatever the server has now: every
+    /// CRTC off, the size, then the CRTCs one by one. `reached` is what the server had when the
+    /// apply failed, lit instead when the size is refused again and `before` does not fit.
+    fn restore_dark(&mut self, before: &Tracker<'_>, reached: &Tracker<'_>) -> Result<(), Lost> {
+        for shown in self.tracker.lit() {
+            let request = PlannedRequest {
+                step: ApplyStep::Disable,
+                output: self.tracker.first_name(&shown.config),
+                request: Request::SetCrtcConfig(off(shown.config.crtc)),
+            };
+            self.send(&request)?;
+        }
+        let resized = self.send(&before.set_size())?;
+        let target = if resized || before.fits(self.tracker.screen) {
+            before
+        } else {
+            reached
+        };
+        for crtc in &target.crtcs {
+            self.set(crtc)?;
+        }
+        Ok(())
+    }
+
+    /// Lights outputs, now that no connected one is lit: tries the layouts the module docs
+    /// list, until one of them shows something.
+    fn light_something(
+        &mut self,
+        before: &Tracker<'_>,
+        plan: &[PlannedRequest],
+    ) -> Result<(), Lost> {
+        let mut wanted = before.clone();
+        for planned in plan {
+            wanted.record(&planned.request);
+        }
+        let fitting = before.fits(self.tracker.screen).then(|| before.clone());
+        let layouts = fitting.into_iter().chain([
+            before.at_origin(),
+            before.clone(),
+            wanted.clone(),
+            wanted.at_origin(),
+        ]);
+        for layout in layouts {
+            for crtc in layout.crtcs.iter().filter(|crtc| crtc.config.mode != 0) {
+                self.set(crtc)?;
+            }
+            if self.tracker.shows_something() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes a CRTC show what `crtc` says, if it does not.
+    fn set(&mut self, crtc: &TrackedCrtc) -> Result<(), Lost> {
         let id = crtc.config.crtc;
-        let output = tracker.first_name(&crtc.config);
+        let output = self.tracker.first_name(&crtc.config);
         // Without a configure to put it in effect, a transform would stay pending.
-        let now = tracker.crtc(id);
+        let now = self.tracker.crtc(id);
         let differs = now.is_some_and(|now| {
             now.config != crtc.config
                 || now.transform != crtc.transform
                 || now.filter != crtc.filter
         });
         if !differs && now.is_none_or(|now| now.pending.is_none()) {
-            continue;
+            return Ok(());
         }
         if crtc.transforms {
-            let request = PlannedRequest {
+            self.send(&PlannedRequest {
                 step: ApplyStep::Scale,
                 output: output.clone(),
                 request: Request::SetCrtcTransform {
@@ -376,10 +445,9 @@ fn restore_dark<S: Sender + ?Sized>(
                     transform: crtc.transform,
                     filter: crtc.filter.clone(),
                 },
-            };
-            send(tracker, &request)?;
+            })?;
         }
-        let request = PlannedRequest {
+        self.send(&PlannedRequest {
             step: if crtc.config.mode == 0 {
                 ApplyStep::Disable
             } else {
@@ -387,13 +455,9 @@ fn restore_dark<S: Sender + ?Sized>(
             },
             output,
             request: Request::SetCrtcConfig(crtc.config.clone()),
-        };
-        send(tracker, &request)?;
+        })?;
+        Ok(())
     }
-    if tracker.primary != target.primary {
-        send(tracker, &target.set_primary())?;
-    }
-    first.map_or(Ok(()), Err)
 }
 
 fn crtc_of(request: &Request) -> Option<u32> {
@@ -501,8 +565,20 @@ impl<'a> Tracker<'a> {
             .collect()
     }
 
-    /// Whether every CRTC lit in the state of the plan fits a screen of this size.
-    fn fits(&self, width: u16, height: u16) -> bool {
+    /// Whether a connected output is lit. A monitor that was unplugged may still be on its
+    /// CRTC: nobody sees it.
+    fn shows_something(&self) -> bool {
+        self.state.outputs.iter().any(|output| {
+            output.connection != u8::from(randr::Connection::DISCONNECTED)
+                && self
+                    .crtcs
+                    .iter()
+                    .any(|crtc| crtc.config.mode != 0 && crtc.config.outputs.contains(&output.id))
+        })
+    }
+
+    /// Whether every CRTC lit in the state of the plan fits a screen of the size `screen`.
+    fn fits(&self, (width, height, ..): (u16, u16, u32, u32)) -> bool {
         self.state.crtcs.iter().all(|crtc| {
             let reach = |start: i16, extent: u16| i32::from(start) + i32::from(extent);
             let shown = (reach(crtc.x, crtc.width), reach(crtc.y, crtc.height));
@@ -513,33 +589,11 @@ impl<'a> Tracker<'a> {
         })
     }
 
-    /// This with every CRTC that is lit in the state of the plan at 0,0, or off where it does
-    /// not fit a screen of this size even there.
-    fn at_origin(&self, width: u16, height: u16) -> Self {
+    /// This with every CRTC that is lit at 0,0.
+    fn at_origin(&self) -> Self {
         let mut moved = self.clone();
         for crtc in &mut moved.crtcs {
-            let id = crtc.config.crtc;
-            let fits = self.state.crtcs.iter().any(|info| {
-                let info = CrtcInfo {
-                    x: 0,
-                    y: 0,
-                    ..info.clone()
-                };
-                let bare = bare_reach(self.state, &info);
-                info.id == id
-                    && bare.0.max(info.width.into()) <= i32::from(width)
-                    && bare.1.max(info.height.into()) <= i32::from(height)
-            });
-            if crtc.config.mode != 0 {
-                crtc.config = match fits {
-                    true => CrtcConfig {
-                        x: 0,
-                        y: 0,
-                        ..crtc.config.clone()
-                    },
-                    false => off(id),
-                };
-            }
+            (crtc.config.x, crtc.config.y) = (0, 0);
         }
         moved
     }

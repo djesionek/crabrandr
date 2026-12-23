@@ -502,11 +502,17 @@ lower refresh rate or resolution for one monitor on the dock: the link may not c
 The server refused to change the size of the screen while outputs were lit, for example when the
 panel goes off and the monitors move to the left. crabrandr then turns every output off, sets the
 size and turns the outputs on one at a time, as `xrandr` does. If the log goes on with
-`the dark route worked`, nothing is left to do. If not, the layout before is back.
+`the dark route worked`, nothing is left to do. If not, the layout before is back, or, if the log
+has a line with `restoring the layout before`, perhaps only the part of it that the driver
+accepted: apply a profile or preset again to get the rest. To see all of these lines:
+
+```
+journalctl --user -u crabrandr | grep -e refused -e 'route worked'
+```
 
 The line lists the lit outputs with their places and whether each fits the new size, and ends with
 the cause: `past the new size: …`, or `every lit CRTC fits, so the driver could not resize`.
-Please include it when you report the problem; the `grep` above finds it.
+Please include it when you report the problem.
 
 ## Limitations
 

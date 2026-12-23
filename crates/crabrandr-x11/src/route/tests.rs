@@ -11,8 +11,8 @@ use super::*;
 use crate::exec::tests::{Driver, FakeServer, RESIZE, scenarios};
 use crate::exec::{FAILED, SendError};
 use crate::plan::tests::{
-    C0, C1, C2, DP1, DP2, M1080, M1440, ONE, ROTATE_0, ROTATE_90, dual, layout, light, primary,
-    screen, settings, single, triple,
+    C0, C1, C2, DP1, DP2, EDP, M1080, M1440, ONE, ROTATE_0, ROTATE_90, dual, layout, light,
+    primary, screen, settings, single, triple,
 };
 use crate::state::CrtcInfo;
 
@@ -684,6 +684,255 @@ fn a_size_never_accepted_in_the_rollback_does_not_leave_the_screen_dark() {
     );
     assert_eq!(server.state, before);
     assert_eq!(server.screen.width, 5920);
+}
+
+/// `state` with what the CRTCs `a` and `b` show swapped.
+fn swapped(mut state: RandrState, a: u32, b: u32) -> RandrState {
+    let other = |id: u32| match id {
+        id if id == a => b,
+        id if id == b => a,
+        id => id,
+    };
+    for crtc in &mut state.crtcs {
+        crtc.id = other(crtc.id);
+    }
+    state.crtcs.sort_by_key(|crtc| crtc.id);
+    for output in &mut state.outputs {
+        output.crtc = other(output.crtc);
+    }
+    state
+}
+
+fn is_off(state: &RandrState, crtc: u32) -> bool {
+    state
+        .crtcs
+        .iter()
+        .any(|info| info.id == crtc && info.mode == 0)
+}
+
+#[test]
+fn an_output_that_fails_once_it_was_off_does_not_keep_the_others_dark() {
+    // DP-2 is on the first CRTC of the two, so it is lit before DP-1 fails, and undone after.
+    let (state, screen) = desk();
+    let state = swapped(state, C1, C2);
+    for wanted in [lid_closed(), external_only()] {
+        let mut server = FakeServer::new(&state, &screen);
+        server.resizer = Box::new(|_, moved| moved);
+        server.driver =
+            Box::new(|state, config| config.outputs.contains(&DP1) && is_off(state, config.crtc));
+        let (result, routes) = apply(&mut server, &wanted);
+        assert_eq!(routes, [Route::Direct, Route::Dark]);
+        assert_eq!(
+            result,
+            Err(ApplyError::RollbackFailed {
+                output: Some(ConnectorName::new("DP-1")),
+                step: ApplyStep::Configure,
+                reason: FAILED.into(),
+                rollback_reason: format!("undoing step 'configure' on DP-1: {FAILED}"),
+            })
+        );
+        let lit = |server: &FakeServer| -> Vec<u32> {
+            let outputs = server.state.outputs.iter();
+            outputs
+                .filter(|output| output.crtc != 0)
+                .map(|output| output.id)
+                .collect()
+        };
+        assert_eq!(lit(&server), [EDP, DP2], "all but DP-1 are back");
+        assert_eq!(server.screen, screen);
+        // The engine applies the layout before again; that cannot work, but darkens nothing.
+        let (result, _) = apply(&mut server, &desk_layout());
+        assert!(result.is_err());
+        assert_eq!(lit(&server), [EDP, DP2]);
+    }
+}
+
+#[test]
+fn a_monitor_that_is_gone_does_not_keep_the_others_dark() {
+    // DP-1 was unplugged but is still on its CRTC, and lights; DP-2, the only one anybody
+    // sees, is refused where it was once the screen was dark.
+    let mut server = showing(&lid_closed());
+    server.state.outputs[1].connection = 1;
+    let (state, screen) = (server.state.clone(), server.screen);
+    let requests = plan_dark(&state, &screen, &external_only()).unwrap();
+    let mut configures = 0;
+    server.driver = Box::new(move |_, config| {
+        configures += i32::from(config.crtc == C2);
+        config.crtc == C2 && (configures == 1 || config.x == 2560)
+    });
+    let result = Route::Dark.execute(&mut server, &state, &screen, &requests);
+    assert!(
+        matches!(result, Err(ApplyError::RollbackFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(server.lit(), 1, "nothing to see");
+}
+
+#[test]
+fn outputs_that_light_only_later_get_the_places_they_had() {
+    // Everything fails to light at first: DP-1 in the new layout, then all three in the undo.
+    let (state, screen) = desk();
+    let mut server = FakeServer::new(&state, &screen);
+    server.driver = first(4);
+    let requests = plan_dark(&state, &screen, &lid_closed()).unwrap();
+    let result = Route::Dark.execute(&mut server, &state, &screen, &requests);
+    assert!(
+        matches!(result, Err(ApplyError::RollbackFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!((server.state, server.screen), (state, screen));
+}
+
+#[test]
+fn what_is_lit_is_not_turned_off_to_restore_a_layout_that_cannot_be_had() {
+    // To the desk the screen grows and the outputs move. DP-2 fails there, DP-1 does not go
+    // back, and so neither does the size. DP-1 would not light again once it is off.
+    let mut server = showing(&lid_closed());
+    server.driver = Box::new(|state, config| match config.crtc {
+        C1 => config.x == 0 || is_off(state, C1),
+        C2 => config.x == 4480,
+        _ => false,
+    });
+    let (result, routes) = apply(&mut server, &desk_layout());
+    assert_eq!(routes, [Route::Direct]);
+    assert!(
+        matches!(result, Err(ApplyError::RollbackFailed { .. })),
+        "{result:?}"
+    );
+    assert!(!is_off(&server.state, C1) && !is_off(&server.state, C2));
+}
+
+/// What the lit CRTCs show in `state`, and are to show in `layout`.
+fn known_configs(
+    state: &RandrState,
+    screen: &ScreenInfo,
+    layout: &ResolvedLayout,
+) -> Vec<CrtcConfig> {
+    let mut server = FakeServer::new(state, screen);
+    assert_eq!(apply(&mut server, layout).0, Ok(()));
+    let shown = |state: &RandrState| -> Vec<CrtcConfig> {
+        let lit = state.crtcs.iter().filter(|crtc| crtc.mode != 0);
+        lit.map(|crtc| CrtcConfig {
+            crtc: crtc.id,
+            x: crtc.x,
+            y: crtc.y,
+            mode: crtc.mode,
+            rotation: crtc.rotation,
+            outputs: state
+                .outputs
+                .iter()
+                .filter(|output| output.crtc == crtc.id)
+                .map(|output| output.id)
+                .collect(),
+        })
+        .collect()
+    };
+    [shown(state), shown(&server.state)].concat()
+}
+
+/// When the driver fails to light an output.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fails {
+    Never,
+    /// Once it is off.
+    OnceOff,
+    /// Once the whole screen was dark.
+    OnceDark,
+    /// Anywhere but where the layout before has it.
+    Elsewhere,
+    /// Where the layout before has it.
+    Back,
+    Always,
+}
+
+#[test]
+fn no_combination_of_failures_leaves_dark_what_can_be_lit() {
+    use Fails::*;
+    let (desk_state, desk_screen) = desk();
+    let mut starts = Vec::new();
+    for state in [desk_state.clone(), swapped(desk_state, C1, C2)] {
+        for (from, to) in [
+            (desk_layout(), lid_closed()),
+            (desk_layout(), external_only()),
+            (lid_closed(), desk_layout()),
+            (external_only(), desk_layout()),
+        ] {
+            let mut server = FakeServer::new(&state, &desk_screen);
+            assert_eq!(apply(&mut server, &from).0, Ok(()));
+            starts.push((server.state, server.screen, from, to));
+        }
+    }
+    let modes = [Never, OnceOff, OnceDark, Elsewhere, Back, Always];
+    let resizers: [fn(usize, bool) -> bool; 5] = [
+        |_, _| false,
+        |_, moved| moved,
+        |_, _| true,
+        |number, _| number > 0,
+        |number, moved| moved || number > 1,
+    ];
+    let (mut cases, mut dark) = (0, 0);
+    for (start, (state, screen, from, to)) in starts.iter().enumerate() {
+        for combination in 0..modes.len().pow(3) {
+            let fails = [0, 1, 2].map(|at| modes[combination / modes.len().pow(at) % modes.len()]);
+            for (number, resizer) in resizers.into_iter().enumerate() {
+                let mut server = FakeServer::new(state, screen);
+                server.resizer = Box::new(resizer);
+                let before = state.clone();
+                let mut was_dark = false;
+                server.driver = Box::new(move |state, config| {
+                    was_dark |= state.crtcs.iter().all(|crtc| crtc.mode == 0);
+                    let back = before.crtcs.iter().any(|crtc| {
+                        crtc.id == config.crtc
+                            && (crtc.x, crtc.y, crtc.mode, crtc.rotation)
+                                == (config.x, config.y, config.mode, config.rotation)
+                    });
+                    [EDP, DP1, DP2].iter().zip(fails).any(|(output, fails)| {
+                        config.outputs.contains(output)
+                            && match fails {
+                                Never => false,
+                                OnceOff => is_off(state, config.crtc),
+                                OnceDark => was_dark,
+                                Elsewhere => !back,
+                                Back => back,
+                                Always => true,
+                            }
+                    })
+                });
+                let what = format!("start {start}, {fails:?}, resizer {number}");
+                cases += 1;
+                // The apply, then the layout before again, as the engine does.
+                for (turn, layout) in [to, from].into_iter().enumerate() {
+                    let (result, _) = apply(&mut server, layout);
+                    if server.lit() > 0 {
+                        continue;
+                    }
+                    assert!(
+                        matches!(result, Err(ApplyError::RollbackFailed { .. })),
+                        "{what}: dark without a word: {result:?}"
+                    );
+                    dark += 1;
+                    // Nothing can be lit: not one output of either layout, there or at 0,0.
+                    for config in known_configs(state, screen, to) {
+                        let at_origin = CrtcConfig {
+                            x: 0,
+                            y: 0,
+                            ..config.clone()
+                        };
+                        for config in [config, at_origin] {
+                            let request = Request::SetCrtcConfig(config);
+                            assert!(
+                                server.send(&request).is_err(),
+                                "{what}, apply {turn}: {request:?}"
+                            );
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // Those where every output is refused; more would mean the sweep tests little.
+    assert!(dark > 0 && dark * 10 < cases, "{dark} of {cases} dark");
 }
 
 #[test]

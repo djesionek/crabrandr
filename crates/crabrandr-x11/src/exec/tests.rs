@@ -582,7 +582,14 @@ fn refused_undo_at_every_position_reports_rollback_failure() {
                         && rollback_reason.ends_with(&format!("{INJECTED} {refused_undo}")),
                     "{what}: {rollback_reason}"
                 );
-                assert_eq!(server.sent.len(), refused_undo + 1, "{what}: undo goes on");
+                // The other undos are sent all the same, in order; more may follow to light
+                // an output.
+                let (whole, _) = scenario.run(|server| server.refuse = vec![failing]);
+                assert!(
+                    server.sent.starts_with(&whole.sent),
+                    "{what}: undoing stopped"
+                );
+                assert!(server.lit() > 0, "{what}: dark");
                 cases += 1;
             }
         }

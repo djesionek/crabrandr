@@ -107,24 +107,32 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   route is all-or-nothing as well, and its error is the one reported, or that of the first
   route if it could not start.
   A server can also refuse the new screen size though every lit output fits it, as seen while
-  outputs that were moved are lit. When that happened, on either route, and the previous layout
-  is restored, the same apply takes the order of `xrandr`, the dark route: every output is
-  turned off, unchanged ones included, the screen gets its size, and the outputs are turned on
-  one at a time. It leaves the screen dark for a moment, so it is taken only after a refusal,
-  never at once: that would darken every such apply also where the server accepts the resize, and
-  why one refuses is not known, so it cannot be told beforehand. It is all-or-nothing as well, with the same rule for
-  its error, and a refused size is not tried again by the daemon (R-DMN-1). When restoring the
-  previous layout is itself refused at the screen size, it is restored in that order too; if the
-  size is refused even then, outputs are lit at the size the screen has and the error says that
-  restoring failed.
-  Each route has its own server grab and nothing waits while
-  the server is grabbed. All of them are one apply: one record (§7 case 11), hooks once, one
-  save. Trials, their reverts and recovery get the same. Any other refusal (a layout
-  rejected before anything changes, another error of the server, a failed restore, a lost
-  connection) gets no other route. The log names the route and the output, mode, rate,
-  position and CRTC of every refused configure. For a refused screen size it names every lit
-  CRTC as read back from the server (output, mode, position, rotation, scale, panning), whether
-  it fits the size and where it differs from what was sent.
+  outputs that were moved are lit. When that happened, on either route, and the previous
+  layout is restored, the same apply takes the order of `xrandr`, the dark route: every output
+  is turned off, unchanged ones included, the screen gets its size, and the outputs are turned
+  on one at a time. It leaves the screen dark for a moment, so it is taken only after a
+  refusal, never at once: that would darken every such apply also where the server accepts the
+  resize, and why one refuses is not known, so it cannot be told beforehand. It is
+  all-or-nothing as well, with the same rule for its error, and a refused size is not tried
+  again by the daemon (R-DMN-1).
+  When restoring the previous layout is itself refused at the screen size, it is restored in
+  that order too; if the size is refused even then, outputs are lit at the size the screen has
+  and the error says that restoring failed. When restoring is refused at anything else, the
+  rest is restored all the same, so that no output stays dark because of another one, and
+  outputs that are lit are not turned off to try the size in that order. If no connected
+  output is lit after a failed restore, outputs are lit at the size the screen has (R-X11-5):
+  as in the previous layout if that fits, else those of the previous layout at 0,0 or where
+  they were, else those of the layout that was asked for, there or at 0,0; the first of these
+  that lights an output ends it. An output or a mode of neither layout is not tried here, as
+  nobody chose it; that is left to §7 case 7. The error is that of a failed restore.
+  Each route has its own server grab and nothing waits while the server is grabbed. All of
+  them are one apply: one record (§7 case 11), hooks once, one save. Trials, their reverts and
+  recovery get the same. Any other refusal (a layout rejected before anything changes, another
+  error of the server, a failed restore, a lost connection) gets no other route. The log names
+  the route and the output, mode, rate, position and CRTC of every refused configure. For a
+  refused screen size it names every lit CRTC as read back from the server (output, mode,
+  position, rotation, scale, panning), whether it fits the size and where it differs from what
+  was sent.
 - **R-X11-4** Emit an event when outputs are connected, disconnected or changed. Events are
   debounced (default 500 ms, configurable) because docks report outputs one after another.
 - **R-X11-5** Never apply a layout that leaves zero enabled outputs. Such a request is
