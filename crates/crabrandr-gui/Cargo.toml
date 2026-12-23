@@ -24,6 +24,8 @@ x11rb = { version = "0.14", default-features = false, features = ["randr"] }
 # Software renderer and X11 only: no GPU stack to build, and crabrandr is an X11 tool.
 # Pinned to the minor version (IMPLEMENTATION §7).
 iced = { version = "~0.14", default-features = false, features = [
+    # To measure the text of the editor's canvas.
+    "advanced",
     "canvas",
     "crisp",
     "linux-theme-detection",

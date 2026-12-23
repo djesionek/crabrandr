@@ -15,12 +15,15 @@ use crabrandr_core::model::{
     Capabilities, ConnectorName, Layout, Mode, MonitorId, OutputConfig, OutputSettings, Position,
 };
 use iced::{
-    Element, Font, Length, Point, Rectangle, Renderer, Size, Theme, alignment, keyboard, mouse,
+    Element, Font, Length, Point, Rectangle, Renderer, Size, Theme,
+    advanced::{self, text::Paragraph as _},
+    alignment, keyboard, mouse,
     widget::{Action, canvas},
 };
 
 use crabrandr::cli::Current;
 
+mod label;
 pub mod settings;
 mod steps;
 
@@ -783,11 +786,10 @@ struct Badge {
 /// output's edges.
 const BADGES: [(f32, f32, f32, f32); 2] = [(56.0, 18.0, 11.0, 8.0), (40.0, 12.0, 8.5, 2.0)];
 
-/// Where the mark of an output with a label of so many lines goes: in its top left corner,
+/// Where the mark of an output with a label of this height goes: in its top left corner,
 /// smaller where the usual size does not fit inside the output above the label, and none
 /// where neither does. The label is in the middle, so there is as much room below it.
-fn badge(area: Rectangle, lines: usize) -> Option<Badge> {
-    let label = LabelSize::of(area, lines).height;
+fn badge(area: Rectangle, label: f32) -> Option<Badge> {
     let free = (area.height - label) / 2.0;
     BADGES
         .into_iter()
@@ -807,56 +809,63 @@ fn badge(area: Rectangle, lines: usize) -> Option<Badge> {
         })
 }
 
-/// The text sizes of a label and the height of all its lines.
-struct LabelSize {
-    name: f32,
-    small: f32,
-    height: f32,
-}
-
-impl LabelSize {
-    /// The room of a line for its text size.
-    const LINE: f32 = 1.35;
-
-    fn of(area: Rectangle, lines: usize) -> Self {
-        let name = (area.height / 6.0).clamp(10.0, 17.0);
-        let small = (name - 3.0).max(10.0);
-        Self {
-            name,
-            small,
-            height: (name + small * lines.saturating_sub(1) as f32) * Self::LINE,
-        }
+fn font(line: &label::Line) -> Font {
+    if line.name {
+        style::BOLD
+    } else {
+        Font::DEFAULT
     }
 }
 
-/// Writes an output's label in the middle of `area`: its first line, the name, in bold and
-/// the others smaller below.
-fn write_label(frame: &mut canvas::Frame, area: Rectangle, content: &str, colors: &style::Palette) {
-    let lines: Vec<&str> = content.lines().collect();
-    let LabelSize {
-        name,
-        small,
-        height,
-    } = LabelSize::of(area, lines.len());
-    let (first, rest) = (name * LabelSize::LINE, small * LabelSize::LINE);
-    let mut top = area.center_y() - height / 2.0;
-    for (i, line) in lines.into_iter().enumerate() {
-        let (size, room, color, font) = if i == 0 {
-            (name, first, colors.text, style::BOLD)
+/// How wide the canvas writes `line`.
+fn width(line: &label::Line) -> f32 {
+    type Paragraph = <Renderer as advanced::text::Renderer>::Paragraph;
+    let written = canvas::Text::default();
+    Paragraph::with_text(advanced::Text {
+        content: line.text.as_str(),
+        bounds: Size::INFINITE,
+        size: line.size.into(),
+        line_height: written.line_height,
+        font: font(line),
+        align_x: written.align_x,
+        align_y: written.align_y,
+        shaping: written.shaping,
+        wrapping: advanced::text::Wrapping::None,
+    })
+    .min_width()
+}
+
+/// What of the label `content` is written in `area` ([`label::fit`]).
+fn fitted(area: Rectangle, content: &str) -> Vec<label::Line> {
+    label::fit(content, (area.width, area.height), width)
+}
+
+/// Writes an output's label in the middle of `area`: the names in bold and the other lines
+/// smaller below.
+fn write_label(
+    frame: &mut canvas::Frame,
+    area: Rectangle,
+    lines: &[label::Line],
+    colors: &style::Palette,
+) {
+    let mut top = area.center_y() - label::height(lines) / 2.0;
+    for line in lines {
+        let color = if line.name {
+            colors.text
         } else {
-            (small, rest, colors.muted_on_output(), Font::DEFAULT)
+            colors.muted_on_output()
         };
         frame.fill_text(canvas::Text {
-            content: line.to_owned(),
-            position: Point::new(area.center_x(), top + room / 2.0),
+            content: line.text.clone(),
+            position: Point::new(area.center_x(), top + line.room() / 2.0),
             color,
-            size: size.into(),
-            font,
+            size: line.size.into(),
+            font: font(line),
             align_x: iced::widget::text::Alignment::Center,
             align_y: alignment::Vertical::Center,
             ..canvas::Text::default()
         });
-        top += room;
+        top += line.room();
     }
 }
 
@@ -966,13 +975,18 @@ impl canvas::Program<Input> for Canvas<'_> {
             }
         }
         // Last, so that no output hides a name or the mark of the primary one.
-        for (area, content) in &scene.labels {
-            write_label(&mut frame, *area, content, colors);
+        let labels: Vec<_> = scene
+            .labels
+            .iter()
+            .map(|(area, content)| (*area, fitted(*area, content)))
+            .collect();
+        for (area, lines) in &labels {
+            write_label(&mut frame, *area, lines, colors);
         }
         for shape in scene.boxes.iter().filter(|shape| shape.primary) {
-            let label = scene.labels.iter().find(|(area, _)| *area == shape.area);
-            let lines = label.map_or(0, |(_, text)| text.lines().count());
-            let Some(Badge { area: badge, text }) = badge(shape.area, lines) else {
+            let written = labels.iter().find(|(area, _)| *area == shape.area);
+            let height = written.map_or(0.0, |(_, lines)| label::height(lines));
+            let Some(Badge { area: badge, text }) = badge(shape.area, height) else {
                 continue;
             };
             frame.fill(&rounded(badge, badge.height / 2.0), colors.accent_fill);
