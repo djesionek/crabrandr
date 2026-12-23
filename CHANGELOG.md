@@ -6,9 +6,10 @@ All notable changes are listed here, newest first. The format follows
 
 ## [0.1.0] - unreleased
 
-The first release. It lists what is in `master`. **Everything below is tested against a fake
-display, recorded RandR and i3 fixtures and, in CI, a private Xvfb with i3. Nothing has been
-accepted on real monitors, docks or laptop lids yet** (see "Known open").
+The first release. It lists what is in `master`. **The test suite uses a fake display and
+hand-built RandR and i3 fixtures; its tests under a private Xvfb with i3 run in CI once the
+repository is public. On real hardware it has only been tried on one laptop with docks, and
+the hardware acceptance is still open** (see "Known open").
 
 ### Upgrading
 
@@ -89,16 +90,21 @@ Documentation and packaging (M6)
 - Man pages (`dist/man`), `docs/CLI.md`, an Arch `PKGBUILD` (`dist/aur`), a desktop entry,
   and a release workflow that checks the tag against the version and does a `cargo publish`
   dry run; publishing is off until the owner turns it on (`dist/RELEASING.md`).
+- `dist/local.sh`, which installs from a clone for the current user and uninstalls again.
 
 ### Known open
 
 - **Hardware acceptance is not done:** #25 (M1), #40 (M2), #52 (M3), #57 (M4), #63 (M5) and
   #66 (M6-03, performance checks). Keep a way back, for example a known-good `xrandr`
   command, when you try 0.1 on a real machine.
+- Tried on one laptop with docks, under i3 with the `modesetting` driver: undock and re-dock,
+  the lid closed while docked, a dock that had refused a configure (#259), a driver that
+  refuses to resize the screen (#270), and window restore. Not tried: other drivers, other
+  window managers, a longer time of daily use.
 - **Q8:** there is no tray icon on StatusNotifier-only hosts; 0.1 does not support them
   (#203, SPEC §1). The tray works where XEmbed icons are shown.
 - Captured EDID fixtures from real monitors are missing (#91).
-- Leftovers from reviews are open as issues (for example #151, #152, #156, #160, #168, #169,
-  #171, #179, #182, #184, #186, #189, #191, #194, #196, #200, #205, #207); none was judged to
-  block the release.
+- With systemd before 256, a lid change is noticed only with the next display change (#179).
+- Leftovers from reviews are open as issues (#184, #213, #246, #248, #252, #254, #260, #264,
+  #265).
 - Publishing: no crate is on crates.io and there is no AUR package yet (#68).

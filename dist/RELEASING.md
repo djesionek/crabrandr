@@ -41,10 +41,13 @@ Replace `0.1.0` with the version when you release another one.
    ```
    (`cargo publish --dry-run` wants a clean tree, so run it after the commit.)
 5. **owner** — Merge the release pull request, then confirm CI is green on `master`:
-   `gh run list --branch master --limit 3`. CI runs only in a public repository, so the first
-   full run comes after the switch to public and must be checked before the tag. A skipped run
-   is not a green one. Switching does not start a run by itself: it takes a push or a pull
-   request made after the switch.
+   `gh run list --branch master --limit 3`. CI runs only in a public repository, and switching
+   to public does not start a run by itself. Green CI on `master` needs a push to `master`
+   made after the switch; a pull request run is not enough. Merging the release pull request
+   after the switch is such a push. If it was merged before, another push to `master` is
+   needed. On the first run after the switch, check that all three jobs (`fmt, clippy, test`,
+   `cargo-deny`, `Xvfb and i3`) ran: a skipped job is not a green one. That they run in a
+   public repository follows from their `if` condition and has not been observed yet.
 6. **owner** — Tag that commit and push the tag. `.github/workflows/release.yml` checks it
    and, with `CRATES_IO_PUBLISH` set, publishes the five crates:
    ```sh
