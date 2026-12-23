@@ -105,12 +105,26 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   changed in place instead of being turned off, the internal panel if there is a choice
   (R-X11-5); only a layout that keeps none leaves the screen dark for a moment. The gentle
   route is all-or-nothing as well, and its error is the one reported, or that of the first
-  route if it could not start. Each route has its own server grab and nothing waits while
-  the server is grabbed. The two are one apply: one record (§7 case 11), hooks once, one
+  route if it could not start.
+  A server can also refuse the new screen size though every lit output fits it, as seen while
+  outputs that were moved are lit. When that happened, on either route, and the previous layout
+  is restored, the same apply takes the order of `xrandr`, the dark route: every output is
+  turned off, unchanged ones included, the screen gets its size, and the outputs are turned on
+  one at a time. It leaves the screen dark for a moment, so it is taken only after a refusal,
+  never at once: that would darken every such apply also where the server accepts the resize, and
+  why one refuses is not known, so it cannot be told beforehand. It is all-or-nothing as well, with the same rule for
+  its error, and a refused size is not tried again by the daemon (R-DMN-1). When restoring the
+  previous layout is itself refused at the screen size, it is restored in that order too; if the
+  size is refused even then, outputs are lit at the size the screen has and the error says that
+  restoring failed.
+  Each route has its own server grab and nothing waits while
+  the server is grabbed. All of them are one apply: one record (§7 case 11), hooks once, one
   save. Trials, their reverts and recovery get the same. Any other refusal (a layout
   rejected before anything changes, another error of the server, a failed restore, a lost
-  connection) gets no second route. The log names the route and the output, mode, rate,
-  position and CRTC of every refused configure.
+  connection) gets no other route. The log names the route and the output, mode, rate,
+  position and CRTC of every refused configure. For a refused screen size it names every lit
+  CRTC as read back from the server (output, mode, position, rotation, scale, panning), whether
+  it fits the size and where it differs from what was sent.
 - **R-X11-4** Emit an event when outputs are connected, disconnected or changed. Events are
   debounced (default 500 ms, configurable) because docks report outputs one after another.
 - **R-X11-5** Never apply a layout that leaves zero enabled outputs. Such a request is
@@ -217,8 +231,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   profile matches, apply it (of several, the preferred one, R-PROF-9); if none matches,
   follow `on_unknown_setup`.
   When that apply, of a profile or a preset, fails because the display failed a configure on
-  both routes of R-X11-3 and the previous layout is restored, the daemon tries again 1 s, 3 s
-  and 8 s after the try before failed, so four times in all: a dock is often ready only a
+  the last route it took of R-X11-3 and the previous layout is restored, the daemon tries again
+  1 s, 3 s and 8 s after the try before failed, so four times in all: a dock is often ready only a
   while after its monitors are seen. (1 s and 3 s cover a dock that is starting, 8 s one that
   trains its links anew; longer waits would keep the user from the chooser.) It is one apply:
   `pre_apply` ran before the first try and does not run again, `post_apply` runs once when a
@@ -1064,7 +1078,7 @@ else is rejected with an error naming the key.
     record to `$XDG_STATE_HOME/crabrandr/apply-journal.toml`: the layout the screen showed
     before and the layout being applied. It removes the record once the apply succeeded,
     or failed in a way that left the screen as it was or restored it (R-X11-3); a trial
-    apply (R-DMN-7) keeps it until it is confirmed or reverted. The record covers both routes
+    apply (R-DMN-7) keeps it until it is confirmed or reverted. The record covers all routes
     of an apply (R-X11-3); each later try of the daemon's (R-DMN-1) writes its own. If the
     record cannot be
     removed after a successful apply, the layout is still saved and the problem is reported

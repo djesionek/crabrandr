@@ -36,6 +36,10 @@ is applied.
 - An apply that the graphics driver fails, as through a dock, is made once more with the
   changing outputs turned off first and on one at a time, and the daemon tries its own apply
   again after 1, 3 and 8 seconds before it reports a failure (R-X11-3, R-DMN-1, #259).
+- An apply whose new screen size the server refuses, as when the panel goes off and the monitors
+  on a dock move to the left, is made once more in the order of `xrandr`: every output off, the
+  size, then one output at a time. The log then lists what was lit and whether it fits
+  (R-X11-3, #270).
 
 Layout model and storage (M1)
 

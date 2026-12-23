@@ -451,6 +451,39 @@ pub fn plan_gently(
     Ok(requests)
 }
 
+/// The way to the same layout as [`plan`] for when the server refused a screen size (R-X11-3):
+/// the order `xrandr` takes.
+///
+/// 1. Every CRTC that is lit is turned off, an unchanged one included, so no lit CRTC can
+///    stand in the way of the resize. The screen is dark from here to step 3.
+/// 2. The screen gets its new size.
+/// 3. The CRTCs are configured, one after another, in the server's order.
+/// 4. The primary output is set or cleared, if it changes.
+///
+/// A layout that keeps the screen size needs no such way: it gets that of [`plan`].
+pub fn plan_dark(
+    state: &RandrState,
+    screen: &ScreenInfo,
+    layout: &ResolvedLayout,
+) -> Result<Vec<PlannedRequest>, PlanError> {
+    let goal = Goal::of(state, screen, layout)?;
+    if goal.size == goal.old_size {
+        return plan(state, screen, layout);
+    }
+    let mut requests = Vec::new();
+    for (index, now) in goal.current.iter().enumerate() {
+        if now.is_some() {
+            goal.turn_off(&mut requests, state, index);
+        }
+    }
+    requests.push(resize(screen, goal.size));
+    for index in 0..goal.wanted.len() {
+        configure(&mut requests, state, &goal.wanted, index);
+    }
+    goal.set_primary(&mut requests, state);
+    Ok(requests)
+}
+
 /// A layout checked against a state: what every CRTC shows now and is to show, and the
 /// screen sizes that go with it.
 struct Goal {

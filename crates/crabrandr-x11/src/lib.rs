@@ -7,6 +7,7 @@ pub mod events;
 pub mod exec;
 pub mod plan;
 pub mod route;
+pub mod shown;
 pub mod state;
 mod subscription;
 pub mod translate;

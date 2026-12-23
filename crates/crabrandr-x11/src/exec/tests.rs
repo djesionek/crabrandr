@@ -4,7 +4,7 @@
 //! The plans come from [`plan`](crate::plan) on its own test fixtures; each is run with a
 //! failure injected at every position, forward and while undoing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crabrandr_core::model::{OutputSettings, Reflection, ResolvedLayout, Rotation, Scale};
 
@@ -18,6 +18,8 @@ use crate::route::Route;
 use crate::state::{CrtcInfo, OutputInfo};
 
 const INJECTED: &str = "injected refusal";
+/// How the driver refuses a resize.
+pub(crate) const RESIZE: &str = "BadMatch: the driver cannot resize";
 
 /// A model of the server: applies what RandR would accept, refuses the rest, and refuses
 /// or loses the connection at the request numbers it is told to.
@@ -35,11 +37,18 @@ pub(crate) struct FakeServer {
     /// Whether the driver cannot carry out a configure that turns something on, asked with
     /// the state before it: answered `FAILED`.
     pub(crate) driver: Driver,
+    /// The CRTCs changed while lit, in place, and not turned off since.
+    pub(crate) moved: BTreeSet<u32>,
+    /// Whether the driver refuses a resize, asked with the number of resizes it was asked
+    /// for before and whether a moved CRTC is lit.
+    pub(crate) resizer: Resizer,
+    resizes: usize,
     /// The fewest connected outputs lit at any time.
     pub(crate) fewest_lit: usize,
 }
 
 pub(crate) type Driver = Box<dyn FnMut(&RandrState, &CrtcConfig) -> bool>;
+pub(crate) type Resizer = Box<dyn FnMut(usize, bool) -> bool>;
 
 impl FakeServer {
     pub(crate) fn new(state: &RandrState, screen: &ScreenInfo) -> Self {
@@ -51,8 +60,24 @@ impl FakeServer {
             refuse: Vec::new(),
             lose_at: None,
             driver: Box::new(|_, _| false),
+            moved: BTreeSet::new(),
+            resizer: Box::new(|_, _| false),
+            resizes: 0,
             fewest_lit: usize::MAX,
         }
+    }
+
+    /// How many connected outputs are lit.
+    pub(crate) fn lit(&self) -> usize {
+        let lit = self.state.outputs.iter().filter(|output| {
+            output.connection == 0
+                && self
+                    .state
+                    .crtcs
+                    .iter()
+                    .any(|crtc| crtc.id == output.crtc && crtc.mode != 0)
+        });
+        lit.count()
     }
 
     fn crtc(&self, id: u32) -> Result<&CrtcInfo, String> {
@@ -108,13 +133,20 @@ impl FakeServer {
                 {
                     return Err(format!("BadValue: screen {width}x{height}"));
                 }
-                if let Some(crtc) = self
-                    .state
-                    .crtcs
-                    .iter()
-                    .find(|crtc| !Self::fits(crtc, width, height))
-                {
+                if let Some(crtc) = self.state.crtcs.iter().find(|crtc| {
+                    // The server measures without the transform; what the CRTC shows has
+                    // to fit as well.
+                    let (right, bottom) = bare_reach(&self.state, crtc);
+                    !Self::fits(crtc, width, height)
+                        || (crtc.mode != 0
+                            && (right > i32::from(width) || bottom > i32::from(height)))
+                }) {
                     return Err(format!("BadMatch: CRTC {:#x} past the edge", crtc.id));
+                }
+                let number = self.resizes;
+                self.resizes += 1;
+                if (self.resizer)(number, !self.moved.is_empty()) {
+                    return Err(RESIZE.into());
                 }
                 self.screen = ScreenInfo {
                     width,
@@ -208,6 +240,11 @@ impl FakeServer {
             lit
         };
         self.pending.remove(&config.crtc);
+        if config.mode == 0 {
+            self.moved.remove(&config.crtc);
+        } else if crtc.mode != 0 {
+            self.moved.insert(config.crtc);
+        }
         *self
             .state
             .crtcs
@@ -255,16 +292,15 @@ impl Sender for FakeServer {
             return Err(SendError::Failed);
         }
         self.carry_out(request).map_err(SendError::Refused)?;
-        let lit = self.state.outputs.iter().filter(|output| {
-            output.connection == 0
-                && self
-                    .state
-                    .crtcs
-                    .iter()
-                    .any(|crtc| crtc.id == output.crtc && crtc.mode != 0)
-        });
-        self.fewest_lit = self.fewest_lit.min(lit.count());
+        self.fewest_lit = self.fewest_lit.min(self.lit());
         Ok(())
+    }
+
+    fn read_back(&mut self) -> Option<Shown> {
+        Some(Shown {
+            state: self.state.clone(),
+            panning: Vec::new(),
+        })
     }
 }
 
@@ -387,7 +423,7 @@ fn rotated_scaled_filtered() -> (RandrState, ScreenInfo) {
 
 /// Every fixture to every layout, and back from each layout to every fixture; the CRTC
 /// swaps of the plan tests; a CRTC without transform support; filters the plan never
-/// sends. Each on both routes.
+/// sends. Each on every route.
 pub(crate) fn scenarios() -> Vec<Scenario> {
     let mut fixtures: Vec<(&str, (RandrState, ScreenInfo))> = vec![
         ("single", single()),
@@ -404,7 +440,7 @@ pub(crate) fn scenarios() -> Vec<Scenario> {
     fixtures.push(("triple, C2 without transforms", (plain, plain_screen)));
 
     let mut scenarios = Vec::new();
-    for route in [Route::Direct, Route::Gentle] {
+    for route in [Route::Direct, Route::Gentle, Route::Dark] {
         for (name, (state, screen)) in &fixtures {
             for (index, layout) in layouts().into_iter().enumerate() {
                 scenarios.push(Scenario {
@@ -502,6 +538,7 @@ fn refusal_at_every_step_restores_the_previous_state() {
 #[test]
 fn refused_undo_at_every_position_reports_rollback_failure() {
     let mut cases = 0;
+    let mut resizes = 0;
     for scenario in with_requests(2) {
         let requests = scenario.plan();
         for (failing, planned) in requests.iter().enumerate() {
@@ -510,6 +547,18 @@ fn refused_undo_at_every_position_reports_rollback_failure() {
                 let what = format!("{}, request {failing} and undo {undo}", scenario.name);
                 let (server, result) =
                     scenario.run(|server| server.refuse = vec![failing, refused_undo]);
+                if matches!(server.sent[refused_undo], Request::SetScreenSize { .. }) {
+                    // Undone another way.
+                    assert!(
+                        matches!(result, Err(ApplyError::StepFailed { .. })),
+                        "{what}: {result:?}"
+                    );
+                    assert_eq!(server.state, scenario.state, "{what}: state restored");
+                    assert_eq!(server.screen, scenario.screen, "{what}: screen restored");
+                    assert!(server.nothing_pending(), "{what}: a transform left pending");
+                    resizes += 1;
+                    continue;
+                }
                 let Err(ApplyError::RollbackFailed {
                     output,
                     step,
@@ -539,6 +588,7 @@ fn refused_undo_at_every_position_reports_rollback_failure() {
         }
     }
     assert!(cases >= 100, "only {cases} cases tested");
+    assert!(resizes >= 20, "only {resizes} refused resizes tested");
 }
 
 #[test]

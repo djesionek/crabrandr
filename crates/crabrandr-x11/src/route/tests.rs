@@ -1,4 +1,4 @@
-//! Both routes against the scripted server of the executor tests, whose driver answers
+//! The routes against the scripted server of the executor tests, whose driver answers
 //! `FAILED` to configures as a dock does.
 
 use std::io;
@@ -8,11 +8,11 @@ use crabrandr_core::backend::ApplyStep;
 use crabrandr_core::model::ConnectorName;
 
 use super::*;
-use crate::exec::tests::{Driver, FakeServer, scenarios};
+use crate::exec::tests::{Driver, FakeServer, RESIZE, scenarios};
 use crate::exec::{FAILED, SendError};
 use crate::plan::tests::{
-    C0, C1, DP1, DP2, M1080, ROTATE_0, dual, layout, light, primary, screen, settings, single,
-    triple,
+    C0, C1, C2, DP1, DP2, M1080, M1440, ONE, ROTATE_0, ROTATE_90, dual, layout, light, primary,
+    screen, settings, single, triple,
 };
 use crate::state::CrtcInfo;
 
@@ -179,7 +179,7 @@ fn a_gentle_route_that_cannot_start_leaves_the_error_of_the_direct_one() {
     ] {
         let result = by_routes(|route| match route {
             Route::Direct => Err(failed_on("DP-1")),
-            Route::Gentle => Err(cannot.clone()),
+            _ => Err(cannot.clone()),
         });
         assert_eq!(result, Err(failed_on("DP-1")));
     }
@@ -187,7 +187,7 @@ fn a_gentle_route_that_cannot_start_leaves_the_error_of_the_direct_one() {
     let lost = ApplyError::Backend(BackendError::ConnectionLost("x".into()));
     let result = by_routes(|route| match route {
         Route::Direct => Err(failed_on("DP-1")),
-        Route::Gentle => Err(lost.clone()),
+        _ => Err(lost.clone()),
     });
     assert_eq!(result, Err(lost));
 }
@@ -239,7 +239,7 @@ fn the_gentle_route_turns_off_what_changes_before_it_lights_anything() {
 fn an_output_the_layout_keeps_stays_lit_all_the_way_there_and_back() {
     let mut kept = 0;
     for scenario in scenarios() {
-        if scenario.route == Route::Direct {
+        if scenario.route != Route::Gentle {
             continue;
         }
         let (server, result) = scenario.run(|_| {});
@@ -466,4 +466,380 @@ fn without_a_panel_the_primary_output_is_the_one_kept_lit() {
         .collect();
     assert!(off.contains(&"DP-1"), "{off:?}");
     assert!(!off.contains(&"DP-2"), "{off:?}");
+}
+
+/// A layout with DP-2 rotated, as on the hardware of the issue.
+fn portrait(x: i32) -> crabrandr_core::model::OutputSettings {
+    crabrandr_core::model::OutputSettings {
+        rotation: crabrandr_core::model::Rotation::Left,
+        ..settings(2560, 1440, x, 0)
+    }
+}
+
+/// The panel, DP-1 beside it and DP-2 rotated at the right, 5920x2560.
+fn desk() -> (RandrState, ScreenInfo) {
+    let (mut state, _) = dual();
+    let identity = CrtcInfo::IDENTITY;
+    light(&mut state, DP2, C2, M1440, (4480, 0), ROTATE_90, identity);
+    (state, screen(5920, 2560))
+}
+
+fn desk_layout() -> ResolvedLayout {
+    layout(&[
+        ("eDP-1", Some(settings(1920, 1080, 0, 0))),
+        ("DP-1", Some(primary(settings(2560, 1440, 1920, 0)))),
+        ("DP-2", Some(portrait(4480))),
+    ])
+}
+
+/// The panel off and both monitors from x = 0, 4000x2560.
+fn lid_closed() -> ResolvedLayout {
+    layout(&[
+        ("eDP-1", None),
+        ("DP-1", Some(primary(settings(2560, 1440, 0, 560)))),
+        ("DP-2", Some(portrait(2560))),
+    ])
+}
+
+/// The preset of that name: 5120x1440, nothing rotated.
+fn external_only() -> ResolvedLayout {
+    layout(&[
+        ("eDP-1", None),
+        ("DP-1", Some(primary(settings(2560, 1440, 0, 0)))),
+        ("DP-2", Some(settings(2560, 1440, 2560, 0))),
+    ])
+}
+
+fn size_refused() -> ApplyError {
+    ApplyError::StepFailed {
+        output: None,
+        step: ApplyStep::ScreenSize,
+        reason: RESIZE.into(),
+        retryable: false,
+    }
+}
+
+/// A server that shows `layout`, reached from the desk, and refuses a resize while a moved
+/// CRTC is lit.
+fn showing(layout: &ResolvedLayout) -> FakeServer {
+    let (state, screen) = desk();
+    let mut server = FakeServer::new(&state, &screen);
+    assert_eq!(apply(&mut server, layout).0, Ok(()));
+    let mut server = FakeServer::new(&server.state, &server.screen);
+    server.resizer = Box::new(|_, moved| moved);
+    server
+}
+
+#[test]
+fn a_smaller_screen_refused_while_moved_outputs_are_lit_is_set_on_the_dark_route() {
+    for wanted in [lid_closed(), external_only()] {
+        let mut server = showing(&desk_layout());
+        let (result, routes) = apply(&mut server, &wanted);
+        assert_eq!(result, Ok(()));
+        assert_eq!(routes, [Route::Direct, Route::Dark]);
+        assert!(shows(&server, &wanted));
+    }
+}
+
+#[test]
+fn the_dark_route_turns_all_off_then_resizes_then_lights_one_at_a_time() {
+    let (state, screen) = desk();
+    for wanted in [lid_closed(), external_only()] {
+        let requests = plan_dark(&state, &screen, &wanted).unwrap();
+        let steps: Vec<(ApplyStep, Option<&str>)> = requests
+            .iter()
+            .filter(|planned| planned.step != ApplyStep::Scale)
+            .map(|planned| {
+                let output = planned.output.as_ref().map(ConnectorName::as_str);
+                (planned.step, output)
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (ApplyStep::Disable, Some("eDP-1")),
+                (ApplyStep::Disable, Some("DP-1")),
+                (ApplyStep::Disable, Some("DP-2")),
+                (ApplyStep::ScreenSize, None),
+                (ApplyStep::Configure, Some("DP-1")),
+                (ApplyStep::Configure, Some("DP-2")),
+            ]
+        );
+    }
+}
+
+#[test]
+fn the_way_back_to_the_desk_with_the_panel_works() {
+    for from in [lid_closed(), external_only()] {
+        let mut server = showing(&from);
+        let (result, routes) = apply(&mut server, &desk_layout());
+        assert_eq!(result, Ok(()));
+        // The larger screen comes before the outputs move, so nothing is refused.
+        assert_eq!(routes, [Route::Direct]);
+        assert!(shows(&server, &desk_layout()));
+    }
+}
+
+#[test]
+fn a_size_that_is_always_refused_leaves_the_layout_before() {
+    let (state, screen) = desk();
+    for wanted in [lid_closed(), external_only()] {
+        let mut server = FakeServer::new(&state, &screen);
+        server.resizer = Box::new(|_, _| true);
+        let (result, routes) = apply(&mut server, &wanted);
+        assert_eq!(result, Err(size_refused()));
+        assert_eq!(routes, [Route::Direct, Route::Dark]);
+        assert_eq!((server.state, server.screen), (state.clone(), screen));
+    }
+}
+
+#[test]
+fn a_size_refused_on_the_gentle_route_is_set_on_the_dark_one() {
+    // DP-2 fails once, so the gentle route is taken, which changes DP-1 in place first.
+    let mut server = showing(&desk_layout());
+    let mut left = 1;
+    server.driver = Box::new(move |_, config| {
+        let fails = config.crtc == C2 && left > 0;
+        left -= i32::from(fails);
+        fails
+    });
+    let (result, routes) = apply(&mut server, &lid_closed());
+    assert_eq!(result, Ok(()));
+    assert_eq!(routes, [Route::Direct, Route::Gentle, Route::Dark]);
+    assert!(shows(&server, &lid_closed()));
+}
+
+#[test]
+fn a_size_refused_in_the_rollback_is_set_with_every_output_off() {
+    // On the way back to the desk the screen grows first and the outputs move after it.
+    // DP-2 always fails, and by then DP-1 is moved.
+    let mut server = showing(&lid_closed());
+    server.driver = Box::new(|_, config| config.crtc == C2 && config.x == 4480);
+    let before = (server.state.clone(), server.screen);
+    let (result, routes) = apply(&mut server, &desk_layout());
+    assert_eq!(result, Err(failed_on("DP-2")));
+    assert_eq!(routes, [Route::Direct, Route::Gentle]);
+    assert_eq!((server.state, server.screen), before);
+}
+
+#[test]
+fn a_size_never_accepted_in_the_rollback_does_not_leave_the_screen_dark() {
+    // To a smaller screen: DP-2 fails on the dark route, and the old size is refused from
+    // then on. What was lit fits the size there is; the layout before does not.
+    let mut server = showing(&desk_layout());
+    server.resizer = Box::new(|number, moved| moved || number > 1);
+    let mut dark = false;
+    server.driver = Box::new(move |state, config| {
+        dark |= state.crtcs.iter().all(|crtc| crtc.mode == 0);
+        dark && config.crtc == C2
+    });
+    let (result, routes) = apply(&mut server, &lid_closed());
+    assert_eq!(routes, [Route::Direct, Route::Dark]);
+    let Err(ApplyError::RollbackFailed {
+        output,
+        rollback_reason,
+        ..
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(output, Some(ConnectorName::new("DP-2")));
+    assert_eq!(
+        rollback_reason,
+        format!(
+            "undoing step 'screen size': {RESIZE}; with every output off first: \
+             undoing step 'screen size': {RESIZE}"
+        )
+    );
+    assert_eq!(server.screen.width, 4000);
+    assert_eq!(server.lit(), 1, "the screen stays dark");
+
+    // The same when no output could be lit at the new size.
+    let mut server = showing(&desk_layout());
+    server.resizer = Box::new(|number, moved| moved || number > 1);
+    let mut dark = false;
+    let mut left = 1;
+    server.driver = Box::new(move |state, _| {
+        dark |= state.crtcs.iter().all(|crtc| crtc.mode == 0);
+        let fails = dark && left > 0;
+        left -= i32::from(fails);
+        fails
+    });
+    let (result, _) = apply(&mut server, &lid_closed());
+    assert!(
+        matches!(result, Err(ApplyError::RollbackFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(server.lit(), 3, "the screen stays dark");
+
+    // To a larger screen the layout before fits, so all of it is back but the size.
+    let mut server = showing(&lid_closed());
+    server.resizer = Box::new(|number, _| number > 0);
+    server.driver = Box::new(|_, config| config.crtc == C2 && config.x == 4480);
+    let before = server.state.clone();
+    let (result, _) = apply(&mut server, &desk_layout());
+    assert!(
+        matches!(result, Err(ApplyError::RollbackFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(server.state, before);
+    assert_eq!(server.screen.width, 5920);
+}
+
+#[test]
+fn an_apply_cut_short_on_the_dark_route_can_be_taken_back() {
+    // What the apply record is for (SPEC §7 case 11): the layout before is applied again.
+    let (state, screen) = desk();
+    for wanted in [lid_closed(), external_only()] {
+        let requests = plan_dark(&state, &screen, &wanted).unwrap();
+        for sent in 0..=requests.len() {
+            let mut server = FakeServer::new(&state, &screen);
+            for planned in &requests[..sent] {
+                server.send(&planned.request).unwrap();
+            }
+            server.resizer = Box::new(|_, moved| moved);
+            let (result, _) = apply(&mut server, &desk_layout());
+            assert_eq!(result, Ok(()), "after {sent}");
+            assert!(shows(&server, &desk_layout()), "after {sent}");
+        }
+    }
+}
+
+/// The panel shown at half its size, unchanged, and DP-1 beside it, which goes off: what is
+/// left covers 960x540, but the server counts the panel as 1920x1080.
+fn halved() -> (RandrState, ScreenInfo, ResolvedLayout) {
+    let (mut state, _) = single();
+    let half = [ONE / 2, 0, 0, 0, ONE / 2, 0, 0, 0, ONE];
+    let identity = CrtcInfo::IDENTITY;
+    light(
+        &mut state,
+        crate::plan::tests::EDP,
+        C0,
+        M1080,
+        (0, 0),
+        ROTATE_0,
+        half,
+    );
+    light(&mut state, DP1, C1, M1440, (960, 0), ROTATE_0, identity);
+    let panel = crabrandr_core::model::OutputSettings {
+        scale: crabrandr_core::model::Scale::uniform(0.5).unwrap(),
+        ..settings(1920, 1080, 0, 0)
+    };
+    (
+        state,
+        screen(3520, 1440),
+        layout(&[("eDP-1", Some(panel)), ("DP-1", None)]),
+    )
+}
+
+#[test]
+fn an_output_scaled_below_1_does_not_keep_the_screen_from_its_size() {
+    let (state, screen, wanted) = halved();
+    let mut server = FakeServer::new(&state, &screen);
+    let (result, routes) = apply(&mut server, &wanted);
+    assert_eq!(result, Ok(()));
+    assert_eq!(routes, [Route::Direct, Route::Dark]);
+    assert_eq!((server.screen.width, server.screen.height), (960, 540));
+}
+
+/// The lines logged while `run` runs.
+fn logged(run: impl FnOnce()) -> String {
+    let logs = Logs::default();
+    let subscriber = |writer: Logs| {
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish()
+    };
+    // See `a_refused_configure_is_logged_once_with_its_route`.
+    let _other = tracing::Dispatch::new(subscriber(Logs::default()));
+    let _guard = tracing::dispatcher::set_default(&subscriber(logs.clone()).into());
+    run();
+    String::from_utf8(logs.0.lock().unwrap().clone()).unwrap()
+}
+
+#[test]
+fn the_log_tells_a_driver_that_cannot_resize_from_an_output_that_does_not_fit() {
+    let log = logged(|| {
+        let mut server = showing(&desk_layout());
+        apply(&mut server, &lid_closed()).0.unwrap();
+    });
+    let line = format!(
+        "direct route: step 'screen size' refused for 4000x2560: {RESIZE}; \
+         lit CRTCs at 4000x2560: \
+         DP-1 on CRTC 49: 2560x1440 59.951 Hz, position 0,560, reaches 2560,2000, fits; \
+         DP-2 on CRTC 50: 2560x1440 59.951 Hz, position 2560,0, rotated left, \
+         reaches 4000,2560, fits. every lit CRTC fits, so the driver could not resize; \
+         the server has what it was sent"
+    );
+    assert!(log.contains(&line), "{log}");
+
+    let log = logged(|| {
+        let (state, screen, wanted) = halved();
+        let mut server = FakeServer::new(&state, &screen);
+        apply(&mut server, &wanted).0.unwrap();
+    });
+    let line = "eDP-1 on CRTC 48: 1920x1080 60 Hz, position 0,0, scaled 0.5x0.5, \
+                reaches 1920,1080, does not fit. past the new size: eDP-1 on CRTC 48; \
+                the server has what it was sent";
+    assert!(log.contains(line), "{log}");
+}
+
+#[test]
+fn a_size_refused_in_the_rollback_is_logged_as_such() {
+    let log = logged(|| {
+        let mut server = showing(&lid_closed());
+        server.driver = Box::new(|_, config| config.crtc == C2 && config.x == 4480);
+        apply(&mut server, &desk_layout()).0.unwrap_err();
+    });
+    let line =
+        "restoring the layout before: direct route: step 'screen size' refused for 4000x2560";
+    assert!(log.contains(line), "{log}");
+}
+
+#[test]
+fn the_explanation_names_what_differs_from_what_was_sent() {
+    use crate::exec::Expected;
+    use crate::shown::{Panning, Shown};
+    let (state, _) = desk();
+    let sent: Vec<Expected> = state
+        .crtcs
+        .iter()
+        .filter(|crtc| crtc.id != C0)
+        .map(|crtc| Expected {
+            config: CrtcConfig {
+                crtc: crtc.id,
+                x: if crtc.id == C1 { 0 } else { crtc.x },
+                y: crtc.y,
+                mode: crtc.mode,
+                rotation: crtc.rotation,
+                outputs: vec![if crtc.id == C1 { DP1 } else { DP2 }],
+            },
+            transform: crtc.transform,
+        })
+        .collect();
+    let shown = Shown {
+        state,
+        panning: vec![Panning {
+            crtc: C2,
+            left: 0,
+            top: 0,
+            width: 5920,
+            height: 2560,
+        }],
+    };
+    let text = explain(Some(&shown), &sent, 4000, 2560);
+    for part in [
+        "eDP-1 on CRTC 48: 1920x1080 60 Hz, position 0,0, reaches 1920,1080, fits (but sent off)",
+        "position 1920,0, reaches 4480,1440, does not fit (but sent position 0,0)",
+        "rotated left, panning 5920x2560+0+0, reaches 5920,2560, does not fit.",
+        "past the new size: DP-1 on CRTC 49, DP-2 on CRTC 50",
+        "the server does not have what it was sent",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(
+        explain(None, &sent, 4000, 2560),
+        "the CRTCs could not be read back"
+    );
 }
