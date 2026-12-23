@@ -602,7 +602,9 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   those that are off too, selects it; right of them are small Undo and Redo buttons, which
   name their keys under the pointer (R-GUI-9). The selected output has a border and tint in
   the accent colour (blue), the primary one a "Primary" mark inside it, smaller or left out
-  where there is no room; overlaps, gaps and the outputs they concern are marked in red.
+  where there is no room. An output's text stays inside its box: what does not fit is broken,
+  shortened or written smaller, then left out, the names last, and a box without a name has no
+  "Primary" mark either; overlaps, gaps and the outputs they concern are marked in red.
   That an output is off is said by its button alone.
 - *Sidebar,* right of the canvas: the selected output's name and Enabled switch, then one row
   each for resolution, rate, rotation, reflection, scale and primary. It scrolls.

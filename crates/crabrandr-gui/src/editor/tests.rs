@@ -827,46 +827,92 @@ const SCALES: [(f32, (f64, f64)); 6] = [
     (2.0, (250.0, 150.0)),
 ];
 
-/// Modes that all cover 1440x2560 of the screen, or 1080x1920, so that the box stays and the
-/// text changes.
+/// Modes that all cover 1440x2560 of the screen, or 1080x1920.
 const SAME_BOX: [[((u32, u32), f64); 2]; 2] = [
     [((2560, 1440), 1.0), ((5120, 2880), 0.5)],
     [((1920, 1080), 1.0), ((1280, 720), 1.5)],
 ];
 
+/// A portrait output named `name` under two others, which stay where they are on the canvas
+/// however the name is written.
+fn named(name: &str, mirrored: bool, rotation: Rotation) -> Editor {
+    let turned = OutputSettings {
+        rotation,
+        primary: true,
+        ..settings(0, 0, 2560, 1440)
+    };
+    let side = |name: &str, x| monitor(name, OutputConfig::Enabled(settings(x, 0, 2560, 1440)));
+    let mut monitors = vec![
+        monitor(name, OutputConfig::Enabled(turned)),
+        side("HDMI-1", 1440),
+    ];
+    if mirrored {
+        monitors.push(monitor("DisplayPort-2", OutputConfig::Enabled(turned)));
+    }
+    editor(monitors)
+}
+
 #[test]
 fn the_text_of_a_portrait_output_stays_inside_its_box() {
+    // Every pixel of an output's label and mark, found by drawing the scene with and
+    // without them, is in its box and clear of the edges.
+    // The smaller mark keeps 2 from the edge, and its outline is smoothed over a pixel.
+    const CLEAR: f32 = label::PADDING / 2.0 - 0.5;
     let mut written = 0;
     for (scale, (width, height)) in SCALES {
-        let canvas = (width, height);
-        for rotation in [Rotation::Left, Rotation::Right] {
-            for primary in [false, true] {
-                for pair in SAME_BOX {
-                    let [first, second] =
-                        pair.map(|(mode, by)| portrait(mode, by, rotation, primary));
-                    let area = first.scene(canvas).labels[1].0;
-                    assert_eq!(area, second.scene(canvas).labels[1].0);
-                    assert!(area.height > area.width);
-                    let [a, b] = [&first, &second].map(|e| pixels_at(e, canvas, scale));
-                    let across = (width as f32 * scale) as usize;
-                    for (i, (a, b)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
-                        if a == b {
-                            continue;
-                        }
-                        let x = (i % across) as f32 / scale;
-                        let y = (i / across) as f32 / scale;
-                        assert!(
-                            area.contains(Point::new(x, y)),
-                            "at {scale} on {canvas:?}, {rotation:?}: text at {x},{y}, \
-                             outside {area:?}"
-                        );
-                        written += 1;
+        // From this window down to half of it, so that the boxes pass through many widths.
+        for step in 0..8 {
+            let less = 1.0 - f64::from(step) / 14.0;
+            let canvas = ((width * less).floor(), (height * less).floor());
+            for (name, mirrored) in [
+                ("DisplayPort-1", false),
+                ("DisplayPort-1-1", false),
+                ("DisplayPort-1", true),
+            ] {
+                let rotation = [Rotation::Left, Rotation::Right][step as usize % 2];
+                let editor = named(name, mirrored, rotation);
+                let area = editor.scene(canvas).labels[0].0;
+                assert!(area.height > area.width);
+                let with = pixels_at(&editor, canvas, scale);
+                UNWRITTEN.set(Some(0));
+                let without = pixels_at(&editor, canvas, scale);
+                UNWRITTEN.set(None);
+                let inner = inset(area, CLEAR);
+                let across = (canvas.0 as f32 * scale) as usize;
+                for (i, (a, b)) in with.chunks(4).zip(without.chunks(4)).enumerate() {
+                    if a == b {
+                        continue;
                     }
+                    let x = ((i % across) as f32 + 0.5) / scale;
+                    let y = ((i / across) as f32 + 0.5) / scale;
+                    assert!(
+                        inner.contains(Point::new(x, y)),
+                        "{name}, mirrored {mirrored}, at {scale} on {canvas:?}: text at \
+                         {x},{y}, not inside {inner:?} of {area:?}"
+                    );
+                    written += 1;
                 }
             }
         }
     }
     assert!(written > 0, "the two never differ: no text was compared");
+}
+
+#[test]
+fn an_output_too_small_for_its_name_has_no_primary_mark() {
+    let canvas = (450.0, 250.0);
+    let primary = portrait((2560, 1440), 1.0, Rotation::Left, true);
+    let other = portrait((2560, 1440), 1.0, Rotation::Left, false);
+    let (area, content) = primary.scene(canvas).labels.remove(1);
+    assert!(fitted(area, &content).is_empty(), "the name fits {area:?}");
+    assert!(
+        badge(area, 0.0).is_some(),
+        "no room for the mark in {area:?}"
+    );
+    assert_eq!(
+        pixels_at(&primary, canvas, 2.0),
+        pixels_at(&other, canvas, 2.0)
+    );
 }
 
 #[test]

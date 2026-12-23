@@ -53,8 +53,9 @@ fn words(name: &str) -> Option<[String; 2]> {
     Some([name[..at].to_owned(), name[at..].to_owned()])
 }
 
-/// The forms of the first line, the names, the best first.
-fn names(line: &str, size: f32) -> Vec<Form> {
+/// The forms of the first line, the names, the best first. `fits` tells whether a line is
+/// narrow enough.
+fn names(line: &str, size: f32, fits: impl Fn(&Line) -> bool) -> Vec<Form> {
     let each: Vec<String> = line
         .split_inclusive(", ")
         .map(str::trim_end)
@@ -70,13 +71,17 @@ fn names(line: &str, size: f32) -> Vec<Form> {
             forms.push(form(each.clone(), size, true));
         }
     }
-    // Only where even the smallest whole name is too wide.
-    if each.len() == 1
-        && let Some(words) = words(line)
-    {
-        for &size in &sizes {
-            forms.push(form(words.clone(), size, true));
-        }
+    // Only where even the smallest whole names are too wide: one name a line, and each that
+    // is still too wide broken between its words, its comma kept.
+    for &size in &sizes {
+        let broken = each.iter().flat_map(|name| {
+            let whole = form([name.clone()], size, true);
+            match words(name) {
+                Some(words) if !fits(&whole[0]) => form(words, size, true),
+                _ => whole,
+            }
+        });
+        forms.push(broken.collect());
     }
     forms
 }
@@ -122,7 +127,9 @@ pub fn fit(
         forms
     };
     let mut lines = content.lines();
-    let first = narrow(names(lines.next().unwrap_or_default(), name));
+    let first = narrow(names(lines.next().unwrap_or_default(), name, |line| {
+        measure(line) <= width
+    }));
     // No line below is larger than the names; lower boxes take these down before the names.
     let size = first
         .first()
@@ -139,7 +146,8 @@ pub fn fit(
         if blocks.first().is_some_and(|forms| !forms.is_empty()) {
             for line in blocks.iter().filter_map(|forms| forms.first()).flatten() {
                 // Mirrored outputs of different modes can come down to the same size.
-                if !lines.contains(line) {
+                // Two names broken into words may share one, which is written for each.
+                if line.name || !lines.contains(line) {
                     lines.push(line.clone());
                 }
             }

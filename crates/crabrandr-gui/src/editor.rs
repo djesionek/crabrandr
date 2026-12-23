@@ -871,6 +871,13 @@ fn write_label(
 
 struct Canvas<'a>(&'a Editor);
 
+// For the tests of where text goes: the label, counted in the scene's order, that the
+// canvas leaves unwritten, and with it the mark of its output.
+#[cfg(test)]
+thread_local! {
+    static UNWRITTEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// The keys held, which the canvas has to remember between events.
 #[derive(Debug, Default)]
 struct Held {
@@ -975,17 +982,27 @@ impl canvas::Program<Input> for Canvas<'_> {
             }
         }
         // Last, so that no output hides a name or the mark of the primary one.
-        let labels: Vec<_> = scene
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut labels: Vec<_> = scene
             .labels
             .iter()
             .map(|(area, content)| (*area, fitted(*area, content)))
             .collect();
+        #[cfg(test)]
+        if let Some(unwritten) = UNWRITTEN.get() {
+            labels[unwritten].1.clear();
+        }
         for (area, lines) in &labels {
             write_label(&mut frame, *area, lines, colors);
         }
         for shape in scene.boxes.iter().filter(|shape| shape.primary) {
             let written = labels.iter().find(|(area, _)| *area == shape.area);
-            let height = written.map_or(0.0, |(_, lines)| label::height(lines));
+            let lines = written.map_or(&[][..], |(_, lines)| lines);
+            // A box too small to say which output it is says nothing else either.
+            if lines.is_empty() {
+                continue;
+            }
+            let height = label::height(lines);
             let Some(Badge { area: badge, text }) = badge(shape.area, height) else {
                 continue;
             };

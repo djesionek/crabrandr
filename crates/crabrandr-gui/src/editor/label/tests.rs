@@ -133,3 +133,23 @@ fn a_name_of_two_words_breaks_before_it_is_left_out() {
     // `eDP-1` is one word.
     assert!(texts("eDP-1", (32.0, 200.0)).is_empty());
 }
+
+#[test]
+fn mirrored_names_of_two_words_break_one_by_one() {
+    // At 60 of room "eDP-1," is whole and "DisplayPort-1" is not.
+    let at = |content| texts(content, (68.0, 300.0));
+    assert_eq!(
+        at("eDP-1, DisplayPort-1\n800x600"),
+        ["eDP-1,", "Display", "Port-1", "800x600"]
+    );
+    // A name that another follows keeps its comma.
+    assert_eq!(
+        at("DisplayPort-1, eDP-1\n800x600"),
+        ["Display", "Port-1,", "eDP-1", "800x600"]
+    );
+    // A word the two share is written for each.
+    assert_eq!(
+        at("DisplayPort-1, DisplayPort-2\n800x600"),
+        ["Display", "Port-1,", "Display", "Port-2", "800x600"]
+    );
+}
