@@ -165,6 +165,9 @@ pub(crate) fn idle_watcher() -> WatcherCommand {
 /// calls it receives.
 pub(crate) fn fake_daemon(socket: &Path, refusal: Option<&'static str>) -> Arc<Mutex<Vec<Call>>> {
     let listener = UnixListener::bind(socket).unwrap();
+    // As the daemon does once it listens: that is what tells a window that it can connect
+    // (`crate::daemon`). When the file appears it may be too early.
+    std::fs::set_permissions(socket, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = calls.clone();
     std::thread::spawn(move || {
@@ -205,6 +208,18 @@ pub(crate) fn fake_daemon(socket: &Path, refusal: Option<&'static str>) -> Arc<M
         }
     });
     calls
+}
+
+/// Without it a window that looks before the fake listens would never look again, and the
+/// tests of that would fail now and then.
+#[test]
+fn the_fake_daemon_sets_the_mode_of_its_socket_as_the_daemon_does() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness();
+    let socket = h.session.socket.as_deref().unwrap();
+    fake_daemon(socket, None);
+    let mode = std::fs::metadata(socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 #[test]

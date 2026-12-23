@@ -13,6 +13,9 @@
 //! Two waits have a limit, [`RETRY`]: when it cannot be told whether a daemon runs (it does
 //! not answer, or the directory cannot be watched), as nothing announces that this is over;
 //! and after a daemon closed the connection, for its socket to go.
+//!
+//! A daemon that hangs after it has answered keeps its connection open, so it is still shown
+//! as running: only asking it again and again would tell. An apply finds out.
 
 use std::{
     ffi::OsStr,
@@ -316,6 +319,28 @@ mod tests {
         drop(listener);
         std::fs::remove_file(&socket).unwrap();
         assert_eq!(next(&mut found), Some(Ok(Mode::Direct)));
+    }
+
+    /// The socket's file is there before the daemon listens: a look in between is refused, and
+    /// the mode the daemon sets afterwards leads to the next one.
+    #[test]
+    fn a_daemon_that_listens_a_while_after_its_socket_appeared_is_noticed() {
+        use rustix::net;
+        let h = harness();
+        let path = h.session.socket.clone().unwrap();
+        let mut found = Box::pin(states(Arc::new(h.session), NEVER));
+        assert_eq!(next(&mut found), Some(Ok(Mode::Direct)));
+
+        let socket = net::socket(net::AddressFamily::UNIX, net::SocketType::STREAM, None).unwrap();
+        net::bind(&socket, &net::SocketAddrUnix::new(&path).unwrap()).unwrap();
+        assert_eq!(next(&mut found), None, "it cannot be reached yet");
+        net::listen(&socket, 8).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let listener = UnixListener::from(socket);
+        let serving = thread::spawn(move || serve_one(&listener));
+        assert_eq!(next(&mut found), Some(Ok(Mode::Daemon)));
+        drop(serving.join().unwrap());
     }
 
     #[test]

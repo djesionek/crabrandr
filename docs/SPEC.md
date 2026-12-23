@@ -593,11 +593,12 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 - *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has none;
   at the other end, beside the Profiles button, whether a daemon runs, as small, muted text
   without a background (a daemon that starts or stops while the window is open shows without
-  asking on a timer, R-Q-1; every apply looks again). The name is read with the monitors and
-  again after whatever the window did that may change it. A profile changed by another program
-  shows once the monitors change. When the name cannot be read, the reason is among the
-  messages. The Profiles button is off while a trial starts or runs, as nothing in the list can
-  be used then; a trial started from the list leaves the list open.
+  asking on a timer, R-Q-1; one that hangs with its connection open is still shown as running;
+  every apply looks again). The name is read with the monitors and again after whatever the
+  window did that may change it. A profile changed by another program shows once the monitors
+  change. When the name cannot be read, the reason is among the messages. The Profiles button is
+  off while a trial starts or runs, as nothing in the list can be used then; a trial started
+  from the list leaves the list open.
 - *Canvas,* with the free room, on a grid of dots. Above it one button per connected output,
   those that are off too, selects it; right of them are small Undo and Redo buttons, which
   name their keys under the pointer (R-GUI-9). The selected output has a border and tint in
