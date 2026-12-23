@@ -189,7 +189,7 @@ grows further.
 Xvfb cannot hotplug outputs or supply EDID, so multi-output applies cannot be exercised in
 CI directly. That is why applying is split into a pure planning step tested on fixtures
 (M1-13) and a small executor tested with injected failures (M1-14), and why the fixtures
-(M1-12) come before both. They are synthetic; captures from real machines are tracked in #91.
+(M1-12) come before both. They are synthetic, built by hand.
 
 ## 5. Work breakdown
 
@@ -323,7 +323,7 @@ Off the critical path, these can proceed in parallel:
 
 | Risk | Effect | Mitigation |
 |---|---|---|
-| RandR apply ordering (CRTC assignment, screen size changes) is harder than the xrandr CLI makes it look | M1-13 overruns | Isolated as a pure function with synthetic fixtures (real captures: #91); the only L-sized issue in M1. |
+| RandR apply ordering (CRTC assignment, screen size changes) is harder than the xrandr CLI makes it look | M1-13 overruns | Isolated as a pure function with synthetic fixtures; the only L-sized issue in M1. |
 | Race between RandR events and i3 moving workspaces | Snapshots get overwritten with the evacuated state | R-WM-2 guard as a pure function, tested with event sequences (M3-04). |
 | Daemon and GUI both apply layouts | Trial layouts saved as profiles, reverts recorded as user choices | One apply path through the daemon (R-DMN-7, M2-04); M2-09 tests that daemon-initiated changes are never seen as external. |
 | Lid changes arrive without RandR events | Lid-aware profiles never switch | Separate lid source (M1-08) fed into the same debounce (M2-06). |
@@ -336,4 +336,4 @@ Off the critical path, these can proceed in parallel:
 ## 8. Before starting
 
 - A Rust toolchain (`rustup default stable`) on every machine that builds.
-- Branch protection on `master` once the repository is public.
+- A ruleset on `master`: changes arrive by pull request.

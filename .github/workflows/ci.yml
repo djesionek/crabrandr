@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [master]
+  # To start a run by hand.
+  workflow_dispatch:
 
 # A newer push to the same PR or branch makes the older run pointless.
 concurrency:
@@ -20,7 +22,7 @@ env:
 jobs:
   check:
     name: fmt, clippy, test
-    # Skipped while the repository is private; runs once it is public.
+    # Runs only in a public repository.
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -46,7 +48,7 @@ jobs:
 
   deny:
     name: cargo-deny
-    # Skipped while the repository is private; runs once it is public.
+    # Runs only in a public repository.
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -60,7 +62,7 @@ jobs:
 
   integration:
     name: Xvfb and i3
-    # Skipped while the repository is private; runs once it is public.
+    # Runs only in a public repository.
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 20

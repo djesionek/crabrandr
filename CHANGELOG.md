@@ -7,9 +7,10 @@ All notable changes are listed here, newest first. The format follows
 ## [0.1.0] - unreleased
 
 The first release. It lists what is in `master`. **The test suite uses a fake display and
-hand-built RandR and i3 fixtures; its tests under a private Xvfb with i3 run in CI once the
-repository is public. On real hardware it has only been tried on one laptop with docks, and
-the hardware acceptance is still open** (see "Known open").
+hand-built RandR and i3 fixtures, and its tests under a private Xvfb with i3 run in CI. On
+real hardware it has only been tried on one laptop with docks, and one hardware acceptance
+issue, #66 (performance checks and a week of normal use), is still open** (see "Known
+open").
 
 ### Upgrading
 
@@ -94,16 +95,17 @@ Documentation and packaging (M6)
 
 ### Known open
 
-- **Hardware acceptance is not done:** #25 (M1), #40 (M2), #52 (M3), #57 (M4), #63 (M5) and
-  #66 (M6-03, performance checks). Keep a way back, for example a known-good `xrandr`
-  command, when you try 0.1 on a real machine.
-- Tried on one laptop with docks, under i3 with the `modesetting` driver: undock and re-dock,
-  the lid closed while docked, a dock that had refused a configure (#259), a driver that
-  refuses to resize the screen (#270), and window restore. Not tried: other drivers, other
-  window managers, a longer time of daily use.
+- **Hardware acceptance is not complete:** #66 (M6-03: performance checks and a week of normal
+  use) is open; #25 (M1), #40 (M2), #52 (M3), #57 (M4) and #63 (M5) are done. Keep a way back,
+  for example a known-good `xrandr` command, when you try 0.1 on a real machine.
+- Tried on one laptop with docks, under i3 with the `modesetting` driver: `save` and `apply`,
+  ARandR import and export, automatic profiles, undock and re-dock, the lid closed while
+  docked, pause and resume, the chooser, the editor's per-output settings, a dock that had
+  refused a configure (#259), a driver that refuses to resize the screen (#270), and window
+  restore. Not tried: other drivers, other window managers, a longer time of daily use.
 - **Q8:** there is no tray icon on StatusNotifier-only hosts; 0.1 does not support them
   (#203, SPEC §1). The tray works where XEmbed icons are shown.
-- Captured EDID fixtures from real monitors are missing (#91).
+- The idle daemon still wakes on timers, so R-Q-1 is not met (#277).
 - With systemd before 256, a lid change is noticed only with the next display change (#179).
 - Leftovers from reviews are open as issues (#184, #213, #246, #248, #252, #254, #260, #264,
   #265).

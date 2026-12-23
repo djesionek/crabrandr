@@ -71,8 +71,8 @@ cargo test --workspace
 ## Testing
 
 - Core logic: unit tests, including round-trip tests for ARandR import/export (R-Q-3).
-- Backend and i3 integration: recorded fixtures (RandR state dumps, i3 tree dumps), so tests
-  need no X server (R-Q-4).
+- Backend and i3 integration: fixtures built by hand (RandR state dumps, i3 tree dumps), so
+  these tests need no X server (R-Q-4).
 - One integration job under Xvfb + i3.
 - A change is not done until its tests pass. Do not mark work complete with skipped tests,
   stubs or TODO placeholders.

@@ -241,8 +241,46 @@ fn the_changelog_has_a_section_for_the_workspace_version() {
         "#63",
         "#66",
     ] {
-        assert!(changelog.contains(open), "{open}");
+        // Whole numbers only: "#25" is not named by "#252".
+        let named = changelog.match_indices(open).any(|(at, _)| {
+            let after = &changelog[at + open.len()..];
+            !after.starts_with(|c: char| c.is_ascii_digit())
+        });
+        assert!(named, "{open}");
     }
+}
+
+/// The first paragraph of the changelog's release section says what README's status says.
+#[test]
+fn the_changelog_introduction_says_what_runs_in_ci_and_what_is_open() {
+    let changelog = fs::read_to_string(root().join("CHANGELOG.md")).unwrap();
+    let release = &changelog[changelog.find("\n## [").expect("a release section")..];
+    let intro = release[..release.find("### ").expect("a part")]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(intro.contains("run in CI."), "{intro}");
+    assert!(!intro.contains("repository is public"), "{intro}");
+    assert!(intro.contains("#66"), "{intro}");
+}
+
+/// `pause` and `resume` fail without a daemon, and the daemon needs the state directory:
+/// the general statements at the top of `docs/CLI.md` say so.
+#[test]
+fn the_command_line_reference_names_its_exceptions_at_the_top() {
+    let cli = fs::read_to_string(root().join("docs/CLI.md")).unwrap();
+    let top = cli[..cli.find("**Exit codes.**").expect("exit codes")]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        top.contains("Commands work without a daemon, except `pause` and `resume`"),
+        "{top}"
+    );
+    assert!(
+        top.contains("Only `apply`, `preset`, `save` and `daemon` need the state directory"),
+        "{top}"
+    );
 }
 
 #[test]
