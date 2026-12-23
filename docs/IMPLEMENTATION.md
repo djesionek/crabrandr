@@ -336,4 +336,4 @@ Off the critical path, these can proceed in parallel:
 ## 8. Before starting
 
 - A Rust toolchain (`rustup default stable`) on every machine that builds.
-- Branch protection on `master` once the repository is public.
+- A ruleset on `master`: changes arrive by pull request.

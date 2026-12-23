@@ -1,12 +1,13 @@
 # Command line
 
-`crabrandr <command> [--json]`. Commands work without a daemon (R-CLI-1, R-CLI-2). `status`,
-`list`, `apply`, `preset`, `save`, `import` and `export` need a reachable X display: they read the
-connected monitors to compute the current fingerprint or to name the outputs.
+`crabrandr <command> [--json]`. Commands work without a daemon, except `pause` and `resume`
+(R-CLI-1, R-CLI-2). `status`, `list`, `apply`, `preset`, `save`, `import` and `export` need a
+reachable X display: they read the connected monitors to compute the current fingerprint or to name
+the outputs.
 
-Only `apply`, `preset` and `save` need the state directory (`$XDG_STATE_HOME/crabrandr` or
-`$HOME/.local/state/crabrandr`); without either variable they fail, and `status` and `list`
-still work.
+Only `apply`, `preset`, `save` and `daemon` need the state directory
+(`$XDG_STATE_HOME/crabrandr` or `$HOME/.local/state/crabrandr`); without either variable they
+fail, and `status` and `list` still work.
 
 **Exit codes.** 0 on success. 1 on failure, with one line on stderr, `crabrandr: <message>`;
 stdout stays empty. 2 for a usage error (clap's own message). 3 only from `crabrandr daemon`,

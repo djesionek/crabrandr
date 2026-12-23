@@ -8,8 +8,8 @@ only listed so that the owner can re-check them.
 
 - **owner** — The last hardware acceptance issue (#66) is open; decide whether 0.1 waits for
   it. `CHANGELOG.md` says it is open. Decide this first.
-- **owner** — Publishing makes the source public. A crate on crates.io can be downloaded by
-  anyone and cannot be deleted, only yanked, even while this repository is private.
+- **owner** — A crate on crates.io can be downloaded by anyone and cannot be deleted, only
+  yanked.
 - **owner** — The PKGBUILD downloads the tag from GitHub without credentials, so the
   repository must be public before anyone can build the package from the AUR.
 - **owner** — Create a crates.io API token that may publish new crates, and add it as the
@@ -41,13 +41,10 @@ Replace `0.1.0` with the version when you release another one.
    ```
    (`cargo publish --dry-run` wants a clean tree, so run it after the commit.)
 5. **owner** — Merge the release pull request, then confirm CI is green on `master`:
-   `gh run list --branch master --limit 3`. CI runs only in a public repository, and switching
-   to public does not start a run by itself. Green CI on `master` needs a push to `master`
-   made after the switch; a pull request run is not enough. Merging the release pull request
-   after the switch is such a push. If it was merged before, another push to `master` is
-   needed. On the first run after the switch, check that all three jobs (`fmt, clippy, test`,
-   `cargo-deny`, `Xvfb and i3`) ran: a skipped job is not a green one. That they run in a
-   public repository follows from their `if` condition and has not been observed yet.
+   `gh run list --branch master --limit 3`. A push to `master` starts a run, such as merging the
+   release pull request, and `gh workflow run ci.yml --ref master` starts one by hand. Check
+   that all three jobs (`fmt, clippy, test`, `cargo-deny`, `Xvfb and i3`) ran: a skipped job
+   is not a green one.
 6. **owner** — Tag that commit and push the tag. `.github/workflows/release.yml` checks it
    and, with `CRATES_IO_PUBLISH` set, publishes the five crates:
    ```sh
@@ -67,4 +64,4 @@ Replace `0.1.0` with the version when you release another one.
 10. **owner** — Push `PKGBUILD` and `.SRCINFO` to the AUR repository `crabrandr` (needs an AUR
    account with an SSH key).
 11. **owner** — Close issues #68 and #69, and change the "Status" paragraph of `README.md`
-    from "not released yet".
+    and the "Status" line of `docs/SPEC.md` from "not released yet".
