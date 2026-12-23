@@ -156,9 +156,9 @@ schemas, see [PROTOCOL.md](PROTOCOL.md); this is the message set they cover:
 
 1. An issue is workable when everything under "Depends on" is closed. Workable issues get
    the `agent-ready` label; at the start only M0-01 and M0-05 carry it.
-2. One issue, one branch, one pull request. The PR title starts with the plan ID
-   (`M1-07: …`), the description lists the requirement IDs it satisfies and the test
-   evidence, and closes the issue (`Closes #n`).
+2. One issue, one branch, one pull request. The PR title starts with the plan ID, if the
+   issue has one (`M1-07: …`), the description lists the requirement IDs it satisfies and the
+   test evidence, and closes the issue (`Closes #n`).
 3. A PR is mergeable when CI is green, every "Done when" box of the issue is ticked with
    evidence, and the spec was updated in the same PR if behaviour deviates from it.
 4. Review is done by a reviewer other than the author. Once CI is green and that reviewer
@@ -181,15 +181,15 @@ grows further.
 | Level | What | Where it runs |
 |---|---|---|
 | Unit | Fingerprints, matching, presets, debounce (fake clock), snapshot guard, restore planning, RandR request planning, ARandR round trips, EDID, config | every PR |
-| Fixture | `debug dump` files → backend parsing and request planning; recorded i3 replies → IPC parsing; recorded event sequences → snapshot decisions | every PR |
+| Fixture | hand-built dumps in the `debug dump` format → backend parsing and request planning; i3 replies written from the IPC documentation → IPC parsing; event sequences → snapshot decisions | every PR |
 | Engine / daemon | Engine and daemon against fake display, WM and lid backends, including failure injection at every apply step | every PR |
 | Integration | Xvfb + i3, real windows, simulated output change | CI job from M3-11 |
 | Hardware | Dock/undock, lid, identical monitors, KVM | maintainer, one acceptance issue per milestone |
 
 Xvfb cannot hotplug outputs or supply EDID, so multi-output applies cannot be exercised in
 CI directly. That is why applying is split into a pure planning step tested on fixtures
-(M1-13) and a small executor tested with injected failures (M1-14), and why fixtures from
-real machines (M1-12) come before both.
+(M1-13) and a small executor tested with injected failures (M1-14), and why the fixtures
+(M1-12) come before both. They are synthetic; captures from real machines are tracked in #91.
 
 ## 5. Work breakdown
 
@@ -323,8 +323,8 @@ Off the critical path, these can proceed in parallel:
 
 | Risk | Effect | Mitigation |
 |---|---|---|
-| RandR apply ordering (CRTC assignment, screen size changes) is harder than the xrandr CLI makes it look | M1-13 overruns | Isolated as a pure function with fixtures from several machines; the only L-sized issue in M1. |
-| Race between RandR events and i3 moving workspaces | Snapshots get overwritten with the evacuated state | R-WM-2 guard as a pure function, tested with recorded event sequences (M3-04). |
+| RandR apply ordering (CRTC assignment, screen size changes) is harder than the xrandr CLI makes it look | M1-13 overruns | Isolated as a pure function with synthetic fixtures (real captures: #91); the only L-sized issue in M1. |
+| Race between RandR events and i3 moving workspaces | Snapshots get overwritten with the evacuated state | R-WM-2 guard as a pure function, tested with event sequences (M3-04). |
 | Daemon and GUI both apply layouts | Trial layouts saved as profiles, reverts recorded as user choices | One apply path through the daemon (R-DMN-7, M2-04); M2-09 tests that daemon-initiated changes are never seen as external. |
 | Lid changes arrive without RandR events | Lid-aware profiles never switch | Separate lid source (M1-08) fed into the same debounce (M2-06). |
 | Tray does not work under i3bar | R-TRAY slips | Spike M6-01 showed an XEmbed icon and menu working in i3bar; the tray is optional for 0.1 and Release 0.1 (M6-06) does not depend on it. |

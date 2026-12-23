@@ -6,10 +6,10 @@ All notable changes are listed here, newest first. The format follows
 
 ## [0.1.0] - unreleased
 
-The first release. It lists what is in `master`. **Everything below is tested against a fake
-display, recorded RandR and i3 fixtures and, in CI, a private Xvfb with i3. On real hardware
-it has only been tried on one laptop with docks, and the hardware acceptance is still open**
-(see "Known open").
+The first release. It lists what is in `master`. **The test suite uses a fake display and
+hand-built RandR and i3 fixtures; its tests under a private Xvfb with i3 run in CI once the
+repository is public. On real hardware it has only been tried on one laptop with docks, and
+the hardware acceptance is still open** (see "Known open").
 
 ### Upgrading
 
@@ -98,8 +98,9 @@ Documentation and packaging (M6)
   #66 (M6-03, performance checks). Keep a way back, for example a known-good `xrandr`
   command, when you try 0.1 on a real machine.
 - Tried on one laptop with docks, under i3 with the `modesetting` driver: undock and re-dock,
-  the lid closed while docked, a dock whose driver refuses to resize the screen (#270), and
-  window restore. Not tried: other drivers, other window managers, a longer time of daily use.
+  the lid closed while docked, a dock that had refused a configure (#259), a driver that
+  refuses to resize the screen (#270), and window restore. Not tried: other drivers, other
+  window managers, a longer time of daily use.
 - **Q8:** there is no tray icon on StatusNotifier-only hosts; 0.1 does not support them
   (#203, SPEC §1). The tray works where XEmbed icons are shown.
 - Captured EDID fixtures from real monitors are missing (#91).

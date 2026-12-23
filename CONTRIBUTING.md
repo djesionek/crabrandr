@@ -9,7 +9,7 @@ The specification is [docs/SPEC.md](docs/SPEC.md), the milestones are in
 
 - One issue, one branch, one pull request. Work only on issues whose dependencies are closed
   (see IMPLEMENTATION §3).
-- The PR title starts with the plan ID, for example `M1-07: …`.
+- The PR title starts with the plan ID, if the issue has one, for example `M1-07: …`.
 - The PR description follows the template: requirement IDs, "Done when" evidence, and test
   output. It closes the issue with `Closes #n`.
 - Review is done by someone other than the author.
