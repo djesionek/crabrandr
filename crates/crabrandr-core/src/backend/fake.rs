@@ -69,7 +69,8 @@ struct State {
     /// Configurations are kept with `primary` false; `primary` says which output is.
     outputs: BTreeMap<ConnectorName, Output>,
     primary: Option<ConnectorName>,
-    subscribers: Vec<mpsc::Sender<Result<BackendEvent, BackendError>>>,
+    subscribers: Vec<(u64, mpsc::Sender<Result<BackendEvent, BackendError>>)>,
+    next_subscriber: u64,
     /// The connection backends opened now get; dropping the connection moves it on.
     connection: u64,
     fault: Option<(Step, Fault)>,
@@ -112,6 +113,7 @@ impl FakeDisplay {
                 outputs,
                 primary,
                 subscribers: Vec::new(),
+                next_subscriber: 0,
                 connection: 0,
                 fault: None,
                 failed: 0,
@@ -327,12 +329,12 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 impl State {
     fn emit(&mut self, event: BackendEvent) {
         self.subscribers
-            .retain(|subscriber| subscriber.send(Ok(event.clone())).is_ok());
+            .retain(|(_, subscriber)| subscriber.send(Ok(event.clone())).is_ok());
     }
 
     fn drop_connection(&mut self) {
         self.connection += 1;
-        for subscriber in self.subscribers.drain(..) {
+        for (_, subscriber) in self.subscribers.drain(..) {
             // A receiver that is gone needs no notice.
             let _ = subscriber.send(Err(lost(CONNECTION_DROPPED)));
         }
@@ -588,10 +590,33 @@ impl DisplayBackend for FakeBackend {
 
     fn subscribe(&self) -> Result<EventReceiver, BackendError> {
         let (sender, receiver) = mpsc::channel();
-        self.connected()?.subscribers.push(sender);
+        let mut state = self.connected()?;
+        let id = state.next_subscriber;
+        state.next_subscriber += 1;
+        state.subscribers.push((id, sender));
+        drop(state);
         // Like a real subscription with its own connection, it keeps the display alive and
         // outlives the backend that created it.
-        Ok(EventReceiver::new(receiver, Arc::clone(&self.state)))
+        let guard = Unsubscribe {
+            state: Arc::clone(&self.state),
+            id,
+        };
+        Ok(EventReceiver::new(receiver, guard))
+    }
+}
+
+/// The guard of a fake subscription: forgets the subscription when it is dropped, as a real
+/// backend stops its thread.
+struct Unsubscribe {
+    state: Arc<Mutex<State>>,
+    id: u64,
+}
+
+impl Drop for Unsubscribe {
+    fn drop(&mut self) {
+        lock(&self.state)
+            .subscribers
+            .retain(|(id, _)| *id != self.id);
     }
 }
 
@@ -1188,7 +1213,14 @@ mod tests {
     fn subscription_closed_by_its_receiver_is_dropped() {
         let display = docked();
         drop(display.backend().subscribe().unwrap());
-        display.disconnect(&connector("DP-1"));
         assert!(display.lock().subscribers.is_empty());
+    }
+
+    #[test]
+    fn dropping_the_guard_alone_closes_the_channel() {
+        let display = docked();
+        let (receiver, guard) = display.backend().subscribe().unwrap().into_parts();
+        drop(guard);
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Disconnected));
     }
 }

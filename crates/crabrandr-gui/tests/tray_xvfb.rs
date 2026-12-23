@@ -13,6 +13,7 @@
 //! directories, i3 socket and D-Bus addresses inside a private temporary directory.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader},
     os::unix::fs::DirBuilderExt,
@@ -906,4 +907,79 @@ fn a_32_bit_tray_visual_without_a_compositor_shows_the_bar_behind_the_icon() {
     assert_eq!(pixels[0], 0xff204060);
     assert_eq!(pixels[pixels.len() - 1], 0xff204060);
     assert!(pixels.iter().all(|p| p >> 24 == 0xff), "{pixels:x?}");
+}
+
+/// How often each thread of process `pid` was switched out by waiting so far, with its name.
+fn voluntary_switches(pid: u32) -> BTreeMap<String, (String, u64)> {
+    let mut threads = BTreeMap::new();
+    for task in fs::read_dir(format!("/proc/{pid}/task")).unwrap().flatten() {
+        // A thread may end meanwhile.
+        let Ok(status) = fs::read_to_string(task.path().join("status")) else {
+            continue;
+        };
+        let field = |name: &str| {
+            let line = status.lines().find_map(|line| line.strip_prefix(name));
+            line.unwrap().trim().to_owned()
+        };
+        let count = field("voluntary_ctxt_switches:").parse().unwrap();
+        let id = task.file_name().into_string().unwrap();
+        threads.insert(id, (field("Name:"), count));
+    }
+    threads
+}
+
+/// How often the threads of `pid` woke since `before`, by thread. A thread that ended is
+/// not counted.
+fn woken(pid: u32, before: &BTreeMap<String, (String, u64)>) -> Vec<(String, u64)> {
+    voluntary_switches(pid)
+        .into_iter()
+        .map(|(id, (name, now))| (name, now - before.get(&id).map_or(0, |(_, then)| *then)))
+        .filter(|(_, woken)| *woken > 0)
+        .collect()
+}
+
+/// R-Q-1: the daemon, its tray icon and an editor window that is only open, all threads.
+#[test]
+#[ignore = "needs Xvfb, i3, i3bar and a built crabrandr"]
+fn the_daemon_the_tray_and_an_open_editor_sleep_while_nothing_happens() {
+    const IDLE: Duration = Duration::from_secs(5);
+    let session = Session::start("idle");
+    // There is no logind here, and the tries to reach it are waits that remain on purpose.
+    session.config("tray = false\nlid_aware = false\n");
+    let _i3 = session.i3("screen");
+    session.run(
+        Path::new(env!("CARGO_BIN_EXE_crabrandr-gui"))
+            .with_file_name("crabrandr")
+            .to_str()
+            .unwrap(),
+        &["save", "desk"],
+    );
+    let daemon = session.daemon();
+    wait_until("the daemon", || session.paused());
+    // Started here instead of by the daemon, to know its process.
+    session.config("lid_aware = false\n");
+    let tray = session.tray("tray.log");
+    session.icon();
+    let editor = session.spawn(env!("CARGO_BIN_EXE_crabrandr-gui"), &[], "editor.log");
+    wait_until("the editor to show and follow the daemon", || {
+        voluntary_switches(editor.child.id())
+            .values()
+            .any(|(name, _)| name == "crabrandr-daemo")
+            .then_some(())
+    });
+    thread::sleep(Duration::from_secs(3));
+
+    let processes = [("daemon", &daemon), ("tray", &tray), ("editor", &editor)]
+        .map(|(name, process)| (name, process.child.id()));
+    let before = processes.map(|(_, pid)| voluntary_switches(pid));
+    thread::sleep(IDLE);
+    for ((name, pid), before) in processes.iter().zip(&before) {
+        let mut woken = woken(*pid, before);
+        // Idle threads of the `blocking` crate, which iced reads the theme with, look
+        // around twice a second and never end. Not ours to change.
+        woken.retain(|(thread, _)| !thread.starts_with("blocking-"));
+        let total: u64 = woken.iter().map(|(_, times)| times).sum();
+        // A look once every 2 s, as the editor once took, is two in each of its threads.
+        assert!(total <= 1, "the idle {name} woke {total} times: {woken:?}");
+    }
 }

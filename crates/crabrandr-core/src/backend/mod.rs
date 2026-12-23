@@ -90,20 +90,28 @@ pub trait DisplayBackend: Send {
 pub struct EventReceiver {
     // Field order is drop order: the receiver goes before the guard.
     receiver: Receiver<Result<BackendEvent, BackendError>>,
-    _guard: Box<dyn Send>,
+    guard: Box<dyn Send>,
 }
 
 impl EventReceiver {
-    /// Wraps `receiver`, keeping `guard` alive until the receiver is dropped. A backend with
-    /// nothing to stop passes `()`.
+    /// Wraps `receiver`, keeping `guard` alive until the receiver is dropped. Dropping
+    /// `guard` must end delivery and close the channel, also while `receiver` is still read
+    /// ([`into_parts`](Self::into_parts)).
     pub fn new(
         receiver: Receiver<Result<BackendEvent, BackendError>>,
         guard: impl Send + 'static,
     ) -> Self {
         Self {
             receiver,
-            _guard: Box::new(guard),
+            guard: Box::new(guard),
         }
+    }
+
+    /// Splits it, so that one thread can block on the receiver while another holds the
+    /// guard: dropping the guard ends delivery, the channel closes, and the blocked thread
+    /// wakes. Nothing has to look now and then whether it should stop (R-Q-1).
+    pub fn into_parts(self) -> (Receiver<Result<BackendEvent, BackendError>>, Box<dyn Send>) {
+        (self.receiver, self.guard)
     }
 
     /// The channel the events arrive on, for iterating or selecting.

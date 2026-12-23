@@ -13,7 +13,10 @@
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
     path::Path,
     time::Duration,
 };
@@ -62,6 +65,14 @@ pub struct Client {
     reported_bound: Option<Duration>,
     /// Events that arrived while waiting for an answer.
     events: VecDeque<Event>,
+}
+
+/// To wait, without a call under way, until the daemon closes the connection: it can be read
+/// then. So it can when an event arrives, after [`Client::subscribe`].
+impl AsFd for Client {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.writer.as_fd()
+    }
 }
 
 impl Client {

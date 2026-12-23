@@ -158,24 +158,75 @@ impl crabrandr_core::backend::DisplayBackend for Handed {
     }
 }
 
-/// With no event at all, the thread still notices within [`CHECK`] that the window has
-/// gone, and lets go of the display's events.
+/// Tells when it is dropped, and closes the channel as a backend's guard does.
+struct Guard {
+    _sender: std::sync::mpsc::Sender<
+        Result<crabrandr_core::backend::BackendEvent, crabrandr_core::backend::BackendError>,
+    >,
+    dropped: std::sync::mpsc::Sender<()>,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.dropped.send(());
+    }
+}
+
+/// Tells when the thread that owns the session has ended.
+fn ended(session: &mut crate::session::Session) -> std::sync::mpsc::Receiver<()> {
+    let (alive, ended) = std::sync::mpsc::channel::<()>();
+    session.lid = Box::new(move || {
+        let _ = &alive;
+        None
+    });
+    ended
+}
+
+/// With no event at all, the thread ends at once when the window goes, and lets go of the
+/// display's events.
 #[tokio::test]
 async fn the_thread_ends_with_the_window_while_nothing_happens() {
     let mut h = harness();
     let (sender, receiver) = std::sync::mpsc::channel();
+    let (dropped, unsubscribed) = std::sync::mpsc::channel();
+    let guard = Guard {
+        _sender: sender,
+        dropped,
+    };
     let handed = Arc::new(std::sync::Mutex::new(Some(EventReceiver::new(
-        receiver,
-        (),
+        receiver, guard,
     ))));
     h.session.connect = Box::new(move || Ok(Box::new(Handed(Arc::clone(&handed)))));
+    let ended = ended(&mut h.session);
     let mut events = Box::pin(changes(Arc::new(h.session)));
     assert_eq!(next(&mut events).await, Event::Following);
     assert_eq!(next(&mut events).await, Event::Changed);
+    // It waits, without looking whether it should.
+    assert!(quiet(&mut events).await);
 
+    let gone = Instant::now();
     drop(events);
-    tokio::time::sleep(CHECK * 2 + Duration::from_millis(500)).await;
+    unsubscribed.recv_timeout(HANG).expect("still subscribed");
+    assert_eq!(
+        ended.recv_timeout(HANG),
+        Err(RecvTimeoutError::Disconnected),
+        "the thread still runs"
+    );
+    assert!(gone.elapsed() < Duration::from_millis(500));
+}
 
-    let event = crabrandr_core::backend::BackendEvent::Changed(ConnectorName::new("eDP-1"));
-    assert!(sender.send(Ok(event)).is_err(), "the thread still listens");
+/// The same while it waits to subscribe again.
+#[tokio::test]
+async fn the_thread_ends_with_the_window_while_it_waits_to_try_again() {
+    let mut h = harness();
+    h.session.connect = Box::new(|| anyhow::bail!("no display"));
+    let ended = ended(&mut h.session);
+    let mut events = Box::pin(changes_every(Arc::new(h.session), HANG * 6));
+    assert!(matches!(next(&mut events).await, Event::Failed(_)));
+    drop(events);
+    assert_eq!(
+        ended.recv_timeout(HANG),
+        Err(RecvTimeoutError::Disconnected),
+        "the thread still waits"
+    );
 }

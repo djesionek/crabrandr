@@ -2,9 +2,8 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -15,11 +14,39 @@ use crate::error::{Error, Result};
 use crate::frame::read_message;
 use crate::types::{Event, EventKind};
 
+/// The waits between tries to connect again: nothing announces that i3 is back.
 const BACKOFF_START: Duration = Duration::from_millis(20);
 const BACKOFF_MAX: Duration = Duration::from_secs(2);
-const STOP_POLL: Duration = Duration::from_millis(10);
 
 type SharedStream = Arc<Mutex<Option<UnixStream>>>;
+
+/// Whether the thread is to end. Setting it also ends a wait between two tries to connect.
+#[derive(Debug, Default)]
+struct Stop {
+    set: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Stop {
+    fn set(&self) {
+        *self.set.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+
+    fn is_set(&self) -> bool {
+        *self.set.lock().unwrap()
+    }
+
+    /// Waits `time`, or until it is set, if that is sooner. Whether it is set.
+    fn wait(&self, time: Duration) -> bool {
+        let set = self.set.lock().unwrap();
+        *self
+            .changed
+            .wait_timeout_while(set, time, |set| !*set)
+            .unwrap()
+            .0
+    }
+}
 
 /// A running subscription. It owns a second connection to i3, separate from any
 /// [`Client`](crate::Client), and a thread that feeds [`Subscription::events`].
@@ -30,7 +57,7 @@ type SharedStream = Arc<Mutex<Option<UnixStream>>>;
 #[derive(Debug)]
 pub struct Subscription {
     rx: Receiver<Event>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     current: SharedStream,
     handle: Option<JoinHandle<()>>,
 }
@@ -51,7 +78,7 @@ impl Subscription {
         let names: Vec<&str> = kinds.iter().map(|k| k.name()).collect();
         let payload = serde_json::to_vec(&names)?;
         let current: SharedStream = Arc::default();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::<Stop>::default();
         let first = open(&source.path()?, &payload, &current, &stop)?;
         let (tx, rx) = mpsc::channel();
         let worker = Worker {
@@ -93,14 +120,14 @@ impl Subscription {
 /// Ends a [`Subscription`]'s thread; see [`Subscription::stopper`].
 #[derive(Debug, Clone)]
 pub struct Stopper {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     current: SharedStream,
 }
 
 impl Stopper {
     /// Stops the subscription's thread. It does not wait for it.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.set();
         if let Some(stream) = self.current.lock().unwrap().take() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
@@ -135,16 +162,11 @@ impl Source {
 /// Connects and subscribes. The stream is published in `current` before the handshake
 /// so `Drop` can close it even while we wait for the reply, which is bounded by a
 /// timeout. Afterwards reads block without limit: events come when they come.
-fn open(
-    path: &Path,
-    payload: &[u8],
-    current: &SharedStream,
-    stop: &AtomicBool,
-) -> Result<UnixStream> {
+fn open(path: &Path, payload: &[u8], current: &SharedStream, stop: &Stop) -> Result<UnixStream> {
     let mut stream = UnixStream::connect(path)?;
     set_timeouts(&stream, Some(DEFAULT_TIMEOUT))?;
     *current.lock().unwrap() = Some(stream.try_clone()?);
-    if stop.load(Ordering::SeqCst) {
+    if stop.is_set() {
         return Err(Error::Io(std::io::ErrorKind::Interrupted.into()));
     }
     let reply: SuccessReply = serde_json::from_slice(&exchange(&mut stream, SUBSCRIBE, payload)?)?;
@@ -162,13 +184,13 @@ struct Worker {
     source: Source,
     payload: Vec<u8>,
     current: SharedStream,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     tx: mpsc::Sender<Event>,
 }
 
 impl Worker {
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
+        self.stop.is_set()
     }
 
     fn run(self, first: UnixStream) {
@@ -224,13 +246,8 @@ impl Worker {
                 }
                 return Some(stream);
             }
-            let mut waited = Duration::ZERO;
-            while waited < delay {
-                if self.stopped() {
-                    return None;
-                }
-                thread::sleep(STOP_POLL);
-                waited += STOP_POLL;
+            if self.stop.wait(delay) {
+                return None;
             }
             delay = (delay * 2).min(BACKOFF_MAX);
         }

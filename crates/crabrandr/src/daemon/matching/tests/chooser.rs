@@ -840,7 +840,10 @@ fn a_change_that_waits_with_the_end_of_the_chooser_is_taken_first() {
         let (sender, changes) = mpsc::unbounded_channel();
         sender.send(Ok(BackendEvent::Disconnected(dp1()))).unwrap();
         chooser.close();
-        let watch = tokio::time::timeout(QUIET, matching.watch(Changes::Forwarded(changes)));
+        let watch = tokio::time::timeout(
+            QUIET,
+            matching.watch(Changes::Forwarded(Forwarded::from_items(changes))),
+        );
         // The first look still finds the dock, the one after the change does not.
         let unplug = async {
             tokio::time::sleep(DEBOUNCE / 2).await;

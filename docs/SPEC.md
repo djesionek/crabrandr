@@ -590,14 +590,14 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
 
 **Arrangement.** From top to bottom:
 
-- *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has
-  none; at the other end, beside the Profiles button, whether a daemon runs, as small, muted
-  text without a background (looked for every 2 s while the window is open; every apply
-  looks again). The name is read with the monitors and again after whatever the window did
-  that may change it. A profile changed by another program shows once the monitors change.
-  When the name cannot be read, the reason is among the messages. The Profiles button is off
-  while a trial starts or runs, as nothing in the list can be used then; a trial started
-  from the list leaves the list open.
+- *Top bar:* the name of the profile the connected setup uses (R-PROF-9), or that it has none;
+  at the other end, beside the Profiles button, whether a daemon runs, as small, muted text
+  without a background (a daemon that starts or stops while the window is open shows without
+  asking on a timer, R-Q-1; every apply looks again). The name is read with the monitors and
+  again after whatever the window did that may change it. A profile changed by another program
+  shows once the monitors change. When the name cannot be read, the reason is among the
+  messages. The Profiles button is off while a trial starts or runs, as nothing in the list can
+  be used then; a trial started from the list leaves the list open.
 - *Canvas,* with the free room, on a grid of dots. Above it one button per connected output,
   those that are off too, selects it; right of them are small Undo and Redo buttons, which
   name their keys under the pointer (R-GUI-9). The selected output has a border and tint in
@@ -988,7 +988,25 @@ else is rejected with an error naming the key.
 ## 6. Quality requirements
 
 - **R-Q-1** The daemon's idle CPU use is not measurable (event-driven, no polling) and its
-  resident memory stays under 20 MB.
+  resident memory stays under 20 MB. While nothing happens no thread of the daemon, the tray
+  icon or an open editor window wakes on a timer of crabrandr's: each blocks without a
+  timeout and is woken to stop. The daemon then writes nothing either; a workspace snapshot
+  is written only when it differs from the one before (R-WM-1).
+  A timeout is used only while something is due, such as the end of a debounce period, a
+  trial's deadline or the answer to a request, or where nothing would announce that a
+  failure is over:
+  - The display cannot be reached or followed: 1 s, doubling to 30 s; a failed re-read of the
+    outputs: 100 ms, doubling, six tries in all.
+  - The window manager cannot be reached: 1 s, doubling to 30 s; its event connection was
+    lost: 20 ms, doubling to 2 s.
+  - logind does not answer, so the lid is not watched: 1 s, doubling to 30 s, for as long as
+    there is none. `lid_aware = false` ends that.
+  - A trial's revert is pending: every 2 s. At the start, another process holds the apply
+    lock: every 200 ms. No file descriptor is left to accept a client: 100 ms.
+  - The editor cannot tell whether a daemon runs: every 2 s, also once after a daemon closed
+    its connection; it cannot follow the display: every 5 s (R-GUI-8).
+  Not crabrandr's: in the editor, idle threads of the `blocking` crate, which iced's
+  detection of the light or dark theme brings in, wake twice a second each.
 - **R-Q-2** From the debounced hotplug event to the layout being applied: under 1 s on a
   profile match, excluding the time RandR itself needs for the mode switch.
 - **R-Q-3** `crabrandr-core` has unit tests for fingerprinting, matching, presets and ARandR

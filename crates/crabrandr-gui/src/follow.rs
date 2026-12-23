@@ -3,8 +3,8 @@
 //! The source is the display system's own change events (RandR on X11, R-X11-4), on a
 //! connection of its own, with or without a daemon: they report every change, made by the
 //! daemon, by another program or by plugging a monitor in or out, and they are what the
-//! daemon itself follows. Nothing is polled: the thread waits for events, and wakes once
-//! every [`CHECK`] only to notice that the window has gone.
+//! daemon itself follows. Nothing is polled: the thread sleeps until an event comes, or
+//! until the window goes, which ends the subscription and so wakes it (R-Q-1).
 //!
 //! A burst of events, such as a dock coming or going, is reported once, after
 //! [`SETTLE`] without another event (at most [`SETTLE_AT_MOST`] after the first). What
@@ -16,25 +16,26 @@
 //! that is reported and they are subscribed to again after [`RETRY`].
 
 use std::{
-    sync::{Arc, mpsc::RecvTimeoutError},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use crabrandr_core::backend::EventReceiver;
+use crabrandr_core::backend::{BackendError, BackendEvent, EventReceiver};
 use iced::{
     Subscription,
     futures::{Stream, channel::mpsc as stream},
 };
 
-use crate::session::Session;
+use crate::{held::Held, session::Session};
 
 /// How long a burst of events must have been quiet before it is reported.
 pub const SETTLE: Duration = Duration::from_millis(300);
 /// The longest a burst that does not end is held back.
 pub const SETTLE_AT_MOST: Duration = Duration::from_secs(2);
-/// How often the waiting thread looks whether the window is still there.
-pub const CHECK: Duration = Duration::from_secs(1);
 /// How long after a failure the events are subscribed to again.
 pub const RETRY: Duration = Duration::from_secs(5);
 
@@ -82,17 +83,69 @@ pub(crate) fn changes_every(
     retry: Duration,
 ) -> impl Stream<Item = Event> + Send + 'static {
     let (out, events) = stream::unbounded();
+    let window = Arc::new(Window::default());
     let spawned = thread::Builder::new()
         .name("crabrandr-follow".into())
         .spawn({
-            let out = out.clone();
-            move || run(&session, &out, retry)
+            let (out, window) = (out.clone(), Arc::clone(&window));
+            move || run(&session, &out, &window, retry)
         });
     if let Err(error) = spawned {
         let _ = out.unbounded_send(Event::Failed(format!("cannot start a thread: {error}")));
     }
-    events
+    Held::new(events, Gone(window))
 }
+
+/// What the thread shares with the stream the window holds.
+#[derive(Default)]
+struct Window {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// The stream was dropped.
+    gone: bool,
+    /// Ends the subscription the thread waits on when it is dropped.
+    guard: Option<Box<dyn Send>>,
+}
+
+impl Window {
+    /// Keeps the guard of a new subscription, in place of the one before. When the window
+    /// has gone already the guard is dropped, which ends the subscription at once.
+    fn hold(&self, guard: Option<Box<dyn Send>>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.guard = guard.filter(|_| !state.gone);
+    }
+
+    /// Waits `time`; `false` when the window went meanwhile.
+    fn pause(&self, time: Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, time, |state| !state.gone)
+            .unwrap_or_else(PoisonError::into_inner);
+        !state.gone
+    }
+}
+
+/// Wakes the thread when the stream is dropped.
+struct Gone(Arc<Window>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let guard = {
+            let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.gone = true;
+            state.guard.take()
+        };
+        self.0.changed.notify_all();
+        drop(guard);
+    }
+}
+
+type Changes = Receiver<Result<BackendEvent, BackendError>>;
 
 type Out = stream::UnboundedSender<Event>;
 
@@ -101,10 +154,12 @@ fn send(out: &Out, event: Event) -> bool {
     out.unbounded_send(event).is_ok()
 }
 
-fn run(session: &Session, out: &Out, retry: Duration) {
+fn run(session: &Session, out: &Out, window: &Window, retry: Duration) {
     loop {
         let why = match subscribe(session) {
-            Ok(receiver) => {
+            Ok(events) => {
+                let (receiver, guard) = events.into_parts();
+                window.hold(Some(guard));
                 if !send(out, Event::Following) {
                     return;
                 }
@@ -121,7 +176,8 @@ fn run(session: &Session, out: &Out, retry: Duration) {
             }
             Err(why) => why,
         };
-        if !send(out, Event::Failed(why)) || !pause(out, retry) {
+        window.hold(None);
+        if !send(out, Event::Failed(why)) || !window.pause(retry) {
             return;
         }
     }
@@ -132,25 +188,10 @@ fn subscribe(session: &Session) -> Result<EventReceiver, String> {
     backend.subscribe().map_err(|error| error.to_string())
 }
 
-/// Waits `time`; `false` when the window went meanwhile.
-fn pause(out: &Out, time: Duration) -> bool {
-    let until = Instant::now() + time;
-    loop {
-        if out.is_closed() {
-            return false;
-        }
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return true;
-        }
-        thread::sleep(left.min(CHECK));
-    }
-}
-
 /// Reports bursts of events until they stop (why) or the window goes (`None`).
-fn deliver(receiver: &EventReceiver, out: &Out) -> Option<String> {
+fn deliver(receiver: &Changes, out: &Out) -> Option<String> {
     loop {
-        match receiver.recv_timeout(CHECK) {
+        match receiver.recv() {
             Ok(Ok(_)) => {
                 let ended = settle(receiver);
                 if !send(out, Event::Changed) {
@@ -161,9 +202,8 @@ fn deliver(receiver: &EventReceiver, out: &Out) -> Option<String> {
                 }
             }
             Ok(Err(error)) => return Some(error.to_string()),
-            Err(RecvTimeoutError::Timeout) if out.is_closed() => return None,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Some(ENDED.to_owned()),
+            // Also when the window went, which then hears nothing of it.
+            Err(_) => return Some(ENDED.to_owned()),
         }
     }
 }
@@ -172,7 +212,7 @@ fn deliver(receiver: &EventReceiver, out: &Out) -> Option<String> {
 const ENDED: &str = "the display's events ended";
 
 /// Waits for a burst to end; why the events stopped, if they did meanwhile.
-fn settle(receiver: &EventReceiver) -> Option<String> {
+fn settle(receiver: &Changes) -> Option<String> {
     let until = Instant::now() + SETTLE_AT_MOST;
     loop {
         let left = until.saturating_duration_since(Instant::now());

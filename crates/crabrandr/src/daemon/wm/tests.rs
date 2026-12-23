@@ -403,6 +403,43 @@ impl Daemon {
     }
 }
 
+/// Events that change nothing of what is recorded are read, and lead to no write.
+#[test]
+fn a_snapshot_that_did_not_change_is_not_written_again() {
+    use std::os::unix::fs::MetadataExt;
+    in_virtual_time(async {
+        let wm = Wm::default();
+        wm.show(&DOCKED, docked_state());
+        let daemon = Daemon::start(wm.connector()).await;
+        quiet().await;
+        let path = daemon
+            .dir
+            .path()
+            .join("state/snapshots")
+            .join(format!("{}.toml", daemon.docked));
+        // Every write puts a new file in place of the old one.
+        let written = || {
+            let file = std::fs::metadata(&path).unwrap();
+            (file.ino(), file.mtime(), file.mtime_nsec())
+        };
+        let (first, reads) = (written(), wm.shared.lock().unwrap().reads);
+
+        for event in [WmEvent::WorkspacesChanged, WmEvent::WindowsChanged] {
+            wm.emit(event);
+            quiet().await;
+        }
+        assert_eq!(wm.shared.lock().unwrap().reads, reads + 2, "not read");
+        assert_eq!(written(), first, "written though nothing changed");
+
+        let mut moved = docked_state();
+        moved.windows = vec![window("1")];
+        wm.show(&DOCKED, moved);
+        wm.emit(WmEvent::WindowsChanged);
+        quiet().await;
+        assert_ne!(written(), first, "a change is written");
+    });
+}
+
 #[test]
 fn an_apply_that_works_at_the_third_try_is_followed_by_one_restore() {
     in_virtual_time(async {

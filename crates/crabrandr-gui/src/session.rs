@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::Context;
 use crabrandr::{
-    client::{self, ApplyOutcome, Direct, Refused, Route},
+    client::{self, ApplyOutcome, Client, Direct, Refused, Route},
     engine::{ApplyRequest, LayoutSource, Settings},
     hooks::{ProcessRunner, SystemRunner},
     lid::LogindLidSource,
@@ -130,9 +130,17 @@ impl Session {
 
     /// Where an apply would go now. An error when a daemon may run but cannot be used.
     pub fn mode(&self) -> anyhow::Result<Mode> {
+        Ok(match self.daemon()? {
+            Some(_) => Mode::Daemon,
+            None => Mode::Direct,
+        })
+    }
+
+    /// The daemon, if one runs. An error as for [`mode`](Self::mode).
+    pub fn daemon(&self) -> anyhow::Result<Option<Client>> {
         Ok(match client::route(self.socket.as_deref())? {
-            Route::Daemon(_) => Mode::Daemon,
-            Route::Direct => Mode::Direct,
+            Route::Daemon(client) => Some(client),
+            Route::Direct => None,
         })
     }
 
