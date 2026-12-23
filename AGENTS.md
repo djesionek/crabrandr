@@ -9,8 +9,9 @@ Instructions for coding agents and human contributors. Read this first, then
 crabrandr is a display layout manager for X11 in Rust: ARandR's editor plus automatic
 per-monitor-setup profiles, i3 workspace/window restore and a quick chooser.
 
-**Status:** specification and plan only. The Cargo workspace exists with empty crate shells; no features yet. Work is tracked as GitHub
-issues whose titles start with a plan ID (`M0-01`, …); the next step is milestone M0.
+**Status:** version 0.1.0 is prepared and not released yet (see [CHANGELOG.md](CHANGELOG.md)).
+All five crates are in place. Open work is tracked in GitHub issues: the items of the plan have
+titles that start with a plan ID (`M1-07`, …), follow-ups from reviews have none.
 
 ## The spec is the source of truth
 
@@ -39,24 +40,27 @@ issues whose titles start with a plan ID (`M0-01`, …); the next step is milest
   known-good `xrandr` command ready).
 - English for code, comments, docs, commits, issues.
 
-## Layout (planned, SPEC §3)
+## Layout (SPEC §3)
 
 ```
 crates/
-  crabrandr-core/   model, fingerprints, profiles, presets, ARandR script parse/emit
+  crabrandr-core/   model, fingerprints, profiles, presets, debounce, restore planning,
+                    ARandR script parse/emit
   crabrandr-x11/    RandR backend
   crabrandr-i3/     i3 IPC integration
-  crabrandr/        CLI + daemon binary
+  crabrandr/        library (apply engine, daemon protocol and client) + CLI and daemon binary
   crabrandr-gui/    iced editor, chooser, tray
-dist/               packaging files, e.g. the systemd user unit (dist/systemd/)
-docs/               SPEC.md, ROADMAP.md, IMPLEMENTATION.md
+dist/               packaging and release: systemd user unit, desktop file, man pages, AUR
+                    PKGBUILD, local install script (local.sh), RELEASING.md
+docs/               SPEC.md, ROADMAP.md, IMPLEMENTATION.md, CLI.md, PROTOCOL.md, pictures
+.github/            CI and release workflows, issue and PR templates
 ```
 
 One repository, one Cargo workspace.
 
 ## Commands
 
-None work until M0 creates the workspace. From then on, before every commit:
+Before every commit:
 
 ```
 cargo fmt --all --check

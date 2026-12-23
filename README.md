@@ -15,9 +15,11 @@ scripts around it.
 > **Status:** not released yet (version 0.1.0 is prepared; see [the
 > changelog](CHANGELOG.md)). The command line, daemon, editor, chooser, ARandR import and
 > export, i3 restore and the tray icon are in place. The tests run against a fake display
-> and, in CI, under Xvfb with i3. **The acceptance runs on real monitors, docks and laptop
-> lids are still open**, so keep a way back when you try it (a known-good `xrandr`
-> command, for example).
+> and, in CI, under Xvfb with i3. **On real hardware it has been tried on one laptop with
+> docks, under i3 with the `modesetting` driver:** undock and re-dock, the lid closed while
+> docked, a dock whose driver refuses to resize the screen, and window restore. **Not tried:**
+> other drivers, other window managers and a longer time of daily use. So keep a way back
+> when you try it (a known-good `xrandr` command, for example).
 
 ![The editor with three made-up monitors](docs/images/editor.png)
 

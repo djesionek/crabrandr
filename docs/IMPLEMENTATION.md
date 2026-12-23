@@ -78,6 +78,8 @@ pub trait DisplayBackend: Send {
     /// Raw outputs: connector, connection, modes, current state, EDID bytes.
     /// Core builds the `Setup` from them.
     fn query(&self) -> Result<Vec<Output>, BackendError>;
+    /// How each output can be turned, mirrored and scaled; by default it tells nothing.
+    fn capabilities(&self) -> Result<BTreeMap<ConnectorName, Capabilities>, BackendError>;
     /// Outputs the layout does not list are turned off (R-X11-3, R-X11-5). The error says
     /// what state the screen is in: unchanged (`NoEnabledOutput`, `Rejected`, a request
     /// error outside the steps), restored (`StepFailed`), or unknown (`RollbackFailed`, a
@@ -85,7 +87,7 @@ pub trait DisplayBackend: Send {
     /// they belong to one.
     fn apply(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError>;
     /// Own connection, own thread; a lost connection arrives as an `Err` item.
-    fn subscribe(&self) -> Result<Receiver<Result<BackendEvent, BackendError>>, BackendError>;
+    fn subscribe(&self) -> Result<EventReceiver, BackendError>;
 }
 
 pub trait WmIntegration {
@@ -95,6 +97,9 @@ pub trait WmIntegration {
     /// Announces `WmEvent::Barrier` with the returned token after every event sent so far
     /// (for i3, `SEND_TICK`).
     fn barrier(&mut self) -> Result<u64, WmError>;
+    /// Process id of the window manager that answered the last call, to tell a restart in
+    /// place from a new one.
+    fn process(&mut self) -> Result<Option<u32>, WmError>;
     /// The handle owns the receiver and the backend's thread and connection; dropping it
     /// stops them.
     fn subscribe(&self) -> Result<WmSubscription, WmError>;
@@ -118,7 +123,7 @@ struct SnapshotTracker; // on_wm_event, on_setup_change, on_apply, restore_due, 
 fn update(&self, ticket: ReadTicket, previous: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout) -> SnapshotUpdate;
 fn restore_due(&self, display_settled: bool, setup: &Setup, profile: Option<&Layout>, wm_outputs: Option<&[WmOutput]>) -> Option<RestoreTicket>;
 fn finish_restore(&mut self, ticket: RestoreTicket, executed: &Result<Vec<CommandOutcome>, WmError>) -> bool;
-fn plan_restore(snapshot: &WmSnapshot, state: &WmState, setup: &Setup, switches: &RestoreSwitches) -> RestorePlan;
+fn plan_restore(snapshot: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout, switches: &RestoreConfig) -> RestorePlan;
 ```
 
 ### Daemon protocol
@@ -133,7 +138,7 @@ schemas, see [PROTOCOL.md](PROTOCOL.md); this is the message set they cover:
 |---|---|
 | `hello` | Exchange protocol version; the daemon refuses versions it does not speak |
 | `status` | Setup, fingerprint, matching profile, paused or not, trial in progress or not |
-| `apply` | Apply a profile, preset or given layout; `save` flag per R-PROF-7 |
+| `apply` | Apply a profile or a given layout; `save` flag per R-PROF-7. A `preset` target answers `not_implemented`: the CLI sends a preset as a layout |
 | `trial_apply` | Apply without saving and start the revert timer (R-GUI-3) |
 | `confirm` / `revert` | End a trial: keep and save, or restore the previous layout |
 | `pause` / `resume` | R-DMN-5 |
