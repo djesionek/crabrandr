@@ -1,0 +1,13 @@
+# Keeps the actions used by the workflows on their current major version.
+# All action updates arrive in one pull request, once a month.
+version: 2
+
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      actions:
+        patterns:
+          - "*"
