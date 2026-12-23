@@ -28,7 +28,7 @@ pub(crate) const M1080: u32 = 1;
 /// 1920x1080 at 50 Hz.
 const M1080_50: u32 = 2;
 /// 2560x1440 at 59.951 Hz.
-const M1440: u32 = 3;
+pub(crate) const M1440: u32 = 3;
 /// 1280x720 at 60 Hz.
 const M720: u32 = 4;
 /// 1920x1080 at 60 Hz with other sync flags: the same core mode as [`M1080`].
@@ -36,7 +36,7 @@ const M1080_ALT: u32 = 5;
 /// 1280x1024 without timings, as Xvfb reports it.
 const VIRTUAL: u32 = 6;
 
-const EDP: u32 = 0x41;
+pub(crate) const EDP: u32 = 0x41;
 pub(crate) const DP1: u32 = 0x42;
 pub(crate) const DP2: u32 = 0x43;
 const HDMI: u32 = 0x44;

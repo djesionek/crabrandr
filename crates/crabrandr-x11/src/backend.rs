@@ -17,8 +17,8 @@
 //! state and the screen, [plans](crate::plan) the requests and [executes](crate::exec)
 //! them, rolling back on a refusal, then lets the server go. Until the first request
 //! nothing changes: every error up to there means the screen is as it was. When the driver
-//! could not carry out a configure, all of this is done once more on the gentle
-//! [route](crate::route).
+//! could not carry out a configure, or the server refused the screen size, all of this is
+//! done once more on another [route](crate::route).
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -36,6 +36,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::exec::{SendError, Sender};
 use crate::plan::{PlannedRequest, Request};
 use crate::route::{Route, by_routes};
+use crate::shown::{Panning, Shown};
 use crate::state::{CrtcInfo, ModeInfo, OutputInfo, Property, RandrState, ScreenInfo};
 use crate::{subscription, translate};
 
@@ -189,7 +190,7 @@ impl X11Backend {
 
     /// Applies an already validated `layout`; see [`DisplayBackend::apply`].
     ///
-    /// Takes the direct route, then the gentle one if need be; see [`route`](crate::route).
+    /// Takes the direct route, then another if need be; see [`route`](crate::route).
     fn apply_validated(&mut self, layout: &ResolvedLayout) -> Result<(), ApplyError> {
         by_routes(|route| self.apply_on(route, layout))
     }
@@ -247,7 +248,7 @@ impl X11Backend {
             Ok(requests) => requests,
             Err(error) => return Grabbed::Done(Err(error.into()), Some(physical)),
         };
-        let mut sender = X11Sender::new(&self.connection, self.root, config_timestamp);
+        let mut sender = X11Sender::new(self, config_timestamp);
         let result = route.execute(&mut sender, &state, &screen, &requests);
         // A connection lost while rolling back is reported as `RollbackFailed`, to keep
         // the failed step; the backend is finished all the same.
@@ -543,8 +544,7 @@ fn under_grab<C: Grab>(
 
 /// Sends plan requests over the backend's connection, waiting for each answer.
 struct X11Sender<'a> {
-    connection: &'a RustConnection,
-    root: xproto::Window,
+    backend: &'a X11Backend,
     /// The config timestamp of the screen resources the plan was made from.
     config_timestamp: xproto::Timestamp,
     /// Why the connection was lost, once a request found it lost.
@@ -552,21 +552,17 @@ struct X11Sender<'a> {
 }
 
 impl<'a> X11Sender<'a> {
-    fn new(
-        connection: &'a RustConnection,
-        root: xproto::Window,
-        config_timestamp: xproto::Timestamp,
-    ) -> Self {
+    fn new(backend: &'a X11Backend, config_timestamp: xproto::Timestamp) -> Self {
         Self {
-            connection,
-            root,
+            backend,
             config_timestamp,
             lost: None,
         }
     }
 
     fn send_request(&self, request: &Request) -> Result<(), SendError> {
-        let conn = self.connection;
+        let conn = &self.backend.connection;
+        let root = self.backend.root;
         let lost = |error: ConnectionError| SendError::ConnectionLost(error.to_string());
         match request {
             Request::SetCrtcConfig(config) => {
@@ -614,12 +610,12 @@ impl<'a> X11Sender<'a> {
                 width_mm,
                 height_mm,
             } => conn
-                .randr_set_screen_size(self.root, width, height, width_mm, height_mm)
+                .randr_set_screen_size(root, width, height, width_mm, height_mm)
                 .map_err(lost)?
                 .check()
                 .map_err(refused),
             &Request::SetOutputPrimary { output } => conn
-                .randr_set_output_primary(self.root, output)
+                .randr_set_output_primary(root, output)
                 .map_err(lost)?
                 .check()
                 .map_err(refused),
@@ -634,6 +630,31 @@ impl Sender for X11Sender<'_> {
             self.lost.get_or_insert_with(|| reason.clone());
         }
         result
+    }
+
+    /// A connection lost here is noticed by the next request.
+    fn read_back(&mut self) -> Option<Shown> {
+        let Ok(Read::Done(state, _)) = self.backend.read_state() else {
+            return None;
+        };
+        let conn = &self.backend.connection;
+        let panning = state
+            .crtcs
+            .iter()
+            .filter(|crtc| crtc.mode != 0)
+            .filter_map(|crtc| {
+                // A driver without panning answers with an error or an empty area.
+                let area = conn.randr_get_panning(crtc.id).ok()?.reply().ok()?;
+                (area.width != 0 || area.height != 0).then_some(Panning {
+                    crtc: crtc.id,
+                    left: area.left,
+                    top: area.top,
+                    width: area.width,
+                    height: area.height,
+                })
+            })
+            .collect();
+        Some(Shown { state, panning })
     }
 }
 
@@ -1296,7 +1317,7 @@ mod tests {
             );
             for at in 0..requests.len() {
                 let mut sender = FailAt {
-                    inner: X11Sender::new(&backend.connection, backend.root, timestamp),
+                    inner: X11Sender::new(&backend, timestamp),
                     at,
                     count: 0,
                 };
@@ -1316,7 +1337,7 @@ mod tests {
             assert_eq!(shown(&backend).mode.width, 1280);
 
             // The server's own refusal comes back as one, and changes nothing.
-            let mut sender = X11Sender::new(&backend.connection, backend.root, timestamp);
+            let mut sender = X11Sender::new(&backend, timestamp);
             let too_large = Request::SetScreenSize {
                 width: screen.max_width,
                 height: screen.max_height.saturating_add(1),
@@ -1328,6 +1349,10 @@ mod tests {
                 Err(SendError::Refused("X11 error Value".into()))
             );
             assert_eq!(shown(&backend).mode.width, 1280);
+
+            // What a refused screen size is explained with is what the server has.
+            let shown = sender.read_back().expect("the state can be read");
+            assert_eq!(shown.state, backend.read_raw_state().unwrap());
 
             // A panic under the grab ends it while the backend lives on: another client is
             // answered.
