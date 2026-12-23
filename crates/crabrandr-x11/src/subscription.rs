@@ -1,15 +1,18 @@
 //! The event subscription (R-X11-4): its own X connection, read on its own thread.
 //!
-//! The thread waits on the connection with a timeout of [`POLL_INTERVAL`], so it notices
-//! a dropped [`EventReceiver`] that soon even when no event arrives, and then closes the
-//! connection by dropping it. What an event means is decided in [`events`];
-//! the loop here only moves events and re-reads the outputs when asked to.
+//! The thread sleeps until the connection has something to read (R-Q-1). Dropping the
+//! [`EventReceiver`] wakes it through a socket it waits on beside the connection; it then
+//! closes the connection by dropping it. It waits with a timeout only while a re-read is
+//! due. What an event means is decided in [`events`]; the loop here only moves events and
+//! re-reads the outputs when asked to.
 //!
 //! A re-read that fails is tried again after a delay that doubles each time, starting at
 //! [`REREAD`]'s first delay. After [`REREAD`]'s attempts in a row have failed, the
 //! subscription can no longer tell what changed: it sends the last failure as an `Err`
 //! item and ends.
 
+use std::io::Write as _;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -26,13 +29,10 @@ use x11rb::protocol::xproto::ConnectionExt as _;
 use crate::backend::{ATTEMPTS, Read, X11Backend, lost};
 use crate::events::{self, Outputs};
 
-/// How long the thread waits for an event before it checks whether the receiver is gone.
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
 /// How failed re-reads are retried: 100, 200, 400, 800 and 1600 ms apart, so the
 /// subscription gives up after about three seconds of failures in a row.
 const REREAD: Backoff = Backoff {
-    first: POLL_INTERVAL,
+    first: Duration::from_millis(100),
     attempts: 6,
 };
 
@@ -59,8 +59,9 @@ trait Source: Send + 'static {
     /// The next event received so far, without waiting.
     fn next_event(&mut self) -> Result<Option<Event>, BackendError>;
 
-    /// Waits at most `timeout` for more to read.
-    fn wait(&mut self, timeout: Duration) -> Result<(), BackendError>;
+    /// Waits until there is more to read, `wake` can be read, or `timeout` has passed, if
+    /// there is one.
+    fn wait(&mut self, wake: &UnixStream, timeout: Option<Duration>) -> Result<(), BackendError>;
 
     /// Reads every output again. [`BackendError::Request`] when this read failed, as when
     /// the configuration changed under it or an output vanished mid-read: worth another
@@ -120,12 +121,19 @@ fn spawn(
     backoff: Backoff,
 ) -> Result<EventReceiver, BackendError> {
     let (sender, receiver) = mpsc::channel();
-    let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
-    let stopped = Arc::clone(&stop.0);
+    let (waker, wake) = UnixStream::pair().map_err(|error| {
+        BackendError::Request(format!("cannot make the event thread's wake-up: {error}"))
+    })?;
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = StopOnDrop {
+        stopped: Arc::clone(&stopped),
+        waker,
+    };
     thread::Builder::new()
         .name("crabrandr-x11-events".into())
         .spawn(move || {
-            if let Err(error) = run(source, outputs, edid_atom, backoff, &sender, &stopped) {
+            let stop = Stop { stopped, wake };
+            if let Err(error) = run(source, outputs, edid_atom, backoff, &sender, &stop) {
                 let _ = sender.send(Err(error));
             }
         })
@@ -135,13 +143,27 @@ fn spawn(
     Ok(EventReceiver::new(receiver, stop))
 }
 
-/// Tells the thread to stop once the receiver is gone.
-struct StopOnDrop(Arc<AtomicBool>);
+/// Tells the thread to stop once the receiver is gone, and wakes it.
+struct StopOnDrop {
+    stopped: Arc<AtomicBool>,
+    waker: UnixStream,
+}
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        // Before the wake-up, so that the thread it wakes sees it.
+        self.stopped.store(true, Ordering::SeqCst);
+        // Closing the socket is not enough: a child being started on another thread has a
+        // copy of it until its exec. Fails only when the thread has ended already.
+        let _ = self.waker.write_all(&[0]);
     }
+}
+
+/// The thread's side of [`StopOnDrop`].
+struct Stop {
+    stopped: Arc<AtomicBool>,
+    /// Can be read once `stopped` is set, and from then on.
+    wake: UnixStream,
 }
 
 /// Delivers events until the receiver is dropped (`Ok`), or until the connection is lost
@@ -152,10 +174,10 @@ fn run(
     edid_atom: u32,
     backoff: Backoff,
     sender: &Sender<Result<BackendEvent, BackendError>>,
-    stop: &AtomicBool,
+    stop: &Stop,
 ) -> Result<(), BackendError> {
     let mut reread: Option<Pending> = None;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.stopped.load(Ordering::SeqCst) {
         if let Some(event) = source.next_event()? {
             let translation = events::translate(&mut outputs, edid_atom, &event);
             if translation.reread && reread.is_none() {
@@ -180,17 +202,19 @@ fn run(
                     // Events may have come in while the outputs were read.
                     continue;
                 }
-                Err(BackendError::Request(reason)) => pending.failed(backoff, reason)?,
+                Err(BackendError::Request(reason)) => {
+                    pending.failed(backoff, reason)?;
+                    // Here too: they are in the connection's buffer, so waiting on the
+                    // connection would not report them.
+                    continue;
+                }
                 Err(lost) => return Err(lost),
             }
         }
-        let timeout = reread.as_ref().map_or(POLL_INTERVAL, |pending| {
-            pending
-                .due
-                .saturating_duration_since(Instant::now())
-                .min(POLL_INTERVAL)
-        });
-        source.wait(timeout)?;
+        let timeout = reread
+            .as_ref()
+            .map(|pending| pending.due.saturating_duration_since(Instant::now()));
+        source.wait(&stop.wake, timeout)?;
     }
     Ok(())
 }
@@ -251,11 +275,15 @@ impl Source for X11Source {
         }
     }
 
-    fn wait(&mut self, timeout: Duration) -> Result<(), BackendError> {
+    fn wait(&mut self, wake: &UnixStream, timeout: Option<Duration>) -> Result<(), BackendError> {
         let stream = self.backend.connection.stream();
-        let mut fds = [PollFd::new(stream, PollFlags::IN)];
-        let timeout = Timespec::try_from(timeout).expect("the poll interval fits a timespec");
-        match rustix::event::poll(&mut fds, Some(&timeout)) {
+        let mut fds = [
+            PollFd::new(stream, PollFlags::IN),
+            PollFd::new(wake, PollFlags::IN),
+        ];
+        let timeout = timeout
+            .map(|timeout| Timespec::try_from(timeout).expect("a retry's delay fits a timespec"));
+        match rustix::event::poll(&mut fds, timeout.as_ref()) {
             Ok(_) => {
                 self.hung_up = fds[0]
                     .revents()
@@ -313,7 +341,11 @@ mod tests {
         steps: VecDeque<Step>,
         closed: Arc<AtomicBool>,
         rereads: Arc<Mutex<Vec<Instant>>>,
+        waits: Waits,
     }
+
+    /// The timeouts of the waits so far.
+    type Waits = Arc<Mutex<Vec<Option<Duration>>>>;
 
     impl Source for Scripted {
         fn next_event(&mut self) -> Result<Option<Event>, BackendError> {
@@ -327,8 +359,15 @@ mod tests {
             }
         }
 
-        fn wait(&mut self, timeout: Duration) -> Result<(), BackendError> {
-            thread::sleep(timeout);
+        fn wait(
+            &mut self,
+            wake: &UnixStream,
+            timeout: Option<Duration>,
+        ) -> Result<(), BackendError> {
+            self.waits.lock().unwrap().push(timeout);
+            let timeout = timeout.map(|timeout| Timespec::try_from(timeout).unwrap());
+            let mut fds = [PollFd::new(wake, PollFlags::IN)];
+            rustix::event::poll(&mut fds, timeout.as_ref()).unwrap();
             Ok(())
         }
 
@@ -358,15 +397,22 @@ mod tests {
         steps: Vec<Step>,
         backoff: Backoff,
     ) -> (EventReceiver, Arc<AtomicBool>, Arc<Mutex<Vec<Instant>>>) {
+        let (source, closed, rereads, _) = scripted(steps);
+        let events = spawn(source, docked(), 300, backoff).unwrap();
+        (events, closed, rereads)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn scripted(steps: Vec<Step>) -> (Scripted, Arc<AtomicBool>, Arc<Mutex<Vec<Instant>>>, Waits) {
         let closed = Arc::new(AtomicBool::new(false));
-        let rereads = Arc::default();
+        let (rereads, waits) = (Arc::default(), Waits::default());
         let source = Scripted {
             steps: steps.into(),
             closed: Arc::clone(&closed),
             rereads: Arc::clone(&rereads),
+            waits: Arc::clone(&waits),
         };
-        let events = spawn(source, docked(), 300, backoff).unwrap();
-        (events, closed, rereads)
+        (source, closed, rereads, waits)
     }
 
     fn docked() -> Outputs {
@@ -444,10 +490,53 @@ mod tests {
         drop(events);
         wait_until(&closed);
         assert!(
-            dropped.elapsed() < POLL_INTERVAL * 5,
+            dropped.elapsed() < Duration::from_millis(500),
             "stopped after {:?}",
             dropped.elapsed()
         );
+    }
+
+    /// As a consumer stops it whose receiver another thread blocks on.
+    #[test]
+    fn dropping_the_guard_alone_closes_the_channel() {
+        let (events, closed) = start(vec![]);
+        let (receiver, guard) = events.into_parts();
+        // Let the event thread go to sleep: awake, it would see the flag by itself.
+        thread::sleep(Duration::from_millis(200));
+        drop(guard);
+        assert_eq!(
+            receiver.recv_timeout(RECV_TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert!(closed.load(Ordering::Relaxed), "connection closed");
+    }
+
+    /// Only a re-read that is due bounds a wait (R-Q-1).
+    #[test]
+    fn an_idle_thread_waits_without_a_timeout() {
+        let (source, _, _, waits) = scripted(vec![
+            Step::Event(plug(71)),
+            Step::Reread(Err("bad output")),
+            Step::Reread(Ok(docked())),
+            Step::Event(plug(70)),
+        ]);
+        let events = spawn(source, docked(), 300, FAST).unwrap();
+        // The event after the re-reads has arrived, and nothing is due any more.
+        assert!(recv(&events).is_ok());
+        let deadline = Instant::now() + RECV_TIMEOUT;
+        while waits.lock().unwrap().last() != Some(&None) {
+            assert!(Instant::now() < deadline, "no wait without a timeout");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let waited = waits.lock().unwrap().len();
+        assert!(
+            waits.lock().unwrap()[..waited - 1]
+                .iter()
+                .all(|wait| wait.is_some_and(|wait| wait <= FAST.first)),
+            "the re-read bounds the waits before it"
+        );
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(waits.lock().unwrap().len(), waited, "it woke while idle");
     }
 
     #[test]

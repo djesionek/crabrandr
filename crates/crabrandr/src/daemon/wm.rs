@@ -59,7 +59,7 @@
 //! logged once, and the connection is tried again with the same waits as the display's
 //! (R-WM-6). Every call to it runs on the blocking pool, so a slow one holds nothing else.
 
-use std::{path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use crabrandr_core::{
     config::RestoreConfig,
@@ -79,6 +79,7 @@ use tokio::{
 
 use super::{
     Applies, Events,
+    forward::Forwarded,
     link::WmLink,
     matching::{Backoff, Intake},
 };
@@ -101,9 +102,6 @@ const LAST_EVENTS: Duration = Duration::from_millis(500);
 /// How long after its announcement a restart explains missed events. A window manager that
 /// comes back later is not the one that restarted in place.
 const RESTART_TIME: Duration = Duration::from_secs(30);
-
-/// How often the forwarding thread checks that the task still listens.
-const FORWARD_CHECK: Duration = Duration::from_millis(250);
 
 /// A window manager connection the daemon can move to the blocking pool.
 pub type Wm = Box<dyn WmIntegration + Send>;
@@ -163,7 +161,7 @@ type Item = Result<WmEvent, WmError>;
 
 /// The events of one subscription.
 enum Stream {
-    Forwarded(mpsc::UnboundedReceiver<Item>),
+    Forwarded(Forwarded<Item>),
     #[cfg(test)]
     Polled(WmSubscription, Duration),
 }
@@ -171,7 +169,11 @@ enum Stream {
 impl Stream {
     fn new(subscription: WmSubscription, intake: Intake) -> Self {
         match intake {
-            Intake::Thread => Self::Forwarded(forward(subscription)),
+            Intake::Thread => Self::Forwarded(Forwarded::new(
+                "crabrandr-wm-events",
+                "the window manager",
+                subscription.into_parts(),
+            )),
             #[cfg(test)]
             Intake::Poll(every) => Self::Polled(subscription, every),
         }
@@ -191,36 +193,6 @@ impl Stream {
             },
         }
     }
-}
-
-/// Hands the events of `subscription` to the runtime from a thread of its own, which ends,
-/// dropping the subscription, once delivery ends or nobody listens.
-fn forward(subscription: WmSubscription) -> mpsc::UnboundedReceiver<Item> {
-    let (sender, items) = mpsc::unbounded_channel();
-    let spawned = thread::Builder::new()
-        .name("crabrandr-wm-events".to_owned())
-        .spawn(move || {
-            loop {
-                match subscription.recv_timeout(FORWARD_CHECK) {
-                    Ok(item) => {
-                        if sender.send(item).is_err() {
-                            return;
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if sender.is_closed() {
-                            return;
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-        });
-    if let Err(error) = spawned {
-        // The sender went with the closure: the task sees delivery end and tries again.
-        tracing::error!(%error, "cannot start the thread that watches the window manager");
-    }
-    items
 }
 
 struct Session {

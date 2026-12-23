@@ -40,8 +40,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crabrandr_core::wm::persist::SnapshotStore;
+use crabrandr_core::{backend::DisplayBackend as _, wm::persist::SnapshotStore};
 use crabrandr_i3::Client;
+use crabrandr_x11::X11Backend;
 use x11rb::{
     COPY_DEPTH_FROM_PARENT,
     connection::Connection as _,
@@ -117,11 +118,11 @@ impl Drop for Process {
 struct Session {
     daemon: Option<Process>,
     i3: Client,
-    _i3: Process,
+    i3_process: Process,
     x: RustConnection,
     screen: usize,
     display: String,
-    _xvfb: Process,
+    xvfb: Process,
     tmp: TempDir,
 }
 
@@ -223,6 +224,48 @@ fn start_xvfb(tmp: &Path) -> (Process, String) {
     (xvfb, format!(":{number}"))
 }
 
+/// Starts i3 with the session's configuration and waits until it answers.
+fn start_i3(tmp: &Path, display: &str) -> Process {
+    let mut i3 = command(tmp, "i3");
+    i3.arg("-c")
+        .arg(tmp.join("i3.conf"))
+        .env("DISPLAY", display);
+    let i3 = Process::spawn(i3, tmp.join("i3.log"));
+    wait_for("i3 to listen", &true, || {
+        Client::connect_to(tmp.join("i3.sock")).is_ok_and(|mut client| client.get_outputs().is_ok())
+    });
+    i3
+}
+
+/// How often each thread of process `pid` was switched out by waiting so far, with its name.
+fn voluntary_switches(pid: u32) -> BTreeMap<String, (String, u64)> {
+    let mut threads = BTreeMap::new();
+    for task in fs::read_dir(format!("/proc/{pid}/task")).unwrap().flatten() {
+        // A thread may end meanwhile.
+        let Ok(status) = fs::read_to_string(task.path().join("status")) else {
+            continue;
+        };
+        let field = |name: &str| {
+            let line = status.lines().find_map(|line| line.strip_prefix(name));
+            line.unwrap().trim().to_owned()
+        };
+        let count = field("voluntary_ctxt_switches:").parse().unwrap();
+        let id = task.file_name().into_string().unwrap();
+        threads.insert(id, (field("Name:"), count));
+    }
+    threads
+}
+
+/// How often the threads of `pid` woke since `before`, by thread. A thread that ended is
+/// not counted.
+fn woken(pid: u32, before: &BTreeMap<String, (String, u64)>) -> Vec<(String, u64)> {
+    voluntary_switches(pid)
+        .into_iter()
+        .map(|(id, (name, now))| (name, now - before.get(&id).map_or(0, |(_, then)| *then)))
+        .filter(|(_, woken)| *woken > 0)
+        .collect()
+}
+
 impl Session {
     fn start() -> Self {
         for name in ["DISPLAY", "WAYLAND_DISPLAY"] {
@@ -261,21 +304,16 @@ impl Session {
         .unwrap();
 
         let (xvfb, display) = start_xvfb(&tmp.0);
-        let mut i3 = command(&tmp.0, "i3");
-        i3.arg("-c").arg(&i3_config).env("DISPLAY", &display);
-        let i3 = Process::spawn(i3, tmp.0.join("i3.log"));
-        wait_for("i3 to listen", &true, || {
-            Client::connect_to(&socket).is_ok_and(|mut client| client.get_outputs().is_ok())
-        });
+        let i3 = start_i3(&tmp.0, &display);
         let (x, screen) = x11rb::connect(Some(&display)).unwrap();
         Self {
             daemon: None,
             i3: Client::connect_to(&socket).unwrap(),
-            _i3: i3,
+            i3_process: i3,
             x,
             screen,
             display,
-            _xvfb: xvfb,
+            xvfb,
             tmp,
         }
     }
@@ -432,6 +470,20 @@ impl Session {
     }
 }
 
+impl Session {
+    fn daemon_id(&self) -> u32 {
+        self.daemon.as_ref().unwrap().child.id()
+    }
+
+    /// Waits until the daemon's log says `needle`.
+    fn wait_for_log(&self, needle: &str) {
+        let log = &self.daemon.as_ref().unwrap().log;
+        wait_for(needle, &true, || {
+            fs::read_to_string(log).unwrap().contains(needle)
+        });
+    }
+}
+
 /// Needs no X server, so it runs with the other tests.
 #[test]
 fn a_child_that_fills_the_stderr_pipe_is_not_blocked() {
@@ -555,4 +607,144 @@ fn tracking_goes_on_after_an_i3_restart() {
     wait_for("the snapshot after the restore", &moved, || {
         session.snapshot()
     });
+}
+
+/// R-Q-1: with a display, a window manager and windows, and nothing happening, no thread of
+/// the daemon wakes, and nothing is written.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn an_idle_daemon_sleeps() {
+    const IDLE: Duration = Duration::from_secs(5);
+    let mut session = Session::start();
+    // There is no logind here, and the tries to reach it are waits that remain on purpose.
+    let config = session.tmp.0.join("config/crabrandr/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{text}lid_aware = false\n")).unwrap();
+    let window = session.open_window("1");
+    session.open_window("2");
+    let before = session.arrangement();
+    session.start_daemon();
+    wait_for("the daemon to record the arrangement", &before, || {
+        session.snapshot()
+    });
+    thread::sleep(DEBOUNCE * 10);
+
+    let snapshot = session
+        .tmp
+        .0
+        .join(format!("state/crabrandr/snapshots/{PROFILE}.toml"));
+    let written = || fs::metadata(&snapshot).unwrap().modified().unwrap();
+    let (file, threads) = (written(), voluntary_switches(session.daemon_id()));
+    assert!(threads.len() >= 5, "not all threads run: {threads:?}");
+    thread::sleep(IDLE);
+    let woken = woken(session.daemon_id(), &threads);
+    let total: u64 = woken.iter().map(|(_, times)| times).sum();
+    // A look once a second is five.
+    assert!(total <= 2, "the idle daemon woke {total} times: {woken:?}");
+    assert_eq!(written(), file, "the snapshot was written while idle");
+
+    // It sleeps, but it listens.
+    session.i3_command(&format!("[id={window}] move container to workspace 2"));
+    let moved = session.arrangement();
+    wait_for("the daemon to record a move", &moved, || session.snapshot());
+}
+
+/// Its threads wait without a limit, and still learn at once that what they wait on is gone.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn a_lost_i3_and_a_lost_x_server_are_noticed() {
+    let mut session = Session::start();
+    session.open_window("1");
+    let before = session.arrangement();
+    session.start_daemon();
+    wait_for("the daemon to record the arrangement", &before, || {
+        session.snapshot()
+    });
+
+    // i3 killed, so that it announces nothing, and started anew. The daemon connects again
+    // and restores; what is arranged before that is done would be moved back.
+    let log = session.daemon.as_ref().unwrap().log.clone();
+    let restores = || {
+        let log = fs::read_to_string(&log).unwrap();
+        log.matches("restore done").count()
+    };
+    thread::sleep(DEBOUNCE * 10);
+    let done = restores();
+    session.i3_process.child.kill().unwrap();
+    session.i3_process.child.wait().unwrap();
+    session.i3_process = start_i3(&session.tmp.0, &session.display);
+    session.i3 = Client::connect_to(session.tmp.0.join("i3.sock")).unwrap();
+    wait_for("the daemon to follow the new i3", &true, || {
+        restores() > done
+    });
+    thread::sleep(DEBOUNCE * 10);
+    session.i3_command("workspace 5");
+    session.open_window("5");
+    let after = session.arrangement();
+    assert!(after.workspaces.iter().any(|(name, ..)| name == "5"));
+    wait_for("the daemon to record the new i3", &after, || {
+        session.snapshot()
+    });
+
+    // i3 that exits says so.
+    let _ = session.i3.run_command("exit");
+    session.wait_for_log("lost the window manager");
+
+    let killed = Instant::now();
+    session.xvfb.child.kill().unwrap();
+    session.wait_for_log("the display's changes cannot be followed");
+    assert!(
+        killed.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        killed.elapsed()
+    );
+}
+
+/// The display's subscription, on a real connection: idle it sleeps, and dropping it ends its
+/// thread and closes the connection at once, though no event comes.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn a_dropped_subscription_closes_its_x_connection_at_once() {
+    const THREAD: &str = "crabrandr-x11-e";
+    let tmp = TempDir::new();
+    let (_xvfb, display) = start_xvfb(&tmp.0);
+    // Nothing else in this process subscribes. The kernel keeps 15 characters of the name.
+    let threads = || {
+        let mut threads = voluntary_switches(std::process::id());
+        threads.retain(|_, (name, _)| name == THREAD);
+        threads
+    };
+    let clients = || {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|fd| fs::read_link(fd.path()).ok())
+            .filter(|link| link.to_string_lossy().starts_with("socket:"))
+            .collect::<BTreeSet<_>>()
+    };
+    let backend = X11Backend::connect(Some(&display)).unwrap();
+    let mut before = clients();
+    let events = backend.subscribe().unwrap();
+    let mut opened = clients();
+    opened.retain(|socket| !before.contains(socket));
+    assert!(!opened.is_empty(), "no connection of its own");
+    wait_for("the thread", &1, || threads().len());
+    thread::sleep(Duration::from_millis(200));
+    let idle = threads();
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(threads(), idle, "it woke while idle");
+
+    let dropped = Instant::now();
+    drop(events);
+    wait_for("the thread to end", &0, || threads().len());
+    before = clients();
+    assert!(
+        opened.is_disjoint(&before),
+        "the connection is still open: {opened:?}"
+    );
+    assert!(
+        dropped.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        dropped.elapsed()
+    );
 }

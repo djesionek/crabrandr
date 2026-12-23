@@ -207,17 +207,25 @@ pub enum WmError {
 pub struct WmSubscription {
     // Field order is drop order: the receiver goes before the guard.
     receiver: Receiver<Result<WmEvent, WmError>>,
-    _guard: Box<dyn Send>,
+    guard: Box<dyn Send>,
 }
 
 impl WmSubscription {
-    /// Wraps `receiver`, keeping `guard` alive until the subscription is dropped. A backend
-    /// with nothing to stop passes `()`.
+    /// Wraps `receiver`, keeping `guard` alive until the subscription is dropped. Dropping
+    /// `guard` must end delivery and close the channel, also while `receiver` is still read
+    /// ([`into_parts`](Self::into_parts)).
     pub fn new(receiver: Receiver<Result<WmEvent, WmError>>, guard: impl Send + 'static) -> Self {
         Self {
             receiver,
-            _guard: Box::new(guard),
+            guard: Box::new(guard),
         }
+    }
+
+    /// Splits it, so that one thread can block on the receiver while another holds the
+    /// guard: dropping the guard ends delivery, the channel closes, and the blocked thread
+    /// wakes. Dropping the guard may wait for the backend's threads.
+    pub fn into_parts(self) -> (Receiver<Result<WmEvent, WmError>>, Box<dyn Send>) {
+        (self.receiver, self.guard)
     }
 
     /// The channel the events arrive on, for iterating or selecting.

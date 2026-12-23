@@ -131,7 +131,6 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    thread,
     time::Duration,
 };
 
@@ -148,6 +147,7 @@ use tokio::{
 use super::{
     Again, Applies, AutoApplied, AutoApplyError, Automatic, Events, LidChanges,
     applies::{External, Screen},
+    forward::Forwarded,
     lid,
 };
 use crate::{
@@ -185,10 +185,6 @@ pub const RETRY_WAITS: [Duration; 3] = [
 /// (R-DMN-1). A dock that trains its links anew is back well within it; a monitor plugged in
 /// later is a new apply.
 pub(super) const COUNT_KEPT: Duration = Duration::from_secs(60);
-
-/// How often the thread that forwards the display's changes checks that the loop still
-/// listens, when no change comes.
-const FORWARD_CHECK: Duration = Duration::from_millis(250);
 
 /// The loop's settings.
 #[derive(Debug, Clone)]
@@ -238,7 +234,7 @@ pub(crate) enum Intake {
 
 /// The changes of one subscription.
 enum Changes {
-    Forwarded(mpsc::UnboundedReceiver<Change>),
+    Forwarded(Forwarded<Change>),
     #[cfg(test)]
     Polled(EventReceiver, Duration),
 }
@@ -246,7 +242,11 @@ enum Changes {
 impl Changes {
     fn new(receiver: EventReceiver, intake: Intake) -> Self {
         match intake {
-            Intake::Thread => Self::Forwarded(forward(receiver)),
+            Intake::Thread => Self::Forwarded(Forwarded::new(
+                "crabrandr-changes",
+                "the display",
+                receiver.into_parts(),
+            )),
             #[cfg(test)]
             Intake::Poll(every) => Self::Polled(receiver, every),
         }
@@ -266,38 +266,6 @@ impl Changes {
             },
         }
     }
-}
-
-/// Hands the changes of `receiver` to the runtime from a thread of its own. The thread
-/// ends, dropping the subscription, after the item that ends delivery or once the loop
-/// stopped listening.
-fn forward(receiver: EventReceiver) -> mpsc::UnboundedReceiver<Change> {
-    let (sender, changes) = mpsc::unbounded_channel();
-    let spawned = thread::Builder::new()
-        .name("crabrandr-changes".to_owned())
-        .spawn(move || {
-            loop {
-                match receiver.recv_timeout(FORWARD_CHECK) {
-                    Ok(change) => {
-                        let last = change.is_err();
-                        if sender.send(change).is_err() || last {
-                            return;
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if sender.is_closed() {
-                            return;
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-        });
-    if let Err(error) = spawned {
-        // The sender went with the closure: the loop sees delivery end and tries again.
-        tracing::error!(%error, "cannot start the thread that watches the display");
-    }
-    changes
 }
 
 /// A look that is due.

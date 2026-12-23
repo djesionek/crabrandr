@@ -1,4 +1,5 @@
-//! An idle `I3Wm` subscription does not wake its forwarding thread (R-Q-1).
+//! An idle `I3Wm` subscription does not wake its forwarding thread, and one that lost i3
+//! wakes only to connect again (R-Q-1).
 //!
 //! This is its own test binary so that no other test's forwarding thread, which has the
 //! same name, is counted.
@@ -56,6 +57,7 @@ fn the_forwarding_thread_sleeps_until_an_event_comes() {
     let path = dir.join("i3.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let (wake, go) = std::sync::mpsc::channel::<()>();
+    let (hang_up, end) = std::sync::mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let (_client, _) = listener.accept().unwrap();
         let (mut s, _) = listener.accept().unwrap();
@@ -67,7 +69,7 @@ fn the_forwarding_thread_sleeps_until_an_event_comes() {
             0x8000_0003,
             br#"{"change":"new","container":{"id":1,"type":"con"}}"#,
         );
-        while read_frame(&mut s).is_some() {}
+        end.recv().unwrap();
     });
 
     let wm = I3Wm::connect_to(&path).unwrap();
@@ -83,7 +85,21 @@ fn the_forwarding_thread_sleeps_until_an_event_comes() {
     wake.send(()).unwrap();
     let event = within_guard(subscription.recv_timeout(HANG_GUARD), "the window event");
     assert_eq!(event.unwrap(), WmEvent::WindowsChanged);
-    drop(subscription);
+
+    // i3 goes. While it is away only the tries to connect wake the reading thread: after
+    // 20, 40, 80, 160 ms and so on.
+    std::fs::remove_file(&path).unwrap();
+    hang_up.send(()).unwrap();
     join(server, "the fake i3 server thread");
+    thread::sleep(Duration::from_millis(50));
+    let before = voluntary_switches("crabrandr-i3-events");
+    thread::sleep(Duration::from_millis(750));
+    let woken = voluntary_switches("crabrandr-i3-events") - before;
+    // A look every 10 ms whether to stop would wake it about 75 times.
+    assert!(woken <= 10, "the reconnecting thread woke {woken} times");
+    // It does not sit out the wait before the next try, about 1.3 s after i3 went.
+    let dropped = std::time::Instant::now();
+    drop(subscription);
+    assert!(dropped.elapsed() < Duration::from_millis(200));
     let _ = std::fs::remove_dir_all(&dir);
 }
