@@ -899,8 +899,9 @@ Subcommands of `crabrandr`:
 - **R-CLI-1** `--json` gives machine-readable output for every command that reports a result.
   `daemon` and `chooser` accept it without effect; `debug dump` writes a file and does not take
   it (a usage error).
-- **R-CLI-2** Exit code 0 on success. A failure exits non-zero with one line on stderr; a usage
-  error may add the usage text. `docs/CLI.md` lists the exit codes.
+- **R-CLI-2** Exit code 0 on success. A failure exits non-zero with one line on stderr. A usage
+  error exits 2 and prints clap's message on stderr instead, which may run to several lines.
+  `docs/CLI.md` lists the exit codes.
 
 ### 4.9 ARandR compatibility
 

@@ -208,3 +208,53 @@ fn a_debug_dump_failure_is_one_line_and_reads_no_configuration() {
         "{stderr}"
     );
 }
+
+/// `--json` is one global flag; its help says what it does, and names the two commands that
+/// take it without effect (R-CLI-1). Clap wraps the help, so the words are compared joined.
+#[test]
+fn the_json_help_names_the_commands_that_ignore_it() {
+    let tmp = TempDir::new();
+    for args in [
+        &["status", "--help"][..],
+        &["daemon", "--help"],
+        &["chooser", "--help"],
+    ] {
+        let stdout = String::from_utf8(without_display(&tmp.0, args).stdout).unwrap();
+        let text = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains(
+                "Print machine-readable JSON instead of text; `daemon` and `chooser` ignore it"
+            ),
+            "{args:?}: {stdout}"
+        );
+    }
+}
+
+/// `chooser` takes `--json` and ignores it: the flag is no usage error (R-CLI-1). `PATH` is
+/// empty, so no popup can open; the failure is the one the chooser gives without the GUI.
+#[test]
+fn chooser_accepts_json_without_effect() {
+    let (dir, binary) = installed("chooser-json");
+    let output = Command::new(binary)
+        .args(["chooser", "--json"])
+        .env_clear()
+        .env("PATH", &dir.0)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr.starts_with("crabrandr: cannot start crabrandr-gui: ")
+            && stderr.lines().count() == 1,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn daemon_accepts_json_without_effect() {
+    let tmp = TempDir::new();
+    let output = without_display(&tmp.0, &["daemon", "--json", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!String::from_utf8(output.stdout).unwrap().is_empty());
+}
