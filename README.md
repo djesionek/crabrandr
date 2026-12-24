@@ -150,7 +150,11 @@ crabrandr export desk       # the profile as an ARandR script
 
 Without `--no-save`, `preset`, and `apply` of an unbound layout, also save what they applied
 as the profile of the connected setup, replacing its layout;
-`--no-save` or `auto_save = false` prevents that. Every command takes `--json`.
+`--no-save` or `auto_save = false` prevents that.
+
+Every command that reports a result takes `--json`; `daemon` and `chooser` accept it without
+effect, and `debug dump`, which writes a file, does not take it. A command that fails prints
+one line on stderr; a usage error may add the usage text.
 
 With the daemon running (below), the profile of a setup is applied when its monitors are
 plugged in. A layout you change by other means is saved to the setup's profile, unless

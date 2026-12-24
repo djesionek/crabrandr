@@ -106,6 +106,54 @@ pub enum Command {
     Pause,
     /// Let the daemon apply layouts by itself again.
     Resume,
+    /// Record the display state for a bug report (`debug dump`).
+    Debug(DebugArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct DebugArgs {
+    /// Hidden like the one of [`DumpArgs`].
+    #[arg(long, hide = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: DebugCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DebugCommand {
+    /// Write the RandR state to a JSON file, for bug reports and test fixtures.
+    #[command(long_about = DUMP_ABOUT)]
+    Dump(DumpArgs),
+}
+
+/// `debug dump --help` and its man page.
+const DUMP_ABOUT: &str = "\
+Write the RandR state (outputs, CRTCs, modes, EDID, screen size) as JSON to a file, or to
+crabrandr-dump.json. `-o -` writes to standard output. An existing file is not
+overwritten.
+
+Monitor serial numbers are removed from the EDIDs unless --no-redact is given.
+An unredacted dump identifies your monitors: do not attach it to a public issue.
+A redacted dump has different EDID bytes, so the monitor identities computed from it
+differ from the ones computed on your machine.";
+
+#[derive(Debug, clap::Args)]
+pub struct DumpArgs {
+    /// Keep the monitor serial numbers in the EDIDs.
+    #[arg(long)]
+    pub no_redact: bool,
+    /// The new file to write; `-` writes to standard output.
+    #[arg(
+        short,
+        long,
+        value_name = "FILE",
+        default_value = "crabrandr-dump.json"
+    )]
+    pub output: std::path::PathBuf,
+    /// Takes the place of the global `--json` so that the help does not offer it: the dump
+    /// is a file, and `main` refuses the flag (R-CLI-1).
+    #[arg(long, hide = true)]
+    pub json: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -180,6 +228,7 @@ pub fn run(cli: &Cli, env: &mut Env, out: &mut dyn Write) -> anyhow::Result<()> 
         // Long-running, so `main` starts it before any display connection.
         Command::Chooser => anyhow::bail!("`chooser` is not run through the command runner"),
         Command::Daemon(_) => anyhow::bail!("`daemon` is not run through the command runner"),
+        Command::Debug(_) => anyhow::bail!("`debug` is not run through the command runner"),
     }
 }
 

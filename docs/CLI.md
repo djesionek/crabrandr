@@ -10,12 +10,14 @@ Only `apply`, `preset`, `save` and `daemon` need the state directory
 fail, and `status` and `list` still work.
 
 **Exit codes.** 0 on success. 1 on failure, with one line on stderr, `crabrandr: <message>`;
-stdout stays empty. 2 for a usage error (clap's own message). 3 only from `crabrandr daemon`,
+stdout stays empty. 2 for a usage error (clap's own message, which may add the usage
+text to the line that says what is wrong). 3 only from `crabrandr daemon`,
 when another daemon is already running, and 4 only from `crabrandr daemon`, when
 `config.toml` cannot be loaded (see `daemon`).
 
-**`--json`.** Valid before or after the command. Output is one pretty-printed JSON object on
-stdout. The shapes below are owned by the CLI and do not follow the profile file format.
+**`--json`.** For every command that reports a result, before or after the command.
+`daemon` and `chooser` accept it without effect; `debug dump` writes a file and does not
+take it (a usage error). Output is one pretty-printed JSON object on stdout. The shapes below are owned by the CLI and do not follow the profile file format.
 Existing fields keep their name, type and meaning; new fields may be added.
 
 **Monitor identities** are strings as in profile files: `internal`, `edid:<64 hex digits>` or

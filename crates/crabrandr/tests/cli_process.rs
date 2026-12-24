@@ -2,6 +2,8 @@
 //! `main` prints. No display, no i3, no network.
 
 use std::{
+    io::{Read as _, Write as _},
+    net::TcpListener,
     path::PathBuf,
     process::Command,
     sync::atomic::{AtomicU32, Ordering},
@@ -97,6 +99,112 @@ fn without_a_display_the_cli_says_why_once() {
         line.starts_with("crabrandr: cannot connect to the X server: ")
             && line.matches("cannot connect to the X server").count() == 1
             && line.matches(reason).count() == 1,
+        "{stderr}"
+    );
+}
+
+/// An X server on the loopback that refuses one client, with a reason ending in a
+/// newline, as a real one does without the right cookie. Returns the `DISPLAY` for it.
+///
+/// Over TCP: for a socket path in `DISPLAY`, x11rb connects to the socket of display 0.
+fn refusing_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The display number is the port above 6000.
+    let display = listener.local_addr().unwrap().port() - 6000;
+    std::thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        client.read_exact(&mut [0; 12]).unwrap();
+        let reason = b"No cookie\n\0\0";
+        let mut reply = vec![0, 10];
+        for field in [11u16, 0, 3] {
+            reply.extend(field.to_ne_bytes());
+        }
+        reply.extend(reason);
+        client.write_all(&reply).unwrap();
+    });
+    format!("127.0.0.1:{display}")
+}
+
+#[test]
+fn a_refused_connection_is_one_line() {
+    let tmp = TempDir::new();
+    for args in [&["debug", "dump"][..], &["status"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_crabrandr"))
+            .args(args)
+            .current_dir(&tmp.0)
+            .env_clear()
+            .env("HOME", &tmp.0)
+            .env("DISPLAY", refusing_server())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("No cookie"), "{args:?}: {stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+    }
+}
+
+/// Runs `crabrandr` with `args` in a home of its own, without a display.
+fn without_display(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_crabrandr"))
+        .args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn debug_dump_is_in_the_help() {
+    let tmp = TempDir::new();
+    for (args, named) in [(&["--help"][..], "debug"), (&["debug", "--help"], "dump")] {
+        let output = without_display(&tmp.0, args);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(named)),
+            "{stdout}"
+        );
+    }
+    // `--json` is not offered where it is not taken.
+    for args in [&["debug", "--help"][..], &["debug", "dump", "--help"]] {
+        let stdout = String::from_utf8(without_display(&tmp.0, args).stdout).unwrap();
+        assert!(!stdout.contains("--json"), "{stdout}");
+    }
+}
+
+#[test]
+fn a_debug_dump_usage_error_exits_2() {
+    let tmp = TempDir::new();
+    for args in [
+        &["debug"][..],
+        &["debug", "dump", "--bogus"],
+        &["debug", "dump", "-o"],
+        &["debug", "dump", "--json"],
+        &["debug", "--json", "dump"],
+        &["--json", "debug", "dump"],
+    ] {
+        let output = without_display(&tmp.0, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, b"", "{args:?}");
+    }
+    assert!(!tmp.0.join("crabrandr-dump.json").exists());
+}
+
+#[test]
+fn a_debug_dump_failure_is_one_line_and_reads_no_configuration() {
+    let tmp = TempDir::new();
+    let config = tmp.0.join(".config/crabrandr");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.toml"), "not toml [").unwrap();
+    let output = without_display(&tmp.0, &["debug", "dump"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("crabrandr: cannot connect to the X server")
+            && stderr.lines().count() == 1,
         "{stderr}"
     );
 }

@@ -170,8 +170,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   unusable, and the full raw bytes are hashed; a backend should re-read the EDID once on a
   bad checksum so transient corruption does not create a new identity.
 - **R-PROF-2** If two connected monitors have identical EDIDs (same model, no serial), they
-  are disambiguated by connector name, and the profile records that it depends on connector
-  names. Every output of such a group (two internal panels count too) gets the identity
+  are disambiguated by connector name. The profile has no field of its own for that: that it
+  depends on connector names follows from its `fallback:` identities, and `status` says it
+  for the connected setup. Every output of such a group (two internal panels count too) gets the identity
   `fallback:<hash>`, the lowercase hex SHA-256 of `duplicate`, a zero byte, the original
   identity as written, a zero byte and the connector name. A setup with any `fallback:`
   identity is connector-dependent.
@@ -1038,7 +1039,9 @@ else is rejected with an error naming the key.
 2. Same monitor on a different connector → matched by EDID (R-PROF-1).
 3. Two identical monitors without serial numbers → connector fallback (R-PROF-2).
 4. Monitor without readable EDID (some KVMs, adapters) → identity `fallback:<hash>` from
-   connector name plus preferred mode; profile is flagged as low-confidence (R-PROF-1).
+   connector name plus preferred mode. It is low-confidence, which follows from the identity
+   itself (R-PROF-1): the profile has no field for it, and `status` says that the setup
+   depends on connector names (R-PROF-2).
 5. Profile wants a mode the monitor no longer offers → apply fails cleanly (R-X11-3), chooser opens.
    For the daemon that is: nothing of the profile is applied, the failure is reported
    (`apply_failed`), and the setup gets what an unknown setup gets (`on_unknown_setup`,

@@ -231,16 +231,7 @@ fn the_changelog_has_a_section_for_the_workspace_version() {
     // The section says what is not known to work yet, under its "Known open" part.
     let at = changelog.find("### Known open").expect("### Known open");
     let changelog = &changelog[at..];
-    for open in [
-        "Q8",
-        "Hardware acceptance",
-        "#25",
-        "#40",
-        "#52",
-        "#57",
-        "#63",
-        "#66",
-    ] {
+    for open in ["Q8", "Hardware acceptance", "#66"] {
         // Whole numbers only: "#25" is not named by "#252".
         let named = changelog.match_indices(open).any(|(at, _)| {
             let after = &changelog[at + open.len()..];

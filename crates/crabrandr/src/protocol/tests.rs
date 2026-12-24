@@ -430,6 +430,20 @@ fn error_codes_have_stable_names() {
 }
 
 #[test]
+fn an_unknown_actor_is_read_as_unknown() {
+    let event: Event =
+        serde_json::from_value(json!({"event": "applied", "by": "someone", "profile": null}))
+            .unwrap();
+    assert_eq!(
+        event,
+        Event::Applied {
+            by: Actor::Unknown,
+            profile: None
+        }
+    );
+}
+
+#[test]
 fn event_shapes() {
     let setup = SetupStatus {
         fingerprint: "ab".into(),
@@ -441,13 +455,6 @@ fn event_shapes() {
             Event::SetupChanged { setup },
             json!({"event": "setup_changed", "setup": {
                 "fingerprint": "ab", "profile": "desk", "connectors": ["DP-1", "eDP-1"]}}),
-        ),
-        (
-            Event::Applied {
-                by: Actor::External,
-                profile: None,
-            },
-            json!({"event": "applied", "by": "external", "profile": null}),
         ),
         (
             Event::Applied {

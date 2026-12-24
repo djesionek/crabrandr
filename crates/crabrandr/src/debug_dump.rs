@@ -2,51 +2,11 @@
 //! reports and test fixtures (SPEC §4.8).
 
 use std::io::Write as _;
-use std::path::PathBuf;
 
 use crabrandr_x11::state::{RandrState, ScreenInfo};
 use crabrandr_x11::{X11Backend, dump};
 
-const DEFAULT_FILE: &str = "crabrandr-dump.json";
-
-pub const USAGE: &str = "usage: crabrandr debug dump [--no-redact] [-o FILE]
-
-Writes the RandR state (outputs, CRTCs, modes, EDID, screen size) as JSON to FILE, or to
-crabrandr-dump.json. `-o -` writes to standard output. An existing file is not
-overwritten.
-
-Monitor serial numbers are removed from the EDIDs unless --no-redact is given.
-An unredacted dump identifies your monitors: do not attach it to a public issue.
-A redacted dump has different EDID bytes, so the monitor identities computed from it
-differ from the ones computed on your machine.";
-
-/// What the command line asked for.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Options {
-    pub redact: bool,
-    /// `None` for standard output.
-    pub output: Option<PathBuf>,
-}
-
-/// Reads the arguments after `debug dump`.
-pub fn parse_args(args: &[String]) -> Result<Options, String> {
-    let mut options = Options {
-        redact: true,
-        output: Some(PathBuf::from(DEFAULT_FILE)),
-    };
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--no-redact" => options.redact = false,
-            "-o" | "--output" => {
-                let file = args.next().ok_or("-o needs a file name")?;
-                options.output = (file != "-").then(|| PathBuf::from(file));
-            }
-            other => return Err(format!("unknown argument `{other}`")),
-        }
-    }
-    Ok(options)
-}
+use crate::cli::DumpArgs;
 
 /// The text of the dump of `state` on `screen`.
 pub fn render(state: &RandrState, screen: ScreenInfo, redact: bool) -> String {
@@ -82,13 +42,11 @@ pub fn write_output(
     }
 }
 
-/// Runs the command with the arguments after `debug dump`.
-pub fn run(args: &[String]) -> Result<(), String> {
-    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    let options = parse_args(args)?;
+/// Runs the command.
+pub fn run(args: &DumpArgs) -> Result<(), String> {
+    let redact = !args.no_redact;
+    // `None` for standard output.
+    let output = (args.output.as_os_str() != "-").then_some(args.output.as_path());
     let backend = X11Backend::connect(None).map_err(|error| error.to_string())?;
     let state = backend
         .read_raw_state()
@@ -96,12 +54,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let screen = backend
         .read_screen_info()
         .map_err(|error| error.to_string())?;
-    let text = render(&state, screen, options.redact);
-    write_output(options.output.as_deref(), &text, &mut std::io::stdout())?;
-    if let Some(path) = &options.output {
+    let text = render(&state, screen, redact);
+    write_output(output, &text, &mut std::io::stdout())?;
+    if let Some(path) = output {
         eprintln!("wrote {}", path.display());
     }
-    if !options.redact {
+    if !redact {
         eprintln!("warning: the dump is not redacted and contains monitor serial numbers");
     }
     Ok(())
@@ -109,12 +67,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::PathBuf;
+
+    use clap::Parser as _;
     use crabrandr_x11::state::{OutputInfo, Property};
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(ToString::to_string).collect()
-    }
+    use super::*;
+    use crate::cli::{Cli, Command, DebugCommand};
 
     fn state_with_serial() -> RandrState {
         let mut edid = vec![0u8; 256];
@@ -133,23 +92,35 @@ mod tests {
         }
     }
 
+    /// The arguments of `crabrandr debug dump <args>`.
+    fn parse(args: &[&str]) -> Result<DumpArgs, clap::Error> {
+        let line = ["crabrandr", "debug", "dump"].iter().chain(args);
+        match Cli::try_parse_from(line)?.command {
+            Command::Debug(debug) => {
+                let DebugCommand::Dump(args) = debug.command;
+                Ok(args)
+            }
+            other => panic!("parsed as {other:?}"),
+        }
+    }
+
     #[test]
     fn redaction_is_the_default() {
-        let options = parse_args(&[]).unwrap();
-        assert!(options.redact);
-        assert_eq!(options.output, Some(PathBuf::from(DEFAULT_FILE)));
-        assert!(!parse_args(&args(&["--no-redact"])).unwrap().redact);
+        let args = parse(&[]).unwrap();
+        assert!(!args.no_redact);
+        assert_eq!(args.output, PathBuf::from("crabrandr-dump.json"));
+        assert!(parse(&["--no-redact"]).unwrap().no_redact);
     }
 
     #[test]
     fn output_can_be_a_file_or_stdout() {
-        assert_eq!(
-            parse_args(&args(&["-o", "a.json"])).unwrap().output,
-            Some(PathBuf::from("a.json"))
-        );
-        assert_eq!(parse_args(&args(&["-o", "-"])).unwrap().output, None);
-        assert!(parse_args(&args(&["-o"])).is_err());
-        assert!(parse_args(&args(&["--bogus"])).is_err());
+        for flag in ["-o", "--output"] {
+            assert_eq!(
+                parse(&[flag, "a.json"]).unwrap().output,
+                PathBuf::from("a.json")
+            );
+            assert_eq!(parse(&[flag, "-"]).unwrap().output, PathBuf::from("-"));
+        }
     }
 
     #[test]
