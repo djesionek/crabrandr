@@ -899,8 +899,12 @@ Subcommands of `crabrandr`:
 | `pause` / `resume` | Control automatic applying |
 | `debug dump [--no-redact] [-o <file>]` | Write the complete RandR state to a file, for bug reports and test fixtures. Also records the screen size in pixels and millimetres and its allowed range. Contains no hostname, user name or paths. Monitor serial numbers are removed from the EDIDs unless `--no-redact` is given, and extension blocks are dropped. |
 
-- **R-CLI-1** Every command supports `--json` for machine-readable output.
-- **R-CLI-2** Exit code 0 on success, non-zero with a one-line error on stderr otherwise.
+- **R-CLI-1** `--json` gives machine-readable output for every command that reports a result.
+  `daemon` and `chooser` accept it without effect; `debug dump` writes a file and does not take
+  it (a usage error).
+- **R-CLI-2** Exit code 0 on success. A failure exits non-zero with one line on stderr. A usage
+  error exits 2 and prints clap's message on stderr instead, which may run to several lines.
+  `docs/CLI.md` lists the exit codes.
 
 ### 4.9 ARandR compatibility
 

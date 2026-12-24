@@ -75,7 +75,7 @@ Bug reports: `crabrandr debug dump --help` describes how to record the display s
     after_long_help = AFTER_HELP
 )]
 pub struct Cli {
-    /// Print machine-readable JSON on stdout instead of text.
+    /// Print machine-readable JSON instead of text; `daemon` and `chooser` ignore it.
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]

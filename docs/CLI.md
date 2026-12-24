@@ -10,8 +10,9 @@ Only `apply`, `preset`, `save` and `daemon` need the state directory
 fail, and `status` and `list` still work.
 
 **Exit codes.** 0 on success. 1 on failure, with one line on stderr, `crabrandr: <message>`;
-stdout stays empty. 2 for a usage error (clap's own message, which may add the usage
-text to the line that says what is wrong). 3 only from `crabrandr daemon`,
+stdout stays empty. 2 for a usage error: clap's own message on stderr, which may run to
+several lines (it names what is wrong, and may add the usage text or, with no command, the
+help). Stdout stays empty too. 3 only from `crabrandr daemon`,
 when another daemon is already running, and 4 only from `crabrandr daemon`, when
 `config.toml` cannot be loaded (see `daemon`).
 

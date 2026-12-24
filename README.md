@@ -154,7 +154,8 @@ as the profile of the connected setup, replacing its layout;
 
 Every command that reports a result takes `--json`; `daemon` and `chooser` accept it without
 effect, and `debug dump`, which writes a file, does not take it. A command that fails prints
-one line on stderr; a usage error may add the usage text.
+one line on stderr. A usage error exits 2 and prints clap's message on stderr, which may run
+to several lines (the usage text, or the help when no command is given).
 
 With the daemon running (below), the profile of a setup is applied when its monitors are
 plugged in. A layout you change by other means is saved to the setup's profile, unless
