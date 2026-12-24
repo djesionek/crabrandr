@@ -461,7 +461,6 @@ impl Response {
 pub enum Actor {
     Daemon,
     Client,
-    External,
 }
 
 /// How a trial ended.

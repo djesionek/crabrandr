@@ -444,13 +444,6 @@ fn event_shapes() {
         ),
         (
             Event::Applied {
-                by: Actor::External,
-                profile: None,
-            },
-            json!({"event": "applied", "by": "external", "profile": null}),
-        ),
-        (
-            Event::Applied {
                 by: Actor::Daemon,
                 profile: Some("desk".into()),
             },

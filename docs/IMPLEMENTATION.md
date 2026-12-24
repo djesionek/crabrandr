@@ -147,7 +147,7 @@ schemas, see [PROTOCOL.md](PROTOCOL.md); this is the message set they cover:
 | Event | Sent when |
 |---|---|
 | `setup_changed` | A debounced setup change was detected |
-| `applied` | A layout was applied (by whom: daemon, client, external) |
+| `applied` | A layout was applied (by whom: daemon, client) |
 | `apply_failed` | An apply failed; output and step as in R-X11-3 |
 | `trial_started` / `trial_ended` | A trial began, or was confirmed, reverted, timed out, or could not be reverted |
 | `paused` / `resumed` | The daemon state changed |
