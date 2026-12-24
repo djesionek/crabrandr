@@ -135,7 +135,7 @@ pub(super) fn run(
     scale: Option<f64>,
 ) -> anyhow::Result<()> {
     let colour = session.tray_icon_color;
-    let (x, screen) = x11rb::connect(None).context("cannot connect to the X server")?;
+    let (x, screen) = crabrandr_x11::connect(None).map_err(|error| anyhow::anyhow!("{error}"))?;
     let x = Arc::new(x);
     let atoms = Atoms::new(&x)?.reply()?;
     let setup = x.setup();

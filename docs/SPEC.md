@@ -137,6 +137,9 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   debounced (default 500 ms, configurable) because docks report outputs one after another.
 - **R-X11-5** Never apply a layout that leaves zero enabled outputs. Such a request is
   rejected with an error.
+- **R-X11-6** Connect to the display that `DISPLAY` names, or to none. A socket path in
+  `DISPLAY` (`/path` or `unix:path`) is not supported: it fails with an error that names the
+  value.
 
 ### 4.2 Fingerprints and profiles
 

@@ -144,6 +144,33 @@ fn a_refused_connection_is_one_line() {
     }
 }
 
+/// A socket path that cannot exist, as nothing is below `/dev/null`: no display can be
+/// opened for it, even by a program that does not refuse it (R-X11-6).
+const SOCKET_PATH: &str = "/dev/null/no-x-server:0";
+
+#[test]
+fn a_socket_path_as_the_display_is_refused_by_name() {
+    assert!(!std::path::Path::new(SOCKET_PATH).exists());
+    let tmp = TempDir::new();
+    for args in [&["debug", "dump"][..], &["status"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_crabrandr"))
+            .args(args)
+            .current_dir(&tmp.0)
+            .env_clear()
+            .env("HOME", &tmp.0)
+            .env("DISPLAY", SOCKET_PATH)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{SOCKET_PATH:?} is a socket path")),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+    }
+}
+
 /// Runs `crabrandr` with `args` in a home of its own, without a display.
 fn without_display(home: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_crabrandr"))

@@ -61,6 +61,11 @@ const EDID_LENGTH: u32 = 256 * 128 / 4;
 pub enum X11ConnectError {
     #[error("cannot connect to the X server: {0}")]
     Connect(#[from] ConnectError),
+    #[error(
+        "cannot connect to the X server: the display {0:?} is a socket path, which is \
+         not supported; name it by number, like \":1\""
+    )]
+    SocketPath(String),
     #[error("lost the connection to the X server: {0}")]
     Connection(#[from] ConnectionError),
     #[error("cannot query the RandR version: {0}")]
@@ -127,7 +132,7 @@ impl X11Backend {
         let display = display
             .map(str::to_owned)
             .or_else(|| std::env::var("DISPLAY").ok());
-        let (connection, screen) = x11rb::connect(display.as_deref())?;
+        let (connection, screen) = crate::connect(display.as_deref())?;
         if connection
             .extension_information(randr::X11_EXTENSION_NAME)?
             .is_none()
@@ -229,7 +234,7 @@ impl X11Backend {
 
     /// Reads the physical size from the setup of a new connection.
     fn read_physical(&self) -> Result<Physical, BackendError> {
-        let (connection, _) = x11rb::connect(self.display.as_deref())
+        let (connection, _) = crate::connect(self.display.as_deref())
             .map_err(|error| BackendError::Request(format!("cannot reconnect: {error}")))?;
         connection
             .setup()

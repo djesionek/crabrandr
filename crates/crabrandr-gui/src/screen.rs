@@ -169,7 +169,7 @@ type At = Option<(i32, i32)>;
 
 /// The lit monitors, the middle of the focused window and the pointer.
 fn read() -> Option<(Vec<Monitor>, At, At)> {
-    let (x, screen) = RustConnection::connect(None).ok()?;
+    let (x, screen) = crabrandr_x11::connect(None).ok()?;
     let root = x.setup().roots.get(screen)?.root;
     // A monitor has the name of its output, unless the user defined it.
     let internal = |name: u32| {

@@ -19,7 +19,6 @@ use crabrandr_core::config::GUI_SCALE_RANGE;
 use x11rb::{
     connection::Connection,
     protocol::xproto::{AtomEnum, ConnectionExt},
-    rust_connection::RustConnection,
 };
 
 /// The environment variable with which winit takes a scale factor instead of its own.
@@ -97,7 +96,7 @@ pub fn menu_dpi(cli: Option<f64>, config: Option<f64>, resources: &str) -> f32 {
 /// The `RESOURCE_MANAGER` text of the default screen's root window; `None` when the display
 /// cannot be reached or has none.
 pub fn read_resources() -> Option<String> {
-    let (x, screen) = RustConnection::connect(None).ok()?;
+    let (x, screen) = crabrandr_x11::connect(None).ok()?;
     let root = x.setup().roots.get(screen)?.root;
     let reply = x
         .get_property(

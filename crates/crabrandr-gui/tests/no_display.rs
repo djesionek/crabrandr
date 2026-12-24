@@ -148,3 +148,31 @@ fn a_refused_connection_is_one_line() {
     }
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// The editor, the chooser and the tray (R-X11-6). The path cannot exist, as nothing is
+/// below `/dev/null`: no display can be opened for it, even by a program that does not
+/// refuse it.
+#[test]
+fn a_socket_path_as_the_display_is_refused_by_name() {
+    let display = "/dev/null/no-x-server:0";
+    assert!(!std::path::Path::new(display).exists());
+    let home = std::env::temp_dir().join(format!("cg-socket-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    for args in [&[][..], &["chooser"], &["tray"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_crabrandr-gui"))
+            .args(args)
+            .env_clear()
+            .env("HOME", &home)
+            .env("DISPLAY", display)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{display:?} is a socket path")),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
