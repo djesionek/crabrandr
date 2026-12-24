@@ -12,7 +12,7 @@ fn main() -> ExitCode {
     let (cli_scale, args) = match scale::split_option(&all) {
         Ok(split) => split,
         Err(message) => {
-            eprintln!("crabrandr-gui: {message}");
+            report(&message);
             return ExitCode::from(2);
         }
     };
@@ -29,7 +29,7 @@ fn main() -> ExitCode {
     };
     // iced panics when it cannot open the display, so this is found out first.
     if let Err(error) = X11Backend::connect(None) {
-        eprintln!("crabrandr-gui: cannot open the X display: {error}");
+        report(&format!("cannot open the X display: {error}"));
         return ExitCode::FAILURE;
     }
     // A broken configuration is shown in the window: started from a menu, stderr is unseen.
@@ -40,7 +40,7 @@ fn main() -> ExitCode {
     // to 1 and the chosen one is applied on top of it.
     if let Some(error) = scale::pin_toolkit_scale() {
         // Going on would multiply the toolkit's own scale with the chosen one.
-        eprintln!("crabrandr-gui: {}", scale::pin_failure(&error));
+        report(&scale::pin_failure(&error));
         return ExitCode::FAILURE;
     }
     let config_scale = session.as_ref().ok().and_then(|session| session.gui_scale);
@@ -58,10 +58,15 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("crabrandr-gui: {error}");
+            report(&error.to_string());
             ExitCode::FAILURE
         }
     }
+}
+
+/// A failure on one line of stderr (R-CLI-2): an X server's reason can end in a newline.
+fn report(message: &str) {
+    eprintln!("crabrandr-gui: {}", message.replace('\n', " "));
 }
 
 /// The tray icon (R-TRAY-1). No window of its own, so nothing of iced is started.
@@ -69,7 +74,7 @@ fn run_tray(scale: Option<f64>) -> ExitCode {
     match tray::run(Session::from_env(), scale) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("crabrandr-gui: {error:#}");
+            report(&format!("{error:#}"));
             ExitCode::FAILURE
         }
     }

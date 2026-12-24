@@ -386,8 +386,9 @@ impl X11Backend {
                 Ok(edid) => edid,
                 Err(error) => return changed_or_failed(error),
             };
-            // A bad checksum can be a transfer error, so read once more (R-PROF-1). What
-            // the second read gives counts, bad checksum or not.
+            // R-PROF-1: read an EDID with a bad checksum once more. The X server answers
+            // from the property it holds, so this differs only if it has probed the
+            // output again in between. What the second read gives counts, bad or not.
             if edid.as_ref().is_some_and(bad_checksum) {
                 reread = true;
                 edid = match self.request_edid(id, edid_atom).map_err(lost)?.reply() {

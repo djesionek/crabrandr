@@ -461,6 +461,9 @@ impl Response {
 pub enum Actor {
     Daemon,
     Client,
+    /// An actor this build does not know (compatibility rule 3); never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 /// How a trial ended.

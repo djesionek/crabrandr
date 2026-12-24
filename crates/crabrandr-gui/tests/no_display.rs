@@ -3,7 +3,11 @@
 //! It gets an empty environment, so no display variable is inherited and no window can
 //! open, whatever runs the tests.
 
-use std::process::{Command, Output};
+use std::{
+    io::{Read as _, Write as _},
+    net::TcpListener,
+    process::{Command, Output},
+};
 
 fn run(display: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_crabrandr-gui"));
@@ -101,4 +105,46 @@ fn an_enabled_tray_without_a_display_says_why_and_fails() {
         "{stderr}"
     );
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
+/// An X server on the loopback that refuses one client, with a reason ending in a
+/// newline, as a real one does without the right cookie. Returns the `DISPLAY` for it.
+///
+/// Over TCP: for a socket path in `DISPLAY`, x11rb connects to the socket of display 0.
+fn refusing_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The display number is the port above 6000.
+    let display = listener.local_addr().unwrap().port() - 6000;
+    std::thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        client.read_exact(&mut [0; 12]).unwrap();
+        let reason = b"No cookie\n\0\0";
+        let mut reply = vec![0, 10];
+        for field in [11u16, 0, 3] {
+            reply.extend(field.to_ne_bytes());
+        }
+        reply.extend(reason);
+        client.write_all(&reply).unwrap();
+    });
+    format!("127.0.0.1:{display}")
+}
+
+#[test]
+fn a_refused_connection_is_one_line() {
+    let home = std::env::temp_dir().join(format!("cg-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    for args in [&[][..], &["chooser"], &["tray"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_crabrandr-gui"))
+            .args(args)
+            .env_clear()
+            .env("HOME", &home)
+            .env("DISPLAY", refusing_server())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("No cookie"), "{args:?}: {stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+    }
+    std::fs::remove_dir_all(home).unwrap();
 }

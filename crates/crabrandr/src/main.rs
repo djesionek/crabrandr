@@ -37,7 +37,8 @@ fn debug_dump(json: bool, args: &DumpArgs) -> ExitCode {
     match crabrandr::debug_dump::run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("crabrandr: {error}");
+            // One line, whatever the X server put into its reason (R-CLI-2).
+            eprintln!("{}", cli::error_line(&anyhow::anyhow!(error)));
             ExitCode::FAILURE
         }
     }

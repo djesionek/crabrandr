@@ -105,6 +105,7 @@ Documentation and packaging (M6)
   restore. Not tried: other drivers, other window managers, a longer time of daily use.
 - **Q8:** there is no tray icon on StatusNotifier-only hosts; 0.1 does not support them
   (#203, SPEC §1). The tray works where XEmbed icons are shown.
+- The editor still shows a daemon that is alive but does not answer as running (#282).
 - With systemd before 256, a lid change is noticed only with the next display change (#179).
 - Leftovers from reviews are open as issues (#184, #213, #246, #248, #252, #254, #260, #264,
   #265).
