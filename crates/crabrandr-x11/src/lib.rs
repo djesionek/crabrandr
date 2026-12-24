@@ -2,6 +2,7 @@
 //! outputs, modes and EDID, applying a layout, and subscribing to hotplug events.
 
 mod backend;
+mod display;
 pub mod dump;
 pub mod events;
 pub mod exec;
@@ -13,6 +14,7 @@ mod subscription;
 pub mod translate;
 
 pub use backend::{X11Backend, X11ConnectError};
+pub use display::connect;
 
 #[cfg(test)]
 mod tests {

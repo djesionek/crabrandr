@@ -410,3 +410,20 @@ fn a_second_signal_ends_the_wait_for_an_apply_that_hangs() {
         again.elapsed()
     );
 }
+
+#[test]
+fn a_socket_path_as_the_display_is_refused_by_name() {
+    // Nothing is below /dev/null: no display can be opened for this path, even by a daemon
+    // that does not refuse it (R-X11-6).
+    let display = "/dev/null/no-x-server:0";
+    assert!(!Path::new(display).exists());
+    let tmp = TempDir::new();
+    let mut command = daemon_command(&home_in(&tmp.0), Some(&tmp.0));
+    command.env("DISPLAY", display);
+    let daemon = Process::start(command);
+    let line = daemon.wait_for_log("cannot reach the display");
+    assert!(
+        line.contains(&format!("{display:?} is a socket path")),
+        "{line}"
+    );
+}
