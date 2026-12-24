@@ -96,8 +96,8 @@ Documentation and packaging (M6)
 ### Known open
 
 - **Hardware acceptance is not complete:** #66 (M6-03: performance checks and a week of normal
-  use) is open; #25 (M1), #40 (M2), #52 (M3), #57 (M4) and #63 (M5) are done. Keep a way back,
-  for example a known-good `xrandr` command, when you try 0.1 on a real machine.
+  use) is open. Keep a way back, for example a known-good `xrandr` command, when you try 0.1
+  on a real machine.
 - Tried on one laptop with docks, under i3 with the `modesetting` driver: `save` and `apply`,
   ARandR import and export, automatic profiles, undock and re-dock, the lid closed while
   docked, pause and resume, the chooser, the editor's per-output settings, a dock that had

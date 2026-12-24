@@ -1,5 +1,5 @@
 //! Backend parsing against dumps of four synthetic setups (R-Q-4). The dumps are built
-//! by hand: no real machine's EDID is committed (issue #91 tracks real captures).
+//! by hand: no real machine's EDID is committed.
 
 use crabrandr_core::model::{Connection, Output, Rotation};
 use crabrandr_x11::dump;
