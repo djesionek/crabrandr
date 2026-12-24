@@ -22,13 +22,16 @@
 //!
 //! It needs `Xvfb`, refuses to run with `DISPLAY` or `WAYLAND_DISPLAY` set, and gives
 //! every process an empty environment with home, XDG directories and D-Bus addresses in a
-//! private directory. Xvfb accepts RandR changes but ignores them: its one output's layout
-//! never changes, so no take-back can be seen on its screen. The trial there puts on
-//! screen the layout already shown; the test then changes the layout from before in the
-//! trial's record (the output made primary), so that once the editor is killed the helper
-//! finds neither layout of the record shown and must apply the layout from before again
-//! on the real server. It asserts that the helper said it did, and that the record is
-//! gone.
+//! private directory. Xvfb accepts RandR changes of mode and position but ignores them;
+//! the primary output it does keep. The trial there puts on screen the layout already
+//! shown; the test then changes the layout from before in the trial's record (the output
+//! made primary), so that once the editor is killed the helper finds neither layout of the
+//! record shown and must apply the layout from before again on the real server. It asserts
+//! that the helper said it did, that the record is gone, and that the output is primary.
+//!
+//! Xvfb runs with `-noreset`: by default it resets when its last client disconnects, which
+//! happens between the steps here. A reset drops connections made meanwhile and forgets
+//! the primary output.
 
 use std::{
     fs,
@@ -667,6 +670,8 @@ fn start_xvfb(dir: &Path) -> Xvfb {
             "1280x720x24",
             "-nolisten",
             "tcp",
+            // A reset would fail whoever connects meanwhile, and undo the take-back.
+            "-noreset",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -713,8 +718,9 @@ fn under_xvfb_a_trial_of_an_editor_killed_outright_is_settled_by_its_helper() {
         .arg(&scene.dir);
     scene.start(editor, "started");
     assert!(scene.record_left(), "the trial is on");
-    // Xvfb cannot show another layout: the record says the one before differed, so that
-    // the layout shown is neither and the helper has to apply the one before again.
+    // Xvfb cannot show another mode or position: the record says the one before differed
+    // in the primary output, so that the layout shown is neither and the helper has to
+    // apply the one before again.
     let journal = ApplyJournal::new(scene.dir.join("state"));
     let mut record = journal.read().unwrap().expect("the trial's record");
     for config in record.previous.outputs.values_mut() {
@@ -749,6 +755,12 @@ fn under_xvfb_a_trial_of_an_editor_killed_outright_is_settled_by_its_helper() {
         ),
         "{said}"
     );
-    // Xvfb ignored the apply: its screen is as it was, and lit.
-    assert_eq!(screen(), before);
+    // The layout of the record is on the server: the output primary, and still lit.
+    let mut taken_back = before;
+    for output in &mut taken_back {
+        if let OutputConfig::Enabled(settings) = &mut output.current {
+            settings.primary = !settings.primary;
+        }
+    }
+    assert_eq!(screen(), taken_back);
 }
