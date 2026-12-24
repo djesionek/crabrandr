@@ -24,9 +24,11 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use crabrandr_core::backend::{ApplyError, BackendError, DisplayBackend, EventReceiver};
-use crabrandr_core::model::{Capabilities, ConnectorName, Output, ResolvedLayout};
+use crabrandr_core::identity::parse_edid;
+use crabrandr_core::model::{Capabilities, ConnectorName, Edid, Output, ResolvedLayout};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::{Connection as _, RequestConnection as _};
+use x11rb::cookie::Cookie;
 use x11rb::errors::{ConnectError, ConnectionError, ReplyError};
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::render;
@@ -309,6 +311,23 @@ impl X11Backend {
         })
     }
 
+    /// Asks for the `EDID` property of `output`.
+    fn request_edid(
+        &self,
+        output: randr::Output,
+        edid_atom: xproto::Atom,
+    ) -> Result<Cookie<'_, RustConnection, randr::GetOutputPropertyReply>, ConnectionError> {
+        self.connection.randr_get_output_property(
+            output,
+            edid_atom,
+            xproto::AtomEnum::ANY,
+            0,
+            EDID_LENGTH,
+            false,
+            false,
+        )
+    }
+
     /// One pass: the screen resources, everything they list, and the screen resources once
     /// more to see that nothing changed in between. Within a step the requests are
     /// pipelined.
@@ -330,17 +349,7 @@ impl X11Backend {
             .map(|&output| {
                 let info = conn.randr_get_output_info(output, timestamp)?;
                 let edid = (edid_atom != u32::from(xproto::AtomEnum::NONE))
-                    .then(|| {
-                        conn.randr_get_output_property(
-                            output,
-                            edid_atom,
-                            xproto::AtomEnum::ANY,
-                            0,
-                            EDID_LENGTH,
-                            false,
-                            false,
-                        )
-                    })
+                    .then(|| self.request_edid(output, edid_atom))
                     .transpose()?;
                 Ok((output, info, edid))
             })
@@ -359,10 +368,11 @@ impl X11Backend {
             .collect::<Result<Vec<_>, ConnectionError>>()
             .map_err(lost)?;
         // The server answers in order, so this reply comes after every one above.
-        let resources_after = conn
+        let mut resources_after = conn
             .randr_get_screen_resources_current(self.root)
             .map_err(lost)?;
 
+        let mut reread = false;
         let mut outputs = Vec::with_capacity(output_cookies.len());
         for (id, info, edid) in output_cookies {
             let info = match info.reply() {
@@ -372,10 +382,19 @@ impl X11Backend {
             if let Some(read) = stale(info.status) {
                 return Ok(read);
             }
-            let edid = match edid.map(|cookie| cookie.reply()).transpose() {
+            let mut edid = match edid.map(|cookie| cookie.reply()).transpose() {
                 Ok(edid) => edid,
                 Err(error) => return changed_or_failed(error),
             };
+            // A bad checksum can be a transfer error, so read once more (R-PROF-1). What
+            // the second read gives counts, bad checksum or not.
+            if edid.as_ref().is_some_and(bad_checksum) {
+                reread = true;
+                edid = match self.request_edid(id, edid_atom).map_err(lost)?.reply() {
+                    Ok(edid) => Some(edid),
+                    Err(error) => return changed_or_failed(error),
+                };
+            }
             outputs.push(OutputInfo {
                 id,
                 name: info.name,
@@ -435,6 +454,12 @@ impl X11Backend {
             });
         }
 
+        // The check for a change has to come after everything it covers.
+        if reread {
+            resources_after = conn
+                .randr_get_screen_resources_current(self.root)
+                .map_err(lost)?;
+        }
         let resources_after = resources_after.reply().map_err(failed)?;
         let modes = mode_infos(&resources);
         if resources_after.config_timestamp != resources.config_timestamp
@@ -744,6 +769,12 @@ fn read_outputs(
     }
 }
 
+/// Whether the property holds an EDID that is readable but has a bad base-block checksum.
+fn bad_checksum(property: &randr::GetOutputPropertyReply) -> bool {
+    property.format == 8
+        && parse_edid(&Edid::new(property.data.clone())).is_ok_and(|info| !info.checksum_ok)
+}
+
 /// The outcome of one pass over the RandR state.
 pub(crate) enum Read {
     /// The state, and the config timestamp of the screen resources it was read from.
@@ -898,6 +929,198 @@ mod tests {
         move || {
             calls.set(calls.get() + 1);
             reads.next().expect("read once too often")
+        }
+    }
+
+    mod scripted_server {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        use std::thread::JoinHandle;
+
+        use x11rb::rust_connection::DefaultStream;
+        use x11rb::x11_utils::Serialize;
+
+        use super::*;
+
+        const RANDR: u8 = 140;
+        const INTERN_ATOM: u8 = 16;
+        const QUERY_EXTENSION: u8 = 98;
+        const RESOURCES: u8 = 25;
+        const PRIMARY: u8 = 31;
+        const OUTPUT_INFO: u8 = 9;
+        const OUTPUT_PROPERTY: u8 = 15;
+
+        /// An EDID base block with a valid header, manufacturer and checksum.
+        fn good() -> Vec<u8> {
+            let mut edid = vec![0u8; 128];
+            edid[1..7].fill(0xff);
+            edid[8..10].copy_from_slice(&[0x10, 0xac]);
+            edid[127] = edid[..127]
+                .iter()
+                .fold(0u8, |sum, byte| sum.wrapping_sub(*byte));
+            edid
+        }
+
+        /// [`good`] with one byte of the serial number flipped, `which` telling two apart.
+        fn bad(which: u8) -> Vec<u8> {
+            let mut edid = good();
+            edid[12] ^= which;
+            edid
+        }
+
+        /// A reply's bytes as the server sends them.
+        fn reply(body: impl Into<Vec<u8>>, sequence: u16) -> Vec<u8> {
+            let mut bytes = body.into();
+            bytes.resize(bytes.len().max(32).next_multiple_of(4), 0);
+            bytes[0] = 1;
+            bytes[2..4].copy_from_slice(&sequence.to_ne_bytes());
+            let length = u32::try_from((bytes.len() - 32) / 4).unwrap();
+            bytes[4..8].copy_from_slice(&length.to_ne_bytes());
+            bytes
+        }
+
+        /// Serves one client with one output and no CRTC; the `n`th read of its EDID
+        /// gives `edids[n]`, and one read more is a failure. Returns the requests.
+        fn serve(mut stream: UnixStream, edids: Vec<Vec<u8>>) -> Vec<u8> {
+            let mut setup_request = [0; 12];
+            stream.read_exact(&mut setup_request).unwrap();
+            let mut setup: Vec<u8> = xproto::Setup {
+                status: 1,
+                protocol_major_version: 11,
+                resource_id_mask: 0x001f_ffff,
+                maximum_request_length: u16::MAX,
+                roots: vec![xproto::Screen {
+                    root: 1,
+                    ..xproto::Screen::default()
+                }],
+                ..xproto::Setup::default()
+            }
+            .serialize();
+            let length = u16::try_from((setup.len() - 8) / 4).unwrap();
+            setup[6..8].copy_from_slice(&length.to_ne_bytes());
+            stream.write_all(&setup).unwrap();
+
+            let mut edids = edids.into_iter();
+            let mut requests = Vec::new();
+            let mut sequence = 0u16;
+            let mut header = [0; 4];
+            // Until the client hangs up.
+            while stream.read_exact(&mut header).is_ok() {
+                let words = u16::from_ne_bytes([header[2], header[3]]);
+                let mut rest = vec![0; usize::from(words) * 4 - 4];
+                stream.read_exact(&mut rest).unwrap();
+                sequence += 1;
+                let request = if header[0] == RANDR {
+                    header[1]
+                } else {
+                    header[0]
+                };
+                requests.push(request);
+                let body: Vec<u8> = match request {
+                    INTERN_ATOM => xproto::InternAtomReply {
+                        atom: 100,
+                        ..Default::default()
+                    }
+                    .serialize()
+                    .into(),
+                    QUERY_EXTENSION => xproto::QueryExtensionReply {
+                        present: true,
+                        major_opcode: RANDR,
+                        ..Default::default()
+                    }
+                    .serialize()
+                    .into(),
+                    RESOURCES => randr::GetScreenResourcesCurrentReply {
+                        outputs: vec![7],
+                        ..Default::default()
+                    }
+                    .serialize(),
+                    PRIMARY => randr::GetOutputPrimaryReply {
+                        output: 7,
+                        ..Default::default()
+                    }
+                    .serialize()
+                    .into(),
+                    OUTPUT_INFO => randr::GetOutputInfoReply {
+                        name: b"DP-1".to_vec(),
+                        ..Default::default()
+                    }
+                    .serialize(),
+                    OUTPUT_PROPERTY => {
+                        let data = edids.next().expect("the EDID was read once too often");
+                        randr::GetOutputPropertyReply {
+                            format: 8,
+                            type_: 19,
+                            num_items: u32::try_from(data.len()).unwrap(),
+                            data,
+                            ..Default::default()
+                        }
+                        .serialize()
+                    }
+                    other => panic!("unexpected request {other}"),
+                };
+                stream.write_all(&reply(body, sequence)).unwrap();
+            }
+            requests
+        }
+
+        fn backend(edids: Vec<Vec<u8>>) -> (X11Backend, JoinHandle<Vec<u8>>) {
+            let (client, server) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || serve(server, edids));
+            let (stream, _) = DefaultStream::from_unix_stream(client).unwrap();
+            let backend = X11Backend {
+                connection: RustConnection::connect_to_stream(stream, 0).unwrap(),
+                root: 1,
+                screen: 0,
+                display: None,
+                physical: None,
+                lost: OnceLock::new(),
+            };
+            (backend, server)
+        }
+
+        /// The EDID one pass over `edids` ends with, and the requests it made for it.
+        fn pass(edids: Vec<Vec<u8>>) -> (Vec<u8>, Vec<u8>) {
+            let (backend, server) = backend(edids);
+            let Ok(Read::Done(mut state, _)) = backend.read_state() else {
+                panic!("the pass did not finish");
+            };
+            drop(backend);
+            let mut requests = server.join().unwrap();
+            requests.retain(|request| [RESOURCES, OUTPUT_PROPERTY].contains(request));
+            (state.outputs.remove(0).edid.unwrap().data, requests)
+        }
+
+        #[test]
+        fn a_good_edid_is_read_once() {
+            let (edid, requests) = pass(vec![good()]);
+            assert_eq!(edid, good());
+            assert_eq!(requests, [RESOURCES, OUTPUT_PROPERTY, RESOURCES]);
+        }
+
+        #[test]
+        fn a_bad_checksum_is_read_once_more() {
+            let (edid, requests) = pass(vec![bad(1), good()]);
+            assert_eq!(edid, good());
+            // The check for a changed configuration comes after the second read as well.
+            assert_eq!(
+                requests,
+                [
+                    RESOURCES,
+                    OUTPUT_PROPERTY,
+                    RESOURCES,
+                    OUTPUT_PROPERTY,
+                    RESOURCES
+                ]
+            );
+        }
+
+        #[test]
+        fn a_checksum_bad_twice_counts_as_read() {
+            let (edid, requests) = pass(vec![bad(1), bad(2)]);
+            assert_eq!(edid, bad(2));
+            let reads = requests.iter().filter(|&&r| r == OUTPUT_PROPERTY).count();
+            assert_eq!(reads, 2);
         }
     }
 
