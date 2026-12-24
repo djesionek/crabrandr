@@ -1,0 +1,26 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH crabrandr-debug-dump 1  "dump " 
+.SH NAME
+crabrandr\-debug\-dump \- Write the RandR state to a JSON file, for bug reports and test fixtures
+.SH SYNOPSIS
+\fBcrabrandr debug dump\fR [\fB\-\-no\-redact\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Write the RandR state (outputs, CRTCs, modes, EDID, screen size) as JSON to a file, or to
+crabrandr\-dump.json. `\-o \-` writes to standard output. An existing file is not
+overwritten.
+.PP
+Monitor serial numbers are removed from the EDIDs unless \-\-no\-redact is given.
+An unredacted dump identifies your monitors: do not attach it to a public issue.
+A redacted dump has different EDID bytes, so the monitor identities computed from it
+differ from the ones computed on your machine.
+.SH OPTIONS
+.TP
+\fB\-\-no\-redact\fR
+Keep the monitor serial numbers in the EDIDs
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<FILE>\fR [default: crabrandr\-dump.json]
+The new file to write; `\-` writes to standard output
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)

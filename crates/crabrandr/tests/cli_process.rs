@@ -100,3 +100,68 @@ fn without_a_display_the_cli_says_why_once() {
         "{stderr}"
     );
 }
+
+/// Runs `crabrandr` with `args` in a home of its own, without a display.
+fn without_display(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_crabrandr"))
+        .args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn debug_dump_is_in_the_help() {
+    let tmp = TempDir::new();
+    for (args, named) in [(&["--help"][..], "debug"), (&["debug", "--help"], "dump")] {
+        let output = without_display(&tmp.0, args);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(named)),
+            "{stdout}"
+        );
+    }
+    // `--json` is not offered where it is not taken.
+    for args in [&["debug", "--help"][..], &["debug", "dump", "--help"]] {
+        let stdout = String::from_utf8(without_display(&tmp.0, args).stdout).unwrap();
+        assert!(!stdout.contains("--json"), "{stdout}");
+    }
+}
+
+#[test]
+fn a_debug_dump_usage_error_exits_2() {
+    let tmp = TempDir::new();
+    for args in [
+        &["debug"][..],
+        &["debug", "dump", "--bogus"],
+        &["debug", "dump", "-o"],
+        &["debug", "dump", "--json"],
+        &["debug", "--json", "dump"],
+        &["--json", "debug", "dump"],
+    ] {
+        let output = without_display(&tmp.0, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, b"", "{args:?}");
+    }
+    assert!(!tmp.0.join("crabrandr-dump.json").exists());
+}
+
+#[test]
+fn a_debug_dump_failure_is_one_line_and_reads_no_configuration() {
+    let tmp = TempDir::new();
+    let config = tmp.0.join(".config/crabrandr");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.toml"), "not toml [").unwrap();
+    let output = without_display(&tmp.0, &["debug", "dump"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("crabrandr: cannot connect to the X server")
+            && stderr.lines().count() == 1,
+        "{stderr}"
+    );
+}

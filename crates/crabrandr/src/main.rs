@@ -3,10 +3,10 @@
 use std::{io::Write, process::ExitCode};
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{CommandFactory, Parser, error::ErrorKind};
 use crabrandr::{
     chooser::{self, SystemChooser},
-    cli::{self, Cli, Command, DaemonArgs, Env},
+    cli::{self, Cli, Command, DaemonArgs, DebugCommand, DumpArgs, Env},
     daemon,
     lid::LogindLidSource,
     paths,
@@ -18,30 +18,37 @@ use crabrandr_core::{
 use crabrandr_i3::I3Wm;
 use crabrandr_x11::X11Backend;
 
-/// `crabrandr debug dump` is handled before the clap tree sees the arguments, until it
-/// joins the tree.
-fn debug_dump(args: &[String]) -> Option<ExitCode> {
-    let [debug, dump, rest @ ..] = args else {
-        return None;
-    };
-    if debug != "debug" || dump != "dump" {
-        return None;
+/// `crabrandr debug dump`. It reads no configuration: a broken one must not stop a bug report.
+fn debug_dump(json: bool, args: &DumpArgs) -> ExitCode {
+    // The one command without `--json`: a usage error like any other (exit status 2).
+    if json || args.json {
+        let mut command = Cli::command();
+        command.build();
+        command
+            .find_subcommand_mut("debug")
+            .and_then(|debug| debug.find_subcommand_mut("dump"))
+            .expect("`debug dump` is in the command tree")
+            .error(
+                ErrorKind::ArgumentConflict,
+                "`debug dump` writes a file and does not take --json",
+            )
+            .exit();
     }
-    Some(match crabrandr::debug_dump::run(rest) {
+    match crabrandr::debug_dump::run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("crabrandr: {error}");
             ExitCode::FAILURE
         }
-    })
+    }
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = debug_dump(&args) {
-        return code;
-    }
     let cli = Cli::parse();
+    if let Command::Debug(debug) = &cli.command {
+        let DebugCommand::Dump(args) = &debug.command;
+        return debug_dump(cli.json || debug.json, args);
+    }
     if let Command::Daemon(daemon_args) = &cli.command {
         return finish_daemon(run_daemon(daemon_args));
     }
