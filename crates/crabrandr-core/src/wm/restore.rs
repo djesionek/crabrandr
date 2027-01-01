@@ -28,6 +28,13 @@
 //!   that output, on the workspace step 3 left visible there. If no workspace has the focus
 //!   now, that command is left out.
 //!
+//! The first restore of a session ([`KeepFocus::Workspace`]) works with workspaces that the
+//! window manager has just made, and with a snapshot from an earlier session. In it step 3
+//! also decides for a monitor that gets a workspace and whose previously visible one is gone:
+//! if one with windows is there, it goes on showing that, or shows what was visible where it
+//! comes from. An empty workspace is not put in front of one with windows, neither by step 3
+//! nor by step 4; only the one that has the focus and keeps it stays in front.
+//!
 //! Workspaces are matched by name. Windows are matched by X11 window id, which no two live
 //! windows share and which survives an i3 restart (R-WM-4). Container ids are not used for
 //! matching, since i3 can give the container id of a closed window to a new one. A window
@@ -100,6 +107,8 @@ pub enum SkipReason {
     /// Neither the monitor's output nor any output mirroring it is active in the window
     /// manager.
     OutputNotActive,
+    /// The workspace is empty, and its monitor has one with windows to show.
+    CoversWindows,
 }
 
 /// The active output a workspace on `monitor` belongs on: the monitor's own, or that of a
@@ -139,8 +148,9 @@ pub(super) fn active_output_of<'a>(
 pub enum KeepFocus {
     /// The output that has it now.
     Output,
-    /// The workspace that has it now, also when it is moved: at the start of a session it
-    /// is what the user looks at (R-WM-8).
+    /// The workspace that has it now, also when it is moved: in the first restore of a
+    /// session it is what the user looks at (R-WM-8). That restore also puts no empty
+    /// workspace in front of one with windows.
     Workspace,
 }
 
@@ -162,8 +172,14 @@ pub fn plan_restore(
         state,
         setup,
         profile,
+        begins: keep_focus == KeepFocus::Workspace,
+        windows_on: HashMap::new(),
         plan: RestorePlan::default(),
     };
+    for window in &state.windows {
+        let count = planner.windows_on.entry(window.workspace.as_str());
+        *count.or_default() += 1;
+    }
     if switches.workspaces {
         planner.move_workspaces();
     }
@@ -204,6 +220,10 @@ struct Planner<'a> {
     state: &'a WmState,
     setup: &'a Setup,
     profile: &'a Layout,
+    /// This is the first restore of a session.
+    begins: bool,
+    /// How many windows each workspace has, as the planned moves leave them.
+    windows_on: HashMap<&'a str, usize>,
     plan: RestorePlan,
 }
 
@@ -264,17 +284,41 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// Step 2. Counts the windows on each workspace as the planned moves leave them: a move
-    /// into a workspace that has none left after earlier commands is preceded by focusing
-    /// the workspace's output, since i3 may have closed it and the move then creates it
-    /// again on the focused output.
+    fn has_windows(&self, workspace: &str) -> bool {
+        self.windows_on.get(workspace).is_some_and(|n| *n > 0)
+    }
+
+    /// In the first restore of a session, the workspace with windows that `output` shows
+    /// though the snapshot does not say so: its `visible` one is gone or empty. `None` also
+    /// when no workspace comes to `output`, which then goes on showing what it shows. If the
+    /// user looks at an empty one, the command that keeps the focus there shows it again.
+    fn instead_of(
+        &self,
+        visible: Option<&WorkspaceState>,
+        output: &ConnectorName,
+    ) -> Option<&'a WorkspaceState> {
+        let gets_one = self.plan.commands.iter().any(|command| {
+            matches!(command, WmCommand::MoveWorkspaceToOutput { output: to, .. } if to == output)
+        });
+        let has_windows = |w: &WorkspaceState| self.has_windows(&w.name);
+        if !self.begins || !gets_one || visible.is_some_and(has_windows) {
+            return None;
+        }
+        let state: &'a WmState = self.state;
+        state
+            .workspaces
+            .iter()
+            .filter(|w| has_windows(w) && self.home_of(&w.name, true) == Some(output))
+            .max_by_key(|w| (w.focused, w.visible, w.output == *output))
+    }
+
+    /// Step 2. Keeps the count of windows on each workspace: a move into a workspace that has
+    /// none left after earlier commands is preceded by focusing the workspace's output, since
+    /// i3 may have closed it and the move then creates it again on the focused output.
     fn move_windows(&mut self, workspaces_restored: bool) {
         let state: &'a WmState = self.state;
-        let mut windows_on: HashMap<&str, usize> = HashMap::new();
-        for window in &state.windows {
-            *windows_on.entry(window.workspace.as_str()).or_default() += 1;
-        }
-        for window in &self.snapshot.windows {
+        let snapshot: &'a WmSnapshot = self.snapshot;
+        for window in &snapshot.windows {
             let target = window.workspace.as_str();
             let reason = match find_window(window, state) {
                 Err(reason) => reason,
@@ -283,18 +327,17 @@ impl<'a> Planner<'a> {
                 }
                 Ok(current) if current.workspace == target => SkipReason::AlreadyInPlace,
                 Ok(current) => {
-                    let may_be_closed = windows_on.get(target).copied().unwrap_or(0) == 0
-                        && !self.plan.commands.is_empty();
+                    let may_be_closed = !self.has_windows(target) && !self.plan.commands.is_empty();
                     if may_be_closed && let Some(output) = self.home_of(target, workspaces_restored)
                     {
                         self.plan.commands.push(WmCommand::FocusOutput {
                             output: output.clone(),
                         });
                     }
-                    if let Some(count) = windows_on.get_mut(current.workspace.as_str()) {
+                    if let Some(count) = self.windows_on.get_mut(current.workspace.as_str()) {
                         *count -= 1;
                     }
-                    *windows_on.entry(target).or_default() += 1;
+                    *self.windows_on.entry(target).or_default() += 1;
                     self.plan.commands.push(WmCommand::MoveWindowToWorkspace {
                         window: current.id.container,
                         workspace: window.workspace.clone(),
@@ -313,6 +356,7 @@ impl<'a> Planner<'a> {
     /// was planned before, because any earlier command may have changed what is visible.
     fn show_workspaces(&mut self) {
         let nothing_planned = self.plan.commands.is_empty();
+        let instead = self.shown_instead();
         for workspace in self.snapshot.workspaces.iter().filter(|w| w.visible) {
             let reason = match self.locate(workspace) {
                 Ok((current, output))
@@ -320,13 +364,11 @@ impl<'a> Planner<'a> {
                 {
                     SkipReason::AlreadyInPlace
                 }
+                Ok((_, output)) if instead.iter().any(|(on, _)| *on == output) => {
+                    SkipReason::CoversWindows
+                }
                 Ok((_, output)) => {
-                    self.plan.commands.push(WmCommand::FocusOutput {
-                        output: output.clone(),
-                    });
-                    self.plan.commands.push(WmCommand::FocusWorkspace {
-                        workspace: workspace.name.clone(),
-                    });
+                    self.show(output, &workspace.name);
                     continue;
                 }
                 Err(reason) => reason,
@@ -336,6 +378,40 @@ impl<'a> Planner<'a> {
                 reason,
             });
         }
+        for (output, workspace) in instead {
+            self.show(output, &workspace.name);
+        }
+    }
+
+    fn show(&mut self, output: &ConnectorName, workspace: &str) {
+        self.plan.commands.extend([
+            WmCommand::FocusOutput {
+                output: output.clone(),
+            },
+            WmCommand::FocusWorkspace {
+                workspace: workspace.to_owned(),
+            },
+        ]);
+    }
+
+    /// The outputs that show another workspace than the snapshot says, and which
+    /// ([`instead_of`](Self::instead_of)).
+    fn shown_instead(&self) -> Vec<(&'a ConnectorName, &'a WorkspaceState)> {
+        let outputs: &'a [WmOutput] = self.outputs;
+        outputs
+            .iter()
+            .filter_map(|output| {
+                let visible = self
+                    .snapshot
+                    .workspaces
+                    .iter()
+                    .filter(|w| w.visible)
+                    .filter_map(|w| self.locate(w).ok())
+                    .find(|(_, on)| **on == output.name)
+                    .map(|(current, _)| current);
+                Some((&output.name, self.instead_of(visible, &output.name)?))
+            })
+            .collect()
     }
 
     /// Step 4. Returns whether a focus command was planned. Nothing is reported when the
@@ -351,6 +427,11 @@ impl<'a> Planner<'a> {
         let reason = match self.locate(workspace) {
             Ok((current, _)) if self.plan.commands.is_empty() && current.focused => {
                 SkipReason::AlreadyInPlace
+            }
+            Ok((current, output))
+                if workspaces_restored && self.instead_of(Some(current), output).is_some() =>
+            {
+                SkipReason::CoversWindows
             }
             Ok(_) => {
                 if !self.plan.commands.is_empty()
@@ -1131,5 +1212,109 @@ mod tests {
             [focus_out("DP-1"), focus_ws("3")]
         );
         assert_eq!(end(KeepFocus::Output)[1], focus_out("eDP-1"));
+    }
+
+    /// The plan of the first restore of a session, with `1` and `2` shown on the panel and the
+    /// external monitor in the snapshot and `3` and `4` hidden behind them.
+    fn first_plan(state: &WmState, keep_focus: KeepFocus) -> RestorePlan {
+        let snapshot = WmSnapshot {
+            workspaces: vec![
+                snap_ws("1", MonitorId::Internal, true, false),
+                snap_ws("2", external(), true, true),
+                snap_ws("3", MonitorId::Internal, false, false),
+                snap_ws("4", external(), false, false),
+            ],
+            ..WmSnapshot::default()
+        };
+        let outputs = [output("eDP-1", true), output("DP-1", true)];
+        plan_restore(
+            &snapshot,
+            &outputs,
+            state,
+            &docked(),
+            &docked_profile(),
+            &ALL_ON,
+            keep_focus,
+        )
+    }
+
+    /// The workspace each output is told to show last.
+    fn shown_last(plan: &RestorePlan) -> HashMap<String, String> {
+        let mut shown = HashMap::new();
+        for pair in plan.commands.windows(2) {
+            if let [
+                WmCommand::FocusOutput { output },
+                WmCommand::FocusWorkspace { workspace },
+            ] = pair
+            {
+                shown.insert(output.as_str().to_owned(), workspace.clone());
+            }
+        }
+        shown
+    }
+
+    /// i3 made `2` for the panel, where nobody used it. The user opened `4`, which belongs on
+    /// the same monitor.
+    #[test]
+    fn a_first_restore_puts_no_empty_workspace_in_front_of_windows() {
+        let state = WmState {
+            workspaces: vec![
+                ws("3", "DP-1", true, true),
+                ws("4", "DP-1", false, false),
+                ws("2", "eDP-1", true, false),
+            ],
+            windows: vec![window(id(1, 1), "3"), window(id(2, 2), "4")],
+        };
+        let plan = first_plan(&state, KeepFocus::Workspace);
+        let expected = [("eDP-1", "3"), ("DP-1", "4")];
+        let expected = expected.map(|(o, w)| (o.to_owned(), w.to_owned())).into();
+        assert_eq!(shown_last(&plan), expected, "{plan:?}");
+        for skipped in [
+            skip_show("2", SkipReason::CoversWindows),
+            skip_focus("2", SkipReason::CoversWindows),
+        ] {
+            assert!(plan.skipped.contains(&skipped), "{skipped:?} in {plan:?}");
+        }
+        // Any other restore goes by the snapshot.
+        let plan = first_plan(&state, KeepFocus::Output);
+        assert_eq!(shown_last(&plan)["DP-1"], "2", "{plan:?}");
+    }
+
+    /// The same when the snapshot does not say what the monitor shows: it goes on showing
+    /// `4`, and not `2`, which is moved there last.
+    #[test]
+    fn a_first_restore_leaves_a_monitor_its_windows_when_what_it_showed_is_gone() {
+        let state = WmState {
+            workspaces: vec![
+                ws("1", "eDP-1", true, true),
+                ws("3", "DP-1", true, false),
+                ws("2", "eDP-1", false, false),
+            ],
+            windows: vec![window(id(1, 1), "3"), window(id(2, 2), "1")],
+        };
+        let mut snapshot = WmSnapshot {
+            workspaces: vec![
+                snap_ws("3", external(), false, false),
+                snap_ws("2", external(), false, false),
+            ],
+            ..WmSnapshot::default()
+        };
+        let plan = |snapshot: &WmSnapshot| {
+            plan_restore(
+                snapshot,
+                &[output("eDP-1", true), output("DP-1", true)],
+                &state,
+                &docked(),
+                &docked_profile(),
+                &ALL_ON,
+                KeepFocus::Workspace,
+            )
+        };
+        let expected = [("eDP-1", "1"), ("DP-1", "3")];
+        let expected = expected.map(|(o, w)| (o.to_owned(), w.to_owned())).into();
+        assert_eq!(shown_last(&plan(&snapshot)), expected);
+        // Nothing comes to a monitor: it is left alone.
+        snapshot.workspaces.pop();
+        assert_eq!(plan(&snapshot).commands, []);
     }
 }

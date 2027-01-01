@@ -75,6 +75,8 @@ use x11rb::{
 
 const HANG_GUARD: Duration = Duration::from_secs(30);
 const PROFILE: &str = "desk";
+/// The profile of [`TwoMonitors`] with [`LEFT`] alone.
+const UNDOCKED: &str = "alone";
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Workspaces with their windows' X11 ids, and which one is visible and focused.
@@ -833,30 +835,9 @@ impl TwoMonitors {
             "xrandr",
             &["--setmonitor", RIGHT, "640/200x720/200+640+0", "none"],
         );
-        let mode = Mode {
-            width: 640,
-            height: 720,
-            refresh: RefreshRate::from_millihertz(60_000),
-            interlaced: false,
-        };
-        let output = |name: &str, x: i32| Output {
-            connector: ConnectorName::new(name),
-            connection: Connection::Connected,
-            modes: vec![mode],
-            preferred_mode: Some(mode),
-            current: OutputConfig::Enabled(OutputSettings {
-                mode: mode.into(),
-                position: Position { x, y: 0 },
-                rotation: Default::default(),
-                reflection: Default::default(),
-                scale: Default::default(),
-                primary: x == 0,
-            }),
-            edid: None,
-        };
-        let display = FakeDisplay::new([output(LEFT, 0), output(RIGHT, 640)]);
+        let display = FakeDisplay::new([Self::output(LEFT, 0), Self::output(RIGHT, 640)]);
         let monitors = [LEFT, RIGHT].map(|name| {
-            let monitor = identify(&ConnectorName::new(name), None, Some(&mode), false);
+            let monitor = identify(&ConnectorName::new(name), None, Some(&Self::mode()), false);
             (name.to_owned(), monitor.id)
         });
         let mut two = Self {
@@ -869,8 +850,97 @@ impl TwoMonitors {
         two
     }
 
+    fn mode() -> Mode {
+        Mode {
+            width: 640,
+            height: 720,
+            refresh: RefreshRate::from_millihertz(60_000),
+            interlaced: false,
+        }
+    }
+
+    /// A lit output of the fake display.
+    fn output(name: &str, x: i32) -> Output {
+        Output {
+            connector: ConnectorName::new(name),
+            connection: Connection::Connected,
+            modes: vec![Self::mode()],
+            preferred_mode: Some(Self::mode()),
+            current: OutputConfig::Enabled(OutputSettings {
+                mode: Self::mode().into(),
+                position: Position { x, y: 0 },
+                rotation: Default::default(),
+                reflection: Default::default(),
+                scale: Default::default(),
+                primary: x == 0,
+            }),
+            edid: None,
+        }
+    }
+
+    /// Takes [`RIGHT`] away, from i3 and from the display.
+    fn undock(&mut self) {
+        self.display.remove(&ConnectorName::new(RIGHT));
+        self.session.run("xrandr", &["--delmonitor", RIGHT]);
+        self.session.wait_for_outputs(LEFT);
+    }
+
+    /// Adds [`RIGHT`] again.
+    fn dock(&mut self) {
+        self.session.run(
+            "xrandr",
+            &["--setmonitor", RIGHT, "640/200x720/200+640+0", "none"],
+        );
+        let both = BTreeSet::from([LEFT.to_owned(), RIGHT.to_owned()]);
+        wait_for("i3 to have both outputs", &both, || {
+            self.session.active_outputs()
+        });
+        self.display.connect(Self::output(RIGHT, 640));
+    }
+
+    /// Saves what the display shows as the profile `name`.
+    fn save(&self, name: &str) {
+        let tmp = &self.session.tmp.0;
+        let engine = Engine::new(
+            tmp.join("config/crabrandr"),
+            tmp.join("scratch"),
+            Settings::default(),
+            Box::new(SystemClock),
+        );
+        let outputs = self.display.backend().query().unwrap();
+        let lid = Some(LidReading::Lid(LidState::Open));
+        engine.save_current(&outputs, lid, Some(name)).unwrap();
+    }
+
+    /// Starts the daemon with a profile for both monitors and one for [`LEFT`] alone.
+    fn start_daemon_with_both_profiles(&mut self) {
+        self.save(PROFILE);
+        self.display.remove(&ConnectorName::new(RIGHT));
+        self.save(UNDOCKED);
+        self.display.connect(Self::output(RIGHT, 640));
+        self.start_daemon();
+    }
+
+    /// Ends i3, takes [`RIGHT`] away and starts a new i3 on [`LEFT`] alone.
+    fn new_i3_undocked(&mut self) {
+        self.end_i3();
+        self.display.remove(&ConnectorName::new(RIGHT));
+        self.session.run("xrandr", &["--delmonitor", RIGHT]);
+        self.begin_i3();
+        self.session.wait_for_outputs(LEFT);
+    }
+
     /// Ends i3 and starts a new one, as a logout or a reboot does, and waits for both outputs.
     fn new_i3(&mut self) {
+        self.end_i3();
+        self.begin_i3();
+        let both = BTreeSet::from([LEFT.to_owned(), RIGHT.to_owned()]);
+        wait_for("i3 to have both outputs", &both, || {
+            self.session.active_outputs()
+        });
+    }
+
+    fn end_i3(&mut self) {
         let _ = self.session.i3.run_command("exit");
         let _ = self.session.i3_process.child.wait();
         for window in self.session.windows.drain(..) {
@@ -878,12 +948,11 @@ impl TwoMonitors {
         }
         // Answered once they are gone.
         self.session.x.get_input_focus().unwrap().reply().unwrap();
+    }
+
+    fn begin_i3(&mut self) {
         self.session.i3_process = start_i3(&self.session.tmp.0, &self.session.display);
         self.session.i3 = Client::connect_to(self.session.tmp.0.join("i3.sock")).unwrap();
-        let both = BTreeSet::from([LEFT.to_owned(), RIGHT.to_owned()]);
-        wait_for("i3 to have both outputs", &both, || {
-            self.session.active_outputs()
-        });
     }
 
     fn start_daemon(&mut self) {
@@ -1011,11 +1080,20 @@ impl TwoMonitors {
     /// Waits until the daemon has recorded what i3 shows, with `names` among it, and gives
     /// that. A workspace that is to be moved is recorded only once it is in its place.
     fn recorded(&mut self, names: &[&str]) -> BTreeMap<String, (String, bool, bool)> {
+        self.recorded_for(PROFILE, names)
+    }
+
+    /// [`recorded`](Self::recorded) for `profile`.
+    fn recorded_for(
+        &mut self,
+        profile: &str,
+        names: &[&str],
+    ) -> BTreeMap<String, (String, bool, bool)> {
         let store = SnapshotStore::new(self.session.tmp.0.join("state/crabrandr"));
         let deadline = Instant::now() + HANG_GUARD;
         loop {
             let places = self.places();
-            let stored = store.load(PROFILE).unwrap();
+            let stored = store.load(profile).unwrap();
             let workspaces = stored.map(|s| s.snapshot.workspaces).unwrap_or_default();
             let same = workspaces.len() == places.len()
                 && workspaces.iter().all(|w| {
@@ -1296,4 +1374,118 @@ fn moves_i3_makes_when_an_output_changes_are_not_the_users() {
     two.i3("workspace 7");
     two.i3(&format!("move workspace to output {LEFT}"));
     assert!(arranged(), "the old configuration counts after a reload");
+}
+
+/// #293: a session that starts undocked, with workspaces opened there. The first dock puts
+/// each on its docked monitor, also one that the docked snapshot no longer lists; a later one
+/// is the ordinary restore.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn the_first_dock_of_a_session_puts_workspaces_opened_undocked_on_their_monitors() {
+    let mut two = TwoMonitors::start("");
+    two.start_daemon_with_both_profiles();
+    two.recorded(&["1"]);
+    let windows = two.arrange();
+    // The snapshot lists `5` and `6` at the logout and remembers the others.
+    two.close(&windows[..4], &["5", "6"]);
+
+    two.new_i3_undocked();
+    for n in 1..=6 {
+        two.session.open_window(&n.to_string());
+    }
+    let all = ["1", "2", "3", "4", "5", "6"];
+    let places = two.recorded_for(UNDOCKED, &all);
+    assert!(places.values().all(|(output, ..)| output == LEFT));
+
+    two.dock();
+    let on = |places: &BTreeMap<String, (String, bool, bool)>| -> BTreeMap<String, String> {
+        let places = places.iter();
+        places
+            .map(|(n, (output, ..))| (n.clone(), output.clone()))
+            .collect()
+    };
+    let homes: BTreeMap<String, String> = (1..=6)
+        .map(|n| (n.to_string(), TwoMonitors::home(n).to_owned()))
+        .collect();
+    thread::sleep(DEBOUNCE * 10);
+    assert_eq!(on(&two.recorded(&all)), homes, "the first dock");
+
+    // By hand, while docked: that is where it is from now on.
+    two.i3("workspace 3");
+    two.i3(&format!("move workspace to output {LEFT}"));
+    let docked = two.recorded(&all);
+    assert_eq!(docked["3"].0, LEFT);
+    for _ in 0..2 {
+        two.undock();
+        let places = two.recorded_for(UNDOCKED, &all);
+        assert!(places.values().all(|(output, ..)| output == LEFT));
+        two.dock();
+        wait_for("the restore", &docked, || two.places());
+        assert_eq!(two.settled(), docked, "a later dock");
+    }
+    two.daemon = None;
+    two.start_daemon();
+    thread::sleep(DEBOUNCE * 5);
+    assert_eq!(two.settled(), docked, "moved by a restart of the daemon");
+}
+
+/// #293: `2`, which i3 makes at the start, closes before anyone used it. Opened on the other
+/// monitor after that, it goes to its place like any other. Once used it stays.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn a_workspace_i3_made_and_nobody_used_keeps_its_placement() {
+    let mut two = TwoMonitors::start("");
+    two.start_daemon();
+    two.recorded(&["1"]);
+    two.arrange();
+    two.new_i3();
+    let expected = BTreeMap::from([
+        ("1".to_owned(), (RIGHT.to_owned(), true, true)),
+        ("2".to_owned(), (LEFT.to_owned(), true, false)),
+    ]);
+    wait_for("the first restore", &expected, || two.places());
+    two.recorded(&["1", "2"]);
+    // `4` is put in front of `2`, which i3 then closes.
+    two.session.open_window("4");
+    let places = two.recorded(&["4"]);
+    assert_eq!(places["4"].0, LEFT, "{places:?}");
+    assert!(!places.contains_key("2"), "{places:?}");
+
+    two.i3(&format!("focus output {RIGHT}"));
+    let window = two.session.open_window("2");
+    let places = two.recorded(&["2"]);
+    assert_eq!(places["2"], (LEFT.to_owned(), true, true), "{places:?}");
+
+    two.i3("workspace 4");
+    two.close(&[window], &["1", "4"]);
+    two.i3(&format!("focus output {RIGHT}"));
+    two.session.open_window("2");
+    let places = two.recorded(&["2"]);
+    assert_eq!(places["2"].0, RIGHT, "{places:?}");
+}
+
+/// #293: the first restore moves `2`, which i3 made, to the monitor that has the window of
+/// `4`, and what this monitor showed last is not there any more. It shows `4`.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn a_first_restore_leaves_no_empty_workspace_in_front_of_windows() {
+    let mut two = TwoMonitors::start("");
+    two.start_daemon();
+    two.recorded(&["1"]);
+    two.arrange();
+    two.daemon = None;
+    two.new_i3();
+    two.session.open_window("4");
+    two.session.open_window("3");
+    let places = two.places();
+    assert_eq!(places["2"], (RIGHT.to_owned(), true, false), "{places:?}");
+    assert_eq!(places["3"], (LEFT.to_owned(), true, true), "{places:?}");
+    two.start_daemon();
+    wait_for("the first restore", &RIGHT.to_owned(), || {
+        two.places()["3"].0.clone()
+    });
+    two.settled();
+    let places = two.recorded(&["3", "4"]);
+    assert_eq!(places["3"], (RIGHT.to_owned(), true, true), "{places:?}");
+    assert_eq!(places["4"], (LEFT.to_owned(), true, false), "{places:?}");
 }

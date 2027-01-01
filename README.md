@@ -239,6 +239,9 @@ remembers the last monitor of each workspace by name. The first time you open a 
 i3 session, it is shown on that monitor, with the focus. After that it is yours to move. A
 `workspace … output …` line in your i3 config wins over what is remembered.
 
+This counts for each profile. If you log in undocked, open your workspaces and then dock, each
+goes to the monitor it has in the docked profile.
+
 This is on by default. Each part can be switched off in `config.toml`:
 
 ```toml

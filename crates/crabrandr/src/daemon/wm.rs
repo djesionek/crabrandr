@@ -55,12 +55,14 @@
 //!
 //! # A workspace that is new in the session
 //!
-//! A workspace that appears for the first time in a session of the window manager is put on
-//! the monitor the profile's snapshot remembers for it (R-WM-8, [`plan_places`]). That is part
-//! of recording: a state that may be recorded is looked through for such workspaces first, and
-//! recorded once they are in place. Which workspaces the session has had is kept by
-//! [`Sightings`]. Those that appear while nothing may be moved (paused, no active profile),
-//! or that the daemon finds in a running session, count as seen.
+//! A workspace that is there for the first time in a session of the window manager while a
+//! profile is on screen is put on the monitor that the profile's snapshot remembers for it
+//! (R-WM-8, [`plan_places`]). That is part of recording: a state that may be recorded is looked
+//! through for such workspaces first, and recorded once they are in place. So the first
+//! recording after another profile came on screen also places what was opened before. Which
+//! workspaces the session has had with which profile is kept by [`Sightings`]. Those that are
+//! there while the daemon is paused or a trial runs, or that the daemon finds in a running
+//! session, count as seen for the profile on screen.
 //!
 //! # Without a window manager
 //!
@@ -253,6 +255,8 @@ pub struct WmLoop {
     /// How often a workspace was moved or renamed, and not by this task, since the last look
     /// for new ones.
     arranged: u32,
+    /// How many of these were known at the last step, whose profile may have been another.
+    arranged_then: u32,
     /// The same before the connection was lost: it counts if the session goes on.
     arranged_before: bool,
     /// When the window manager last announced a restart.
@@ -287,6 +291,7 @@ impl WmLoop {
             sightings: Sightings::new(config.session_file),
             recorded: false,
             arranged: 0,
+            arranged_then: 0,
             arranged_before: false,
             restarting: None,
             dirty: false,
@@ -329,11 +334,9 @@ impl WmLoop {
             return None;
         }
         let Some(profile) = self.applies.active_profile().await else {
-            if self.session.is_some() && self.dirty {
-                self.sightings.adopt_next();
-            }
-            return None;
+            return self.without_profile().await;
         };
+        self.shows(Some(&profile.name));
         if self.session.is_none() {
             if let Some(at) = self.retry_at.filter(|at| *at > Instant::now()) {
                 return Some(at);
@@ -369,6 +372,9 @@ impl WmLoop {
                     self.held = Some(shown);
                 }
                 return None;
+            }
+            if let Some(last) = &self.restored {
+                self.sightings.take_over(&last.name);
             }
             if tracking {
                 self.restored = Some(Restored::of(&profile, shown.1, self.restored.as_ref()));
@@ -648,8 +654,8 @@ impl WmLoop {
         } else {
             // Hands off. What is on screen may be what the window manager made of the
             // change, not what the user arranged: it is not recorded either.
-            self.sightings.adopt_next();
             self.sightings.restored();
+            let next = self.leave_alone().await;
             if !std::mem::replace(&mut self.hold_logged, true) {
                 tracing::info!(
                     profile = %profile.name,
@@ -658,7 +664,7 @@ impl WmLoop {
                      seen while not paused does"
                 );
             }
-            return None;
+            return next;
         };
         let resumed = self.link.tracker().finish_restore(ticket, &executed);
         if resumed {
@@ -763,24 +769,36 @@ impl WmLoop {
         };
         self.meet(process, age);
         let mut stored = self.load(&profile.name)?;
+        let before = self.sightings.without_unused(&state, &stored.snapshot);
         let update = self.link.tracker().update(
             ticket,
-            &stored.snapshot,
+            &before,
             &outputs,
             &state,
             &profile.setup,
             &profile.layout,
         );
-        if !matches!(update, SnapshotUpdate::Ignored(_))
-            && self
+        if !matches!(update, SnapshotUpdate::Ignored(_)) {
+            self.sightings.look(&state, &stored.snapshot);
+            if self
                 .place_new(profile, ticket, &stored.snapshot, &outputs, &state)
                 .await
-        {
-            // Recorded once it is in place.
-            self.dirty = true;
-            return Some(Instant::now());
+            {
+                // Recorded once it is in place.
+                self.dirty = true;
+                return Some(Instant::now());
+            }
+            self.sightings.forget_unused(&state);
+            self.recorded = true;
+        } else {
+            self.sightings.missed();
         }
-        self.recorded |= !matches!(update, SnapshotUpdate::Ignored(_));
+        let update = match update {
+            SnapshotUpdate::Unchanged if before != stored.snapshot => {
+                SnapshotUpdate::Updated(before)
+            }
+            update => update,
+        };
         match update {
             SnapshotUpdate::Updated(snapshot) => {
                 self.process = process;
@@ -802,6 +820,48 @@ impl WmLoop {
 }
 
 impl WmLoop {
+    /// Takes note of the profile on screen, `None` if no profile matches. What the user moved
+    /// before the last step was moved with the profile that was on screen then.
+    fn shows(&mut self, profile: Option<&str>) {
+        if self.sightings.show(profile) {
+            self.arranged = self.arranged.saturating_sub(self.arranged_then);
+        }
+        self.arranged_then = self.arranged;
+    }
+
+    /// There is no active profile. Either none matches what is on screen, or that cannot be
+    /// told or is a trial: then the last one may come back, and what is there stays.
+    async fn without_profile(&mut self) -> Next {
+        if self.applies.trial_running() || self.applies.setup_on_screen().await.is_none() {
+            if self.session.is_some() && self.dirty {
+                return self.leave_alone().await;
+            }
+        } else if self.link.has_looked() {
+            self.shows(None);
+        }
+        None
+    }
+
+    /// The workspaces that are there now are not new for the profile on screen, though they
+    /// may not be moved or recorded.
+    async fn leave_alone(&mut self) -> Next {
+        // In case they cannot be read.
+        self.sightings.adopt_next();
+        let read = self.link.tracker().begin_read();
+        let dirty = std::mem::take(&mut self.dirty);
+        let Some(state) = self.ask(|wm| wm.state()).await else {
+            self.dirty |= dirty;
+            return self.retry_at;
+        };
+        self.sightings
+            .saw(state.workspaces.iter().map(|w| w.name.as_str()));
+        self.arranged_then = self.arranged;
+        // What came in meanwhile wakes nobody any more.
+        let more = self.dirty || self.overtaken(read);
+        self.dirty |= dirty;
+        more.then(Instant::now)
+    }
+
     /// Takes note of the window manager process that answered.
     fn meet(&mut self, process: Option<WmProcess>, age: Option<Duration>) {
         let goes_on = self.sightings.meet(process, age);
@@ -893,6 +953,7 @@ impl WmLoop {
             self.sightings
                 .saw(state.workspaces.iter().map(|w| w.name.as_str()));
             self.arranged = 0;
+            self.arranged_then = 0;
             return false;
         }
         tracing::info!(

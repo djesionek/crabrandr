@@ -1,5 +1,5 @@
-//! Where a workspace goes that appears for the first time in a session of the window
-//! manager (R-WM-8).
+//! Where a workspace goes that is there for the first time in a session of the window manager
+//! with the active profile on screen (R-WM-8).
 //!
 //! The window manager creates a workspace on the focused output. [`plan_places`] moves one
 //! that is new in the session to the monitor the active profile's snapshot has it on,
@@ -32,7 +32,8 @@ pub struct Placement {
 
 /// What is known about the workspaces next to what the window manager shows.
 pub struct Session<'a> {
-    /// The workspaces that are not new: they were there before in this session.
+    /// The workspaces that are not new: they were there before in this session, with this
+    /// profile on screen.
     pub seen: &'a BTreeSet<String>,
     /// [`WmIntegration::assigned_workspaces`](super::WmIntegration::assigned_workspaces).
     /// Where the configuration puts a workspace wins.

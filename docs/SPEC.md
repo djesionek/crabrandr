@@ -528,6 +528,12 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   group of mirrored monitors i3 keeps one active, and a snapshot names whichever monitor
   it kept: a workspace on a mirrored monitor goes to the monitor of that group that i3
   keeps active now.
+  The first restore of a profile in an i3 session also follows R-WM-8 in what a monitor shows:
+  an empty workspace, such as one i3 made, does not end up in front of one with windows. Where a
+  workspace is moved to a monitor whose previously visible one is gone or empty, the monitor
+  goes on showing the one with windows that it shows, or else shows one with windows that is
+  there, and an empty workspace does not get the focus in place of it. Only the workspace the
+  user looks at stays in front though it is empty, if it keeps the focus.
   An in-place restart of i3 alone moves nothing: when i3 announces it while updates are
   on, and nothing else stops them until the restore is due but events missed over the
   restart, that restore is empty and updates resume with what i3 shows, also while paused
@@ -562,15 +568,31 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   name: renaming or duplicating to that name sets it aside under a file name that no
   profile reads, and says so.
 - **R-WM-8** The snapshot remembers the last monitor of every workspace, by name, also while
-  the workspace does not exist. When a workspace appears for the first time in an i3 session
-  while the profile is active, it is put on its remembered monitor. From then on it is the
-  user's: it is not moved again in that session except by a restore (R-WM-3).
+  the workspace does not exist. When a workspace is there for the first time in an i3 session
+  while the profile is active, it is put on its remembered monitor. This counts per session and
+  profile. From then on it is the user's: it is not moved again in that session while this
+  profile is active, except by a restore (R-WM-3).
   *What is remembered.* A monitor is recorded only when the snapshot is (R-WM-2), so never
   from an evacuated or not yet restored arrangement. A workspace that closes, a logout and a
   shutdown do not remove it; a workspace that is on another monitor changes it. At most 100
   workspaces that do not exist are remembered, and the one gone longest is forgotten first.
   *What is moved.* At the start of a session the first restore puts the workspaces that i3
   made in their places. Each remembered workspace that appears later goes to its place once.
+  For a workspace opened before the profile became active, under another profile or under none,
+  the first time with this profile is right after the restore that follows (R-WM-3). So one
+  opened undocked goes to its docked monitor at the first dock, and the panel is not recorded
+  as its docked place.
+  *What i3 made and nobody used.* A workspace that i3 made, at the start or for an output left
+  bare, that never had a window and that the user did not open does not use up its placement:
+  once it has closed it counts as never having been there, and its remembered monitor is the one
+  from before. i3's events do not say who made a workspace, as it announces its own like the
+  user's. So one counts as made by i3 and not used only if it was empty and without the focus
+  whenever the daemon looked, from the look at which it appeared; the daemon looks after every
+  event. At the start of a session that is the first look. In all other cases it counts as used:
+  when it had the focus, as the one i3 focuses at the start and one the user only passed over;
+  when it appeared or was there while the daemon did not follow i3 (before a restore other than
+  the first of the session, while paused before a restore, during a trial, over a restart of i3
+  or the daemon).
   What the user sees stays: the focused workspace keeps the focus, so a workspace opened by
   key is shown on its monitor and has the focus there, and the monitor it was opened on shows
   again what it showed before, also if i3 had closed that workspace as empty, unless the i3
@@ -583,21 +605,23 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   connected in the active profile, stays where i3 puts it (of mirrored monitors the one i3
   keeps active counts, as in R-WM-3). So does every workspace that an explicit
   `workspace … output …` in the i3 configuration names, whether or not that output is there;
-  a number covers all workspaces with that number, as in i3. In the first restore of a session
-  this also holds against the snapshot. A workspace that the user moved or renamed before the
-  daemon looked stays, also when the daemon looks late because a restore waits for the display
-  to settle; only that restore may move it, if it is in the snapshot (R-WM-3). i3 does not say
+  a number covers all workspaces with that number, as in i3. In the first restore of a profile
+  in a session this also holds against the snapshot. A workspace that the user moved or renamed
+  before the daemon looked stays, also when the daemon looks late because a restore waits for
+  the display to settle; only that restore may move it, if it is in the snapshot (R-WM-3). i3 does not say
   enough to tell which workspaces were moved, so after such a change all new ones that have
   windows or the focus stay. Moves that i3 makes itself when an output comes or goes do not
-  count. Nothing is moved while paused (R-DMN-5), during a trial or without an
-  active profile, and a workspace that appears then and is still there after it stays too.
+  count, and neither do those the user made while another profile was active. Nothing is moved
+  while paused (R-DMN-5), during a trial or without an active profile. A workspace that is there
+  while paused or during a trial counts as seen with the profile on screen, and stays after it
+  too.
   *What a session is.* The i3 process, told by its id and start time. An i3 that restarts in
   place and a daemon that restarts go on with the session: neither moves anything because of
   this rule. Which workspaces a session has had is kept in the file `crabrandr.session` in the
-  runtime directory. What exists when the daemon first meets an i3 that has run for 60 s or
-  more stays, as the user may have arranged it, except where the daemon's first restore
-  (R-WM-3) moves what was in the last snapshot. Where the i3 process cannot be told this rule
-  moves nothing.
+  runtime directory, by profile. What exists when the daemon first meets an i3 that has run for
+  60 s or more stays while the profile on screen then is active, as the user may have arranged
+  it, except where the daemon's first restore (R-WM-3) moves what was in the last snapshot.
+  Where the i3 process cannot be told this rule moves nothing.
 
 ### 4.5 Presets and chooser
 
