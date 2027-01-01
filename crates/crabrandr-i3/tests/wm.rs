@@ -233,9 +233,33 @@ fn the_process_is_the_peer_of_the_socket() {
     let mut wm = I3Wm::connect_to(dir.socket()).unwrap();
     wm.outputs().unwrap();
     // The fake i3 is a thread of this test.
-    assert_eq!(wm.process().unwrap(), Some(std::process::id()));
+    let process = wm.process().unwrap().unwrap();
+    assert_eq!(process.id, std::process::id());
+    assert!(process.started.is_some());
+    assert!(wm.age().unwrap().is_some());
     drop(wm);
     join(server, "the fake i3");
+}
+
+#[test]
+fn the_assigned_workspaces_come_from_the_configuration() {
+    let dir = Dir::new("config");
+    let server = serve(&dir, |kind, _| {
+        assert_eq!(kind, 9);
+        serde_json::json!({
+            "config": "include *.conf",
+            "included_configs": [
+                {"path": "a", "raw_contents": "", "variable_replaced_contents": "include *.conf"},
+                {"path": "b", "raw_contents": "", "variable_replaced_contents":
+                    "workspace \"1: web\" output DP-1\nworkspace 2 gaps inner 3\n"},
+            ],
+        })
+        .to_string()
+    });
+    let mut wm = I3Wm::connect_to(dir.socket()).unwrap();
+    assert_eq!(wm.assigned_workspaces().unwrap(), ["1: web"]);
+    drop(wm);
+    join(server, "the fake i3 server thread");
 }
 
 #[test]
@@ -395,6 +419,8 @@ fn subscription_translates_events_and_stops_when_dropped() {
         );
         send(&mut s, 2, &fixture("subscribe_reply.json"));
         send(&mut s, 0x8000_0000, &fixture("event_workspace_focus.json"));
+        send(&mut s, 0x8000_0000, r#"{"change":"move"}"#);
+        send(&mut s, 0x8000_0000, r#"{"change":"rename"}"#);
         send(&mut s, 0x8000_0001, &fixture("event_output.json"));
         send(&mut s, 0x8000_0003, &fixture("event_window_new.json"));
         send(
@@ -411,11 +437,11 @@ fn subscription_translates_events_and_stops_when_dropped() {
 
     let wm = I3Wm::connect_to(&server_path).unwrap();
     let subscription = wm.subscribe().unwrap();
-    let got: Vec<_> = (1..=6)
+    let got: Vec<_> = (1..=8)
         .map(|number| {
             within_guard(
                 subscription.recv_timeout(HANG_GUARD),
-                &format!("event {number} of 6 from the subscription"),
+                &format!("event {number} of 8 from the subscription"),
             )
             .unwrap()
         })
@@ -424,6 +450,8 @@ fn subscription_translates_events_and_stops_when_dropped() {
         got,
         [
             WmEvent::WorkspacesChanged,
+            WmEvent::WorkspacesArranged,
+            WmEvent::WorkspacesArranged,
             WmEvent::OutputsChanged,
             WmEvent::WindowsChanged,
             // The title change is dropped; the unparsable event asks for a resync.

@@ -70,6 +70,7 @@ fn snapshot() -> WmSnapshot {
             window(94_000_000_001, 0x0420_0007, Some("Firefox"), "1: web"),
             window(-3, u32::MAX, None, "2"),
         ],
+        gone: Vec::new(),
     }
 }
 
@@ -451,4 +452,39 @@ fn the_state_directory_is_created_on_the_first_write() {
     assert!(!dir.0.join("state").exists());
     save(&store, "docked", snapshot());
     assert_eq!(load(&store, "docked"), snapshot());
+}
+
+/// A snapshot with remembered places keeps them, in their order, and they go where the
+/// snapshot goes: with a rename, a copy and a delete (R-WM-7, R-WM-8).
+#[test]
+fn remembered_places_are_kept_and_follow_the_profile() {
+    let dir = TempDir::new();
+    let store = dir.store();
+    let mut with_places = snapshot();
+    with_places.gone = ["9", "3"]
+        .map(|name| WorkspacePlace {
+            name: name.to_owned(),
+            monitor: edid_id('b'),
+        })
+        .to_vec();
+    save(&store, "docked", with_places.clone());
+    assert_eq!(load(&store, "docked"), with_places);
+
+    assert!(store.duplicate("docked", "copy").unwrap());
+    assert!(store.rename("docked", "desk").unwrap());
+    assert!(store.load("docked").unwrap().is_none());
+    assert_eq!(load(&store, "desk"), with_places);
+    assert!(store.delete("desk").unwrap());
+    assert!(store.load("desk").unwrap().is_none());
+    assert_eq!(load(&store, "copy"), with_places);
+}
+
+/// As written before places were remembered.
+#[test]
+fn a_file_without_remembered_places_is_read() {
+    let dir = TempDir::new();
+    save(&dir.store(), "docked", snapshot());
+    let text = fs::read_to_string(dir.file("docked")).unwrap();
+    assert!(!text.contains("gone"), "{text}");
+    assert_eq!(load(&dir.store(), "docked").gone, []);
 }

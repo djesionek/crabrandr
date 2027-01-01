@@ -35,9 +35,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use super::{
-    CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmState, WmSubscription,
+    CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmProcess, WmState,
+    WmSubscription,
 };
 
 /// A [`WmIntegration`] method, to script a failure for with [`FakeWm::fail_next`].
@@ -58,7 +60,9 @@ pub struct FakeWm {
 
 #[derive(Debug, Default)]
 struct Inner {
-    process: Option<u32>,
+    process: Option<WmProcess>,
+    age: Option<Duration>,
+    assigned: Vec<String>,
     outputs: Vec<WmOutput>,
     state: WmState,
     failures: HashMap<Call, VecDeque<WmError>>,
@@ -115,7 +119,20 @@ impl FakeWm {
 
     /// Sets what [`WmIntegration::process`] reports from now on; `None` until then.
     pub fn set_process(&self, process: Option<u32>) {
-        self.lock().process = process;
+        self.lock().process = process.map(|id| WmProcess {
+            id,
+            started: Some(u64::from(id)),
+        });
+    }
+
+    /// Sets what [`WmIntegration::age`] reports from now on; `None` until then.
+    pub fn set_age(&self, age: Option<Duration>) {
+        self.lock().age = age;
+    }
+
+    /// Sets what [`WmIntegration::assigned_workspaces`] reports from now on.
+    pub fn set_assigned(&self, names: &[&str]) {
+        self.lock().assigned = names.iter().map(|name| (*name).to_owned()).collect();
     }
 
     /// Makes the next call of `call` return `error`. Queued errors are returned one per
@@ -218,8 +235,16 @@ impl WmIntegration for FakeWm {
         Ok(token)
     }
 
-    fn process(&mut self) -> Result<Option<u32>, WmError> {
+    fn process(&mut self) -> Result<Option<WmProcess>, WmError> {
         Ok(self.lock().process)
+    }
+
+    fn age(&mut self) -> Result<Option<Duration>, WmError> {
+        Ok(self.lock().age)
+    }
+
+    fn assigned_workspaces(&mut self) -> Result<Vec<String>, WmError> {
+        Ok(self.lock().assigned.clone())
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
@@ -480,6 +505,7 @@ mod tests {
                 focused: true,
             }],
             windows: vec![window(7, 0x0140_0003, "2: web")],
+            gone: Vec::new(),
         };
         let workspace = &snapshot.workspaces[0];
         assert_eq!(

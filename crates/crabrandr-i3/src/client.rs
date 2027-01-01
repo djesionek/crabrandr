@@ -9,13 +9,14 @@ use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::frame::{read_message, write_message};
-use crate::types::{CommandOutcome, Node, Output, Workspace};
+use crate::types::{CommandOutcome, Config, Node, Output, Workspace};
 
 pub(crate) const RUN_COMMAND: u32 = 0;
 pub(crate) const GET_WORKSPACES: u32 = 1;
 pub(crate) const SUBSCRIBE: u32 = 2;
 pub(crate) const GET_OUTPUTS: u32 = 3;
 pub(crate) const GET_TREE: u32 = 4;
+pub(crate) const GET_CONFIG: u32 = 9;
 pub(crate) const SEND_TICK: u32 = 10;
 
 /// Finds the i3 socket: `$I3SOCK`, else the output of `i3 --get-socketpath`.
@@ -189,6 +190,12 @@ impl Client {
     /// `GET_WORKSPACES`.
     pub fn get_workspaces(&mut self) -> Result<Vec<Workspace>> {
         let body = self.request(GET_WORKSPACES, b"", true)?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// `GET_CONFIG`.
+    pub fn get_config(&mut self) -> Result<Config> {
+        let body = self.request(GET_CONFIG, b"", true)?;
         Ok(serde_json::from_slice(&body)?)
     }
 

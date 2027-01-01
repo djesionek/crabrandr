@@ -106,7 +106,8 @@ fn run_daemon(args: &DaemonArgs) -> anyhow::Result<()> {
         .init();
     let socket = paths::socket_path_from_env()
         .context("cannot place the daemon socket: set XDG_RUNTIME_DIR to an absolute path")?;
-    let (display, matching, wm, tray) = display_config()?;
+    let (display, matching, mut wm, tray) = display_config()?;
+    wm.session_file = Some(socket.with_extension("session"));
     daemon::run(&socket, display, matching, wm, move || {
         chooser::start_tray(tray)
     })
@@ -133,6 +134,7 @@ fn display_config() -> anyhow::Result<(
     let wm = daemon::WmConfig {
         connect: Box::new(|| Ok(Box::new(I3Wm::connect()?) as daemon::Wm)),
         state_dir: state_dir.clone(),
+        session_file: None,
         restore: config.restore.clone(),
         settle: matching.debounce,
     };

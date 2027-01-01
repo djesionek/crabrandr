@@ -97,9 +97,12 @@ pub trait WmIntegration {
     /// Announces `WmEvent::Barrier` with the returned token after every event sent so far
     /// (for i3, `SEND_TICK`).
     fn barrier(&mut self) -> Result<u64, WmError>;
-    /// Process id of the window manager that answered the last call, to tell a restart in
-    /// place from a new one.
-    fn process(&mut self) -> Result<Option<u32>, WmError>;
+    /// Process id and start time of the window manager that answered the last call, to tell
+    /// a restart in place from a new one, and how long ago it started.
+    fn process(&mut self) -> Result<Option<WmProcess>, WmError>;
+    fn age(&mut self) -> Result<Option<Duration>, WmError>;
+    /// The workspaces the WM's own configuration assigns to an output (R-WM-8).
+    fn assigned_workspaces(&mut self) -> Result<Vec<String>, WmError>;
     /// The handle owns the receiver and the backend's thread and connection; dropping it
     /// stops them.
     fn subscribe(&self) -> Result<WmSubscription, WmError>;
@@ -123,7 +126,10 @@ struct SnapshotTracker; // on_wm_event, on_setup_change, on_apply, restore_due, 
 fn update(&self, ticket: ReadTicket, previous: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout) -> SnapshotUpdate;
 fn restore_due(&self, display_settled: bool, setup: &Setup, profile: Option<&Layout>, wm_outputs: Option<&[WmOutput]>) -> Option<RestoreTicket>;
 fn finish_restore(&mut self, ticket: RestoreTicket, executed: &Result<Vec<CommandOutcome>, WmError>) -> bool;
-fn plan_restore(snapshot: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout, switches: &RestoreConfig) -> RestorePlan;
+fn plan_restore(snapshot: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout, switches: &RestoreConfig, keep_focus: KeepFocus) -> RestorePlan;
+// Where workspaces go that are new in the WM's session (R-WM-8). `Session` says which are not
+// new and which the WM's configuration assigns.
+fn plan_places(snapshot: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout, session: &Session<'_>) -> Placement;
 ```
 
 ### Daemon protocol

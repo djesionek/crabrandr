@@ -5,14 +5,18 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crabrandr_core::model::ConnectorName;
 use crabrandr_core::wm::{
     CommandOutcome, ContainerId, Window, WindowId, WmCommand, WmError, WmEvent, WmIntegration,
-    WmOutput, WmState, WmSubscription, WorkspaceState, X11WindowId,
+    WmOutput, WmProcess, WmState, WmSubscription, WorkspaceState, X11WindowId,
 };
 
-use crate::{Client, Error, Event, EventKind, Node, Subscription, subscription::Stopper};
+use crate::{
+    Client, Error, Event, EventKind, Node, Subscription, assignments, process,
+    subscription::Stopper,
+};
 
 /// What a tick payload of this crate starts with; the process id keeps the ticks of other
 /// programs, another crabrandr included, apart.
@@ -261,8 +265,20 @@ impl WmIntegration for I3Wm {
 
     /// The peer of the IPC socket. i3 restarts in place by executing itself again, which
     /// keeps the process id.
-    fn process(&mut self) -> Result<Option<u32>, WmError> {
-        Ok(self.client.peer_pid())
+    fn process(&mut self) -> Result<Option<WmProcess>, WmError> {
+        Ok(self.client.peer_pid().map(|id| WmProcess {
+            id,
+            started: process::started(id),
+        }))
+    }
+
+    fn age(&mut self) -> Result<Option<Duration>, WmError> {
+        Ok(self.client.peer_pid().and_then(process::age))
+    }
+
+    fn assigned_workspaces(&mut self) -> Result<Vec<String>, WmError> {
+        let config = self.client.get_config().map_err(wm_error)?;
+        Ok(assignments::assigned_workspaces(&config))
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
@@ -287,7 +303,10 @@ impl WmIntegration for I3Wm {
 /// Translates an i3 event; `None` for events the seam has no use for.
 fn translate(event: Event) -> Option<WmEvent> {
     match event {
-        Event::Workspace { .. } => Some(WmEvent::WorkspacesChanged),
+        Event::Workspace { change, .. } => Some(match change.as_str() {
+            "move" | "rename" => WmEvent::WorkspacesArranged,
+            _ => WmEvent::WorkspacesChanged,
+        }),
         Event::Output { .. } => Some(WmEvent::OutputsChanged),
         Event::Window { change, .. } => {
             matches!(change.as_str(), "new" | "close" | "move").then_some(WmEvent::WindowsChanged)

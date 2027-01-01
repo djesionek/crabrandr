@@ -35,6 +35,10 @@ is applied.
 - The GUI's scale follows `Xft.dpi`, else 1, and never the screen's millimetres; `gui_scale` in
   `config.toml` and `crabrandr-gui --scale` override it (R-GUI-7, #220).
 
+- After a reboot or a new login, workspaces go to the monitors they were on: each profile
+  remembers the last monitor of every workspace, and the first time a workspace is opened in an
+  i3 session it is put there. `workspace … output …` in the i3 config wins, and
+  `restore.workspaces = false` switches it off (R-WM-8, #290).
 - An apply that the graphics driver fails, as through a dock, is made once more with the
   changing outputs turned off first and on one at a time, and the daemon tries its own apply
   again after 1, 3 and 8 seconds before it reports a failure (R-X11-3, R-DMN-1, #259).

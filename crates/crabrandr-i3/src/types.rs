@@ -105,6 +105,23 @@ pub struct Output {
     pub rect: Rect,
 }
 
+/// The reply to `GET_CONFIG`: the configuration i3 loaded last.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Config {
+    /// The text of the main file as it is on disk.
+    pub config: String,
+    /// Every file that was loaded, the main one first. Empty before i3 4.20.
+    #[serde(default)]
+    pub included_configs: Vec<IncludedConfig>,
+}
+
+/// One file of [`Config`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct IncludedConfig {
+    /// Its text with the variables (`set $name value`) put in.
+    pub variable_replaced_contents: String,
+}
+
 /// The outcome of one command of a `RUN_COMMAND` message.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CommandOutcome {
