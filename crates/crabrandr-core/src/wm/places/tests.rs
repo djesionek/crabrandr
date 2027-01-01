@@ -122,6 +122,12 @@ fn move_ws(name: &str, output: &str) -> WmCommand {
     }
 }
 
+/// The same once another output may have got a workspace of that name.
+fn show_moved(output: &str, workspace: &str) -> [WmCommand; 2] {
+    let [focus, _] = show(output, workspace);
+    [focus, move_ws(workspace, output)]
+}
+
 /// Shows `name` on `output`.
 fn show(output: &str, name: &str) -> [WmCommand; 2] {
     [
@@ -343,8 +349,9 @@ fn a_hidden_new_workspace_changes_neither_what_is_shown_nor_the_focus() {
         &["5"],
     );
     let mut expected = vec![move_ws("5", DOCK)];
-    expected.extend(show(DOCK, "6"));
-    expected.extend(show(PANEL, "1"));
+    // `1` and `6` are empty and may be closed.
+    expected.extend(show_moved(DOCK, "6"));
+    expected.extend(show_moved(PANEL, "1"));
     assert_eq!(plan(&state, &seen(&["1", "6"])).commands, expected);
 }
 
@@ -425,7 +432,7 @@ fn two_new_workspaces_that_are_on_each_others_monitor_change_places() {
     );
     let mut expected = vec![move_ws("5", DOCK), move_ws("3", PANEL)];
     expected.extend(show(PANEL, "3"));
-    expected.extend(show(DOCK, "5"));
+    expected.extend(show_moved(DOCK, "5"));
     let placement = plan(&state, &Known::default());
     assert_eq!(placement.commands, expected);
     assert_eq!(placement.moved, ["5", "3"]);

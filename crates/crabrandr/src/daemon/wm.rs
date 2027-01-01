@@ -996,8 +996,10 @@ impl WmLoop {
                 return true;
             }
         }
-        self.sightings
-            .saw(placement.moved.iter().map(String::as_str));
+        // What was there at this look was there, also if the commands have closed it.
+        let there = state.workspaces.iter().map(|w| &w.name);
+        let seen = there.filter(|name| !placement.replaced.contains(name));
+        self.sightings.saw(seen.map(String::as_str));
         self.sightings.replace(placement.replaced);
         true
     }

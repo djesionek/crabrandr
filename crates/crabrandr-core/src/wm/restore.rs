@@ -22,6 +22,10 @@
 //!   output a workspace belongs on before it shows the workspace in step 3, before step 2
 //!   moves a window into a workspace that earlier commands may have emptied, and before
 //!   step 4 focuses a workspace after earlier commands.
+//! - An output whose only workspace is moved away gets a new one, whose name may be that of a
+//!   workspace that was closed or does not exist yet. Where that may have happened, the plan
+//!   does not show a workspace that may not exist by its name alone, but moves it to where it
+//!   belongs.
 //! - When a plan has commands but no step 4 command, because `restore.focus` is off, the
 //!   snapshot has no focused workspace or the focused workspace was skipped, it ends with
 //!   [`WmCommand::FocusOutput`] for the output that has the focus now. The focus stays on
@@ -213,6 +217,59 @@ pub fn plan_session_start(
     .run(switches)
 }
 
+/// Plans the commands that show `workspace` on `output`, where it belongs, after `commands`.
+/// `state` is from before those. `known` says that the workspace is there, as one with windows
+/// is once it was moved there.
+///
+/// Any other one may be closed by then, or not exist yet. If another output was left bare, the
+/// window manager has made a workspace for that one and may have given it this name. Focusing
+/// the name would show it there. So the workspace is moved here then, which creates it here if
+/// it does not exist, and does nothing if it is here already.
+pub(super) fn show_on(
+    commands: &mut Vec<WmCommand>,
+    state: &WmState,
+    output: &ConnectorName,
+    workspace: &str,
+    known: bool,
+) {
+    let just_moved = matches!(
+        commands.last(),
+        Some(WmCommand::MoveWorkspaceToOutput { workspace: last, .. }) if last == workspace
+    );
+    let move_here = !known && !just_moved && may_bare_another(commands, state, output);
+    let output = output.clone();
+    let workspace = workspace.to_owned();
+    commands.push(WmCommand::FocusOutput {
+        output: output.clone(),
+    });
+    commands.push(if move_here {
+        WmCommand::MoveWorkspaceToOutput { workspace, output }
+    } else {
+        WmCommand::FocusWorkspace { workspace }
+    });
+}
+
+/// Whether a move among `commands` may have left another output than `output` without a
+/// workspace: one from an output that keeps none with windows.
+fn may_bare_another(commands: &[WmCommand], state: &WmState, output: &ConnectorName) -> bool {
+    let moved: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| match command {
+            WmCommand::MoveWorkspaceToOutput { workspace, .. } => Some(workspace.as_str()),
+            _ => None,
+        })
+        .collect();
+    let empty = |name: &str| state.windows.iter().all(|w| w.workspace != name);
+    let keeps_one = |from: &ConnectorName| {
+        let mut there = state.workspaces.iter().filter(|w| w.output == *from);
+        there.any(|w| !empty(&w.name) && !moved.contains(&w.name.as_str()))
+    };
+    moved.iter().any(|name| {
+        let from = state.workspaces.iter().find(|w| w.name == *name);
+        from.is_some_and(|w| w.output != *output && !keeps_one(&w.output))
+    })
+}
+
 /// What an output shows in the end: a workspace, which may not exist yet.
 type Front<'a> = (&'a ConnectorName, &'a str);
 
@@ -287,12 +344,24 @@ impl<'a> Planner<'a> {
             .find(|w| w.name == workspace.name)
             .ok_or(SkipReason::WorkspaceGone)?;
         let output = self.output_of(&workspace.monitor)?;
-        // Empty ones that the user may have opened stay: behind another one, it would close.
-        // The focused one is shown wherever it goes.
-        let empty = || !state.windows.iter().any(|w| w.workspace == current.name);
-        let opened = |made_up: &[String]| !made_up.contains(&current.name) && empty();
-        if !current.focused && current.output != *output && self.made_up.is_some_and(opened) {
-            return Err(SkipReason::InUse);
+        if let Some(made_up) = self.made_up
+            && current.output != *output
+            && !state.windows.iter().any(|w| w.workspace == current.name)
+        {
+            // Empty ones that the user may have opened stay: behind another one, it would
+            // close. The focused one is shown wherever it goes. Made-up ones are covered where
+            // they are, unless they are to be shown or get a window: to move one would leave
+            // its output bare, for which the window manager makes up the next one.
+            let moves = if made_up.contains(&current.name) {
+                let mut windows = self.snapshot.windows.iter();
+                workspace.visible
+                    || windows.any(|w| w.workspace == current.name && find_window(w, state).is_ok())
+            } else {
+                current.focused
+            };
+            if !moves {
+                return Err(SkipReason::InUse);
+            }
         }
         Ok((current, output))
     }
@@ -477,9 +546,14 @@ impl<'a> Planner<'a> {
                     let may_be_closed = !self.has_windows(target) && !self.plan.commands.is_empty();
                     if may_be_closed && let Some(output) = self.home_of(target, workspaces_restored)
                     {
-                        self.plan.commands.push(WmCommand::FocusOutput {
-                            output: output.clone(),
-                        });
+                        if may_bare_another(&self.plan.commands, state, output) {
+                            // It may be closed, and its name given to one on a bare output.
+                            self.show(output, target);
+                        } else {
+                            self.plan.commands.push(WmCommand::FocusOutput {
+                                output: output.clone(),
+                            });
+                        }
                     }
                     if let Some(count) = self.windows_on.get_mut(current.workspace.as_str()) {
                         *count -= 1;
@@ -524,14 +598,14 @@ impl<'a> Planner<'a> {
     }
 
     fn show(&mut self, output: &ConnectorName, workspace: &str) {
-        self.plan.commands.extend([
-            WmCommand::FocusOutput {
-                output: output.clone(),
-            },
-            WmCommand::FocusWorkspace {
-                workspace: workspace.to_owned(),
-            },
-        ]);
+        let known = self.has_windows(workspace);
+        show_on(
+            &mut self.plan.commands,
+            self.state,
+            output,
+            workspace,
+            known,
+        );
     }
 
     /// Step 4. Returns whether a focus command was planned. Nothing is reported when the

@@ -79,6 +79,8 @@ struct Shared {
     /// How often the outputs were read.
     reads: usize,
     executed: Vec<(Instant, WmCommand)>,
+    /// Closes with the next move of a workspace, which covers it.
+    covered: Option<String>,
     on_execute: Option<OnExecute>,
     /// What changes right after the next state read, before its barrier.
     after_state: Option<WmState>,
@@ -156,6 +158,9 @@ impl WmIntegration for Wm {
                             w.output = output.clone();
                             w.visible = true;
                         }
+                    }
+                    if let Some(covered) = shared.covered.take() {
+                        shared.state.workspaces.retain(|w| w.name != covered);
                     }
                 }
                 WmCommand::MoveWindowToWorkspace { window, workspace } => {
@@ -2249,6 +2254,28 @@ fn a_workspace_the_user_moved_stays_while_another_one_is_replaced() {
             workspace: "1".to_owned(),
         };
         assert!(commands.contains(&again), "{commands:?}");
+        assert!(!commands.contains(&move_ws("5", DOCK)), "{commands:?}");
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+/// `5` is there, on its monitor, at the same look that finds `6` new on the wrong one, and is
+/// closed right after that. It was there, so it has had its placement.
+#[test]
+fn a_workspace_that_is_there_while_another_one_is_placed_was_used() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        change(&wm, with("6", PANEL)).await;
+        change(&wm, docked_state()).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        wm.shared.lock().unwrap().covered = Some("5".to_owned());
+        let mut state = with("6", DOCK);
+        state.workspaces.push(workspace("5", DOCK, false, false));
+        change(&wm, state).await;
+        assert!(wm.commands().contains(&move_ws("6", PANEL)));
+        change(&wm, with("5", PANEL)).await;
+        let commands = wm.commands();
         assert!(!commands.contains(&move_ws("5", DOCK)), "{commands:?}");
         assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
     });

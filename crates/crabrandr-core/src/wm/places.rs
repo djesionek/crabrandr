@@ -17,7 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{ConnectorName, Layout, MonitorId, Setup};
 
-use super::{WmCommand, WmOutput, WmSnapshot, WmState, WorkspaceState, restore::active_output_of};
+use super::{
+    WmCommand, WmOutput, WmSnapshot, WmState, WorkspaceState,
+    restore::{active_output_of, show_on},
+};
 
 /// What [`plan_places`] planned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -264,14 +267,8 @@ pub fn plan_places(
         shown.remove(output);
     }
     for (output, name) in shown.into_iter().chain(focused) {
-        plan.commands.extend([
-            WmCommand::FocusOutput {
-                output: output.clone(),
-            },
-            WmCommand::FocusWorkspace {
-                workspace: name.to_owned(),
-            },
-        ]);
+        let known = state.windows.iter().any(|w| w.workspace == name);
+        show_on(&mut plan.commands, state, output, name, known);
     }
     plan
 }

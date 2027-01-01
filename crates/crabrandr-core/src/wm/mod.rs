@@ -15,6 +15,8 @@ pub mod fake;
 pub mod persist;
 pub mod places;
 pub mod restore;
+#[cfg(test)]
+mod simulated;
 pub mod snapshot;
 
 use std::fmt;

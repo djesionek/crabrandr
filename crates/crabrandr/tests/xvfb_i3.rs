@@ -1516,6 +1516,40 @@ fn every_monitor_shows_its_last_workspace_at_the_start_of_a_session() {
     assert_eq!(places["1"], (THIRD.to_owned(), true, true), "{places:?}");
 }
 
+/// #293: i3 gives an output that is left bare the lowest free number, which may be the name of
+/// what another monitor is to show. Each layout is a list of the workspaces on the three
+/// monitors, the visible one last; the last monitor has the focus.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn a_name_i3_makes_up_for_a_bare_monitor_comes_up_on_its_own() {
+    let layouts: [[&[&str]; 3]; 5] = [
+        // i3 makes `3` on the last monitor, and `4` once that is bare.
+        [&["9"], &["2", "3", "4"], &["10"]],
+        [&["2", "3", "4"], &["9"], &["10"]],
+        [&["1", "3", "5"], &["2", "4"], &["10"]],
+        // All that i3 makes belongs elsewhere.
+        [&["2"], &["3"], &["1"]],
+        [&["3", "4"], &["1", "5"], &["2", "6"]],
+    ];
+    for layout in layouts {
+        let mut three = TwoMonitors::start_with_three();
+        three.start_daemon();
+        three.recorded(&["1"]);
+        let mut expected = BTreeMap::new();
+        for (names, output) in layout.iter().zip([LEFT, RIGHT, THIRD]) {
+            for name in *names {
+                three.put(name, output);
+            }
+            let shown = (output.to_owned(), true, output == THIRD);
+            expected.insert((*names.last().unwrap()).to_owned(), shown);
+        }
+        three.new_i3();
+        let what = format!("the first restore of {layout:?}");
+        wait_for(&what, &expected, || three.places());
+        assert_eq!(three.settled(), expected, "{layout:?}");
+    }
+}
+
 /// #293: what the user opened before the daemon looked is not covered, with windows or
 /// without, and keeps the focus.
 #[test]

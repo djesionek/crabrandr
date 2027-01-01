@@ -528,6 +528,9 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   group of mirrored monitors i3 keeps one active, and a snapshot names whichever monitor
   it kept: a workspace on a mirrored monitor goes to the monitor of that group that i3
   keeps active now.
+  Whatever is moved, each workspace comes up on its own monitor: i3 gives an output whose only
+  workspace is moved away a new one, whose name can be that of a workspace to be shown on
+  another monitor. This holds for the placement of R-WM-8 too.
   The first restore of a profile in an i3 session puts what the user has in front of them before
   the snapshot, which is from an earlier session. On each monitor a visible workspace with
   windows stays in front, or else one with windows that is there or moved there, the previously
@@ -536,18 +539,19 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   workspace is the only empty one that counts as the user's.
   *The start of a session.* In the first restore of an i3 session, a monitor that has only empty
   workspaces made by i3 shows the workspace that the snapshot has visible there, also if that
-  does not exist yet; those made by i3 then close and have their own placement (R-WM-8) still. If
+  does not exist yet; those made by i3 are not moved to their monitors first, unless they are to
+  be shown there or get a window. They then close and have their own placement (R-WM-8) still. If
   the focus is on such a workspace, and the one the snapshot has focused is shown, that one is
   focused. Any other empty workspace may be one the user opened: it is not covered by what the
   snapshot had visible, it keeps the focus, and without the focus it also stays on its monitor,
-  as i3 would close it behind another one. i3 does not say what it made, so a workspace counts as made by i3 only if all of
-  this holds: it is empty; its name is one of the first names i3 makes up, which are the
-  workspaces of the key bindings in the default mode, in their order and without those the
-  configuration assigns to an output, and then the lowest free numbers, as many as there are
-  active outputs; and i3 has sent no event since the daemon connected by which somebody may have
-  focused, moved or renamed it (the mouse counts too). If any of it cannot be told, or the
-  connection was lost in between, nothing is covered. What cannot be told is whether the user
-  looked at such an empty workspace before the daemon connected.
+  as i3 would close it behind another one. i3 does not say what it made, so a workspace counts as
+  made by i3 only if all of this holds: it is empty; its name is one of the first names i3 makes
+  up, which are the workspaces of the key bindings in the default mode, in their order and
+  without those the configuration assigns to an output, and then the lowest free numbers, as many
+  as there are active outputs; and i3 has sent no event since the daemon connected by which
+  somebody may have focused, moved or renamed it (the mouse counts too). If any of it cannot be
+  told, or the connection was lost in between, nothing is covered. What cannot be told is whether
+  the user looked at such an empty workspace before the daemon connected.
   An in-place restart of i3 alone moves nothing: when i3 announces it while updates are
   on, and nothing else stops them until the restore is due but events missed over the
   restart, that restore is empty and updates resume with what i3 shows, also while paused
