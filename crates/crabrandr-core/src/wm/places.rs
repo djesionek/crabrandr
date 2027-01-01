@@ -37,6 +37,9 @@ pub struct Session<'a> {
     /// [`WmIntegration::assigned_workspaces`](super::WmIntegration::assigned_workspaces).
     /// Where the configuration puts a workspace wins.
     pub assigned: &'a [String],
+    /// The snapshot was recorded since the last restore, in this session: what it shows was on
+    /// screen at the last look.
+    pub recorded: bool,
     /// The user may have moved or renamed workspaces since the last look: only those the
     /// window manager made up by itself are taken for new.
     pub arranged: bool,
@@ -124,13 +127,21 @@ pub fn plan_places(
             !w.visible && w.output == *output && strays.iter().all(|s| s.workspace.name != w.name)
         })
     };
-    // What `output` shows once its visible workspace is moved away. One that was not there in
-    // this session is from the last one's snapshot: it does not hide what is there.
+    // Whether `name` was visible at the last look.
+    let was_shown = |name: &str| {
+        session.recorded
+            && snapshot
+                .workspaces
+                .iter()
+                .any(|w| w.visible && w.name == name)
+    };
+    // What `output` shows once its visible workspace is moved away. One that is
+    // closed and was not visible at the last look does not hide what is there.
     let instead = |output: &ConnectorName| {
         remembered.iter().find(|(name, home)| {
             *home == output
                 && !is_assigned(session.assigned, name)
-                && (session.seen.contains(*name)
+                && (was_shown(name)
                     || !hides_one(output)
                     || state.workspaces.iter().any(|w| w.name == *name))
                 && state
@@ -138,14 +149,6 @@ pub fn plan_places(
                     .iter()
                     .all(|w| w.name != *name || w.output == *output)
         })
-    };
-    // Whether `name` was visible at the last look in this session.
-    let was_shown = |name: &str| {
-        session.seen.contains(name)
-            && snapshot
-                .workspaces
-                .iter()
-                .any(|w| w.visible && w.name == name)
     };
     // Empty, so the window manager closed it when it was hidden and would show another one.
     let closed_while_shown =
@@ -155,9 +158,15 @@ pub fn plan_places(
             .iter()
             .any(|s| s.workspace.visible && s.workspace.output == *output)
     };
-    // An idle workspace is moved only to take the place of one that is moved away.
+    // An idle workspace is moved only to take the place of one that is moved away, where
+    // nothing else was shown before.
+    let free = |output: &ConnectorName| {
+        leaves(output)
+            && !hides_one(output)
+            && !instead(output).is_some_and(|(name, _)| was_shown(name))
+    };
     let (moves, rest): (Vec<&Stray>, Vec<&Stray>) =
-        strays.iter().partition(|s| !s.idle || leaves(s.home));
+        strays.iter().partition(|s| !s.idle || free(s.home));
     let replaced: Vec<&Stray> = rest
         .into_iter()
         .filter(|s| instead(&s.workspace.output).is_some())

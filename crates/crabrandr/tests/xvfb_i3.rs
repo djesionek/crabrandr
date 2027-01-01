@@ -988,6 +988,19 @@ impl TwoMonitors {
         window
     }
 
+    /// Closes `windows` and waits until only the workspaces `left` are there and recorded.
+    fn close(&mut self, windows: &[u32], left: &[&str]) {
+        for window in windows {
+            self.session.x.destroy_window(*window).unwrap();
+        }
+        self.session.x.flush().unwrap();
+        let expected: BTreeSet<String> = left.iter().map(|name| (*name).to_owned()).collect();
+        wait_for("the others to close", &expected, || {
+            self.places().into_keys().collect()
+        });
+        self.recorded(left);
+    }
+
     /// Opens workspaces 1 to 6 with a window each, each on its [`home`](Self::home).
     fn arrange(&mut self) -> Vec<u32> {
         (1..=6)
@@ -1036,11 +1049,7 @@ fn workspaces_opened_in_a_new_session_go_to_their_monitors() {
     let windows = two.arrange();
     two.recorded(&["1", "2", "3", "4", "5", "6"]);
     // `5` and `6` are visible, `1` to `4` close with their windows.
-    for window in &windows[..4] {
-        two.session.x.destroy_window(*window).unwrap();
-    }
-    two.session.x.flush().unwrap();
-    two.recorded(&["5", "6"]);
+    two.close(&windows[..4], &["5", "6"]);
 
     two.new_i3();
     // i3 made `1` on the first output, with the focus, and `2` on the second: both wrong.
@@ -1208,6 +1217,35 @@ fn a_monitor_goes_on_showing_what_was_opened_before_the_first_look() {
     assert_eq!(places["3"], (RIGHT.to_owned(), true, true), "{places:?}");
     assert_eq!(places["mine"], (LEFT.to_owned(), true, false), "{places:?}");
     assert!(!places.contains_key("4"), "{places:?}");
+}
+
+/// The workspace i3 made for the other monitor is not put over the user's windows, though it
+/// belongs there.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn a_workspace_i3_made_does_not_cover_the_windows_of_the_user() {
+    let mut two = TwoMonitors::start("");
+    two.start_daemon();
+    two.recorded(&["1"]);
+    let windows = two.arrange();
+    two.close(&windows[..4], &["5", "6"]);
+
+    two.daemon = None;
+    two.new_i3();
+    two.session.open_window("4");
+    two.session.open_window("3");
+    let places = two.places();
+    assert_eq!(places["2"], (RIGHT.to_owned(), true, false), "{places:?}");
+    assert_eq!(places["3"], (LEFT.to_owned(), true, true), "{places:?}");
+    two.start_daemon();
+    let places = loop {
+        let places = two.recorded(&["3", "4"]);
+        if places["3"].0 == RIGHT {
+            break places;
+        }
+    };
+    assert_eq!(places["3"], (RIGHT.to_owned(), true, true), "{places:?}");
+    assert_eq!(places["4"], (LEFT.to_owned(), true, false), "{places:?}");
 }
 
 /// i3 sends no `move` for what it does itself when an output goes or comes, but for a

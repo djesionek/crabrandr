@@ -2190,6 +2190,42 @@ fn a_workspace_the_user_moved_during_a_restore_stays() {
     });
 }
 
+/// What the snapshot has as visible may be long gone when a restore was due.
+#[test]
+fn an_old_snapshot_does_not_cover_what_is_there() {
+    for settling in [false, true] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let daemon = remembering(&wm, true).await;
+            new_session(&wm, 2, YOUNG, docked_state()).await;
+            if settling {
+                daemon.apply_extended().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(daemon.applies.wm().tracker().is_tracking(), !settling);
+            // `1` was empty and is closed; `7` has a window and was opened before `5`.
+            let mut state = with("5", PANEL);
+            state.workspaces[0] = workspace("7", PANEL, false, false);
+            state.workspaces[1].focused = false;
+            state.workspaces[2] = workspace("5", PANEL, true, true);
+            state.windows.push(Window {
+                id: WindowId {
+                    container: ContainerId::new(9),
+                    x11: X11WindowId::new(0x40_0009),
+                },
+                ..window("7")
+            });
+            change(&wm, state).await;
+            let commands = wm.commands();
+            assert!(commands.contains(&move_ws("5", DOCK)), "{commands:?}");
+            let again = WmCommand::FocusWorkspace {
+                workspace: "1".to_owned(),
+            };
+            assert_eq!(commands.contains(&again), !settling, "{commands:?}");
+        });
+    }
+}
+
 /// The daemon replaces a workspace that i3 made up, and looks again: what the user moved is
 /// not taken for new then.
 #[test]

@@ -248,6 +248,8 @@ pub struct WmLoop {
     process: Option<WmProcess>,
     /// The workspaces that are not new in this session of the window manager.
     sightings: Sightings,
+    /// The snapshot was recorded, or found to be up to date, since the last restore.
+    recorded: bool,
     /// How often a workspace was moved or renamed, and not by this task, since the last look
     /// for new ones.
     arranged: u32,
@@ -283,6 +285,7 @@ impl WmLoop {
             held: None,
             process: None,
             sightings: Sightings::new(config.session_file),
+            recorded: false,
             arranged: 0,
             arranged_before: false,
             restarting: None,
@@ -635,6 +638,7 @@ impl WmLoop {
                 .as_ref()
                 .is_some_and(|last| last.name == profile.name && last.setup == profile.fingerprint);
         self.restored = Some(Restored::of(profile, at, self.restored.as_ref()));
+        self.recorded = false;
         let executed = if restarted {
             tracing::debug!(profile = %profile.name, "the window manager restarted");
             self.sightings.adopt_next();
@@ -776,6 +780,7 @@ impl WmLoop {
             self.dirty = true;
             return Some(Instant::now());
         }
+        self.recorded |= !matches!(update, SnapshotUpdate::Ignored(_));
         match update {
             SnapshotUpdate::Updated(snapshot) => {
                 self.process = process;
@@ -846,6 +851,7 @@ impl WmLoop {
         // Stays set until nothing is left to move: the next look must not take for new what
         // this one leaves to the user.
         let arranged = self.arranged > 0;
+        let recorded = self.recorded;
         let may_move = self.restore.workspaces && self.link.may_move(&profile.fingerprint);
         let plan = |sightings: &Sightings, assigned: &[String]| {
             let Some(seen) = sightings.seen().filter(|_| may_move) else {
@@ -854,6 +860,7 @@ impl WmLoop {
             let session = places::Session {
                 seen,
                 assigned,
+                recorded,
                 arranged,
                 replaced: sightings.replaced(),
             };

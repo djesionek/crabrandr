@@ -136,6 +136,7 @@ fn show(output: &str, name: &str) -> [WmCommand; 2] {
 
 #[derive(Default)]
 struct Known {
+    recorded: bool,
     seen: BTreeSet<String>,
     assigned: Vec<String>,
     arranged: bool,
@@ -148,6 +149,7 @@ fn names(names: &[&str]) -> BTreeSet<String> {
 
 fn seen(seen: &[&str]) -> Known {
     Known {
+        recorded: true,
         seen: names(seen),
         ..Known::default()
     }
@@ -163,6 +165,7 @@ fn plan_on(active: &[&str], external_x: i32, state: &WmState, known: &Known) -> 
         &Session {
             seen: &known.seen,
             assigned: &known.assigned,
+            recorded: known.recorded,
             arranged: known.arranged,
             replaced: &known.replaced,
         },
@@ -226,6 +229,7 @@ fn the_closed_workspace_is_shown_again_though_another_one_is_hidden_there() {
         let session = Session {
             seen: &known.seen,
             assigned: &known.assigned,
+            recorded: known.recorded,
             arranged: false,
             replaced: &known.replaced,
         };
@@ -276,6 +280,34 @@ fn what_the_last_session_showed_does_not_hide_what_is_there_in_this_one() {
     expected.extend(show(PANEL, "1"));
     expected.extend(show(DOCK, "5"));
     assert_eq!(first_look(opened[1..].to_vec(), &["5"]), expected);
+}
+
+/// `3` is empty and nobody opened it. It goes to the panel only if the panel has nothing else
+/// to show.
+#[test]
+fn a_made_up_workspace_does_not_cover_what_a_monitor_showed() {
+    let look = |hidden: Option<WorkspaceState>, known: &Known| {
+        let mut state = state(
+            vec![ws("5", PANEL, "focused"), ws("3", DOCK, "visible")],
+            &["5", "8"],
+        );
+        state.workspaces.extend(hidden);
+        plan(&state, known).commands
+    };
+    let moves_3 = |commands: &[WmCommand]| commands.contains(&move_ws("3", PANEL));
+    assert!(moves_3(&look(None, &Known::default())));
+
+    // i3 shows `8` again, which has a window.
+    let mut expected = vec![move_ws("5", DOCK)];
+    expected.extend(show(DOCK, "5"));
+    let hidden = Some(ws("8", PANEL, ""));
+    assert_eq!(look(hidden, &Known::default()), expected);
+
+    // `1` was visible and is closed.
+    let mut expected = vec![move_ws("5", DOCK)];
+    expected.extend(show(PANEL, "1"));
+    expected.extend(show(DOCK, "5"));
+    assert_eq!(look(None, &seen(&["1"])), expected);
 }
 
 /// A hidden one that is moved to a monitor whose visible one leaves does not show up there,
