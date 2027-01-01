@@ -39,6 +39,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
+        PoisonError, RwLock, RwLockReadGuard,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -134,8 +135,12 @@ impl Drop for Process {
     }
 }
 
-/// Everything the test runs. Fields drop in this order: clients before their servers, and
-/// the directory last.
+/// Held for reading by every [`Session`], and for writing by a test that looks at the sockets
+/// of the whole process, which the tests share.
+static SOCKETS: RwLock<()> = RwLock::new(());
+
+/// Everything the test runs. Fields drop in this order: clients before their servers, the
+/// directory after them, and the lock last.
 struct Session {
     daemon: Option<Process>,
     i3: Client,
@@ -147,6 +152,7 @@ struct Session {
     display: String,
     xvfb: Process,
     tmp: TempDir,
+    _sockets: RwLockReadGuard<'static, ()>,
 }
 
 /// A command with nothing of the caller's environment but `PATH`: home, the XDG
@@ -298,6 +304,7 @@ impl Session {
                  real display"
             );
         }
+        let sockets = SOCKETS.read().unwrap_or_else(PoisonError::into_inner);
         let tmp = TempDir::new();
         for dir in ["home", "config/crabrandr", "data", "state", "run"] {
             fs::DirBuilder::new()
@@ -339,6 +346,7 @@ impl Session {
             display,
             xvfb,
             tmp,
+            _sockets: sockets,
         }
     }
 
@@ -731,6 +739,7 @@ fn a_lost_i3_and_a_lost_x_server_are_noticed() {
 #[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
 fn a_dropped_subscription_closes_its_x_connection_at_once() {
     const THREAD: &str = "crabrandr-x11-e";
+    let _alone = SOCKETS.write().unwrap_or_else(PoisonError::into_inner);
     let tmp = TempDir::new();
     let (_xvfb, display) = start_xvfb(&tmp.0);
     // Nothing else in this process subscribes. The kernel keeps 15 characters of the name.
