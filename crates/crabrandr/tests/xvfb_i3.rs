@@ -60,7 +60,7 @@ use crabrandr_core::{
         Connection, ConnectorName, Mode, MonitorId, Output, OutputConfig, OutputSettings, Position,
         RefreshRate,
     },
-    wm::persist::SnapshotStore,
+    wm::{WmEvent, WmIntegration, persist::SnapshotStore},
 };
 use crabrandr_i3::{Client, I3Wm};
 use crabrandr_x11::X11Backend;
@@ -1128,8 +1128,78 @@ fn an_i3_assignment_wins_in_a_new_session() {
     two.session.open_window("5");
     let places = two.recorded(&["5"]);
     assert_eq!(places["5"], (LEFT.to_owned(), true, true), "{places:?}");
-    // The daemon does follow this session.
-    two.i3(&format!("focus output {LEFT}"));
+    // The daemon does follow this session: `6` is not there yet, and it is placed.
+    two.i3(&format!("focus output {RIGHT}"));
+    assert!(!two.places().contains_key("6"));
+    two.session.open_window("6");
+    let places = two.recorded(&["6"]);
+    assert_eq!(places["6"], (LEFT.to_owned(), true, true), "{places:?}");
+}
+
+/// A monitor goes on showing its workspace when a new one is moved away from it, also if that
+/// one was empty and another one is hidden there, which i3 would show.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn a_monitor_shows_its_empty_workspace_again() {
+    let mut two = TwoMonitors::start("");
+    two.start_daemon();
+    two.recorded(&["1"]);
+    two.arrange();
+    two.new_i3();
+    let expected = BTreeMap::from([
+        ("1".to_owned(), (RIGHT.to_owned(), true, true)),
+        ("2".to_owned(), (LEFT.to_owned(), true, false)),
+    ]);
+    wait_for("the first restore", &expected, || two.places());
+    two.recorded(&["1", "2"]);
+    two.session.open_window("2");
+    two.recorded(&["2"]);
+    two.i3("workspace 4");
+    let places = two.recorded(&["2", "4"]);
+    assert_eq!(places["4"], (LEFT.to_owned(), true, true), "{places:?}");
     two.session.open_window("3");
-    assert_eq!(two.recorded(&["3"])["3"].0, RIGHT);
+    let places = two.recorded(&["2", "3", "4"]);
+    assert_eq!(places["3"], (RIGHT.to_owned(), true, true), "{places:?}");
+    assert_eq!(places["4"], (LEFT.to_owned(), true, false), "{places:?}");
+}
+
+/// i3 sends no `move` for what it does itself when an output goes or comes, but for a
+/// workspace its configuration assigns to that output. The daemon takes none of it for the
+/// user's (R-WM-8).
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn moves_i3_makes_when_an_output_changes_are_not_the_users() {
+    let mut two = TwoMonitors::start(&format!("workspace 7 output {RIGHT}\n"));
+    two.session.open_window("7");
+    two.session.open_window("8");
+    two.i3(&format!("move workspace to output {RIGHT}"));
+    let mut wm = I3Wm::connect_to(two.session.tmp.0.join("i3.sock")).unwrap();
+    let events = wm.subscribe().unwrap();
+    // Whether there was a `WorkspacesArranged` among the events up to now.
+    let mut arranged = || {
+        let token = wm.barrier().unwrap();
+        let mut seen = false;
+        loop {
+            match events.recv_timeout(HANG_GUARD).unwrap().unwrap() {
+                WmEvent::Barrier(at) if at == token => return seen,
+                event => seen |= event == WmEvent::WorkspacesArranged,
+            }
+        }
+    };
+    let one = BTreeSet::from([LEFT.to_owned()]);
+    let both = BTreeSet::from([LEFT.to_owned(), RIGHT.to_owned()]);
+    two.session.run("xrandr", &["--delmonitor", RIGHT]);
+    wait_for("the output to go", &one, || two.session.active_outputs());
+    assert!(!arranged(), "told when the output went");
+    assert_eq!(two.places()["7"].0, LEFT);
+    two.session.run(
+        "xrandr",
+        &["--setmonitor", RIGHT, "640/200x720/200+640+0", "none"],
+    );
+    wait_for("the output to come", &both, || two.session.active_outputs());
+    assert!(!arranged(), "told when the output came");
+    assert_eq!(two.places()["7"].0, RIGHT, "not moved by i3");
+    two.i3("workspace 8");
+    two.i3(&format!("move workspace to output {RIGHT}"));
+    assert!(arranged(), "a move by the user is not told");
 }

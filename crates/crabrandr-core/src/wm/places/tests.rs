@@ -207,6 +207,46 @@ fn the_workspace_the_new_one_hid_is_shown_again_though_it_was_closed() {
     assert_eq!(plan(&state, &seen(&["1", "6"])).commands, expected);
 }
 
+/// i3 would show `2` instead, which was hidden all the time.
+#[test]
+fn the_closed_workspace_is_shown_again_though_another_one_is_hidden_there() {
+    let mut snapshot = snapshot();
+    snapshot.workspaces[0].monitor = MonitorId::Internal;
+    let known = seen(&["1", "2", "6"]);
+    let plan = |one: Option<WorkspaceState>| {
+        let mut state = state(
+            vec![
+                ws("2", PANEL, ""),
+                ws("5", PANEL, "focused"),
+                ws("6", DOCK, "visible"),
+            ],
+            &["2", "5"],
+        );
+        state.workspaces.extend(one);
+        let session = Session {
+            seen: &known.seen,
+            assigned: &known.assigned,
+            arranged: false,
+            replaced: &known.replaced,
+        };
+        plan_places(
+            &snapshot,
+            &outputs(&[PANEL, DOCK]),
+            &state,
+            &setup(),
+            &profile(1920),
+            &session,
+        )
+        .commands
+    };
+    let mut expected = vec![move_ws("5", DOCK)];
+    expected.extend(show(PANEL, "1"));
+    expected.extend(show(DOCK, "5"));
+    assert_eq!(plan(None), expected);
+    // Still there: i3 shows it by itself.
+    assert_eq!(plan(Some(ws("1", PANEL, ""))), [move_ws("5", DOCK)]);
+}
+
 #[test]
 fn a_hidden_new_workspace_changes_neither_what_is_shown_nor_the_focus() {
     // A window was sent to `5`, by a rule say.

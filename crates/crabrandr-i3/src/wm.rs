@@ -1,7 +1,7 @@
 //! [`WmIntegration`] for i3, on top of [`Client`] and [`Subscription`].
 
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
@@ -10,7 +10,7 @@ use std::time::Duration;
 use crabrandr_core::model::ConnectorName;
 use crabrandr_core::wm::{
     CommandOutcome, ContainerId, Window, WindowId, WmCommand, WmError, WmEvent, WmIntegration,
-    WmOutput, WmProcess, WmState, WmSubscription, WorkspaceState, X11WindowId,
+    WmOutput, WmProcess, WmState, WmSubscription, WorkspaceState, X11WindowId, places,
 };
 
 use crate::{
@@ -295,14 +295,38 @@ impl WmIntegration for I3Wm {
         }
         .map_err(wm_error)?;
         let (sender, receiver) = mpsc::channel();
-        let guard = Forwarder::start(subscription, sender).map_err(|e| wm_error(e.into()))?;
+        let guard = Forwarder::start(subscription, sender, self.socket.clone())
+            .map_err(|e| wm_error(e.into()))?;
         Ok(WmSubscription::new(receiver, guard))
     }
 }
 
+/// Whether the configuration assigns the workspace `name` to an output. i3 moves such a
+/// workspace itself, when that output appears. `false` if it cannot be told.
+fn is_assigned(name: &str, socket: Option<&Path>) -> bool {
+    let config = match socket {
+        Some(path) => Client::connect_to(path),
+        None => Client::connect(),
+    }
+    .and_then(|mut client| client.get_config());
+    config.is_ok_and(|config| places::is_assigned(&assignments::assigned_workspaces(&config), name))
+}
+
 /// Translates an i3 event; `None` for events the seam has no use for.
-fn translate(event: Event) -> Option<WmEvent> {
+fn translate(event: Event, socket: Option<&Path>) -> Option<WmEvent> {
     match event {
+        Event::Workspace {
+            change,
+            current: Some(workspace),
+            ..
+        } if change == "move"
+            && workspace
+                .name
+                .as_deref()
+                .is_some_and(|name| is_assigned(name, socket)) =>
+        {
+            Some(WmEvent::WorkspacesChanged)
+        }
         Event::Workspace { change, .. } => Some(match change.as_str() {
             "move" | "rename" => WmEvent::WorkspacesArranged,
             _ => WmEvent::WorkspacesChanged,
@@ -333,6 +357,7 @@ impl Forwarder {
     fn start(
         subscription: Subscription,
         sender: Sender<Result<WmEvent, WmError>>,
+        socket: Option<PathBuf>,
     ) -> std::io::Result<Self> {
         let stopper = subscription.stopper();
         // The thread blocks on the channel; it wakes when an event comes or when the
@@ -341,7 +366,7 @@ impl Forwarder {
             .name("crabrandr-i3-forward".into())
             .spawn(move || {
                 while let Ok(event) = subscription.events().recv() {
-                    if let Some(event) = translate(event)
+                    if let Some(event) = translate(event, socket.as_deref())
                         && sender.send(Ok(event)).is_err()
                     {
                         return;

@@ -2126,6 +2126,93 @@ fn a_workspace_the_user_moved_before_the_daemon_looked_stays() {
     });
 }
 
+/// Also when the daemon looks late because a restore waits for the display to settle.
+#[test]
+fn a_workspace_the_user_moved_before_a_restore_stays() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        daemon.apply_extended().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!daemon.applies.wm().tracker().is_tracking());
+        wm.show(&DOCKED, with("5", PANEL));
+        wm.emit(WmEvent::WorkspacesArranged);
+        quiet().await;
+        assert!(daemon.applies.wm().tracker().is_tracking());
+        assert!(!wm.commands().contains(&move_ws("5", DOCK)));
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+/// The moves of the restore itself do not count as the user's.
+#[test]
+fn a_restore_that_moves_others_leaves_a_new_workspace_to_be_placed() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        let events = wm.clone();
+        wm.shared.lock().unwrap().on_execute = Some(Box::new(move |command| {
+            if matches!(command, WmCommand::MoveWorkspaceToOutput { .. }) {
+                events.emit(WmEvent::WorkspacesArranged);
+            }
+        }));
+        let mut state = evacuated_state();
+        state.workspaces.push(workspace("5", PANEL, false, false));
+        state.windows.extend(with("5", PANEL).windows.pop());
+        new_session(&wm, 2, YOUNG, state).await;
+        assert!(wm.commands().contains(&move_to_dock()));
+        assert!(wm.commands().contains(&move_ws("5", DOCK)));
+        assert_eq!(daemon.recorded("5"), Some(external_monitor()));
+    });
+}
+
+/// The daemon replaces a workspace that i3 made up, and looks again: what the user moved is
+/// not taken for new then.
+#[test]
+fn a_workspace_the_user_moved_stays_while_another_one_is_replaced() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        change(&wm, with("6", DOCK)).await;
+        change(&wm, docked_state()).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        let mut state = with("5", PANEL);
+        state.workspaces[0] = workspace("6", PANEL, true, false);
+        wm.emit(WmEvent::WorkspacesArranged);
+        change(&wm, state).await;
+        let commands = wm.commands();
+        let again = WmCommand::FocusWorkspace {
+            workspace: "1".to_owned(),
+        };
+        assert!(commands.contains(&again), "{commands:?}");
+        assert!(!commands.contains(&move_ws("5", DOCK)), "{commands:?}");
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+/// What the user moved before the connection was lost counts as long as the session goes on.
+#[test]
+fn a_move_before_the_connection_was_lost_counts_in_the_same_session_only() {
+    for same in [true, false] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let _daemon = remembering(&wm, true).await;
+            new_session(&wm, 2, YOUNG, docked_state()).await;
+            wm.show(&DOCKED, with("5", PANEL));
+            wm.emit(WmEvent::WorkspacesArranged);
+            if !same {
+                wm.fake.set_process(Some(3));
+            }
+            wm.fake.close_subscriptions();
+            quiet().await;
+            quiet().await;
+            let moved = wm.commands().contains(&move_ws("5", DOCK));
+            assert_eq!(moved, !same, "{:?}", wm.commands());
+        });
+    }
+}
+
 /// What is there when the daemon meets a window manager that has run for a while stays; what
 /// is opened after that is new.
 #[test]

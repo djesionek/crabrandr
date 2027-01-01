@@ -190,7 +190,9 @@ pub enum CommandOutcome {
 pub enum WmEvent {
     /// A workspace was created, emptied, shown or focused.
     WorkspacesChanged,
-    /// A workspace was moved to another output or renamed by a command.
+    /// A workspace was moved to another output or renamed by a command. A move of one that
+    /// the configuration assigns ([`WmIntegration::assigned_workspaces`]) is a
+    /// [`WorkspacesChanged`](Self::WorkspacesChanged): the window manager may have made it.
     WorkspacesArranged,
     /// A window was opened, closed or moved.
     WindowsChanged,

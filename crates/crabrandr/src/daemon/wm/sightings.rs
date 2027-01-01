@@ -67,17 +67,18 @@ impl Sightings {
         }
     }
 
-    /// Takes note of the window manager that answered, which started `age` ago.
-    pub(super) fn meet(&mut self, process: Option<WmProcess>, age: Option<Duration>) {
+    /// Takes note of the window manager that answered, which started `age` ago. Returns
+    /// whether it goes on with the session met before.
+    pub(super) fn meet(&mut self, process: Option<WmProcess>, age: Option<Duration>) -> bool {
         let Some(process) = process.map(|p| (p.id, p.started)) else {
             self.session = None;
-            return;
+            return false;
         };
         let from_file = std::mem::take(&mut self.from_file);
         if self.session.as_ref().is_some_and(|s| s.process == process) {
             // What appeared while no daemon ran is not new either.
             self.adopt |= from_file;
-            return;
+            return true;
         }
         let begins = age.is_some_and(|age| age < SESSION_START);
         self.session = Some(Session {
@@ -87,6 +88,7 @@ impl Sightings {
         self.adopt = !begins;
         self.first_restore = begins;
         self.replaced.clear();
+        false
     }
 
     /// The workspaces seen in the session, if one that is not among them counts as new.

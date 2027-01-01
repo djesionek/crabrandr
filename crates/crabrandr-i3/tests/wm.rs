@@ -465,6 +465,50 @@ fn subscription_translates_events_and_stops_when_dropped() {
     join(server, "the fake i3 server thread");
 }
 
+/// i3 itself moves a workspace that its configuration assigns, when the output appears.
+#[test]
+fn a_move_of_an_assigned_workspace_is_not_told_as_an_arrangement() {
+    let dir = Dir::new("assigned");
+    let listener = UnixListener::bind(dir.socket()).unwrap();
+    let server = thread::spawn(move || {
+        let (_client, _) = listener.accept().unwrap();
+        let (mut events, _) = listener.accept().unwrap();
+        recv(&mut events).unwrap();
+        send(&mut events, 2, &fixture("subscribe_reply.json"));
+        for (name, config) in [
+            ("7", Some("workspace 7 output DP-1\n")),
+            ("8", Some("workspace 7 output DP-1\n")),
+            // The configuration cannot be read.
+            ("7", None),
+        ] {
+            let event = serde_json::json!({
+                "change": "move",
+                "current": {"id": 1, "type": "workspace", "name": name},
+            });
+            send(&mut events, 0x8000_0000, &event.to_string());
+            let (mut asks, _) = listener.accept().unwrap();
+            assert_eq!(recv(&mut asks).unwrap().0, 9);
+            if let Some(config) = config {
+                let config = serde_json::json!({ "config": config });
+                send(&mut asks, 9, &config.to_string());
+            }
+        }
+        while recv(&mut events).is_some() {}
+    });
+    let wm = I3Wm::connect_to(dir.socket()).unwrap();
+    let subscription = wm.subscribe().unwrap();
+    for expected in [
+        WmEvent::WorkspacesChanged,
+        WmEvent::WorkspacesArranged,
+        WmEvent::WorkspacesArranged,
+    ] {
+        let got = within_guard(subscription.recv_timeout(HANG_GUARD), "a move event");
+        assert_eq!(got.unwrap(), expected);
+    }
+    drop(subscription);
+    join(server, "the fake i3 server thread");
+}
+
 #[test]
 fn barrier_is_announced_after_the_events_sent_before_it() {
     let dir = Dir::new("tick");

@@ -562,7 +562,8 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   made in their places. Each remembered workspace that appears later goes to its place once.
   What the user sees stays: the focused workspace keeps the focus, so a workspace opened by
   key is shown on its monitor and has the focus there, and the monitor it was opened on shows
-  again what it showed before, also if i3 had closed that workspace as empty. i3 makes up a
+  again what it showed before, also if i3 had closed that workspace as empty, unless the i3
+  configuration assigns it to an output. i3 makes up a
   workspace for an output that has none left; when that one belongs on another monitor, the
   output shows the remembered workspace it showed last instead.
   *What is not moved.* A workspace with no remembered monitor, or whose monitor is off or not
@@ -571,13 +572,18 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   `workspace … output …` in the i3 configuration names, whether or not that output is there;
   a number covers all workspaces with that number, as in i3. In the first restore of a session
   this also holds against the snapshot. A workspace that the user moved or renamed before the
-  daemon looked stays. Nothing is moved while paused (R-DMN-5), during a trial or without an
+  daemon looked stays, also when the daemon looks late because a restore waits for the display
+  to settle; only that restore may move it, if it is in the snapshot (R-WM-3). i3 does not say
+  enough to tell which workspaces were moved, so after such a change all new ones that have
+  windows or the focus stay. Moves that i3 makes itself when an output comes or goes do not
+  count. Nothing is moved while paused (R-DMN-5), during a trial or without an
   active profile, and a workspace that appears then and is still there after it stays too.
   *What a session is.* The i3 process, told by its id and start time. An i3 that restarts in
   place and a daemon that restarts go on with the session: neither moves anything because of
   this rule. Which workspaces a session has had is kept in the file `crabrandr.session` in the
   runtime directory. What exists when the daemon first meets an i3 that has run for 60 s or
-  more stays, as the user may have arranged it. Where the i3 process cannot be told this rule
+  more stays, as the user may have arranged it, except where the daemon's first restore
+  (R-WM-3) moves what was in the last snapshot. Where the i3 process cannot be told this rule
   moves nothing.
 
 ### 4.5 Presets and chooser

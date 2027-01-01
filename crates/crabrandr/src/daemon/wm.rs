@@ -248,8 +248,11 @@ pub struct WmLoop {
     process: Option<WmProcess>,
     /// The workspaces that are not new in this session of the window manager.
     sightings: Sightings,
-    /// A workspace was moved or renamed, and not by this task, since the last record.
+    /// A workspace was moved or renamed, and not by this task, since the last look for new
+    /// ones.
     arranged: bool,
+    /// The same before the connection was lost: it counts if the session goes on.
+    arranged_before: bool,
     /// When the window manager last announced a restart.
     restarting: Option<Instant>,
     /// Something happened since the last snapshot update.
@@ -281,6 +284,7 @@ impl WmLoop {
             process: None,
             sightings: Sightings::new(config.session_file),
             arranged: false,
+            arranged_before: false,
             restarting: None,
             dirty: false,
             hold_logged: false,
@@ -546,6 +550,7 @@ impl WmLoop {
         }
         tracing::warn!(why, "lost the window manager");
         self.reported = true;
+        self.arranged_before |= std::mem::take(&mut self.arranged);
         self.link.wm_event(WmEvent::Resync);
         self.retry_at = Some(Instant::now() + self.backoff.next());
     }
@@ -604,7 +609,7 @@ impl WmLoop {
         else {
             return self.retry_at;
         };
-        self.sightings.meet(process, age);
+        self.meet(process, age);
         if self.overtaken(read) {
             return Some(Instant::now());
         }
@@ -656,7 +661,6 @@ impl WmLoop {
             self.hold_logged = false;
             self.process = process;
             self.sightings.restored();
-            self.arranged = false;
             self.link.restored();
             tracing::debug!(profile = %profile.name, "restore done; recording again");
             self.backoff.reset();
@@ -721,12 +725,7 @@ impl WmLoop {
             if self.overtaken(read) || !self.link.may_move(&profile.fingerprint) {
                 return Err(cut_off());
             }
-            let executed = self
-                .ask(move |wm| wm.execute(std::slice::from_ref(&command)))
-                .await
-                .ok_or_else(cut_off)?;
-            log_failures(&executed);
-            outcomes.extend(executed);
+            outcomes.extend(self.execute(command).await.ok_or_else(cut_off)?);
         }
         Ok(outcomes)
     }
@@ -758,7 +757,7 @@ impl WmLoop {
         else {
             return self.retry_at;
         };
-        self.sightings.meet(process, age);
+        self.meet(process, age);
         let mut stored = self.load(&profile.name)?;
         let update = self.link.tracker().update(
             ticket,
@@ -798,6 +797,24 @@ impl WmLoop {
 }
 
 impl WmLoop {
+    /// Takes note of the window manager process that answered.
+    fn meet(&mut self, process: Option<WmProcess>, age: Option<Duration>) {
+        let goes_on = self.sightings.meet(process, age);
+        self.arranged |= std::mem::take(&mut self.arranged_before) && goes_on;
+    }
+
+    /// Executes one command. The events up to its end are taken for what it did, not for
+    /// the user's. `None` when the connection was lost.
+    async fn execute(&mut self, command: WmCommand) -> Option<Vec<CommandOutcome>> {
+        let arranged = self.arranged;
+        let executed = self
+            .ask(move |wm| wm.execute(std::slice::from_ref(&command)))
+            .await?;
+        self.arranged = arranged;
+        log_failures(&executed);
+        Some(executed)
+    }
+
     /// What the window manager's configuration assigns to an output; the inner `None` when it
     /// cannot be told, the outer one when the connection was lost.
     async fn assigned(&mut self) -> Option<Option<Vec<String>>> {
@@ -823,7 +840,9 @@ impl WmLoop {
         outputs: &[WmOutput],
         state: &WmState,
     ) -> bool {
-        let arranged = std::mem::take(&mut self.arranged);
+        // Stays set until nothing is left to move: the next look must not take for new what
+        // this one leaves to the user.
+        let arranged = self.arranged;
         let may_move = self.restore.workspaces && self.link.may_move(&profile.fingerprint);
         let plan = |sightings: &Sightings, assigned: &[String]| {
             let Some(seen) = sightings.seen().filter(|_| may_move) else {
@@ -852,7 +871,6 @@ impl WmLoop {
                 return true;
             };
             if self.dirty || self.overtaken(ticket) {
-                self.arranged |= arranged;
                 return true;
             }
             self.dirty = changed;
@@ -864,6 +882,7 @@ impl WmLoop {
         if placement.commands.is_empty() {
             self.sightings
                 .saw(state.workspaces.iter().map(|w| w.name.as_str()));
+            self.arranged = false;
             return false;
         }
         tracing::info!(
@@ -875,16 +894,10 @@ impl WmLoop {
             if self.overtaken(ticket) || !self.link.may_move(&profile.fingerprint) {
                 return true;
             }
-            let Some(executed) = self
-                .ask(move |wm| wm.execute(std::slice::from_ref(&command)))
-                .await
-            else {
+            if self.execute(command).await.is_none() {
                 return true;
-            };
-            log_failures(&executed);
+            }
         }
-        // What the commands did is not the user's.
-        self.arranged = false;
         self.sightings
             .saw(placement.moved.iter().map(String::as_str));
         self.sightings.replace(placement.replaced);

@@ -128,6 +128,14 @@ pub fn plan_places(
                     .all(|w| w.name != *name || w.output == *output)
         })
     };
+    // Empty, so the window manager closed it when it was hidden and would show another one.
+    let closed_while_shown = |name: &str| {
+        snapshot
+            .workspaces
+            .iter()
+            .any(|w| w.visible && w.name == name)
+            && state.workspaces.iter().all(|w| w.name != name)
+    };
     let leaves = |output: &ConnectorName| {
         strays
             .iter()
@@ -161,6 +169,7 @@ pub fn plan_places(
             .workspaces
             .iter()
             .any(|w| w.output == only.workspace.output && w.name != only.workspace.name)
+        && !instead(&only.workspace.output).is_some_and(|(name, _)| closed_while_shown(name))
     {
         // The window manager shows the hidden workspace that was visible before.
         return plan;
