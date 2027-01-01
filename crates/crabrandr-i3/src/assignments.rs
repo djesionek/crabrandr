@@ -1,17 +1,24 @@
 //! The workspaces an i3 configuration assigns to an output.
 
+use std::borrow::Cow;
+
 use crate::types::Config;
 
 /// The names in the `workspace <name> output <output> …` lines of every loaded file.
 pub(crate) fn assigned_workspaces(config: &Config) -> Vec<String> {
+    let texts = loaded_texts(config);
+    texts.iter().flat_map(|text| assigned_in(text)).collect()
+}
+
+/// The text of every loaded file, variables put in.
+pub(crate) fn loaded_texts(config: &Config) -> Vec<Cow<'_, str>> {
     if config.included_configs.is_empty() {
         // Before i3 4.20 there is only the text from the disk.
-        return assigned_in(&with_variables(&config.config));
+        return vec![with_variables(&config.config).into()];
     }
-    config
-        .included_configs
-        .iter()
-        .flat_map(|file| assigned_in(&file.variable_replaced_contents))
+    let files = config.included_configs.iter();
+    files
+        .map(|file| file.variable_replaced_contents.as_str().into())
         .collect()
 }
 
@@ -34,7 +41,7 @@ fn assigned_by(line: &str) -> Option<String> {
 
 /// The first word of `text`, in quotes or not, and what follows it. In quotes `\"` stands for
 /// a quote.
-fn word(text: &str) -> Option<(String, &str)> {
+pub(crate) fn word(text: &str) -> Option<(String, &str)> {
     let text = text.trim_start();
     if let Some(quoted) = text.strip_prefix('"') {
         let mut word = String::new();

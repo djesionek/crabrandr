@@ -15,8 +15,11 @@ pub mod fake;
 pub mod persist;
 pub mod places;
 pub mod restore;
+#[cfg(test)]
+mod simulated;
 pub mod snapshot;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
@@ -285,6 +288,15 @@ impl fmt::Debug for WmSubscription {
     }
 }
 
+/// See [`WmIntegration::unused`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unused {
+    /// There all the time.
+    pub open: BTreeSet<String>,
+    /// Closed without having been used. One of that name that is there now is another one.
+    pub closed: BTreeSet<String>,
+}
+
 /// A window manager backend: it reports state, delivers events and executes commands.
 ///
 /// Queries take `&mut self` because a backend talks to the window manager over one
@@ -317,6 +329,27 @@ pub trait WmIntegration {
     /// assigns to an output (i3: `workspace <name> output <output>`), as written there.
     /// See [`places::is_assigned`] for what a name covers.
     fn assigned_workspaces(&mut self) -> Result<Vec<String>, WmError>;
+
+    /// The names of the workspaces that the window manager made by itself at its start or for
+    /// outputs that came since, for `outputs` outputs, except those somebody may have chosen
+    /// or changed since [`subscribe`](Self::subscribe) was called last. The workspaces need
+    /// not exist. A name is given only if it is known to be one of those; empty when that
+    /// cannot be told.
+    fn made_up_workspaces(&mut self, _outputs: usize) -> Result<Vec<String>, WmError> {
+        Ok(Vec::new())
+    }
+
+    /// From now on also follows whether anybody uses the workspaces `names`, for
+    /// [`unused`](Self::unused). They need not exist yet:
+    /// what the commands of this connection do to them does not count.
+    fn watch_unused(&mut self, _names: &[String]) {}
+
+    /// Those of the [watched](Self::watch_unused) workspaces that nobody has used: none had a
+    /// window or was focused, moved or renamed by somebody. One that is not listed was used,
+    /// or that cannot be told.
+    fn unused(&mut self) -> Unused {
+        Unused::default()
+    }
 
     /// Starts delivering events. The subscription owns its connection and thread and stops
     /// them when dropped; a lost connection arrives as an `Err` item, and the channel

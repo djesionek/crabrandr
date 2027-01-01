@@ -7,8 +7,8 @@ use std::thread::{self, JoinHandle};
 
 use crabrandr_core::model::ConnectorName;
 use crabrandr_core::wm::{
-    CommandOutcome, ContainerId, Window, WindowId, WmCommand, WmError, WmEvent, WmIntegration,
-    WmOutput, WorkspaceState, X11WindowId,
+    CommandOutcome, ContainerId, Unused, Window, WindowId, WmCommand, WmError, WmEvent,
+    WmIntegration, WmOutput, WorkspaceState, X11WindowId,
 };
 use crabrandr_i3::I3Wm;
 
@@ -562,6 +562,96 @@ fn barrier_is_announced_after_the_events_sent_before_it() {
     };
     assert_eq!(next(), WmEvent::OutputsChanged);
     assert_eq!(next(), WmEvent::Barrier(token));
+    drop(subscription);
+    join(server, "the fake i3 server thread");
+}
+
+/// One of them has a window in the state read.
+#[test]
+fn a_watched_workspace_with_a_window_is_used() {
+    let dir = Dir::new("watched");
+    let listener = UnixListener::bind(dir.socket()).unwrap();
+    let server = thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut events, _) = listener.accept().unwrap();
+        recv(&mut events).unwrap();
+        send(&mut events, 2, &fixture("subscribe_reply.json"));
+        while let Some((kind, _)) = recv(&mut client) {
+            assert_eq!(kind, 4);
+            send(&mut client, 4, &fixture("get_tree.json"));
+        }
+    });
+    let mut wm = I3Wm::connect_to(dir.socket()).unwrap();
+    let names = ["1: www", "4"].map(str::to_owned);
+    wm.watch_unused(&names);
+    assert_eq!(wm.unused(), Unused::default(), "no events are followed");
+    let subscription = wm.subscribe().unwrap();
+    wm.watch_unused(&names);
+    assert_eq!(wm.unused().open.len(), 2);
+    wm.state().unwrap();
+    let unused = wm.unused();
+    assert_eq!(unused.open.iter().collect::<Vec<_>>(), ["4"]);
+    assert!(unused.closed.is_empty());
+    drop(wm);
+    drop(subscription);
+    join(server, "the fake i3 server thread");
+}
+
+#[test]
+fn what_somebody_focuses_is_not_told_as_made_up_but_what_a_command_focuses_is() {
+    let dir = Dir::new("made-up");
+    let listener = UnixListener::bind(dir.socket()).unwrap();
+    let server = thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut events, _) = listener.accept().unwrap();
+        recv(&mut events).unwrap();
+        send(&mut events, 2, &fixture("subscribe_reply.json"));
+        let mut focused = Some("2");
+        while let Some((kind, payload)) = recv(&mut client) {
+            match kind {
+                0 => focused = Some("1"),
+                9 => send(&mut client, 9, r#"{"config":"bindsym a workspace 4\n"}"#),
+                _ => {}
+            }
+            if kind == 0 {
+                send(&mut client, 0, r#"[{"success":true}]"#);
+            }
+            if kind != 10 {
+                continue;
+            }
+            if let Some(name) = focused.take() {
+                let event = serde_json::json!({
+                    "change": "focus",
+                    "current": {"id": 1, "type": "workspace", "name": name},
+                    "old": {"id": 2, "type": "workspace", "name": "9"},
+                });
+                send(&mut events, 0x8000_0000, &event.to_string());
+            }
+            let tick = serde_json::json!({"first": false, "payload": payload});
+            send(&mut events, 0x8000_0007, &tick.to_string());
+            send(&mut client, 10, r#"{"success":true}"#);
+        }
+    });
+    let mut wm = I3Wm::connect_to(dir.socket()).unwrap();
+    let subscription = wm.subscribe().unwrap();
+    let heard = |wm: &mut I3Wm| {
+        let token = wm.barrier().unwrap();
+        loop {
+            let event = within_guard(subscription.recv_timeout(HANG_GUARD), "the barrier");
+            if event.unwrap() == WmEvent::Barrier(token) {
+                break;
+            }
+        }
+    };
+    heard(&mut wm);
+    assert_eq!(wm.made_up_workspaces(3).unwrap(), ["4", "1"]);
+    let command = WmCommand::FocusWorkspace {
+        workspace: "1".to_owned(),
+    };
+    wm.execute(&[command]).unwrap();
+    heard(&mut wm);
+    assert_eq!(wm.made_up_workspaces(3).unwrap(), ["4", "1"]);
+    drop(wm);
     drop(subscription);
     join(server, "the fake i3 server thread");
 }

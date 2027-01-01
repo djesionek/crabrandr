@@ -1,13 +1,19 @@
-//! Which workspaces there have been in this session of the window manager (R-WM-8): only one
-//! that appears for the first time is put on its remembered monitor.
+//! Which workspaces there have been in this session of the window manager, by profile
+//! (R-WM-8): only one that appears for the first time while a profile is on screen is put on
+//! the monitor that this profile remembers for it.
 //!
 //! A session is one window manager process ([`WmProcess`]): a restart in place goes on with
 //! it, a window manager started anew begins another one. The names are kept in a small file
 //! next to the daemon's socket, so that a daemon that restarts goes on as well.
 
-use std::{collections::BTreeSet, fs, io, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::PathBuf,
+    time::Duration,
+};
 
-use crabrandr_core::wm::WmProcess;
+use crabrandr_core::wm::{Unused, WmProcess};
 use serde::{Deserialize, Serialize};
 
 /// A window manager that is older when the daemon first meets it has been used: what is there
@@ -15,12 +21,15 @@ use serde::{Deserialize, Serialize};
 /// daemon that lost the previous one tries again after at most 30 s.
 const SESSION_START: Duration = Duration::from_secs(60);
 
+static NONE: BTreeSet<String> = BTreeSet::new();
+
 /// What the file holds.
 #[derive(Debug, Serialize, Deserialize)]
 struct Session {
     /// [`WmProcess::id`] and [`WmProcess::started`].
     process: (u32, Option<u64>),
-    seen: BTreeSet<String>,
+    /// By the name of the profile that was on screen.
+    seen: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// See the [module docs](self).
@@ -31,13 +40,24 @@ pub(super) struct Sightings {
     session: Option<Session>,
     /// The session is the file's, and the window manager has not been met since.
     from_file: bool,
-    /// Whatever is there at the next look is not new.
-    adopt: bool,
-    /// No restore has finished since the session began.
-    first_restore: bool,
+    /// The profile on screen, or the last one while that cannot be told; empty for none.
+    profile: String,
+    /// It has been told once what is on screen.
+    watching: bool,
+    /// The profile came on screen after that, and no window manager has been met since.
+    arrived: bool,
+    /// The profiles for which whatever is there at the next look is not new.
+    adopt: BTreeSet<String>,
     /// The workspaces that were replaced, which are left alone when they come up again
     /// without the user.
     replaced: BTreeSet<String>,
+    /// The workspaces that the daemon showed and nobody has used, by the profile that was on
+    /// screen. They are still new for that one.
+    unused: BTreeMap<String, BTreeSet<String>>,
+    /// The session has just begun, and no restore has finished in it.
+    fresh: bool,
+    /// The connection was lost since the window manager was met.
+    lost: bool,
     reported: bool,
 }
 
@@ -67,66 +87,153 @@ impl Sightings {
         }
     }
 
+    /// `profile` is on screen, `None` if no profile matches. Returns whether that is another
+    /// one than before.
+    pub(super) fn show(&mut self, profile: Option<&str>) -> bool {
+        let profile = profile.unwrap_or_default();
+        let watching = std::mem::replace(&mut self.watching, true);
+        if self.profile == profile {
+            return false;
+        }
+        profile.clone_into(&mut self.profile);
+        self.arrived = watching;
+        true
+    }
+
+    /// The profile on screen takes the place of `old`, without anything being moved: what
+    /// that one had is not new.
+    pub(super) fn take_over(&mut self, old: &str) {
+        if self.adopt.contains(old) {
+            self.adopt.insert(self.profile.clone());
+        }
+        if let Some(session) = &mut self.session
+            && let Some(seen) = session.seen.get(old).cloned()
+        {
+            let own = session.seen.entry(self.profile.clone()).or_default();
+            own.extend(seen);
+        }
+        if let Some(unused) = self.unused.remove(old) {
+            self.unused.insert(self.profile.clone(), unused);
+        }
+    }
+
     /// Takes note of the window manager that answered, which started `age` ago. Returns
     /// whether it goes on with the session met before.
     pub(super) fn meet(&mut self, process: Option<WmProcess>, age: Option<Duration>) -> bool {
         let Some(process) = process.map(|p| (p.id, p.started)) else {
             self.session = None;
+            self.unused.clear();
             return false;
         };
         let from_file = std::mem::take(&mut self.from_file);
+        // What is there was arranged before the profile came on screen, not under it.
+        let arrived = std::mem::take(&mut self.arrived);
+        let lost = std::mem::take(&mut self.lost);
         if self.session.as_ref().is_some_and(|s| s.process == process) {
+            self.fresh &= !lost;
             // What appeared while no daemon ran is not new either.
-            self.adopt |= from_file;
+            if from_file && !arrived {
+                self.adopt_next();
+            }
             return true;
         }
         let begins = age.is_some_and(|age| age < SESSION_START);
         self.session = Some(Session {
             process,
-            seen: BTreeSet::new(),
+            seen: BTreeMap::new(),
         });
-        self.adopt = !begins;
-        self.first_restore = begins;
+        self.adopt.clear();
         self.replaced.clear();
+        self.unused.clear();
+        if !begins && !arrived {
+            self.adopt_next();
+        }
+        self.fresh = begins;
         false
     }
 
-    /// The workspaces seen in the session, if one that is not among them counts as new.
+    /// The workspaces seen in the session while the profile was on screen, if one that is not
+    /// among them counts as new.
     pub(super) fn seen(&self) -> Option<&BTreeSet<String>> {
         self.session
             .as_ref()
-            .filter(|_| !self.adopt)
-            .map(|s| &s.seen)
+            .filter(|_| !self.adopt.contains(&self.profile))
+            .map(|s| s.seen.get(&self.profile).unwrap_or(&NONE))
     }
 
-    /// The workspaces at the next look are not new: they came while nothing may be moved, or
-    /// over a restart in place.
+    /// The workspaces at the next look with this profile are not new: they came while nothing
+    /// may be moved, or over a restart in place.
     pub(super) fn adopt_next(&mut self) {
-        self.adopt = true;
+        self.adopt.insert(self.profile.clone());
     }
 
-    /// Whether the session has just begun and its first restore is still to run.
+    /// Whether the first restore of the profile in this session is still to run.
     pub(super) fn is_first_restore(&self) -> bool {
-        self.first_restore
+        !self.adopt.contains(&self.profile)
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.seen.contains_key(&self.profile))
     }
 
     pub(super) fn restored(&mut self) {
-        self.first_restore = false;
+        if let Some(session) = &mut self.session {
+            session.seen.entry(self.profile.clone()).or_default();
+        }
+        self.fresh = false;
     }
 
-    /// `names` are there and stay where they are.
+    /// Whether the first restore of the session is still to run, and everything since the
+    /// window manager was met is known.
+    pub(super) fn is_session_start(&self) -> bool {
+        self.fresh && !self.lost && self.is_first_restore()
+    }
+
+    /// The connection was lost: something may have been missed.
+    pub(super) fn lose(&mut self) {
+        self.lost = true;
+    }
+
+    /// The daemon showed `names` with the profile on screen, and nobody has used them yet.
+    pub(super) fn keep_new(&mut self, names: impl IntoIterator<Item = String>) {
+        let unused = self.unused.entry(self.profile.clone()).or_default();
+        unused.extend(names);
+    }
+
+    /// Takes note of what the window manager says about those. To be called with an answer
+    /// from before the state was read: one that had closed then is not the one that is there.
+    pub(super) fn sift(&mut self, now: &Unused) {
+        let mut changed = false;
+        for (profile, names) in &mut self.unused {
+            names.retain(|name| !now.closed.contains(name));
+            let used: Vec<String> = names.difference(&now.open).cloned().collect();
+            names.retain(|name| now.open.contains(name));
+            if let Some(session) = self.session.as_mut().filter(|_| !used.is_empty()) {
+                let seen = session.seen.entry(profile.clone()).or_default();
+                seen.extend(used);
+                changed = true;
+            }
+        }
+        if changed {
+            self.write();
+        }
+    }
+
+    /// `names` are there and stay where they are. Those that nobody has used yet stay new.
     pub(super) fn saw<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
-        self.adopt = false;
+        self.adopt.remove(&self.profile);
         let Some(session) = &mut self.session else {
             return;
         };
-        let before = session.seen.len();
+        let unused = self.unused.get(&self.profile).unwrap_or(&NONE);
+        let seen = session.seen.entry(self.profile.clone()).or_default();
+        let before = seen.len();
         for name in names {
-            if !session.seen.contains(name) {
-                session.seen.insert(name.to_owned());
+            if !seen.contains(name) && !unused.contains(name) {
+                seen.insert(name.to_owned());
             }
         }
-        if session.seen.len() != before {
+        if seen.len() != before {
             self.write();
         }
     }
@@ -223,5 +330,81 @@ mod tests {
         assert_eq!(sightings.seen(), None);
         sightings.saw(["1"]);
         assert_eq!(sightings.seen(), None);
+    }
+
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn each_profile_has_its_own_names_also_after_a_restart_of_the_daemon() {
+        let dir = TempDir::new();
+        let file = Some(dir.path().join("crabrandr.session"));
+        let mut sightings = Sightings::new(file.clone());
+        sightings.show(Some("alone"));
+        sightings.meet(process(7, 1), YOUNG);
+        sightings.saw(["1", "2"]);
+        assert!(sightings.show(Some("docked")));
+        assert!(sightings.is_first_restore());
+        assert_eq!(sightings.seen(), Some(&names(&[])));
+        sightings.restored();
+        assert!(!sightings.is_first_restore());
+        sightings.saw(["2"]);
+        assert!(!sightings.show(Some("docked")));
+        sightings.show(Some("alone"));
+        assert_eq!(sightings.seen(), Some(&names(&["1", "2"])));
+
+        // What is there is adopted for the profile on screen alone.
+        let mut again = Sightings::new(file);
+        again.show(Some("alone"));
+        again.meet(process(7, 1), OLD);
+        assert_eq!(again.seen(), None);
+        again.show(Some("docked"));
+        again.meet(process(7, 1), OLD);
+        assert_eq!(again.seen(), Some(&names(&["2"])));
+        again.show(Some("third"));
+        assert!(again.is_first_restore());
+        again.take_over("docked");
+        assert!(!again.is_first_restore());
+        assert_eq!(again.seen(), Some(&names(&["2"])));
+    }
+
+    /// Without a profile the window manager is not connected to. One that is met only when a
+    /// profile comes on screen was not used with it before.
+    #[test]
+    fn a_profile_that_comes_on_screen_later_adopts_nothing() {
+        let mut sightings = Sightings::new(None);
+        sightings.show(None);
+        sightings.show(Some("docked"));
+        sightings.meet(process(7, 1), OLD);
+        assert_eq!(sightings.seen(), Some(&names(&[])));
+        assert!(sightings.is_first_restore());
+        // Another one met while it is on screen was.
+        sightings.meet(process(8, 2), OLD);
+        assert_eq!(sightings.seen(), None);
+    }
+
+    /// Another restore, or a gap in what is known, ends the start of a session.
+    #[test]
+    fn a_session_starts_once_and_with_nothing_missed() {
+        let met = || {
+            let mut sightings = Sightings::new(None);
+            sightings.show(Some("docked"));
+            sightings.meet(process(7, 1), YOUNG);
+            sightings
+        };
+        assert!(met().is_session_start());
+        let mut restored = met();
+        restored.restored();
+        restored.show(Some("alone"));
+        assert!(restored.is_first_restore() && !restored.is_session_start());
+        let mut lost = met();
+        lost.lose();
+        assert!(!lost.is_session_start());
+        lost.meet(process(7, 1), YOUNG);
+        assert!(!lost.is_session_start());
+        lost.lose();
+        lost.meet(process(8, 2), YOUNG);
+        assert!(lost.is_session_start());
     }
 }

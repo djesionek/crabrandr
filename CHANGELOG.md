@@ -38,7 +38,10 @@ is applied.
 - After a reboot or a new login, workspaces go to the monitors they were on: each profile
   remembers the last monitor of every workspace, and the first time a workspace is opened in an
   i3 session it is put there. `workspace … output …` in the i3 config wins, and
-  `restore.workspaces = false` switches it off (R-WM-8, #290).
+  `restore.workspaces = false` switches it off (R-WM-8, #290). This counts for each profile:
+  workspaces opened undocked go to their docked monitors at the first dock. After a login every
+  monitor shows the workspace it showed last, in place of an empty one that i3 made, and the
+  first restore puts no empty workspace in front of one with windows (R-WM-3, R-WM-8, #293).
 - An apply that the graphics driver fails, as through a dock, is made once more with the
   changing outputs turned off first and on one at a time, and the daemon tries its own apply
   again after 1, 3 and 8 seconds before it reports a failure (R-X11-3, R-DMN-1, #259).

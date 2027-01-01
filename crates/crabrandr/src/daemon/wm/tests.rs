@@ -20,7 +20,7 @@ use crabrandr_core::{
     recovery,
     store::ProfileStore,
     wm::{
-        CommandOutcome, ContainerId, Window, WindowId, WmCommand, WmOutput, WmState,
+        CommandOutcome, ContainerId, Unused, Window, WindowId, WmCommand, WmOutput, WmState,
         WmSubscription, WorkspaceState, X11WindowId,
         fake::{Call, FakeWm},
         persist::SnapshotStore,
@@ -79,6 +79,10 @@ struct Shared {
     /// How often the outputs were read.
     reads: usize,
     executed: Vec<(Instant, WmCommand)>,
+    /// What the window manager shows once the first command has run.
+    appears: Option<WmState>,
+    /// Closes with the next move of a workspace, which covers it.
+    covered: Option<String>,
     on_execute: Option<OnExecute>,
     /// What changes right after the next state read, before its barrier.
     after_state: Option<WmState>,
@@ -157,6 +161,9 @@ impl WmIntegration for Wm {
                             w.visible = true;
                         }
                     }
+                    if let Some(covered) = shared.covered.take() {
+                        shared.state.workspaces.retain(|w| w.name != covered);
+                    }
                 }
                 WmCommand::MoveWindowToWorkspace { window, workspace } => {
                     for w in &mut shared.state.windows {
@@ -166,6 +173,9 @@ impl WmIntegration for Wm {
                     }
                 }
                 _ => {}
+            }
+            if let Some(state) = shared.appears.take() {
+                shared.state = state;
             }
             if let Some(hook) = &mut shared.on_execute {
                 hook(command);
@@ -192,6 +202,18 @@ impl WmIntegration for Wm {
 
     fn assigned_workspaces(&mut self) -> Result<Vec<String>, WmError> {
         self.fake.assigned_workspaces()
+    }
+
+    fn made_up_workspaces(&mut self, outputs: usize) -> Result<Vec<String>, WmError> {
+        self.fake.made_up_workspaces(outputs)
+    }
+
+    fn watch_unused(&mut self, names: &[String]) {
+        self.fake.watch_unused(names);
+    }
+
+    fn unused(&mut self) -> Unused {
+        self.fake.unused()
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
@@ -2250,6 +2272,28 @@ fn a_workspace_the_user_moved_stays_while_another_one_is_replaced() {
     });
 }
 
+/// `5` is there, on its monitor, at the same look that finds `6` new on the wrong one, and is
+/// closed right after that. It was there, so it has had its placement.
+#[test]
+fn a_workspace_that_is_there_while_another_one_is_placed_was_used() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        change(&wm, with("6", PANEL)).await;
+        change(&wm, docked_state()).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        wm.shared.lock().unwrap().covered = Some("5".to_owned());
+        let mut state = with("6", DOCK);
+        state.workspaces.push(workspace("5", DOCK, false, false));
+        change(&wm, state).await;
+        assert!(wm.commands().contains(&move_ws("6", PANEL)));
+        change(&wm, with("5", PANEL)).await;
+        let commands = wm.commands();
+        assert!(!commands.contains(&move_ws("5", DOCK)), "{commands:?}");
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
 /// What the user moved before the connection was lost counts as long as the session goes on.
 #[test]
 fn a_move_before_the_connection_was_lost_counts_in_the_same_session_only() {
@@ -2391,5 +2435,371 @@ fn an_assignment_in_the_configuration_wins_in_a_new_session() {
             assert!(!commands.contains(&move_ws(name, DOCK)), "{commands:?}");
         }
         assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+// --- The first dock of a session (R-WM-8 by profile) ------------------------------------------
+
+/// `1`, `2` and `5` on the panel, each with a window, and nothing else.
+fn opened_undocked() -> WmState {
+    let mut state = with("5", PANEL);
+    state.workspaces[1] = workspace("2", PANEL, false, false);
+    state.workspaces[0].focused = true;
+    state
+}
+
+/// The same with the workspace i3 makes for the monitor that comes.
+fn just_docked() -> WmState {
+    let mut state = opened_undocked();
+    state.workspaces.push(workspace("3", DOCK, true, false));
+    state
+}
+
+/// A session that begins undocked; `5` is remembered on the monitor and not in the docked
+/// snapshot any more.
+async fn undocked_session(wm: &Wm, workspaces: bool) -> Daemon {
+    let daemon = remembering(wm, workspaces).await;
+    change(wm, with("6", DOCK)).await;
+    change(wm, docked_state()).await;
+    undock(&daemon, wm, docked_state()).await;
+    wm.emit(WmEvent::Exiting);
+    wm.fake.set_process(Some(2));
+    wm.fake.set_age(YOUNG);
+    wm.show(&UNDOCKED, opened_undocked());
+    quiet().await;
+    daemon
+}
+
+async fn undock(daemon: &Daemon, wm: &Wm, state: WmState) {
+    daemon.display.remove(&ConnectorName::new(DOCK));
+    let mut state = state;
+    for w in &mut state.workspaces {
+        w.output = ConnectorName::new(PANEL);
+    }
+    wm.show(&UNDOCKED, state);
+    wm.emit(WmEvent::OutputsChanged);
+    quiet().await;
+}
+
+async fn dock(daemon: &Daemon, wm: &Wm, state: WmState) {
+    daemon.display.connect(monitor(true));
+    wm.show(&DOCKED, state);
+    wm.emit(WmEvent::OutputsChanged);
+    quiet().await;
+}
+
+fn moves(wm: &Wm, name: &str) -> usize {
+    let commands = wm.commands();
+    let to_dock = move_ws(name, DOCK);
+    commands.iter().filter(|c| **c == to_dock).count()
+}
+
+fn moves_5(wm: &Wm) -> usize {
+    moves(wm, "5")
+}
+
+#[test]
+fn what_was_opened_undocked_goes_to_its_docked_place_at_the_first_dock_only() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = undocked_session(&wm, true).await;
+        // Renamed something, which is not an arrangement of the docked profile.
+        wm.emit(WmEvent::WorkspacesArranged);
+        quiet().await;
+        assert_eq!(moves_5(&wm), 0);
+        dock(&daemon, &wm, just_docked()).await;
+        assert_eq!(moves_5(&wm), 1, "{:?}", wm.commands());
+        assert_eq!(daemon.recorded("5"), Some(external_monitor()));
+
+        // By hand, then closed: it is not put there again.
+        wm.emit(WmEvent::WorkspacesArranged);
+        change(&wm, with("5", PANEL)).await;
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+        undock(&daemon, &wm, opened_undocked()).await;
+        dock(&daemon, &wm, just_docked()).await;
+        assert_eq!(moves_5(&wm), 1, "{:?}", wm.commands());
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+#[test]
+fn a_first_dock_while_paused_or_switched_off_moves_nothing_then_or_later() {
+    for paused in [true, false] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let daemon = undocked_session(&wm, paused).await;
+            if paused {
+                pause(&daemon).await;
+            }
+            dock(&daemon, &wm, just_docked()).await;
+            if paused {
+                assert!(!daemon.applies.wm().tracker().is_tracking());
+                // What the user arranged while it was paused is the user's. `6` comes later.
+                undock(&daemon, &wm, opened_undocked()).await;
+                daemon.pause.resume().unwrap();
+                quiet().await;
+                let mut state = just_docked();
+                state.workspaces.push(workspace("6", PANEL, false, false));
+                state.windows.push(Window {
+                    id: WindowId {
+                        container: ContainerId::new(9),
+                        x11: X11WindowId::new(0x40_0009),
+                    },
+                    ..window("6")
+                });
+                dock(&daemon, &wm, state).await;
+                assert!(daemon.applies.wm().tracker().is_tracking());
+                assert_eq!(moves(&wm, "6"), 1, "{:?}", wm.commands());
+            }
+            assert_eq!(moves_5(&wm), 0, "{:?}", wm.commands());
+        });
+    }
+}
+
+/// What the user moves with one profile on screen is no arrangement of the next one, also if
+/// the daemon could not record it.
+#[test]
+fn an_arrangement_of_another_profile_does_not_keep_a_first_dock_from_placing() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = undocked_session(&wm, true).await;
+        pause(&daemon).await;
+        wm.emit(WmEvent::OutputsChanged);
+        wm.emit(WmEvent::WorkspacesArranged);
+        quiet().await;
+        assert!(!daemon.applies.wm().tracker().is_tracking());
+        daemon.pause.resume().unwrap();
+        dock(&daemon, &wm, just_docked()).await;
+        assert_eq!(moves_5(&wm), 1, "{:?}", wm.commands());
+    });
+}
+
+/// Also when no profile matches the setup without the monitor, so that the daemon meets a
+/// window manager that has run for a while only when the monitor comes.
+#[test]
+fn a_first_dock_after_a_setup_without_a_profile_places_what_is_there() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        let store = ProfileStore::new(daemon.dir.path().join("config"));
+        for stored in store.profiles().list().unwrap().items {
+            let name = stored.value.name;
+            if name != daemon.docked && name != daemon.closed {
+                store.profiles().delete(&name).unwrap();
+            }
+        }
+        wm.emit(WmEvent::Exiting);
+        undock(&daemon, &wm, docked_state()).await;
+        wm.fake.set_process(Some(2));
+        wm.fake.set_age(Some(Duration::from_secs(3600)));
+        assert!(daemon.applies.active_profile().await.is_none());
+        dock(&daemon, &wm, just_docked()).await;
+        assert_eq!(moves_5(&wm), 1, "{:?}", wm.commands());
+        assert_eq!(daemon.recorded("5"), Some(external_monitor()));
+    });
+}
+
+/// A rename is no first time.
+#[test]
+fn a_renamed_profile_goes_on_with_the_workspaces_it_had() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = undocked_session(&wm, true).await;
+        dock(&daemon, &wm, just_docked()).await;
+        wm.emit(WmEvent::WorkspacesArranged);
+        change(&wm, with("5", DOCK)).await;
+        change(&wm, docked_state()).await;
+        assert_eq!(moves_5(&wm), 1);
+        let store = ProfileStore::new(daemon.dir.path().join("config"));
+        store.profiles().rename(&daemon.docked, "renamed").unwrap();
+        SnapshotStore::new(daemon.dir.path().join("state"))
+            .rename(&daemon.docked, "renamed")
+            .unwrap();
+        change(&wm, with("5", PANEL)).await;
+        assert_eq!(moves_5(&wm), 1, "{:?}", wm.commands());
+        assert_eq!(
+            daemon.recorded_for("renamed", "5"),
+            Some(MonitorId::Internal)
+        );
+    });
+}
+
+/// `7` on the panel with the focus and `8` on the monitor, both empty and made by the window
+/// manager at its start.
+fn just_started() -> WmState {
+    WmState {
+        workspaces: vec![
+            workspace("7", PANEL, true, true),
+            workspace("8", DOCK, true, false),
+        ],
+        windows: Vec::new(),
+    }
+}
+
+/// The monitors show what they showed when the last session ended, unless a part of it is
+/// switched off, the daemon is paused, or it cannot be told what the window manager made.
+#[test]
+fn a_new_session_shows_what_the_last_one_showed() {
+    for case in ["", "paused", "workspaces off", "unknown"] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let daemon = remembering(&wm, case != "workspaces off").await;
+            if case != "unknown" {
+                wm.fake.set_made_up(&["7", "8"]);
+            }
+            if case == "paused" {
+                pause(&daemon).await;
+            }
+            new_session(&wm, 2, YOUNG, just_started()).await;
+            let shows = |name: &str| {
+                let workspace = name.to_owned();
+                wm.commands()
+                    .contains(&WmCommand::FocusWorkspace { workspace })
+            };
+            assert_eq!(shows("1") && shows("2"), case.is_empty(), "{case}");
+            assert_eq!(shows("1") || shows("2"), case.is_empty(), "{case}");
+        });
+    }
+}
+
+/// The names count for the first restore of the session, not for the first dock in it.
+#[test]
+fn a_first_dock_later_in_a_session_opens_nothing_and_keeps_the_focus() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = undocked_session(&wm, true).await;
+        let before = wm.commands().len();
+        wm.fake.set_made_up(&["1", "3"]);
+        let mut state = just_docked();
+        state.workspaces.retain(|w| w.name != "2");
+        state.windows.retain(|w| w.workspace != "2");
+        dock(&daemon, &wm, state).await;
+        let commands = wm.commands()[before..].to_vec();
+        let shown = |name: &str| WmCommand::FocusWorkspace {
+            workspace: name.to_owned(),
+        };
+        assert!(!commands.contains(&shown("2")), "{commands:?}");
+        assert_eq!(commands.last(), Some(&shown("1")), "{commands:?}");
+    });
+}
+
+/// `2` with the focus is used. `1` was shown by the daemon.
+fn restored() -> WmState {
+    let mut state = docked_state();
+    state.windows.clear();
+    state
+}
+
+/// The daemon shows `1` on the panel, where nobody uses it. It closes, and is new when it is
+/// opened on the monitor.
+#[test]
+fn a_workspace_the_daemon_showed_is_new_until_somebody_uses_it() {
+    for case in [
+        "",
+        "cut off",
+        "used",
+        "window",
+        "opened while paused",
+        "connection lost",
+    ] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let daemon = remembering(&wm, true).await;
+            wm.fake.set_made_up(&["7", "8"]);
+            wm.shared.lock().unwrap().appears = Some(restored());
+            if case == "cut off" {
+                // The restore starts again, and finds what it showed before.
+                let (events, mut once) = (wm.clone(), true);
+                wm.shared.lock().unwrap().on_execute = Some(Box::new(move |_| {
+                    if std::mem::take(&mut once) {
+                        events.emit(WmEvent::OutputsChanged);
+                    }
+                }));
+            }
+            new_session(&wm, 2, YOUNG, just_started()).await;
+            assert_eq!(daemon.recorded("1"), Some(MonitorId::Internal));
+            match case {
+                "used" => wm.fake.use_workspace("1"),
+                "window" => {
+                    let mut state = restored();
+                    state.windows.push(window("1"));
+                    change(&wm, state).await;
+                }
+                "connection lost" => {
+                    wm.fake.close_subscriptions();
+                    wm.fake.use_workspace("1");
+                    quiet().await;
+                    quiet().await;
+                }
+                _ => {}
+            }
+            let mut without = restored();
+            without.workspaces[0] = workspace("3", PANEL, true, false);
+            change(&wm, without.clone()).await;
+            let before = wm.commands().len();
+            without.workspaces[1].visible = false;
+            without.workspaces[1].focused = false;
+            without.workspaces.push(workspace("1", DOCK, true, true));
+            if case == "opened while paused" {
+                pause(&daemon).await;
+                change(&wm, without.clone()).await;
+                daemon.pause.resume().unwrap();
+                quiet().await;
+            }
+            change(&wm, without).await;
+            let commands = wm.commands()[before..].to_vec();
+            let placed = commands.contains(&move_ws("1", PANEL));
+            let new = ["", "cut off"].contains(&case);
+            assert_eq!(placed, new, "{case}: {commands:?}");
+        });
+    }
+}
+
+/// `5` was opened on the panel before the daemon looked. It goes to the monitor, and the panel
+/// shows `1` again, which was closed. Nobody uses that either.
+#[test]
+fn a_workspace_shown_in_place_of_a_moved_one_is_new_until_somebody_uses_it() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let _daemon = remembering(&wm, true).await;
+        let mut state = with("5", PANEL);
+        state.workspaces.retain(|w| w.name != "1");
+        for w in &mut state.workspaces {
+            (w.visible, w.focused) = (true, w.name == "5");
+        }
+        let mut after = with("5", DOCK);
+        after.workspaces[0] = workspace("1", PANEL, true, false);
+        wm.shared.lock().unwrap().appears = Some(after.clone());
+        new_session(&wm, 2, YOUNG, state).await;
+        let commands = wm.commands();
+        assert!(commands.contains(&move_ws("5", DOCK)), "{commands:?}");
+        assert!(commands.contains(&WmCommand::FocusWorkspace {
+            workspace: "1".to_owned()
+        }));
+        // Closed behind `3`, and opened on the monitor.
+        after.workspaces[0] = workspace("3", PANEL, true, false);
+        change(&wm, after.clone()).await;
+        after.workspaces.push(workspace("1", DOCK, true, true));
+        change(&wm, after).await;
+        let commands = wm.commands();
+        assert!(commands.contains(&move_ws("1", PANEL)), "{commands:?}");
+    });
+}
+
+/// The user is at work on the panel already, so `1` is not shown there. It is new when it is
+/// opened.
+#[test]
+fn a_workspace_that_was_not_shown_after_all_is_new() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let _daemon = remembering(&wm, true).await;
+        let mut state = docked_state();
+        state.workspaces[0] = workspace("3", PANEL, true, false);
+        state.windows.push(window("3"));
+        new_session(&wm, 2, YOUNG, state.clone()).await;
+        state.workspaces.push(workspace("1", DOCK, true, true));
+        change(&wm, state).await;
+        let commands = wm.commands();
+        assert!(commands.contains(&move_ws("1", PANEL)), "{commands:?}");
     });
 }

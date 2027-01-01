@@ -103,6 +103,13 @@ pub trait WmIntegration {
     fn age(&mut self) -> Result<Option<Duration>, WmError>;
     /// The workspaces the WM's own configuration assigns to an output (R-WM-8).
     fn assigned_workspaces(&mut self) -> Result<Vec<String>, WmError>;
+    /// Names of workspaces the WM made by itself for `outputs` outputs and nobody chose since;
+    /// empty where that cannot be told (R-WM-3).
+    fn made_up_workspaces(&mut self, outputs: usize) -> Result<Vec<String>, WmError>;
+    /// Follows whether anybody uses these workspaces, which the daemon is about to show, and
+    /// tells which ones nobody has: still open, or closed since (R-WM-8).
+    fn watch_unused(&mut self, names: &[String]);
+    fn unused(&mut self) -> Unused;
     /// The handle owns the receiver and the backend's thread and connection; dropping it
     /// stops them.
     fn subscribe(&self) -> Result<WmSubscription, WmError>;
@@ -127,6 +134,8 @@ fn update(&self, ticket: ReadTicket, previous: &WmSnapshot, outputs: &[WmOutput]
 fn restore_due(&self, display_settled: bool, setup: &Setup, profile: Option<&Layout>, wm_outputs: Option<&[WmOutput]>) -> Option<RestoreTicket>;
 fn finish_restore(&mut self, ticket: RestoreTicket, executed: &Result<Vec<CommandOutcome>, WmError>) -> bool;
 fn plan_restore(snapshot: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout, switches: &RestoreConfig, keep_focus: KeepFocus) -> RestorePlan;
+// The same for the first restore of a session, with the names of `made_up_workspaces`.
+fn plan_session_start(snapshot: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout, switches: &RestoreConfig, made_up: &[String]) -> RestorePlan;
 // Where workspaces go that are new in the WM's session (R-WM-8). `Session` says which are not
 // new and which the WM's configuration assigns.
 fn plan_places(snapshot: &WmSnapshot, outputs: &[WmOutput], state: &WmState, setup: &Setup, profile: &Layout, session: &Session<'_>) -> Placement;

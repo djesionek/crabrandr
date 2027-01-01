@@ -4,17 +4,21 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crabrandr_core::model::ConnectorName;
 use crabrandr_core::wm::{
-    CommandOutcome, ContainerId, Window, WindowId, WmCommand, WmError, WmEvent, WmIntegration,
-    WmOutput, WmProcess, WmState, WmSubscription, WorkspaceState, X11WindowId, places,
+    CommandOutcome, ContainerId, Unused, Window, WindowId, WmCommand, WmError, WmEvent,
+    WmIntegration, WmOutput, WmProcess, WmState, WmSubscription, WorkspaceState, X11WindowId,
+    places,
 };
 
 use crate::{
-    Client, Error, Event, EventKind, Node, Subscription, assignments, process,
+    Client, Error, Event, EventKind, Node, Subscription, assignments,
+    made_up::{self, Chosen},
+    process,
     subscription::Stopper,
 };
 
@@ -44,6 +48,14 @@ pub struct I3Wm {
     client: Client,
     /// The socket to subscribe on; `None` looks it up again, as [`Client::connect`] does.
     socket: Option<PathBuf>,
+    /// Followed by the last subscription; `None` before there is one.
+    chosen: Mutex<Option<Shared>>,
+}
+
+type Shared = Arc<Mutex<Chosen>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl I3Wm {
@@ -52,6 +64,7 @@ impl I3Wm {
         Ok(Self {
             client: Client::connect().map_err(wm_error)?,
             socket: None,
+            chosen: Mutex::default(),
         })
     }
 
@@ -61,6 +74,7 @@ impl I3Wm {
         Ok(Self {
             client: Client::connect_to(&path).map_err(wm_error)?,
             socket: Some(path),
+            chosen: Mutex::default(),
         })
     }
 }
@@ -241,10 +255,18 @@ impl WmIntegration for I3Wm {
 
     fn state(&mut self) -> Result<WmState, WmError> {
         // One `GET_TREE` reply for both parts, so they describe the same moment.
+        let chosen = lock(&self.chosen).clone();
+        if let Some(chosen) = &chosen {
+            lock(chosen).reads();
+        }
         let tree = self.client.get_tree().map_err(wm_error)?;
+        let windows = windows(&tree);
+        if let Some(chosen) = &chosen {
+            lock(chosen).have_windows(windows.iter().map(|w| w.workspace.as_str()));
+        }
         Ok(WmState {
             workspaces: workspaces(&tree),
-            windows: windows(&tree),
+            windows,
         })
     }
 
@@ -252,6 +274,9 @@ impl WmIntegration for I3Wm {
     /// missing workspace leaves an empty one behind; the planner only names workspaces
     /// that exist. A command i3 refuses is reported, not retried.
     fn execute(&mut self, commands: &[WmCommand]) -> Result<Vec<CommandOutcome>, WmError> {
+        if let Some(chosen) = &*lock(&self.chosen) {
+            lock(chosen).run(commands);
+        }
         commands.iter().map(|c| self.execute_one(c)).collect()
     }
 
@@ -281,6 +306,29 @@ impl WmIntegration for I3Wm {
         Ok(assignments::assigned_workspaces(&config))
     }
 
+    fn made_up_workspaces(&mut self, outputs: usize) -> Result<Vec<String>, WmError> {
+        let config = self.client.get_config().map_err(wm_error)?;
+        let names = made_up::first_names(&config, outputs);
+        Ok(match &*lock(&self.chosen) {
+            Some(chosen) => lock(chosen).unchosen(names),
+            None => Vec::new(),
+        })
+    }
+
+    fn watch_unused(&mut self, names: &[String]) {
+        if let Some(chosen) = &*lock(&self.chosen) {
+            lock(chosen).watch(names);
+        }
+    }
+
+    fn unused(&mut self) -> Unused {
+        let chosen = &*lock(&self.chosen);
+        chosen
+            .as_ref()
+            .map(|c| lock(c).unused())
+            .unwrap_or_default()
+    }
+
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
         let kinds = [
             EventKind::Workspace,
@@ -295,8 +343,10 @@ impl WmIntegration for I3Wm {
         }
         .map_err(wm_error)?;
         let (sender, receiver) = mpsc::channel();
-        let guard = Forwarder::start(subscription, sender, self.socket.clone())
+        let chosen = Shared::default();
+        let guard = Forwarder::start(subscription, sender, self.socket.clone(), chosen.clone())
             .map_err(|e| wm_error(e.into()))?;
+        *lock(&self.chosen) = Some(chosen);
         Ok(WmSubscription::new(receiver, guard))
     }
 }
@@ -383,6 +433,7 @@ impl Forwarder {
         subscription: Subscription,
         sender: Sender<Result<WmEvent, WmError>>,
         socket: Option<PathBuf>,
+        chosen: Shared,
     ) -> std::io::Result<Self> {
         let stopper = subscription.stopper();
         // The thread blocks on the channel; it wakes when an event comes or when the
@@ -395,7 +446,12 @@ impl Forwarder {
                     names: None,
                 };
                 while let Ok(event) = subscription.events().recv() {
-                    if let Some(event) = translate(event, &mut assigned)
+                    lock(&chosen).hear(&event);
+                    let event = translate(event, &mut assigned);
+                    if matches!(event, Some(WmEvent::Barrier(_))) {
+                        lock(&chosen).caught_up();
+                    }
+                    if let Some(event) = event
                         && sender.send(Ok(event)).is_err()
                     {
                         return;
