@@ -74,6 +74,14 @@
 //! output of that at 0,0. Nothing else is made up here: an output or a mode of neither layout is for the apply engine to choose (see
 //! below). So the screen stays dark only when the driver refuses every one of them.
 //!
+//! A server that counts positions twice ([`SizeCheck::CountsTwice`]) can refuse the size from
+//! before with a CRTC lit that it took the new size with. Where undoing in reverse would meet
+//! that, everything goes back in another order, so that the size is not refused. A CRTC that the
+//! server would count past the old size is set as it was at once, if it is within the old size
+//! then, and else turned off; so is one that holds an output another one had. Then the size is
+//! set, and then every CRTC as it was that is not so yet. Each is configured once at most, and
+//! those not in the way stay lit.
+//!
 //! # If the process dies mid-sequence
 //!
 //! Nothing is rolled back when the process dies (killed, crashed, an uncaught panic)
@@ -108,7 +116,8 @@ use crabrandr_core::model::ConnectorName;
 use x11rb::protocol::randr;
 
 use crate::plan::{CrtcConfig, Filter, PlannedRequest, Request, millimetres};
-use crate::shown::{Shown, bare_reach};
+use crate::shown::{Shown, bare_reach, past_only_as_counted};
+use crate::size_check::{SizeCheck, counted_reach};
 use crate::state::{RandrState, ScreenInfo};
 
 #[cfg(test)]
@@ -125,6 +134,15 @@ pub trait Sender {
     fn read_back(&mut self) -> Option<Shown> {
         None
     }
+
+    /// How the server checks a new screen size, as far as it is known.
+    fn size_check(&self) -> SizeCheck {
+        SizeCheck::Sound
+    }
+
+    /// Told when a refusal showed that the server counts positions twice, which was
+    /// [`SizeCheck::Unknown`] until then.
+    fn counts_twice(&mut self) {}
 }
 
 /// A request the server refused, as [`execute_telling`] tells it.
@@ -136,6 +154,8 @@ pub(crate) struct Refusal<'a> {
     /// For a refused screen size: what the server has, if it could be read, and what it
     /// should have by the requests it carried out.
     pub(crate) crtcs: Option<(Option<Shown>, Vec<Expected>)>,
+    /// How the server checks a screen size, after what this refusal told.
+    pub(crate) check: SizeCheck,
 }
 
 /// What a CRTC should show by the requests the server carried out.
@@ -353,18 +373,76 @@ impl<S: Sender + ?Sized, T: FnMut(&Refusal<'_>)> Undoing<'_, '_, S, T> {
         before: &Tracker<'_>,
         reached: &Tracker<'_>,
     ) -> Result<(), Lost> {
+        if self.sender.size_check() == SizeCheck::CountsTwice
+            && self.tracker.meets_a_size_counted_past(undo)
+        {
+            return self.restore_counted(before, reached);
+        }
         for request in undo.iter().rev().flatten() {
             let whole = self.failure.is_none();
             if self.send(request)? || request.step != ApplyStep::ScreenSize || !whole {
                 continue;
             }
-            let size = self.failure.take().unwrap_or_default();
-            let restored = self.restore_dark(before, reached);
-            self.failure = self
-                .failure
-                .take()
-                .map(|then| format!("{size}; with every output off first: {then}"));
-            return restored;
+            return self.size_refused(before, reached);
+        }
+        Ok(())
+    }
+
+    /// Goes on by [`restore_dark`](Self::restore_dark) after the server refused the size from
+    /// `before`, the first thing it refused.
+    fn size_refused(&mut self, before: &Tracker<'_>, reached: &Tracker<'_>) -> Result<(), Lost> {
+        let size = self.failure.take().unwrap_or_default();
+        let restored = self.restore_dark(before, reached);
+        self.failure = self
+            .failure
+            .take()
+            .map(|then| format!("{size}; with every output off first: {then}"));
+        restored
+    }
+
+    /// Puts everything back as it was `before` the apply on a server that counts positions
+    /// twice, with only those CRTCs off during the resize that would be in its way; see the
+    /// module docs. `reached` as in [`restore_dark`](Self::restore_dark).
+    fn restore_counted(&mut self, before: &Tracker<'_>, reached: &Tracker<'_>) -> Result<(), Lost> {
+        let (width, height, ..) = before.screen;
+        let old = (width, height);
+        let (width, height, ..) = reached.screen;
+        let mut first = Vec::new();
+        for (now, then) in reached.crtcs.iter().zip(&before.crtcs) {
+            if now.config.mode == 0 {
+                continue;
+            }
+            let free = !before.needs_outputs_of(now);
+            if then.config.mode == 0 {
+                self.set(then)?;
+            } else if free && reached.passes(now, old) {
+                // Stays as it is for now.
+            } else if free && before.passes(then, old) && before.shows_within(then, (width, height))
+            {
+                first.push(then);
+            } else {
+                self.send(&PlannedRequest {
+                    step: ApplyStep::Disable,
+                    output: self.tracker.first_name(&now.config),
+                    request: Request::SetCrtcConfig(off(now.config.crtc)),
+                })?;
+            }
+        }
+        for then in first {
+            self.set(then)?;
+        }
+        let whole = self.failure.is_none();
+        let resized = self.send(&before.set_size())?;
+        if !resized && whole {
+            return self.size_refused(before, reached);
+        }
+        let target = if resized || before.fits(self.tracker.screen) {
+            before
+        } else {
+            reached
+        };
+        for crtc in &target.crtcs {
+            self.set(crtc)?;
         }
         Ok(())
     }
@@ -589,6 +667,58 @@ impl<'a> Tracker<'a> {
         })
     }
 
+    /// How far `crtc` reaches at `position`, as a server that counts positions twice counts it;
+    /// at 0,0 the count is right.
+    fn counted(&self, crtc: &TrackedCrtc, position: (i16, i16)) -> (i32, i32) {
+        let mode = self.state.mode_size(crtc.config.mode).unwrap_or_default();
+        let (right, bottom) = counted_reach(mode, position, crtc.config.rotation, &crtc.transform);
+        (right.into(), bottom.into())
+    }
+
+    /// Whether what `crtc` shows, if it is lit, is within a screen of that size.
+    fn shows_within(&self, crtc: &TrackedCrtc, (width, height): (u16, u16)) -> bool {
+        let extent = self.counted(crtc, (0, 0));
+        crtc.config.mode == 0
+            || (i32::from(crtc.config.x) + extent.0 <= i32::from(width)
+                && i32::from(crtc.config.y) + extent.1 <= i32::from(height))
+    }
+
+    /// Whether a server that counts positions twice sets a screen of that size with `crtc` as
+    /// it is.
+    fn passes(&self, crtc: &TrackedCrtc, (width, height): (u16, u16)) -> bool {
+        let (right, bottom) = self.counted(crtc, (crtc.config.x, crtc.config.y));
+        crtc.config.mode == 0
+            || (right <= i32::from(width)
+                && bottom <= i32::from(height)
+                && self.shows_within(crtc, (width, height)))
+    }
+
+    /// Whether the server, if it counts positions twice, would refuse a screen size of `undo`,
+    /// sent last first from here on.
+    fn meets_a_size_counted_past(&self, undo: &[Vec<PlannedRequest>]) -> bool {
+        let mut server = self.clone();
+        undo.iter().rev().flatten().any(|planned| {
+            let refused = match planned.request {
+                Request::SetScreenSize { width, height, .. } => server
+                    .crtcs
+                    .iter()
+                    .any(|crtc| !server.passes(crtc, (width, height))),
+                _ => false,
+            };
+            server.record(&planned.request);
+            refused
+        })
+    }
+
+    /// Whether a CRTC other than `crtc` has one of its outputs here.
+    fn needs_outputs_of(&self, crtc: &TrackedCrtc) -> bool {
+        self.crtcs
+            .iter()
+            .filter(|other| other.config.crtc != crtc.config.crtc)
+            .flat_map(|other| &other.config.outputs)
+            .any(|output| crtc.config.outputs.contains(output))
+    }
+
     /// This with every CRTC that is lit at 0,0.
     fn at_origin(&self) -> Self {
         let mut moved = self.clone();
@@ -598,7 +728,8 @@ impl<'a> Tracker<'a> {
         moved
     }
 
-    /// What to tell of `request`, refused for `reason`.
+    /// What to tell of `request`, refused for `reason`. A refused screen size that only a
+    /// server counting positions twice would refuse tells that this one does.
     fn refusal<'b, S: Sender + ?Sized>(
         &self,
         sender: &mut S,
@@ -606,12 +737,26 @@ impl<'a> Tracker<'a> {
         reason: &'b str,
         undoing: bool,
     ) -> Refusal<'b> {
+        let crtcs = match request.request {
+            Request::SetScreenSize { width, height, .. } => {
+                let shown = sender.read_back();
+                if sender.size_check() == SizeCheck::Unknown
+                    && shown
+                        .as_ref()
+                        .is_some_and(|shown| past_only_as_counted(&shown.state, width, height))
+                {
+                    sender.counts_twice();
+                }
+                Some((shown, self.lit()))
+            }
+            _ => None,
+        };
         Refusal {
             request,
             reason,
             undoing,
-            crtcs: (request.step == ApplyStep::ScreenSize)
-                .then(|| (sender.read_back(), self.lit())),
+            crtcs,
+            check: sender.size_check(),
         }
     }
 

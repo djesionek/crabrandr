@@ -14,6 +14,7 @@ use crate::plan::tests::{
     C0, C1, C2, DP1, DP2, EDP, M1080, M1440, ONE, ROTATE_0, ROTATE_90, dual, layout, light,
     primary, screen, settings, single, triple,
 };
+use crate::size_check::counted_reach;
 use crate::state::CrtcInfo;
 
 /// Applies `layout` as the backend does; returns the result and the routes taken.
@@ -22,14 +23,14 @@ fn apply(server: &mut FakeServer, layout: &ResolvedLayout) -> (Result<(), ApplyE
     let result = by_routes(|route| {
         routes.push(route);
         let (state, screen) = (server.state.clone(), server.screen);
-        let requests = route.plan(&state, &screen, layout)?;
+        let requests = route.plan(&state, &screen, layout, server.known)?;
         route.execute(server, &state, &screen, &requests)
     });
     (result, routes)
 }
 
 fn shows(server: &FakeServer, layout: &ResolvedLayout) -> bool {
-    plan(&server.state, &server.screen, layout) == Ok(vec![])
+    plan(&server.state, &server.screen, layout, SizeCheck::Sound) == Ok(vec![])
 }
 
 /// Fails the first `n` configures that turn something on.
@@ -195,7 +196,12 @@ fn a_gentle_route_that_cannot_start_leaves_the_error_of_the_direct_one() {
 #[test]
 fn the_gentle_route_turns_off_what_changes_before_it_lights_anything() {
     for scenario in scenarios() {
-        let Ok(requests) = plan_gently(&scenario.state, &scenario.screen, &scenario.layout) else {
+        let Ok(requests) = plan_gently(
+            &scenario.state,
+            &scenario.screen,
+            &scenario.layout,
+            scenario.server,
+        ) else {
             panic!("{}: no plan", scenario.name);
         };
         let configured: Vec<u32> = requests
@@ -244,7 +250,20 @@ fn an_output_the_layout_keeps_stays_lit_all_the_way_there_and_back() {
         }
         let (server, result) = scenario.run(|_| {});
         assert_eq!(result, Ok(()));
-        // On the same CRTC before and after.
+        // On the same CRTC before and after. Where positions count twice, a size is only set
+        // with a CRTC lit that is counted within it, so it has to be within both, either way.
+        let counted_within = |crtc: u32| {
+            [&scenario.state, &server.state].into_iter().all(|state| {
+                let crtc = state.crtcs.iter().find(|info| info.id == crtc).unwrap();
+                let mode = state.mode_size(crtc.mode).unwrap();
+                let at = (crtc.x, crtc.y);
+                let (right, bottom) = counted_reach(mode, at, crtc.rotation, &crtc.transform);
+                [&scenario.screen, &server.screen].iter().all(|screen| {
+                    i32::from(right) <= i32::from(screen.width)
+                        && i32::from(bottom) <= i32::from(screen.height)
+                })
+            })
+        };
         let keeps = scenario.state.outputs.iter().any(|before| {
             before.crtc != 0
                 && server
@@ -252,6 +271,7 @@ fn an_output_the_layout_keeps_stays_lit_all_the_way_there_and_back() {
                     .outputs
                     .iter()
                     .any(|after| after.id == before.id && after.crtc == before.crtc)
+                && (scenario.server == SizeCheck::Sound || counted_within(before.crtc))
         });
         if !keeps || server.sent.is_empty() {
             continue;
@@ -277,13 +297,13 @@ fn an_output_the_layout_keeps_stays_lit_all_the_way_there_and_back() {
         }
         assert!(server.fewest_lit >= 1, "{}: dark on undo", scenario.name);
     }
-    assert!(kept >= 15, "only {kept} layouts keep an output");
+    assert!(kept >= 20, "only {kept} layouts keep an output");
 }
 
 #[test]
 fn the_panel_is_the_output_kept_lit_when_every_output_changes() {
     let (state, screen) = dual();
-    let requests = plan_gently(&state, &screen, &docked()).unwrap();
+    let requests = plan_gently(&state, &screen, &docked(), SizeCheck::Sound).unwrap();
     let steps: Vec<(ApplyStep, Option<&str>)> = requests
         .iter()
         .filter(|planned| planned.step != ApplyStep::Scale)
@@ -314,7 +334,7 @@ fn a_monitor_that_is_gone_does_not_count_as_lit() {
         ("DP-1", Some(settings(2560, 1440, 1920, 0))),
     ]);
     let mut server = FakeServer::new(&state, &screen);
-    let requests = plan_gently(&state, &screen, &changed).unwrap();
+    let requests = plan_gently(&state, &screen, &changed, SizeCheck::Sound).unwrap();
     let result = Route::Gentle.execute(&mut server, &state, &screen, &requests);
     assert_eq!(result, Ok(()));
     assert!(server.fewest_lit >= 1, "the panel went dark");
@@ -332,7 +352,7 @@ fn an_output_changed_in_place_gets_a_screen_that_fits_both_its_shapes() {
         }),
     )]);
     let mut server = FakeServer::new(&state, &landscape);
-    let requests = plan_gently(&state, &landscape, &portrait).unwrap();
+    let requests = plan_gently(&state, &landscape, &portrait, SizeCheck::Sound).unwrap();
     let sizes: Vec<(u16, u16)> = requests
         .iter()
         .filter_map(|planned| match planned.request {
@@ -359,7 +379,7 @@ fn the_log_line_names_what_was_refused_and_the_route() {
         ROTATE_0,
         CrtcInfo::IDENTITY,
     );
-    let requests = plan(&state, &screen(3840, 1080), &docked()).unwrap();
+    let requests = plan(&state, &screen(3840, 1080), &docked(), SizeCheck::Sound).unwrap();
     let dp1 = requests
         .iter()
         .find(|planned| {
@@ -432,7 +452,7 @@ fn a_failure_to_turn_something_off_takes_no_other_route() {
     let mut routes = Vec::new();
     let result = by_routes(|route| {
         routes.push(route);
-        let requests = route.plan(&state, &screen, &alone)?;
+        let requests = route.plan(&state, &screen, &alone, SizeCheck::Sound)?;
         route.execute(&mut NeverOff, &state, &screen, &requests)
     });
     let error = result.unwrap_err();
@@ -458,7 +478,7 @@ fn without_a_panel_the_primary_output_is_the_one_kept_lit() {
         ("DP-1", Some(settings(1920, 1080, 0, 0))),
         ("DP-2", Some(primary(settings(1920, 1080, 1920, 0)))),
     ]);
-    let requests = plan_gently(&state, &screen, &smaller).unwrap();
+    let requests = plan_gently(&state, &screen, &smaller, SizeCheck::Sound).unwrap();
     let off: Vec<_> = requests
         .iter()
         .filter(|planned| planned.step == ApplyStep::Disable)
@@ -874,8 +894,12 @@ fn no_combination_of_failures_leaves_dark_what_can_be_lit() {
     for (start, (state, screen, from, to)) in starts.iter().enumerate() {
         for combination in 0..modes.len().pow(3) {
             let fails = [0, 1, 2].map(|at| modes[combination / modes.len().pow(at) % modes.len()]);
-            for (number, resizer) in resizers.into_iter().enumerate() {
+            for (number, resizer) in resizers.into_iter().chain([resizers[0]]).enumerate() {
                 let mut server = FakeServer::new(state, screen);
+                if number == resizers.len() {
+                    server.checks = SizeCheck::CountsTwice;
+                    server.known = SizeCheck::CountsTwice;
+                }
                 server.resizer = Box::new(resizer);
                 let before = state.clone();
                 let mut was_dark = false;
@@ -1077,7 +1101,7 @@ fn the_explanation_names_what_differs_from_what_was_sent() {
             height: 2560,
         }],
     };
-    let text = explain(Some(&shown), &sent, 4000, 2560);
+    let text = explain(Some(&shown), &sent, 4000, 2560, SizeCheck::Sound);
     for part in [
         "eDP-1 on CRTC 48: 1920x1080 60 Hz, position 0,0, reaches 1920,1080, fits (but sent off)",
         "position 1920,0, reaches 4480,1440, does not fit (but sent position 0,0)",
@@ -1088,7 +1112,301 @@ fn the_explanation_names_what_differs_from_what_was_sent() {
         assert!(text.contains(part), "{part}: {text}");
     }
     assert_eq!(
-        explain(None, &sent, 4000, 2560),
+        explain(None, &sent, 4000, 2560, SizeCheck::Sound),
         "the CRTCs could not be read back"
     );
+}
+
+/// The panel and both monitors side by side, as the server starts at a login: 7040x1440.
+fn login() -> (RandrState, ScreenInfo) {
+    triple()
+}
+
+/// A server that checks sizes as xorg-server 26.1 and shows what `state` and `screen` say.
+fn counting_twice(state: &RandrState, screen: &ScreenInfo, known: SizeCheck) -> FakeServer {
+    let mut server = FakeServer::new(state, screen);
+    server.checks = SizeCheck::CountsTwice;
+    server.known = known;
+    server
+}
+
+/// The state and screen of `layout`, reached from the desk.
+fn at(layout: &ResolvedLayout) -> (RandrState, ScreenInfo) {
+    let (state, screen) = desk();
+    let mut server = FakeServer::new(&state, &screen);
+    assert_eq!(apply(&mut server, layout).0, Ok(()));
+    (server.state, server.screen)
+}
+
+#[test]
+fn a_server_known_to_count_twice_refuses_nothing_and_configures_each_output_once() {
+    // From, to, and the CRTCs turned off and configured. Then how many were when the server
+    // was not known to count twice: turned off, configured, rollback included.
+    let alone = layout(&[("eDP-1", Some(primary(settings(1920, 1080, 0, 0))))]);
+    type Case = (
+        &'static str,
+        (RandrState, ScreenInfo),
+        ResolvedLayout,
+        &'static [u32],
+        &'static [u32],
+        (usize, usize),
+    );
+    let cases: [Case; 6] = [
+        (
+            "login to desk",
+            login(),
+            desk_layout(),
+            &[C1, C2],
+            &[C1, C2],
+            (4, 4),
+        ),
+        (
+            "desk to external only",
+            desk(),
+            external_only(),
+            &[C0, C2],
+            &[C1, C2],
+            (4, 5),
+        ),
+        (
+            "desk to lid closed",
+            desk(),
+            lid_closed(),
+            &[C0, C2],
+            &[C1, C2],
+            (4, 7),
+        ),
+        (
+            "external only to desk",
+            at(&external_only()),
+            desk_layout(),
+            &[C2],
+            &[C0, C1, C2],
+            (2, 3),
+        ),
+        (
+            "lid closed to desk",
+            at(&lid_closed()),
+            desk_layout(),
+            &[C2],
+            &[C0, C1, C2],
+            (2, 3),
+        ),
+        ("desk to panel", desk(), alone, &[C1, C2], &[], (2, 0)),
+    ];
+    for (name, (state, screen), wanted, off, on, before) in cases {
+        let mut server = counting_twice(&state, &screen, SizeCheck::CountsTwice);
+        let (result, routes) = apply(&mut server, &wanted);
+        assert_eq!((result, routes), (Ok(()), vec![Route::Direct]), "{name}");
+        assert_eq!(server.refusals, [], "{name}");
+        assert!(shows(&server, &wanted), "{name}");
+        let sorted = |mut crtcs: Vec<u32>| {
+            crtcs.sort_unstable();
+            crtcs
+        };
+        assert_eq!(sorted(server.turned_off), off, "{name}: turned off");
+        assert_eq!(sorted(server.configured), on, "{name}: configured");
+
+        let mut server = counting_twice(&state, &screen, SizeCheck::Sound);
+        assert_eq!(apply(&mut server, &wanted).0, Ok(()), "{name}");
+        let spent = (server.turned_off.len(), server.configured.len());
+        assert_eq!(spent, before, "{name}: before");
+    }
+}
+
+#[test]
+fn at_a_login_the_panel_stays_lit_where_positions_count_twice() {
+    let (state, screen) = login();
+    let requests = plan(&state, &screen, &desk_layout(), SizeCheck::CountsTwice).unwrap();
+    let steps: Vec<(ApplyStep, Option<&str>)> = requests
+        .iter()
+        .filter(|planned| planned.step != ApplyStep::Scale)
+        .map(|planned| {
+            let output = planned.output.as_ref().map(ConnectorName::as_str);
+            (planned.step, output)
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            (ApplyStep::Disable, Some("DP-1")),
+            (ApplyStep::Disable, Some("DP-2")),
+            (ApplyStep::ScreenSize, None),
+            (ApplyStep::Configure, Some("DP-1")),
+            (ApplyStep::Configure, Some("DP-2")),
+        ]
+    );
+}
+
+#[test]
+fn no_route_switches_an_output_twice_or_is_refused_where_positions_count_twice() {
+    let mut careful = 0;
+    for scenario in scenarios() {
+        if scenario.server != SizeCheck::CountsTwice {
+            continue;
+        }
+        let (server, result) = scenario.run(|_| {});
+        assert_eq!(result, Ok(()), "{}", scenario.name);
+        assert_eq!(server.refusals, [], "{}", scenario.name);
+        for crtcs in [&server.turned_off, &server.configured] {
+            let once = crtcs.iter().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(once.len(), crtcs.len(), "{}: {crtcs:x?}", scenario.name);
+        }
+        let ordinary = scenario
+            .route
+            .plan(
+                &scenario.state,
+                &scenario.screen,
+                &scenario.layout,
+                SizeCheck::Sound,
+            )
+            .unwrap();
+        careful += usize::from(ordinary != scenario.plan());
+    }
+    assert!(careful >= 8, "only {careful} plans differ");
+}
+
+#[test]
+fn a_server_that_may_count_twice_is_told_by_its_first_refusal() {
+    let (state, screen) = login();
+    let mut server = counting_twice(&state, &screen, SizeCheck::Unknown);
+    let log = logged(|| {
+        let (result, routes) = apply(&mut server, &desk_layout());
+        assert_eq!((result, routes), (Ok(()), vec![Route::Direct, Route::Dark]));
+    });
+    let line = "every lit CRTC fits, but this X server counts positions twice: \
+                DP-1 on CRTC 49 counted to 6400,1440; the server has what it was sent";
+    assert!(log.contains(line), "{log}");
+    assert!(!log.contains("the driver could not resize"), "{log}");
+    assert_eq!(server.known, SizeCheck::CountsTwice);
+    assert_eq!(server.refusals.len(), 1);
+    // From then on it is known.
+    for wanted in [lid_closed(), desk_layout(), external_only()] {
+        let (result, routes) = apply(&mut server, &wanted);
+        assert_eq!((result, routes), (Ok(()), vec![Route::Direct]));
+    }
+    assert_eq!(server.refusals.len(), 1);
+}
+
+#[test]
+fn a_refusal_the_count_does_not_explain_tells_nothing_of_the_server() {
+    // To the panel alone at 0,0: that counts as it is.
+    let (state, screen) = desk();
+    let alone = layout(&[("eDP-1", Some(primary(settings(1920, 1080, 0, 0))))]);
+    let mut server = FakeServer::new(&state, &screen);
+    server.known = SizeCheck::Unknown;
+    server.resizer = Box::new(|number, _| number == 0);
+    let log = logged(|| assert_eq!(apply(&mut server, &alone).0, Ok(())));
+    assert!(log.contains("so the driver could not resize"), "{log}");
+    assert_eq!(server.known, SizeCheck::Unknown);
+}
+
+#[test]
+fn where_it_is_not_known_the_careful_plan_is_taken_only_if_it_costs_nothing() {
+    use SizeCheck::*;
+    let planned = |(state, screen): &(RandrState, ScreenInfo), wanted: &ResolvedLayout| {
+        [Sound, CountsTwice, Unknown].map(|check| plan(state, screen, wanted, check).unwrap())
+    };
+    // DP-1 can move before the resize as well as after it.
+    let [sound, twice, unknown] = planned(&dual(), &external_only());
+    assert_ne!(sound, twice);
+    assert_eq!(unknown, twice);
+    // At a login the monitors would have to be turned off.
+    let [sound, twice, unknown] = planned(&login(), &desk_layout());
+    assert_ne!(sound, twice);
+    assert_eq!(unknown, sound);
+}
+
+#[test]
+fn a_rollback_asks_for_no_size_the_server_counts_as_too_small() {
+    // To the desk DP-2 fails, by when DP-1 has moved and the screen has grown.
+    for from in [lid_closed(), external_only()] {
+        let (state, screen) = at(&from);
+        let mut server = counting_twice(&state, &screen, SizeCheck::CountsTwice);
+        server.driver = Box::new(|_, config| config.crtc == C2 && config.x == 4480);
+        let requests = Route::Direct
+            .plan(&state, &screen, &desk_layout(), SizeCheck::CountsTwice)
+            .unwrap();
+        let result = Route::Direct.execute(&mut server, &state, &screen, &requests);
+        assert_eq!(result, Err(failed_on("DP-2")));
+        assert_eq!(server.refusals, []);
+        assert_eq!((&server.state, server.screen), (&state, screen));
+        // There and back: no more than once each way.
+        for crtc in [C0, C1, C2] {
+            let times = |list: &[u32]| list.iter().filter(|&&id| id == crtc).count();
+            assert!(times(&server.configured) <= 2, "{crtc:#x}");
+            assert!(times(&server.turned_off) <= 2, "{crtc:#x}");
+        }
+    }
+}
+
+/// A server that counts twice with the panel and DP-1, where DP-2 is to be added at the right
+/// and always fails, and the requests for that. DP-1, unchanged, is counted to 6400, which the
+/// new size of 7040 is enough for, but not the 4480 from before.
+fn a_third_monitor_that_fails() -> (FakeServer, Vec<PlannedRequest>) {
+    let (state, screen) = dual();
+    let mut server = counting_twice(&state, &screen, SizeCheck::CountsTwice);
+    server.driver = Box::new(|_, config| config.crtc == C2);
+    let wanted = layout(&[
+        ("eDP-1", Some(settings(1920, 1080, 0, 0))),
+        ("DP-1", Some(primary(settings(2560, 1440, 1920, 0)))),
+        ("DP-2", Some(settings(2560, 1440, 4480, 0))),
+    ]);
+    let requests = plan(&state, &screen, &wanted, SizeCheck::CountsTwice).unwrap();
+    (server, requests)
+}
+
+#[test]
+fn a_rollback_turns_off_only_what_is_in_the_way_of_the_size() {
+    let (state, screen) = dual();
+    let (mut server, requests) = a_third_monitor_that_fails();
+    let result = Route::Direct.execute(&mut server, &state, &screen, &requests);
+    assert_eq!(result, Err(failed_on("DP-2")));
+    assert_eq!(server.refusals, []);
+    assert_eq!((server.state, server.screen), (state, screen));
+    assert_eq!(server.fewest_lit, 1);
+    assert_eq!(server.turned_off, [C1]);
+    assert_eq!(server.configured, [C1]);
+}
+
+#[test]
+fn a_rollback_sets_back_before_the_size_what_fits_it_as_it_was() {
+    // As before, but the panel moves down too: there it is counted to 1680, past the 1440 from
+    // before, and at 0,0 it is not.
+    let (state, screen) = dual();
+    let mut server = counting_twice(&state, &screen, SizeCheck::CountsTwice);
+    server.driver = Box::new(|_, config| config.crtc == C2);
+    let wanted = layout(&[
+        ("eDP-1", Some(settings(1920, 1080, 0, 300))),
+        ("DP-1", Some(primary(settings(2560, 1440, 1920, 0)))),
+        ("DP-2", Some(portrait(4960))),
+    ]);
+    let requests = plan(&state, &screen, &wanted, SizeCheck::CountsTwice).unwrap();
+    let result = Route::Direct.execute(&mut server, &state, &screen, &requests);
+    assert_eq!(result, Err(failed_on("DP-2")));
+    assert_eq!(server.refusals, []);
+    assert_eq!((server.state, server.screen), (state, screen));
+    assert_eq!(server.fewest_lit, 1, "the panel stays lit");
+    assert_eq!(server.turned_off, [C1]);
+    assert_eq!(server.configured, [C0, C0, C1]);
+}
+
+#[test]
+fn a_size_the_driver_refuses_in_such_a_rollback_is_set_with_every_output_off() {
+    let (state, screen) = dual();
+    let (mut server, requests) = a_third_monitor_that_fails();
+    server.resizer = Box::new(|number, _| number == 1);
+    let result = Route::Direct.execute(&mut server, &state, &screen, &requests);
+    assert_eq!(result, Err(failed_on("DP-2")));
+    assert_eq!(server.refusals.len(), 1);
+    assert_eq!((server.state, server.screen), (state, screen));
+}
+
+#[test]
+fn a_server_that_counts_the_transform_takes_an_output_scaled_below_1() {
+    let (state, screen, wanted) = halved();
+    let mut server = counting_twice(&state, &screen, SizeCheck::CountsTwice);
+    let (result, routes) = apply(&mut server, &wanted);
+    assert_eq!((result, routes), (Ok(()), vec![Route::Direct]));
+    assert_eq!(server.turned_off, [C1], "the panel stays lit");
 }

@@ -56,7 +56,8 @@
 //!
 //! 1. *Turned off*, or *replaced*: off first, configured in phase 3. Replaced means the
 //!    CRTC stays on but neither its old configuration fits `new` nor its new one fits
-//!    `cur`, so it cannot survive the resize nor be changed before it.
+//!    `cur`, so it cannot survive the resize nor be changed before it. On a server that
+//!    counts positions twice it can be an unchanged CRTC too, see below.
 //! 2. *Changed after the resize*: its old configuration fits `new`, so it can stay on
 //!    across the resize and be changed in phase 3.
 //! 3. *Changed before the resize*: its new configuration fits `cur` (and `new`, like every
@@ -75,6 +76,15 @@
 //! unchanged ones (their configuration is new, so it fits `new`), those changed in phase 1
 //! (new configuration) and those waiting for phase 3 (old configuration fits `new` by
 //! rule 2). In phase 3 every configuration is new and the screen is `new`.
+//!
+//! *Servers that count positions twice* ([`SizeCheck::CountsTwice`]) refuse a size that fits
+//! when they count a lit CRTC further than it reaches. There, what is lit at the resize must
+//! also be within `new` as the server counts it ([`counted_reach`]): an unchanged CRTC that is
+//! not is replaced, rule 2 asks it of the old configuration, and rule 3 of the new one. Without
+//! a resize none of this applies. Each CRTC is still turned off once at most and configured
+//! once at most, and those the server counts right stay lit. Where it is not known how the
+//! server counts ([`SizeCheck::Unknown`]), that plan is taken only if it turns off and
+//! configures no more than the ordinary one.
 //!
 //! *Outputs.* A configure takes over its outputs, which must not be on another CRTC at
 //! that moment. An output leaves a CRTC when the CRTC is turned off or configured without
@@ -105,6 +115,7 @@ use crabrandr_core::model::{
 };
 use x11rb::protocol::randr;
 
+use crate::size_check::{SizeCheck, counted_reach};
 use crate::state::{CrtcInfo, ModeInfo, OutputInfo, RandrState, ScreenInfo};
 use crate::translate::{TranslateError, core_mode};
 
@@ -361,32 +372,47 @@ fn reflection_name(reflection: Reflection) -> &'static str {
 /// must be sent. Empty when the state already is the layout.
 ///
 /// Outputs the layout does not list, or lists as disabled, end up off. A disabled output
-/// the server does not have is ignored; an enabled one is an error.
+/// the server does not have is ignored; an enabled one is an error. `check` says how the
+/// server checks a new screen size.
 pub fn plan(
     state: &RandrState,
     screen: &ScreenInfo,
     layout: &ResolvedLayout,
+    check: SizeCheck,
 ) -> Result<Vec<PlannedRequest>, PlanError> {
     let goal = Goal::of(state, screen, layout)?;
-    let (before, after, actions) = order(&goal.current, &goal.wanted, goal.old_size, goal.size);
+    Ok(suited(check, |counts_twice| {
+        goal.direct(state, screen, counts_twice)
+    }))
+}
 
-    let mut requests = Vec::new();
-    for (index, action) in actions.iter().enumerate() {
-        if matches!(action, Action::Disable | Action::Replace) {
-            goal.turn_off(&mut requests, state, index);
+/// The requests `plan` makes for a server with this `check`, told whether it counts positions
+/// twice.
+fn suited(check: SizeCheck, plan: impl Fn(bool) -> Vec<PlannedRequest>) -> Vec<PlannedRequest> {
+    match check {
+        SizeCheck::Sound => plan(false),
+        SizeCheck::CountsTwice => plan(true),
+        SizeCheck::Unknown => {
+            let (ordinary, careful) = (plan(false), plan(true));
+            let (old, new) = (switches(&ordinary), switches(&careful));
+            if new.0 <= old.0 && new.1 <= old.1 {
+                careful
+            } else {
+                ordinary
+            }
         }
     }
-    for &index in &before {
-        configure(&mut requests, state, &goal.wanted, index);
-    }
-    if goal.size != goal.old_size {
-        requests.push(resize(screen, goal.size));
-    }
-    for &index in &after {
-        configure(&mut requests, state, &goal.wanted, index);
-    }
-    goal.set_primary(&mut requests, state);
-    Ok(requests)
+}
+
+/// How many CRTCs `requests` turn off, and how many they configure.
+fn switches(requests: &[PlannedRequest]) -> (usize, usize) {
+    let count = |step| {
+        requests
+            .iter()
+            .filter(|planned| planned.step == step)
+            .count()
+    };
+    (count(ApplyStep::Disable), count(ApplyStep::Configure))
 }
 
 /// Another way to the same layout as [`plan`], for when the driver refused that one (R-X11-3):
@@ -408,47 +434,20 @@ pub fn plan(
 /// so it fits both sizes, or is the one of step 2, for which the screen is made to fit. No
 /// output is on another CRTC when it is configured: the others are off, and the one changed
 /// in place, which may give up a clone, goes first.
+///
+/// On a server that counts positions twice (see the module docs), a CRTC it counts past the
+/// size of a resize is not lit then: an unchanged one goes the way of step 1 and 4, and one
+/// that would be in the way is not the one of step 2.
 pub fn plan_gently(
     state: &RandrState,
     screen: &ScreenInfo,
     layout: &ResolvedLayout,
+    check: SizeCheck,
 ) -> Result<Vec<PlannedRequest>, PlanError> {
     let goal = Goal::of(state, screen, layout)?;
-    let changes: Vec<usize> = (0..goal.current.len())
-        .filter(|&index| match (&goal.current[index], &goal.wanted[index]) {
-            (None, None) => false,
-            (Some(now), Some(then)) => !now.same_config(then),
-            _ => true,
-        })
-        .collect();
-    let in_place = goal.kept_lit(state, &changes);
-
-    let mut requests = Vec::new();
-    for &index in &changes {
-        if goal.current[index].is_some() && Some(index) != in_place {
-            goal.turn_off(&mut requests, state, index);
-        }
-    }
-    let mut size = goal.old_size;
-    if let Some(index) = in_place {
-        if let Some(then) = &goal.wanted[index]
-            && !then.fits(size)
-        {
-            size = (size.0.max(goal.size.0), size.1.max(goal.size.1));
-            requests.push(resize(screen, size));
-        }
-        configure(&mut requests, state, &goal.wanted, index);
-    }
-    if size != goal.size {
-        requests.push(resize(screen, goal.size));
-    }
-    for &index in &changes {
-        if Some(index) != in_place {
-            configure(&mut requests, state, &goal.wanted, index);
-        }
-    }
-    goal.set_primary(&mut requests, state);
-    Ok(requests)
+    Ok(suited(check, |counts_twice| {
+        goal.gentle(state, screen, counts_twice)
+    }))
 }
 
 /// The way to the same layout as [`plan`] for when the server refused a screen size (R-X11-3):
@@ -468,7 +467,7 @@ pub fn plan_dark(
 ) -> Result<Vec<PlannedRequest>, PlanError> {
     let goal = Goal::of(state, screen, layout)?;
     if goal.size == goal.old_size {
-        return plan(state, screen, layout);
+        return plan(state, screen, layout, SizeCheck::Sound);
     }
     let mut requests = Vec::new();
     for (index, now) in goal.current.iter().enumerate() {
@@ -518,9 +517,111 @@ impl Goal {
         })
     }
 
+    /// The requests of [`plan`].
+    fn direct(
+        &self,
+        state: &RandrState,
+        screen: &ScreenInfo,
+        counts_twice: bool,
+    ) -> Vec<PlannedRequest> {
+        let (before, after, actions) = order(
+            &self.current,
+            &self.wanted,
+            self.old_size,
+            self.size,
+            |shown| self.passes(shown, counts_twice),
+        );
+
+        let mut requests = Vec::new();
+        for (index, action) in actions.iter().enumerate() {
+            if matches!(action, Action::Disable | Action::Replace) {
+                self.turn_off(&mut requests, state, index);
+            }
+        }
+        for &index in &before {
+            configure(&mut requests, state, &self.wanted, index);
+        }
+        if self.size != self.old_size {
+            requests.push(resize(screen, self.size));
+        }
+        for &index in &after {
+            configure(&mut requests, state, &self.wanted, index);
+        }
+        self.set_primary(&mut requests, state);
+        requests
+    }
+
+    /// The requests of [`plan_gently`].
+    fn gentle(
+        &self,
+        state: &RandrState,
+        screen: &ScreenInfo,
+        counts_twice: bool,
+    ) -> Vec<PlannedRequest> {
+        let passes = |shown: &CrtcState| self.passes(shown, counts_twice);
+        let changes: Vec<usize> = (0..self.current.len())
+            .filter(|&index| match (&self.current[index], &self.wanted[index]) {
+                (None, None) => false,
+                (Some(now), Some(then)) => !now.same_config(then) || !passes(then),
+                _ => true,
+            })
+            .collect();
+        // The screen for a CRTC changed in place that does not fit the old one.
+        let (width, height) = self.old_size;
+        let larger = (width.max(self.size.0), height.max(self.size.1));
+        let can_stay = |index: usize| {
+            let (Some(now), Some(then)) = (&self.current[index], &self.wanted[index]) else {
+                return false;
+            };
+            let first = then.fits(self.old_size) || !counts_twice || now.counted_within(larger);
+            let last = passes(then) || (!then.fits(self.old_size) && larger == self.size);
+            first && last
+        };
+        let in_place = self.kept_lit(state, &changes, can_stay);
+
+        let mut requests = Vec::new();
+        for &index in &changes {
+            if self.current[index].is_some() && Some(index) != in_place {
+                self.turn_off(&mut requests, state, index);
+            }
+        }
+        let mut size = self.old_size;
+        if let Some(index) = in_place {
+            if let Some(then) = &self.wanted[index]
+                && !then.fits(size)
+            {
+                size = larger;
+                requests.push(resize(screen, size));
+            }
+            configure(&mut requests, state, &self.wanted, index);
+        }
+        if size != self.size {
+            requests.push(resize(screen, self.size));
+        }
+        for &index in &changes {
+            if Some(index) != in_place {
+                configure(&mut requests, state, &self.wanted, index);
+            }
+        }
+        self.set_primary(&mut requests, state);
+        requests
+    }
+
+    /// Whether a CRTC that shows `shown` does not keep the server from setting the new size:
+    /// there is none to set, or a server that counts positions twice counts it within.
+    fn passes(&self, shown: &CrtcState, counts_twice: bool) -> bool {
+        !counts_twice || self.size == self.old_size || shown.counted_within(self.size)
+    }
+
     /// Which of the CRTCs that change (`changes`) is changed in place on the gentle route,
-    /// so that an output stays lit; `None` when an unchanged one does, or none can.
-    fn kept_lit(&self, state: &RandrState, changes: &[usize]) -> Option<usize> {
+    /// so that an output stays lit; `None` when an unchanged one does, or none can. `can_stay`
+    /// says whether the server takes the sizes on the way with a CRTC lit.
+    fn kept_lit(
+        &self,
+        state: &RandrState,
+        changes: &[usize],
+        can_stay: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         // The outputs lit on this CRTC now and in the layout. A monitor that was unplugged
         // may still be on its CRTC: nobody sees it.
         let kept = |index: usize| -> Vec<u32> {
@@ -553,7 +654,7 @@ impl Goal {
         changes
             .iter()
             .copied()
-            .filter(|&index| !kept(index).is_empty())
+            .filter(|&index| !kept(index).is_empty() && can_stay(index))
             .min_by_key(|&index| {
                 let kept = kept(index);
                 (
@@ -1160,6 +1261,8 @@ struct CrtcState {
     transform: [i32; 9],
     width: u64,
     height: u64,
+    /// How far a server that counts positions twice takes it to reach.
+    counted: (i16, i16),
     /// Output ids, in the server's order.
     outputs: Vec<u32>,
     /// The first output's name, for error reports; `None` for a CRTC without outputs.
@@ -1192,6 +1295,15 @@ impl CrtcState {
         let reach = |start: i16, extent: u64| i64::from(start).saturating_add_unsigned(extent);
         reach(self.x, self.width) <= i64::try_from(width).unwrap_or(i64::MAX)
             && reach(self.y, self.height) <= i64::try_from(height).unwrap_or(i64::MAX)
+    }
+
+    /// Whether a server that counts positions twice takes it to be within a screen of that
+    /// size.
+    fn counted_within(&self, (width, height): (u64, u64)) -> bool {
+        let within = |edge: i16, size: u64| u64::try_from(edge).is_ok_and(|edge| edge <= size);
+        // An edge below 0 is within any screen.
+        (self.counted.0 < 0 || within(self.counted.0, width))
+            && (self.counted.1 < 0 || within(self.counted.1, height))
     }
 
     /// Whether this CRTC holds an output `other` wants.
@@ -1233,6 +1345,12 @@ fn crtc_targets(
                 transform: first.transform,
                 width: first.width,
                 height: first.height,
+                counted: counted_reach(
+                    state.mode_size(mode).unwrap_or_default(),
+                    (first.x, first.y),
+                    first.rotation,
+                    &first.transform,
+                ),
                 outputs: group.iter().map(|target| target.id).collect(),
                 name: Some(first.name.clone()),
             })
@@ -1261,6 +1379,14 @@ fn crtc_currents(state: &RandrState) -> Vec<Option<CrtcState>> {
             transform: crtc.transform,
             width: crtc.width.into(),
             height: crtc.height.into(),
+            counted: counted_reach(
+                state
+                    .mode_size(crtc.mode)
+                    .unwrap_or((crtc.width, crtc.height)),
+                (crtc.x, crtc.y),
+                crtc.rotation,
+                &crtc.transform,
+            ),
             outputs: driven.iter().map(|output| output.id).collect(),
             name: driven.first().map(|output| output_name(output)),
         }));
@@ -1321,17 +1447,18 @@ enum Action {
     Before,
     /// Changed in phase 3, after the resize.
     After,
-    /// Turned off in phase 1 and configured in phase 3.
+    /// Turned off in phase 1 and configured in phase 3, changed or not.
     Replace,
 }
 
 /// The CRTCs configured before and after the resize, each in order, and what happens to
-/// each CRTC.
+/// each CRTC. `passes` says whether the server sets the new size with a CRTC lit that fits it.
 fn order(
     current: &[Option<CrtcState>],
     wanted: &[Option<CrtcState>],
     old_size: (u64, u64),
     new_size: (u64, u64),
+    passes: impl Fn(&CrtcState) -> bool,
 ) -> (Vec<usize>, Vec<usize>, Vec<Action>) {
     let mut actions: Vec<Action> = current
         .iter()
@@ -1340,9 +1467,10 @@ fn order(
             (None, None) => Action::Keep,
             (Some(_), None) => Action::Disable,
             (None, Some(_)) => Action::Enable,
-            (Some(now), Some(then)) if now.same_config(then) => Action::Keep,
-            (Some(now), Some(_)) if now.fits(new_size) => Action::After,
-            (Some(_), Some(then)) if then.fits(old_size) => Action::Before,
+            (Some(now), Some(then)) if now.same_config(then) && passes(now) => Action::Keep,
+            (Some(now), Some(then)) if now.same_config(then) => Action::Replace,
+            (Some(now), Some(_)) if now.fits(new_size) && passes(now) => Action::After,
+            (Some(_), Some(then)) if then.fits(old_size) && passes(then) => Action::Before,
             (Some(_), Some(_)) => Action::Replace,
         })
         .collect();

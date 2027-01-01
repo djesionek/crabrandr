@@ -20,6 +20,7 @@
 //! could not carry out a configure, or the server refused the screen size, all of this is
 //! done once more on another [route](crate::route).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -39,6 +40,7 @@ use crate::exec::{SendError, Sender};
 use crate::plan::{PlannedRequest, Request};
 use crate::route::{Route, by_routes};
 use crate::shown::{Panning, Shown};
+use crate::size_check::SizeCheck;
 use crate::state::{CrtcInfo, ModeInfo, OutputInfo, Property, RandrState, ScreenInfo};
 use crate::{subscription, translate};
 
@@ -94,6 +96,9 @@ pub struct X11Backend {
     display: Option<String>,
     /// The screen's physical size, if known to be current; see [`Physical`].
     physical: Option<Physical>,
+    /// How the server checks a new screen size: by its vendor and release, and by what a
+    /// refusal told since. It is as good as the connection, which has one server.
+    size_check: Cell<SizeCheck>,
     /// Set by the first call that loses the connection; every later call returns it.
     lost: OnceLock<BackendError>,
 }
@@ -125,6 +130,12 @@ impl Physical {
     }
 }
 
+/// What the connection setup tells of how the server checks a screen size.
+fn size_check_of(connection: &RustConnection) -> SizeCheck {
+    let setup = connection.setup();
+    SizeCheck::of(&setup.vendor, setup.release_number)
+}
+
 impl X11Backend {
     /// Connects to `display`, or to `$DISPLAY` when `None`, and checks that the server
     /// offers RandR 1.3 or later.
@@ -150,12 +161,14 @@ impl X11Backend {
         }
         let root = connection.setup().roots[screen].root;
         let physical = Physical::of(&connection.setup().roots[screen]);
+        let size_check = Cell::new(size_check_of(&connection));
         Ok(Self {
             connection,
             root,
             screen,
             display,
             physical: Some(physical),
+            size_check,
             lost: OnceLock::new(),
         })
     }
@@ -251,7 +264,7 @@ impl X11Backend {
             Ok(None) => return Grabbed::Stale,
             Err(error) => return Grabbed::Done(Err(error.into()), Some(physical)),
         };
-        let requests = match route.plan(&state, &screen, layout) {
+        let requests = match route.plan(&state, &screen, layout, self.size_check.get()) {
             Ok(requests) => requests,
             Err(error) => return Grabbed::Done(Err(error.into()), Some(physical)),
         };
@@ -687,6 +700,14 @@ impl Sender for X11Sender<'_> {
             .collect();
         Some(Shown { state, panning })
     }
+
+    fn size_check(&self) -> SizeCheck {
+        self.backend.size_check.get()
+    }
+
+    fn counts_twice(&mut self) {
+        self.backend.size_check.set(SizeCheck::CountsTwice);
+    }
 }
 
 /// The screen size `requests` leave, if they set one: the last, as the gentle route can set two.
@@ -995,6 +1016,9 @@ mod tests {
                 protocol_major_version: 11,
                 resource_id_mask: 0x001f_ffff,
                 maximum_request_length: u16::MAX,
+                // A release after the last one known to count positions twice.
+                release_number: 12_601_001,
+                vendor: b"The X.Org Foundation".to_vec(),
                 roots: vec![xproto::Screen {
                     root: 1,
                     ..xproto::Screen::default()
@@ -1074,8 +1098,10 @@ mod tests {
             let (client, server) = UnixStream::pair().unwrap();
             let server = std::thread::spawn(move || serve(server, edids));
             let (stream, _) = DefaultStream::from_unix_stream(client).unwrap();
+            let connection = RustConnection::connect_to_stream(stream, 0).unwrap();
             let backend = X11Backend {
-                connection: RustConnection::connect_to_stream(stream, 0).unwrap(),
+                size_check: Cell::new(size_check_of(&connection)),
+                connection,
                 root: 1,
                 screen: 0,
                 display: None,
@@ -1095,6 +1121,19 @@ mod tests {
             let mut requests = server.join().unwrap();
             requests.retain(|request| [RESOURCES, OUTPUT_PROPERTY].contains(request));
             (state.outputs.remove(0).edid.unwrap().data, requests)
+        }
+
+        #[test]
+        fn what_a_refusal_told_of_the_server_is_kept_with_the_connection() {
+            let (backend, server) = backend(vec![]);
+            let mut sender = X11Sender::new(&backend, 0);
+            assert_eq!(sender.size_check(), SizeCheck::Unknown);
+            sender.counts_twice();
+            // The next apply has a sender of its own.
+            let next = X11Sender::new(&backend, 0);
+            assert_eq!(next.size_check(), SizeCheck::CountsTwice);
+            drop(backend);
+            server.join().unwrap();
         }
 
         #[test]
@@ -1536,7 +1575,7 @@ mod tests {
             // A refusal at every step of the way back to the full screen restores the
             // corner layout.
             let (state, timestamp, screen) = backend.read_for_apply(physical).unwrap().unwrap();
-            let requests = plan::plan(&state, &screen, &full()).unwrap();
+            let requests = plan::plan(&state, &screen, &full(), SizeCheck::Sound).unwrap();
             assert_eq!(
                 requests
                     .iter()

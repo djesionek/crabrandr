@@ -7,14 +7,17 @@
 //! the log names each lit one with its place, whether it fits, and where it differs from what
 //! was sent.
 //!
-//! The server measures a CRTC there by its bare mode, turned as it is rotated but without its
-//! transform (xserver 21.1): an output scaled below 1 counts with more than it covers, so it
-//! can fit the screen by its footprint and still be refused.
+//! How the server measures a CRTC there depends on its version ([`SizeCheck`]). Up to xserver
+//! 21.1 it is the bare mode, turned as the CRTC is rotated but without its transform: an output
+//! scaled below 1 counts with more than it covers, so it can fit the screen by its footprint and
+//! still be refused. From xorg-server 26.1 on it is the whole transform, with the position
+//! counted twice: an output that is not at 0,0 can fit and still be refused.
 
 use crabrandr_core::model::ConnectorName;
 use x11rb::protocol::randr::Rotation;
 
 use crate::exec::Expected;
+use crate::size_check::{SizeCheck, counted_reach};
 use crate::state::{CrtcInfo, RandrState};
 use crate::translate::core_mode;
 
@@ -56,24 +59,61 @@ pub(crate) fn bare_reach(state: &RandrState, crtc: &CrtcInfo) -> (i32, i32) {
     )
 }
 
+/// The right and bottom edge of `crtc` as it is on the screen.
+fn reach(crtc: &CrtcInfo) -> (i32, i32) {
+    (
+        i32::from(crtc.x) + i32::from(crtc.width),
+        i32::from(crtc.y) + i32::from(crtc.height),
+    )
+}
+
+/// How far a server that counts positions twice takes `crtc` to reach.
+fn counted(state: &RandrState, crtc: &CrtcInfo) -> (i32, i32) {
+    let mode = state
+        .mode_size(crtc.mode)
+        .unwrap_or((crtc.width, crtc.height));
+    let (right, bottom) = counted_reach(mode, (crtc.x, crtc.y), crtc.rotation, &crtc.transform);
+    (right.into(), bottom.into())
+}
+
+fn within((right, bottom): (i32, i32), width: u16, height: u16) -> bool {
+    right <= i32::from(width) && bottom <= i32::from(height)
+}
+
+/// Whether every lit CRTC is within `width`x`height`, however it is measured, but one is not
+/// for a server that counts positions twice.
+pub(crate) fn past_only_as_counted(state: &RandrState, width: u16, height: u16) -> bool {
+    let lit = || state.crtcs.iter().filter(|crtc| crtc.mode != 0);
+    lit().all(|crtc| {
+        within(reach(crtc), width, height) && within(bare_reach(state, crtc), width, height)
+    }) && lit().any(|crtc| !within(counted(state, crtc), width, height))
+}
+
 /// The log line on a refused screen size of `width`x`height`: every lit CRTC the server has,
-/// compared with what it was sent (`expected`), and which of the two cases it is.
+/// compared with what it was sent (`expected`), and why it refused, as far as its way to
+/// `check` a size tells.
 pub(crate) fn explain(
     shown: Option<&Shown>,
     expected: &[Expected],
     width: u16,
     height: u16,
+    check: SizeCheck,
 ) -> String {
     let Some(Shown { state, panning }) = shown else {
         return "the CRTCs could not be read back".to_owned();
     };
     let mut crtcs = Vec::new();
     let mut past = Vec::new();
+    let mut counted_past = Vec::new();
     let mut differ = false;
     for crtc in state.crtcs.iter().filter(|crtc| crtc.mode != 0) {
         let names = outputs(state, crtc);
-        let (right, bottom) = bare_reach(state, crtc);
-        let fits = right <= i32::from(width) && bottom <= i32::from(height);
+        let edges = match check {
+            SizeCheck::CountsTwice => reach(crtc),
+            SizeCheck::Sound | SizeCheck::Unknown => bare_reach(state, crtc),
+        };
+        let (right, bottom) = edges;
+        let fits = within(edges, width, height);
         let mut line = format!(
             "{names} on CRTC {}: {}, position {},{}",
             crtc.id,
@@ -108,6 +148,13 @@ pub(crate) fn explain(
         if !fits {
             past.push(format!("{names} on CRTC {}", crtc.id));
         }
+        let (right, bottom) = counted(state, crtc);
+        if check == SizeCheck::CountsTwice && !within((right, bottom), width, height) {
+            counted_past.push(format!(
+                "{names} on CRTC {} counted to {right},{bottom}",
+                crtc.id
+            ));
+        }
         crtcs.push(line);
     }
     for sent in expected {
@@ -122,10 +169,15 @@ pub(crate) fn explain(
     } else {
         crtcs.join("; ")
     };
-    let cause = if past.is_empty() {
-        "every lit CRTC fits, so the driver could not resize".to_owned()
-    } else {
+    let cause = if !past.is_empty() {
         format!("past the new size: {}", past.join(", "))
+    } else if !counted_past.is_empty() {
+        format!(
+            "every lit CRTC fits, but this X server counts positions twice: {}",
+            counted_past.join(", ")
+        )
+    } else {
+        "every lit CRTC fits, so the driver could not resize".to_owned()
     };
     let as_sent = if differ {
         "the server does not have what it was sent"

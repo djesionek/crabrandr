@@ -9,6 +9,7 @@ pub mod exec;
 pub mod plan;
 pub mod route;
 pub mod shown;
+pub mod size_check;
 pub mod state;
 mod subscription;
 pub mod translate;

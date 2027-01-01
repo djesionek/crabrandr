@@ -106,15 +106,25 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   (R-X11-5); only a layout that keeps none leaves the screen dark for a moment. The gentle
   route is all-or-nothing as well, and its error is the one reported, or that of the first
   route if it could not start.
-  A server can also refuse the new screen size though every lit output fits it, as seen while
-  outputs that were moved are lit. When that happened, on either route, and the previous
-  layout is restored, the same apply takes the order of `xrandr`, the dark route: every output
-  is turned off, unchanged ones included, the screen gets its size, and the outputs are turned
-  on one at a time. It leaves the screen dark for a moment, so it is taken only after a
-  refusal, never at once: that would darken every such apply also where the server accepts the
-  resize, and why one refuses is not known, so it cannot be told beforehand. It is
-  all-or-nothing as well, with the same rule for its error, and a refused size is not tried
-  again by the daemon (R-DMN-1).
+  A server can also refuse the new screen size though every lit output fits it. xorg-server
+  26.1 and its release candidates do (upstream commit 4165516a): they count the position of an
+  output twice, and turn a rotated one about the wrong point, so that 2560x1440 at 1920,0
+  counts as reaching 6400. On a server known to do so, by the vendor and release number it
+  gives when connecting, the first and the gentle route turn an output that would be counted
+  past the new size off before the resize and configure it once after it, also one that does
+  not change. Each output is turned off and configured once at most, those within by that count
+  are not turned off for it, and restoring the previous layout sets its size by the same rule.
+  If every lit output is counted past the size, the screen is dark for a moment. On a later
+  release, or a development version, it is not known: that order is taken only if it turns off
+  and configures no more outputs, and otherwise a refusal that the count explains tells, which is
+  remembered until the connection to the server ends. Other servers get the ordinary order.
+  When a size was refused, on either route, and the previous layout is restored, the same apply
+  takes the order of `xrandr`, the dark route: every output is turned off, unchanged ones
+  included, the screen gets its size, and the outputs are turned on one at a time. It leaves the
+  screen dark for a moment, so it is taken only after a refusal, never at once: that would
+  darken every such apply also where the server accepts the resize, and a driver can refuse one
+  for reasons that cannot be told beforehand. It is all-or-nothing as well, with the same rule
+  for its error, and a refused size is not tried again by the daemon (R-DMN-1).
   When restoring the previous layout is itself refused at the screen size, it is restored in
   that order too; if the size is refused even then, outputs are lit at the size the screen has
   and the error says that restoring failed. When restoring is refused at anything else, the
@@ -132,7 +142,8 @@ Daemon and GUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR/crabrandr
   the route and the output, mode, rate, position and CRTC of every refused configure. For a
   refused screen size it names every lit CRTC as read back from the server (output, mode,
   position, rotation, scale, panning), whether it fits the size and where it differs from what
-  was sent.
+  was sent, and the cause: an output past the size, the count of xorg-server 26.1, or else the
+  driver.
 - **R-X11-4** Emit an event when outputs are connected, disconnected or changed. Events are
   debounced (default 500 ms, configurable) because docks report outputs one after another.
 - **R-X11-5** Never apply a layout that leaves zero enabled outputs. Such a request is

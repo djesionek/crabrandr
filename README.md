@@ -19,8 +19,8 @@ scripts around it.
 > `modesetting` driver:** undock and re-dock, a known setup getting its layout by itself, the
 > panel coming back when undocked while it was off, the lid closed while docked, pause and
 > resume, the chooser on a setup without a profile (the choice is remembered) and from a key
-> binding with the keyboard, a dock that had refused a configure, a driver that refuses to
-> resize the screen, and workspace and window restore; and, in the editor, position, primary
+> binding with the keyboard, a dock that had refused a configure, an X server that refuses
+> a screen size, and workspace and window restore; and, in the editor, position, primary
 > output, on/off, rotation, reflection, resolution, refresh rate and scale. **Not tried:**
 > other drivers, other window managers and a longer time of daily use. So keep a way back when
 > you try it (a known-good `xrandr` command, for example).
@@ -515,20 +515,25 @@ lower refresh rate or resolution for one monitor on the dock: the link may not c
 
 ### All screens go dark for a moment, or the log says `step 'screen size' refused`
 
-The server refused to change the size of the screen while outputs were lit, for example when the
-panel goes off and the monitors move to the left. crabrandr then turns every output off, sets the
-size and turns the outputs on one at a time, as `xrandr` does. If the log goes on with
-`the dark route worked`, nothing is left to do. If not, the layout before is back, or, if the log
-has a line with `restoring the layout before`, perhaps only the part of it that the driver
-accepted: apply a profile or preset again to get the rest. To see all of these lines:
+The server refused to change the size of the screen while outputs were lit. xorg-server 26.1 does
+so though every output fits: it counts the position of an output twice, so one that is not at 0,0
+can seem to reach too far. crabrandr knows that version and turns such outputs off before it
+changes the size, so only they go dark for a moment. With a later version it learns this from the
+first refusal, once per start of the daemon. Another cause is a driver that cannot resize. After a
+refusal crabrandr turns every output off, sets the size and turns the outputs on one at a time, as
+`xrandr` does. If the log goes on with `the dark route worked`, nothing is left to do. If not, the
+layout before is back, or, if the log has a line with `restoring the layout before`, perhaps only
+the part of it that the driver accepted: apply a profile or preset again to get the rest. To see
+all of these lines:
 
 ```
 journalctl --user -u crabrandr | grep -e refused -e 'route worked'
 ```
 
 The line lists the lit outputs with their places and whether each fits the new size, and ends with
-the cause: `past the new size: …`, or `every lit CRTC fits, so the driver could not resize`.
-Please include it when you report the problem.
+the cause: `past the new size: …`, `every lit CRTC fits, but this X server counts positions twice: …`
+(the fault of xorg-server 26.1, see above), or `every lit CRTC fits, so the driver could not
+resize`. Please include it when you report the problem.
 
 ## Limitations
 

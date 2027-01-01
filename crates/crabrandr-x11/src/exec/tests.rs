@@ -45,6 +45,16 @@ pub(crate) struct FakeServer {
     resizes: usize,
     /// The fewest connected outputs lit at any time.
     pub(crate) fewest_lit: usize,
+    /// How it checks a screen size: as xorg-server 21.1 (`Sound`) or 26.1 (`CountsTwice`).
+    pub(crate) checks: SizeCheck,
+    /// What the sender knows of that.
+    pub(crate) known: SizeCheck,
+    /// Every request it found wrong and refused, the sizes its driver refused included.
+    pub(crate) refusals: Vec<Request>,
+    /// The CRTCs turned on or changed, one entry for each time.
+    pub(crate) configured: Vec<u32>,
+    /// The CRTCs turned off while lit, one entry for each time.
+    pub(crate) turned_off: Vec<u32>,
 }
 
 pub(crate) type Driver = Box<dyn FnMut(&RandrState, &CrtcConfig) -> bool>;
@@ -64,6 +74,11 @@ impl FakeServer {
             resizer: Box::new(|_, _| false),
             resizes: 0,
             fewest_lit: usize::MAX,
+            checks: SizeCheck::Sound,
+            known: SizeCheck::Sound,
+            refusals: Vec::new(),
+            configured: Vec::new(),
+            turned_off: Vec::new(),
         }
     }
 
@@ -134,9 +149,17 @@ impl FakeServer {
                     return Err(format!("BadValue: screen {width}x{height}"));
                 }
                 if let Some(crtc) = self.state.crtcs.iter().find(|crtc| {
-                    // The server measures without the transform; what the CRTC shows has
-                    // to fit as well.
-                    let (right, bottom) = bare_reach(&self.state, crtc);
+                    // The server measures in its own way, see `checks`; what the CRTC shows
+                    // has to fit as well.
+                    let (right, bottom) = if self.checks == SizeCheck::CountsTwice {
+                        let mode = self.state.mode_size(crtc.mode).unwrap_or_default();
+                        let at = (crtc.x, crtc.y);
+                        let (right, bottom) =
+                            counted_reach(mode, at, crtc.rotation, &crtc.transform);
+                        (right.into(), bottom.into())
+                    } else {
+                        bare_reach(&self.state, crtc)
+                    };
                     !Self::fits(crtc, width, height)
                         || (crtc.mode != 0
                             && (right > i32::from(width) || bottom > i32::from(height)))
@@ -240,6 +263,11 @@ impl FakeServer {
             lit
         };
         self.pending.remove(&config.crtc);
+        if config.mode != 0 {
+            self.configured.push(config.crtc);
+        } else if crtc.mode != 0 {
+            self.turned_off.push(config.crtc);
+        }
         if config.mode == 0 {
             self.moved.remove(&config.crtc);
         } else if crtc.mode != 0 {
@@ -291,7 +319,10 @@ impl Sender for FakeServer {
         {
             return Err(SendError::Failed);
         }
-        self.carry_out(request).map_err(SendError::Refused)?;
+        self.carry_out(request).map_err(|reason| {
+            self.refusals.push(request.clone());
+            SendError::Refused(reason)
+        })?;
         self.fewest_lit = self.fewest_lit.min(self.lit());
         Ok(())
     }
@@ -302,6 +333,15 @@ impl Sender for FakeServer {
             panning: Vec::new(),
         })
     }
+
+    fn size_check(&self) -> SizeCheck {
+        self.known
+    }
+
+    fn counts_twice(&mut self) {
+        assert_eq!(self.known, SizeCheck::Unknown);
+        self.known = SizeCheck::CountsTwice;
+    }
 }
 
 /// A state, its screen and a layout to apply to it.
@@ -311,12 +351,14 @@ pub(crate) struct Scenario {
     pub(crate) screen: ScreenInfo,
     pub(crate) layout: ResolvedLayout,
     pub(crate) route: Route,
+    /// How the server checks a screen size, and is known to.
+    pub(crate) server: SizeCheck,
 }
 
 impl Scenario {
     pub(crate) fn plan(&self) -> Vec<PlannedRequest> {
         self.route
-            .plan(&self.state, &self.screen, &self.layout)
+            .plan(&self.state, &self.screen, &self.layout, self.server)
             .unwrap_or_else(|error| panic!("{}: {error}", self.name))
     }
 
@@ -326,6 +368,7 @@ impl Scenario {
         setup: impl FnOnce(&mut FakeServer),
     ) -> (FakeServer, Result<(), ApplyError>) {
         let mut server = FakeServer::new(&self.state, &self.screen);
+        (server.checks, server.known) = (self.server, self.server);
         setup(&mut server);
         let result = execute(&mut server, &self.state, &self.screen, &self.plan());
         (server, result)
@@ -423,8 +466,15 @@ fn rotated_scaled_filtered() -> (RandrState, ScreenInfo) {
 
 /// Every fixture to every layout, and back from each layout to every fixture; the CRTC
 /// swaps of the plan tests; a CRTC without transform support; filters the plan never
-/// sends. Each on every route.
+/// sends. Each on every route, on a server that checks a screen size either way.
 pub(crate) fn scenarios() -> Vec<Scenario> {
+    [SizeCheck::Sound, SizeCheck::CountsTwice]
+        .into_iter()
+        .flat_map(scenarios_on)
+        .collect()
+}
+
+fn scenarios_on(server: SizeCheck) -> Vec<Scenario> {
     let mut fixtures: Vec<(&str, (RandrState, ScreenInfo))> = vec![
         ("single", single()),
         ("dual", dual()),
@@ -444,22 +494,24 @@ pub(crate) fn scenarios() -> Vec<Scenario> {
         for (name, (state, screen)) in &fixtures {
             for (index, layout) in layouts().into_iter().enumerate() {
                 scenarios.push(Scenario {
-                    name: format!("{name} to layout {index}, {route}"),
+                    name: format!("{name} to layout {index}, {route}, {server:?}"),
                     state: state.clone(),
                     screen: *screen,
                     layout,
                     route,
+                    server,
                 });
             }
         }
         for (dp1_x, how) in [(2760, "grows"), (1920, "narrows")] {
             let (state, screen) = crossed();
             scenarios.push(Scenario {
-                name: format!("crossed CRTCs, screen {how}, {route}"),
+                name: format!("crossed CRTCs, screen {how}, {route}, {server:?}"),
                 state,
                 screen,
                 layout: crossed_layout(dp1_x),
                 route,
+                server,
             });
         }
     }
@@ -494,7 +546,12 @@ fn every_plan_reaches_its_layout() {
             scenario.name
         );
         assert_eq!(
-            plan(&server.state, &server.screen, &scenario.layout),
+            plan(
+                &server.state,
+                &server.screen,
+                &scenario.layout,
+                SizeCheck::Sound
+            ),
             Ok(vec![]),
             "{}: planning again needs no request",
             scenario.name
@@ -526,6 +583,7 @@ fn refusal_at_every_step_restores_the_previous_state() {
             assert_eq!(server.state, scenario.state, "{what}: state restored");
             assert_eq!(server.screen, scenario.screen, "{what}: screen restored");
             assert!(server.nothing_pending(), "{what}: a transform left pending");
+            assert_eq!(server.refusals, [], "{what}: refused by the server itself");
             if failing > 0 {
                 assert!(server.sent.len() > failing + 1, "{what}: nothing undone");
                 rolled_back += 1;
@@ -583,12 +641,15 @@ fn refused_undo_at_every_position_reports_rollback_failure() {
                     "{what}: {rollback_reason}"
                 );
                 // The other undos are sent all the same, in order; more may follow to light
-                // an output.
-                let (whole, _) = scenario.run(|server| server.refuse = vec![failing]);
-                assert!(
-                    server.sent.starts_with(&whole.sent),
-                    "{what}: undoing stopped"
-                );
+                // an output. Where positions count twice, an output that could not be turned
+                // off also keeps the size from being set, so the rest differs.
+                if scenario.server == SizeCheck::Sound {
+                    let (whole, _) = scenario.run(|server| server.refuse = vec![failing]);
+                    assert!(
+                        server.sent.starts_with(&whole.sent),
+                        "{what}: undoing stopped"
+                    );
+                }
                 assert!(server.lit() > 0, "{what}: dark");
                 cases += 1;
             }
@@ -659,6 +720,7 @@ fn undo_names_the_step_and_output_it_undoes() {
         screen,
         layout: dual_layout(),
         route: Route::Direct,
+        server: SizeCheck::Sound,
     };
     let requests = scenario.plan();
     assert_eq!(
@@ -714,7 +776,7 @@ fn undoing_a_resize_with_unknown_physical_size_assumes_96_dpi() {
     let (state, mut screen) = single();
     screen.width_mm = 0;
     screen.height_mm = 0;
-    let requests = plan(&state, &screen, &dual_layout()).unwrap();
+    let requests = plan(&state, &screen, &dual_layout(), SizeCheck::Sound).unwrap();
     let mut server = FakeServer::new(&state, &screen);
     server.refuse = vec![requests.len() - 1];
     let result = execute(&mut server, &state, &screen, &requests);
@@ -740,7 +802,7 @@ fn transforms_get_their_filters_and_parameters_back_exactly() {
     // Unusual filters to dual: the panel's CRTC loses its scale of 1.5, DP-1's its
     // rotation; the plan sends `nearest` for both. The last request is refused.
     let (state, screen) = rotated_scaled_filtered();
-    let requests = plan(&state, &screen, &dual_layout()).unwrap();
+    let requests = plan(&state, &screen, &dual_layout(), SizeCheck::Sound).unwrap();
     let mut server = FakeServer::new(&state, &screen);
     server.refuse = vec![requests.len() - 1];
     let result = execute(&mut server, &state, &screen, &requests);
@@ -774,7 +836,7 @@ fn empty_plan_sends_nothing() {
 #[test]
 fn plan_naming_an_unknown_crtc_is_refused_before_sending() {
     let (state, screen) = single();
-    let mut requests = plan(&state, &screen, &dual_layout()).unwrap();
+    let mut requests = plan(&state, &screen, &dual_layout(), SizeCheck::Sound).unwrap();
     requests.push(PlannedRequest {
         step: ApplyStep::Disable,
         output: None,
