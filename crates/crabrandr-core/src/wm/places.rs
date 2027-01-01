@@ -117,25 +117,39 @@ pub fn plan_places(
             })
         })
         .collect();
-    // What `output` shows once its visible workspace is moved away.
+    // Whether a hidden workspace is left on `output` when its visible one is moved away. The
+    // window manager shows it then, the one visible last if there are several.
+    let hides_one = |output: &ConnectorName| {
+        state.workspaces.iter().any(|w| {
+            !w.visible && w.output == *output && strays.iter().all(|s| s.workspace.name != w.name)
+        })
+    };
+    // What `output` shows once its visible workspace is moved away. One that was not there in
+    // this session is from the last one's snapshot: it does not hide what is there.
     let instead = |output: &ConnectorName| {
         remembered.iter().find(|(name, home)| {
             *home == output
                 && !is_assigned(session.assigned, name)
+                && (session.seen.contains(*name)
+                    || !hides_one(output)
+                    || state.workspaces.iter().any(|w| w.name == *name))
                 && state
                     .workspaces
                     .iter()
                     .all(|w| w.name != *name || w.output == *output)
         })
     };
-    // Empty, so the window manager closed it when it was hidden and would show another one.
-    let closed_while_shown = |name: &str| {
-        snapshot
-            .workspaces
-            .iter()
-            .any(|w| w.visible && w.name == name)
-            && state.workspaces.iter().all(|w| w.name != name)
+    // Whether `name` was visible at the last look in this session.
+    let was_shown = |name: &str| {
+        session.seen.contains(name)
+            && snapshot
+                .workspaces
+                .iter()
+                .any(|w| w.visible && w.name == name)
     };
+    // Empty, so the window manager closed it when it was hidden and would show another one.
+    let closed_while_shown =
+        |name: &str| was_shown(name) && state.workspaces.iter().all(|w| w.name != name);
     let leaves = |output: &ConnectorName| {
         strays
             .iter()
@@ -192,7 +206,12 @@ pub fn plan_places(
                 (Some(here), _) if here.workspace.focused => Some(here.workspace.name.as_str()),
                 (_, Some(stays)) => Some(stays.name.as_str()),
                 (Some(here), None) => Some(here.workspace.name.as_str()),
-                (None, None) => instead(output).map(|(name, _)| *name),
+                (None, None) => {
+                    let arrives = moves.iter().any(|s| s.home == output);
+                    instead(output)
+                        .map(|(name, _)| *name)
+                        .filter(|name| arrives || !hides_one(output) || was_shown(name))
+                }
             };
             if let Some(name) = name {
                 shown.insert(output, name);

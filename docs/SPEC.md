@@ -563,9 +563,10 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   What the user sees stays: the focused workspace keeps the focus, so a workspace opened by
   key is shown on its monitor and has the focus there, and the monitor it was opened on shows
   again what it showed before, also if i3 had closed that workspace as empty, unless the i3
-  configuration assigns it to an output. i3 makes up a
-  workspace for an output that has none left; when that one belongs on another monitor, the
-  output shows the remembered workspace it showed last instead.
+  configuration assigns it to an output. What a monitor showed in an earlier session does not
+  come up in place of a workspace that is there. i3 makes up a workspace for an output that has
+  none left; when that one belongs on another monitor, the output shows the remembered
+  workspace it showed last instead.
   *What is not moved.* A workspace with no remembered monitor, or whose monitor is off or not
   connected in the active profile, stays where i3 puts it (of mirrored monitors the one i3
   keeps active counts, as in R-WM-3). So does every workspace that an explicit

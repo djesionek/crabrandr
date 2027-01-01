@@ -475,31 +475,41 @@ fn a_move_of_an_assigned_workspace_is_not_told_as_an_arrangement() {
         let (mut events, _) = listener.accept().unwrap();
         recv(&mut events).unwrap();
         send(&mut events, 2, &fixture("subscribe_reply.json"));
-        for (name, config) in [
-            ("7", Some("workspace 7 output DP-1\n")),
-            ("8", Some("workspace 7 output DP-1\n")),
-            // The configuration cannot be read.
-            ("7", None),
-        ] {
+        // `None`: the configuration cannot be read.
+        let mut moved = |name: &str, asked: Option<Option<&str>>| {
             let event = serde_json::json!({
                 "change": "move",
                 "current": {"id": 1, "type": "workspace", "name": name},
             });
             send(&mut events, 0x8000_0000, &event.to_string());
+            let Some(config) = asked else { return };
             let (mut asks, _) = listener.accept().unwrap();
             assert_eq!(recv(&mut asks).unwrap().0, 9);
-            if let Some(config) = config {
-                let config = serde_json::json!({ "config": config });
-                send(&mut asks, 9, &config.to_string());
-            }
-        }
+            let reply = config.map(|config| serde_json::json!({ "config": config }).to_string());
+            send(&mut asks, 9, reply.as_deref().unwrap_or("nonsense"));
+        };
+        moved("7", Some(None));
+        moved("7", Some(Some("workspace 7 output DP-1\n")));
+        // Asked for once only.
+        moved("7", None);
+        moved("8", None);
+        send(&mut events, 0x8000_0000, r#"{"change":"reload"}"#);
+        let event = r#"{"change":"move","current":{"id":1,"type":"workspace","name":"7"}}"#;
+        send(&mut events, 0x8000_0000, event);
+        let (mut asks, _) = listener.accept().unwrap();
+        assert_eq!(recv(&mut asks).unwrap().0, 9);
+        send(&mut asks, 9, r#"{"config":""}"#);
         while recv(&mut events).is_some() {}
     });
     let wm = I3Wm::connect_to(dir.socket()).unwrap();
     let subscription = wm.subscribe().unwrap();
     for expected in [
+        WmEvent::WorkspacesArranged,
+        WmEvent::WorkspacesChanged,
         WmEvent::WorkspacesChanged,
         WmEvent::WorkspacesArranged,
+        // The reload, after which `7` is not assigned any more.
+        WmEvent::WorkspacesChanged,
         WmEvent::WorkspacesArranged,
     ] {
         let got = within_guard(subscription.recv_timeout(HANG_GUARD), "a move event");

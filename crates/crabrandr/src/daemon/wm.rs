@@ -248,9 +248,9 @@ pub struct WmLoop {
     process: Option<WmProcess>,
     /// The workspaces that are not new in this session of the window manager.
     sightings: Sightings,
-    /// A workspace was moved or renamed, and not by this task, since the last look for new
-    /// ones.
-    arranged: bool,
+    /// How often a workspace was moved or renamed, and not by this task, since the last look
+    /// for new ones.
+    arranged: u32,
     /// The same before the connection was lost: it counts if the session goes on.
     arranged_before: bool,
     /// When the window manager last announced a restart.
@@ -283,7 +283,7 @@ impl WmLoop {
             held: None,
             process: None,
             sightings: Sightings::new(config.session_file),
-            arranged: false,
+            arranged: 0,
             arranged_before: false,
             restarting: None,
             dirty: false,
@@ -472,7 +472,7 @@ impl WmLoop {
         if event == WmEvent::Restarting {
             self.restarting = Some(Instant::now());
         }
-        self.arranged |= event == WmEvent::WorkspacesArranged;
+        self.arranged += u32::from(event == WmEvent::WorkspacesArranged);
         self.link.wm_event(event);
     }
 
@@ -550,7 +550,7 @@ impl WmLoop {
         }
         tracing::warn!(why, "lost the window manager");
         self.reported = true;
-        self.arranged_before |= std::mem::take(&mut self.arranged);
+        self.arranged_before |= std::mem::take(&mut self.arranged) > 0;
         self.link.wm_event(WmEvent::Resync);
         self.retry_at = Some(Instant::now() + self.backoff.next());
     }
@@ -800,17 +800,20 @@ impl WmLoop {
     /// Takes note of the window manager process that answered.
     fn meet(&mut self, process: Option<WmProcess>, age: Option<Duration>) {
         let goes_on = self.sightings.meet(process, age);
-        self.arranged |= std::mem::take(&mut self.arranged_before) && goes_on;
+        self.arranged += u32::from(std::mem::take(&mut self.arranged_before) && goes_on);
     }
 
-    /// Executes one command. The events up to its end are taken for what it did, not for
-    /// the user's. `None` when the connection was lost.
+    /// Executes one command. `None` when the connection was lost.
     async fn execute(&mut self, command: WmCommand) -> Option<Vec<CommandOutcome>> {
-        let arranged = self.arranged;
+        let moves = matches!(command, WmCommand::MoveWorkspaceToOutput { .. });
+        let before = self.arranged;
         let executed = self
             .ask(move |wm| wm.execute(std::slice::from_ref(&command)))
             .await?;
-        self.arranged = arranged;
+        // One move is the command's own; any other in the meantime is the user's.
+        if moves && executed.contains(&CommandOutcome::Succeeded) && self.arranged > before {
+            self.arranged -= 1;
+        }
         log_failures(&executed);
         Some(executed)
     }
@@ -842,7 +845,7 @@ impl WmLoop {
     ) -> bool {
         // Stays set until nothing is left to move: the next look must not take for new what
         // this one leaves to the user.
-        let arranged = self.arranged;
+        let arranged = self.arranged > 0;
         let may_move = self.restore.workspaces && self.link.may_move(&profile.fingerprint);
         let plan = |sightings: &Sightings, assigned: &[String]| {
             let Some(seen) = sightings.seen().filter(|_| may_move) else {
@@ -882,7 +885,7 @@ impl WmLoop {
         if placement.commands.is_empty() {
             self.sightings
                 .saw(state.workspaces.iter().map(|w| w.name.as_str()));
-            self.arranged = false;
+            self.arranged = 0;
             return false;
         }
         tracing::info!(

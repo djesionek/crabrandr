@@ -247,6 +247,56 @@ fn the_closed_workspace_is_shown_again_though_another_one_is_hidden_there() {
     assert_eq!(plan(Some(ws("1", PANEL, ""))), [move_ws("5", DOCK)]);
 }
 
+/// At the first look the snapshot is the last session's, in which the panel showed `1`: that
+/// one does not come up in place of what the panel showed in this session.
+#[test]
+fn what_the_last_session_showed_does_not_hide_what_is_there_in_this_one() {
+    let first_look = |workspaces: Vec<WorkspaceState>, used: &[&str]| {
+        plan(&state(workspaces, used), &Known::default()).commands
+    };
+    let opened = vec![
+        ws("3", PANEL, ""),
+        ws("5", PANEL, "focused"),
+        ws("6", DOCK, "visible"),
+    ];
+    assert_eq!(
+        first_look(opened.clone(), &["3", "5"]),
+        [move_ws("5", DOCK)]
+    );
+    // Two that are moved, and two that the panel hides, `1` among them: i3 knows which of
+    // them was visible.
+    let mut more = opened.clone();
+    more.insert(1, ws("2", PANEL, ""));
+    more.insert(1, ws("1", PANEL, ""));
+    let mut expected = vec![move_ws("2", DOCK), move_ws("5", DOCK)];
+    expected.extend(show(DOCK, "5"));
+    assert_eq!(first_look(more, &["3", "1", "2", "5"]), expected);
+    // Nothing else is there: better than what i3 makes up.
+    let mut expected = vec![move_ws("5", DOCK)];
+    expected.extend(show(PANEL, "1"));
+    expected.extend(show(DOCK, "5"));
+    assert_eq!(first_look(opened[1..].to_vec(), &["5"]), expected);
+}
+
+/// A hidden one that is moved to a monitor whose visible one leaves does not show up there,
+/// and neither does `6`, which the last session showed.
+#[test]
+fn a_hidden_workspace_that_arrives_does_not_hide_what_is_there() {
+    let state = state(
+        vec![
+            ws("2", PANEL, ""),
+            ws("1", DOCK, "focused"),
+            ws("5", DOCK, ""),
+            ws("8", PANEL, "visible"),
+        ],
+        &["1", "2", "5", "8"],
+    );
+    let mut expected = vec![move_ws("2", DOCK), move_ws("1", PANEL)];
+    expected.extend(show(DOCK, "5"));
+    expected.extend(show(PANEL, "1"));
+    assert_eq!(plan(&state, &Known::default()).commands, expected);
+}
+
 #[test]
 fn a_hidden_new_workspace_changes_neither_what_is_shown_nor_the_focus() {
     // A window was sent to `5`, by a rule say.

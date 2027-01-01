@@ -1172,6 +1172,44 @@ fn a_monitor_shows_its_empty_workspace_again() {
     assert_eq!(places["4"], (LEFT.to_owned(), true, false), "{places:?}");
 }
 
+/// What a monitor showed when the last session ended does not come up in place of the windows
+/// that were opened there before the daemon's first look.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn a_monitor_goes_on_showing_what_was_opened_before_the_first_look() {
+    let mut two = TwoMonitors::start("");
+    two.start_daemon();
+    two.recorded(&["1"]);
+    let windows = two.arrange();
+    for window in [windows[0], windows[2]] {
+        two.session.x.destroy_window(window).unwrap();
+    }
+    two.session.x.flush().unwrap();
+    two.i3("workspace 4");
+    let places = two.recorded(&["4"]);
+    assert_eq!(places["4"], (LEFT.to_owned(), true, true), "{places:?}");
+    assert!(!places.contains_key("1") && !places.contains_key("3"));
+
+    two.daemon = None;
+    two.new_i3();
+    two.session.open_window("1");
+    two.session.open_window("3");
+    // `1` is the user's, and not to be moved by the rule under test.
+    two.i3("rename workspace 1 to mine");
+    let places = two.places();
+    assert_eq!(places["3"], (LEFT.to_owned(), true, true), "{places:?}");
+    two.start_daemon();
+    let places = loop {
+        let places = two.recorded(&["3", "mine"]);
+        if places["3"].0 == RIGHT {
+            break places;
+        }
+    };
+    assert_eq!(places["3"], (RIGHT.to_owned(), true, true), "{places:?}");
+    assert_eq!(places["mine"], (LEFT.to_owned(), true, false), "{places:?}");
+    assert!(!places.contains_key("4"), "{places:?}");
+}
+
 /// i3 sends no `move` for what it does itself when an output goes or comes, but for a
 /// workspace its configuration assigns to that output. The daemon takes none of it for the
 /// user's (R-WM-8).
@@ -1211,4 +1249,13 @@ fn moves_i3_makes_when_an_output_changes_are_not_the_users() {
     two.i3("workspace 8");
     two.i3(&format!("move workspace to output {RIGHT}"));
     assert!(arranged(), "a move by the user is not told");
+
+    // Once the configuration does not assign it any more, a move of `7` is the user's too.
+    let config = two.session.tmp.0.join("i3.conf");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("workspace 7 output", "# ")).unwrap();
+    two.i3("reload");
+    two.i3("workspace 7");
+    two.i3(&format!("move workspace to output {LEFT}"));
+    assert!(arranged(), "the old configuration counts after a reload");
 }

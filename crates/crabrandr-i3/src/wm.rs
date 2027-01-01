@@ -1,7 +1,7 @@
 //! [`WmIntegration`] for i3, on top of [`Client`] and [`Subscription`].
 
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
@@ -301,19 +301,44 @@ impl WmIntegration for I3Wm {
     }
 }
 
-/// Whether the configuration assigns the workspace `name` to an output. i3 moves such a
-/// workspace itself, when that output appears. `false` if it cannot be told.
-fn is_assigned(name: &str, socket: Option<&Path>) -> bool {
-    let config = match socket {
-        Some(path) => Client::connect_to(path),
-        None => Client::connect(),
+/// The workspaces that the configuration assigns to an output, for the events. Kept until
+/// the configuration may have changed.
+struct Assigned {
+    /// As in [`I3Wm`].
+    socket: Option<PathBuf>,
+    names: Option<Vec<String>>,
+}
+
+impl Assigned {
+    /// Whether `name` is one of them. i3 moves such a workspace itself, when its output
+    /// appears. `false` if it cannot be told.
+    fn covers(&mut self, name: &str) -> bool {
+        if self.names.is_none() {
+            let config = match &self.socket {
+                Some(path) => Client::connect_to(path),
+                None => Client::connect(),
+            }
+            .and_then(|mut client| client.get_config());
+            self.names = config.ok().map(|c| assignments::assigned_workspaces(&c));
+        }
+        self.names
+            .as_ref()
+            .is_some_and(|names| places::is_assigned(names, name))
     }
-    .and_then(|mut client| client.get_config());
-    config.is_ok_and(|config| places::is_assigned(&assignments::assigned_workspaces(&config), name))
+
+    /// Forgets them if `event` says that i3 read its configuration again or was away.
+    fn hear(&mut self, event: &Event) {
+        if matches!(event, Event::Reconnected)
+            || matches!(event, Event::Workspace { change, .. } if change == "reload")
+        {
+            self.names = None;
+        }
+    }
 }
 
 /// Translates an i3 event; `None` for events the seam has no use for.
-fn translate(event: Event, socket: Option<&Path>) -> Option<WmEvent> {
+fn translate(event: Event, assigned: &mut Assigned) -> Option<WmEvent> {
+    assigned.hear(&event);
     match event {
         Event::Workspace {
             change,
@@ -323,7 +348,7 @@ fn translate(event: Event, socket: Option<&Path>) -> Option<WmEvent> {
             && workspace
                 .name
                 .as_deref()
-                .is_some_and(|name| is_assigned(name, socket)) =>
+                .is_some_and(|name| assigned.covers(name)) =>
         {
             Some(WmEvent::WorkspacesChanged)
         }
@@ -365,8 +390,12 @@ impl Forwarder {
         let handle = thread::Builder::new()
             .name("crabrandr-i3-forward".into())
             .spawn(move || {
+                let mut assigned = Assigned {
+                    socket,
+                    names: None,
+                };
                 while let Ok(event) = subscription.events().recv() {
-                    if let Some(event) = translate(event, socket.as_deref())
+                    if let Some(event) = translate(event, &mut assigned)
                         && sender.send(Ok(event)).is_err()
                     {
                         return;

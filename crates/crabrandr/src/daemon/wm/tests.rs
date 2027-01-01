@@ -2167,6 +2167,29 @@ fn a_restore_that_moves_others_leaves_a_new_workspace_to_be_placed() {
     });
 }
 
+/// A move by the user while the daemon carries out a command of its own counts.
+#[test]
+fn a_workspace_the_user_moved_during_a_restore_stays() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        let events = wm.clone();
+        wm.shared.lock().unwrap().on_execute = Some(Box::new(move |command| {
+            if *command == move_to_dock() {
+                events.emit(WmEvent::WorkspacesArranged);
+                events.emit(WmEvent::WorkspacesArranged);
+            }
+        }));
+        let mut state = evacuated_state();
+        state.workspaces.push(workspace("5", PANEL, false, false));
+        state.windows.extend(with("5", PANEL).windows.pop());
+        new_session(&wm, 2, YOUNG, state).await;
+        assert!(wm.commands().contains(&move_to_dock()));
+        assert!(!wm.commands().contains(&move_ws("5", DOCK)));
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
 /// The daemon replaces a workspace that i3 made up, and looks again: what the user moved is
 /// not taken for new then.
 #[test]
