@@ -20,7 +20,7 @@ use crabrandr_core::{
     recovery,
     store::ProfileStore,
     wm::{
-        CommandOutcome, ContainerId, Window, WindowId, WmCommand, WmOutput, WmState,
+        CommandOutcome, ContainerId, Unused, Window, WindowId, WmCommand, WmOutput, WmState,
         WmSubscription, WorkspaceState, X11WindowId,
         fake::{Call, FakeWm},
         persist::SnapshotStore,
@@ -79,6 +79,8 @@ struct Shared {
     /// How often the outputs were read.
     reads: usize,
     executed: Vec<(Instant, WmCommand)>,
+    /// What the window manager shows once the first command has run.
+    appears: Option<WmState>,
     /// Closes with the next move of a workspace, which covers it.
     covered: Option<String>,
     on_execute: Option<OnExecute>,
@@ -172,6 +174,9 @@ impl WmIntegration for Wm {
                 }
                 _ => {}
             }
+            if let Some(state) = shared.appears.take() {
+                shared.state = state;
+            }
             if let Some(hook) = &mut shared.on_execute {
                 hook(command);
             }
@@ -201,6 +206,14 @@ impl WmIntegration for Wm {
 
     fn made_up_workspaces(&mut self, outputs: usize) -> Result<Vec<String>, WmError> {
         self.fake.made_up_workspaces(outputs)
+    }
+
+    fn watch_unused(&mut self, names: &[String]) {
+        self.fake.watch_unused(names);
+    }
+
+    fn unused(&mut self) -> Unused {
+        self.fake.unused()
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
@@ -2667,5 +2680,126 @@ fn a_first_dock_later_in_a_session_opens_nothing_and_keeps_the_focus() {
         };
         assert!(!commands.contains(&shown("2")), "{commands:?}");
         assert_eq!(commands.last(), Some(&shown("1")), "{commands:?}");
+    });
+}
+
+/// `2` with the focus is used. `1` was shown by the daemon.
+fn restored() -> WmState {
+    let mut state = docked_state();
+    state.windows.clear();
+    state
+}
+
+/// The daemon shows `1` on the panel, where nobody uses it. It closes, and is new when it is
+/// opened on the monitor.
+#[test]
+fn a_workspace_the_daemon_showed_is_new_until_somebody_uses_it() {
+    for case in [
+        "",
+        "cut off",
+        "used",
+        "window",
+        "opened while paused",
+        "connection lost",
+    ] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let daemon = remembering(&wm, true).await;
+            wm.fake.set_made_up(&["7", "8"]);
+            wm.shared.lock().unwrap().appears = Some(restored());
+            if case == "cut off" {
+                // The restore starts again, and finds what it showed before.
+                let (events, mut once) = (wm.clone(), true);
+                wm.shared.lock().unwrap().on_execute = Some(Box::new(move |_| {
+                    if std::mem::take(&mut once) {
+                        events.emit(WmEvent::OutputsChanged);
+                    }
+                }));
+            }
+            new_session(&wm, 2, YOUNG, just_started()).await;
+            assert_eq!(daemon.recorded("1"), Some(MonitorId::Internal));
+            match case {
+                "used" => wm.fake.use_workspace("1"),
+                "window" => {
+                    let mut state = restored();
+                    state.windows.push(window("1"));
+                    change(&wm, state).await;
+                }
+                "connection lost" => {
+                    wm.fake.close_subscriptions();
+                    wm.fake.use_workspace("1");
+                    quiet().await;
+                    quiet().await;
+                }
+                _ => {}
+            }
+            let mut without = restored();
+            without.workspaces[0] = workspace("3", PANEL, true, false);
+            change(&wm, without.clone()).await;
+            let before = wm.commands().len();
+            without.workspaces[1].visible = false;
+            without.workspaces[1].focused = false;
+            without.workspaces.push(workspace("1", DOCK, true, true));
+            if case == "opened while paused" {
+                pause(&daemon).await;
+                change(&wm, without.clone()).await;
+                daemon.pause.resume().unwrap();
+                quiet().await;
+            }
+            change(&wm, without).await;
+            let commands = wm.commands()[before..].to_vec();
+            let placed = commands.contains(&move_ws("1", PANEL));
+            let new = ["", "cut off"].contains(&case);
+            assert_eq!(placed, new, "{case}: {commands:?}");
+        });
+    }
+}
+
+/// `5` was opened on the panel before the daemon looked. It goes to the monitor, and the panel
+/// shows `1` again, which was closed. Nobody uses that either.
+#[test]
+fn a_workspace_shown_in_place_of_a_moved_one_is_new_until_somebody_uses_it() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let _daemon = remembering(&wm, true).await;
+        let mut state = with("5", PANEL);
+        state.workspaces.retain(|w| w.name != "1");
+        for w in &mut state.workspaces {
+            (w.visible, w.focused) = (true, w.name == "5");
+        }
+        let mut after = with("5", DOCK);
+        after.workspaces[0] = workspace("1", PANEL, true, false);
+        wm.shared.lock().unwrap().appears = Some(after.clone());
+        new_session(&wm, 2, YOUNG, state).await;
+        let commands = wm.commands();
+        assert!(commands.contains(&move_ws("5", DOCK)), "{commands:?}");
+        assert!(commands.contains(&WmCommand::FocusWorkspace {
+            workspace: "1".to_owned()
+        }));
+        // Closed behind `3`, and opened on the monitor.
+        after.workspaces[0] = workspace("3", PANEL, true, false);
+        change(&wm, after.clone()).await;
+        after.workspaces.push(workspace("1", DOCK, true, true));
+        change(&wm, after).await;
+        let commands = wm.commands();
+        assert!(commands.contains(&move_ws("1", PANEL)), "{commands:?}");
+    });
+}
+
+/// The user is at work on the panel already, so `1` is not shown there. It is new when it is
+/// opened.
+#[test]
+fn a_workspace_that_was_not_shown_after_all_is_new() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let _daemon = remembering(&wm, true).await;
+        let mut state = docked_state();
+        state.workspaces[0] = workspace("3", PANEL, true, false);
+        state.windows.push(window("3"));
+        new_session(&wm, 2, YOUNG, state.clone()).await;
+        state.workspaces.push(workspace("1", DOCK, true, true));
+        change(&wm, state).await;
+        let commands = wm.commands();
+        assert!(commands.contains(&move_ws("1", PANEL)), "{commands:?}");
     });
 }

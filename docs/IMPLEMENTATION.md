@@ -106,6 +106,10 @@ pub trait WmIntegration {
     /// Names of workspaces the WM made by itself for `outputs` outputs and nobody chose since;
     /// empty where that cannot be told (R-WM-3).
     fn made_up_workspaces(&mut self, outputs: usize) -> Result<Vec<String>, WmError>;
+    /// Follows whether anybody uses these workspaces, which the daemon is about to show, and
+    /// tells which ones nobody has: still open, or closed since (R-WM-8).
+    fn watch_unused(&mut self, names: &[String]);
+    fn unused(&mut self) -> Unused;
     /// The handle owns the receiver and the backend's thread and connection; dropping it
     /// stops them.
     fn subscribe(&self) -> Result<WmSubscription, WmError>;

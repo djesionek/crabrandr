@@ -32,14 +32,14 @@
 //! assert_eq!(fake.subscriber_count(), 0);
 //! ```
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use super::{
-    CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmProcess, WmState,
-    WmSubscription,
+    CommandOutcome, Unused, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmProcess,
+    WmState, WmSubscription,
 };
 
 /// A [`WmIntegration`] method, to script a failure for with [`FakeWm::fail_next`].
@@ -64,6 +64,10 @@ struct Inner {
     age: Option<Duration>,
     assigned: Vec<String>,
     made_up: Vec<String>,
+    watched: Vec<String>,
+    unused: Unused,
+    /// The watched ones that were there.
+    shown: BTreeSet<String>,
     outputs: Vec<WmOutput>,
     state: WmState,
     failures: HashMap<Call, VecDeque<WmError>>,
@@ -139,6 +143,12 @@ impl FakeWm {
     /// Sets what [`WmIntegration::made_up_workspaces`] reports from now on.
     pub fn set_made_up(&self, names: &[&str]) {
         self.lock().made_up = names.iter().map(|name| (*name).to_owned()).collect();
+    }
+
+    /// Somebody uses the workspace `name`, as [`WmIntegration::unused`] tells from now on. It
+    /// notices by itself which ones have a window or the focus, or are gone.
+    pub fn use_workspace(&self, name: &str) {
+        self.lock().unused.open.remove(name);
     }
 
     /// Makes the next call of `call` return `error`. Queued errors are returned one per
@@ -255,6 +265,32 @@ impl WmIntegration for FakeWm {
 
     fn made_up_workspaces(&mut self, _outputs: usize) -> Result<Vec<String>, WmError> {
         Ok(self.lock().made_up.clone())
+    }
+
+    fn watch_unused(&mut self, names: &[String]) {
+        let mut inner = self.lock();
+        inner.unused.closed.retain(|name| !names.contains(name));
+        inner.watched.extend_from_slice(names);
+    }
+
+    fn unused(&mut self) -> Unused {
+        let inner = &mut *self.lock();
+        // From the first look on that they are there.
+        inner.unused.open.extend(inner.watched.drain(..));
+        let Unused { open, closed } = &mut inner.unused;
+        let state = &inner.state;
+        open.retain(|name| {
+            let Some(there) = state.workspaces.iter().find(|w| w.name == *name) else {
+                let closes = inner.shown.remove(name);
+                if closes {
+                    closed.insert(name.clone());
+                }
+                return !closes;
+            };
+            inner.shown.insert(name.clone());
+            !there.focused && state.windows.iter().all(|w| w.workspace != *name)
+        });
+        inner.unused.clone()
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {

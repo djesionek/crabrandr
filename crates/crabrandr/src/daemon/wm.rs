@@ -77,7 +77,7 @@ use crabrandr_core::{
     model::Fingerprint,
     wm::{
         CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmProcess,
-        WmSnapshot, WmState, WmSubscription,
+        WmSnapshot, WmState, WmSubscription, WorkspaceSnapshot,
         persist::{SnapshotStore, StoredSnapshot},
         places::{self, is_assigned, plan_places},
         restore::{KeepFocus, plan_restore, plan_session_start},
@@ -714,13 +714,25 @@ impl WmLoop {
         }
         let state: WmState = self.ask(|wm| wm.state()).await.ok_or_else(cut_off)?;
         self.opened.clear();
-        let plan = if self.sightings.is_session_start() {
+        let starts = self.sightings.is_session_start();
+        let mut shown = Vec::new();
+        let plan = if starts {
             let active = outputs.iter().filter(|output| output.active).count();
             let made_up = self.made_up(active).await.ok_or_else(cut_off)?;
             let used = state.windows.iter().map(|w| &w.workspace);
             let known: BTreeSet<&String> = made_up.iter().chain(used).collect();
             let all = state.workspaces.iter().map(|w| &w.name);
             self.opened = all.filter(|name| !known.contains(name)).cloned().collect();
+            if self.restore.workspaces {
+                // Those it will show that nobody has used: made up, or not there yet.
+                let free = |name: &String| {
+                    made_up.contains(name) || state.workspaces.iter().all(|w| w.name != *name)
+                };
+                let visible = stored.snapshot.workspaces.iter().filter(|w| w.visible);
+                shown = visible.filter(|w| free(&w.name)).cloned().collect();
+                let names = shown.iter().map(|w| w.name.clone()).collect();
+                self.watch(names).await.ok_or_else(cut_off)?;
+            }
             plan_session_start(
                 &stored.snapshot,
                 &outputs,
@@ -760,6 +772,17 @@ impl WmLoop {
             }
             outcomes.extend(self.execute(command).await.ok_or_else(cut_off)?);
         }
+        if !shown.is_empty() {
+            let state: WmState = self.ask(|wm| wm.state()).await.ok_or_else(cut_off)?;
+            // Another one may be in front there instead.
+            let at_home = |w: &WorkspaceSnapshot| {
+                let home = profile.setup.connector_of(&w.monitor);
+                let now = state.workspaces.iter().find(|now| now.name == w.name);
+                now.is_some_and(|now| Some(&now.output) == home)
+            };
+            let names = shown.iter().filter(|w| at_home(w)).map(|w| w.name.clone());
+            self.sightings.keep_new(names);
+        }
         Ok(outcomes)
     }
 
@@ -784,13 +807,22 @@ impl WmLoop {
     /// Records what the window manager shows, if the tracker lets it (R-WM-1, R-WM-2).
     async fn record(&mut self, profile: &ActiveProfile) -> Next {
         let ticket = self.link.tracker().begin_read();
-        let Some((outputs, state, process, age)) = self
-            .ask(|wm| Ok((wm.outputs()?, wm.state()?, wm.process()?, wm.age()?)))
+        let Some((unused, outputs, state, process, age)) = self
+            .ask(|wm| {
+                Ok((
+                    wm.unused(),
+                    wm.outputs()?,
+                    wm.state()?,
+                    wm.process()?,
+                    wm.age()?,
+                ))
+            })
             .await
         else {
             return self.retry_at;
         };
         self.meet(process, age);
+        self.sightings.sift(&unused);
         let mut stored = self.load(&profile.name)?;
         let update = self.link.tracker().update(
             ticket,
@@ -909,15 +941,28 @@ impl WmLoop {
     }
 
     /// The names of workspaces that the window manager made for its `outputs` outputs and
-    /// nobody chose; none when that cannot be told. `None` when the connection was lost.
+    /// nobody chose; none when that cannot be told. Also those that a restore showed which did
+    /// not run to its end. `None` when the connection was lost.
     async fn made_up(&mut self, outputs: usize) -> Option<Vec<String>> {
         self.ask(move |wm| {
-            Ok(wm
+            let mut names = wm
                 .made_up_workspaces(outputs)
                 .inspect_err(|error| {
                     tracing::debug!(%error, "cannot tell what the window manager made");
                 })
-                .unwrap_or_default())
+                .unwrap_or_default();
+            names.extend(wm.unused().open);
+            Ok(names)
+        })
+        .await
+    }
+
+    /// Has the window manager follow whether anybody uses `names`. `None` when the connection
+    /// was lost.
+    async fn watch(&mut self, names: Vec<String>) -> Option<()> {
+        self.ask(move |wm| {
+            wm.watch_unused(&names);
+            Ok(())
         })
         .await
     }
@@ -988,6 +1033,18 @@ impl WmLoop {
             workspaces = ?placement.moved,
             "putting new workspaces on their monitors"
         );
+        // Those it shows that are closed and that nobody has used yet stay new.
+        let mut shown: Vec<String> = placement.commands.iter().filter_map(shows).collect();
+        shown.retain(|name| {
+            state.workspaces.iter().all(|w| w.name != *name)
+                && self
+                    .sightings
+                    .seen()
+                    .is_some_and(|seen| !seen.contains(name))
+        });
+        if !shown.is_empty() && self.watch(shown.clone()).await.is_none() {
+            return true;
+        }
         for command in placement.commands {
             if self.overtaken(ticket) || !self.link.may_move(&profile.fingerprint) {
                 return true;
@@ -1001,7 +1058,17 @@ impl WmLoop {
         let seen = there.filter(|name| !placement.replaced.contains(name));
         self.sightings.saw(seen.map(String::as_str));
         self.sightings.replace(placement.replaced);
+        self.sightings.keep_new(shown);
         true
+    }
+}
+
+/// The workspace that `command` shows.
+fn shows(command: &WmCommand) -> Option<String> {
+    match command {
+        WmCommand::FocusWorkspace { workspace }
+        | WmCommand::MoveWorkspaceToOutput { workspace, .. } => Some(workspace.clone()),
+        _ => None,
     }
 }
 

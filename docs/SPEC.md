@@ -600,11 +600,18 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   the first time with this profile is right after the restore that follows (R-WM-3). So one
   opened undocked goes to its docked monitor at the first dock, and the panel is not recorded
   as its docked place.
-  *What i3 made and nobody used.* A workspace that i3 made and that the daemon closes before its
-  first look, by showing another one in its place, has not used up its placement. Every other
-  one that is there at a look has, also if it is empty. i3 announces the workspaces it makes
-  with the same events as the user's, and several events can come before the daemon looks, so
-  for a workspace that was there and closed it is never certain that nobody used it.
+  *What nobody used.* A workspace that i3 made and that the daemon closes before its first look,
+  by showing another one in its place, has not used up its placement. Neither has one that the
+  daemon itself showed on its monitor and that nobody used: at the start of a session (R-WM-3),
+  or in place of one that was moved away. When it closes, it is new again and its remembered
+  monitor stays, so opened later from another monitor it goes there. It counts as used once it
+  had a window or the focus, the focus after the login included, or was moved or renamed, and
+  whenever that cannot be told: when events were missed, when the daemon restarts while it is
+  there, or when a window came or was moved and went on before the daemon saw where it was. An
+  event while a command of the daemon runs is the user's unless that command explains it.
+  Every other workspace that is there at a look has used up its placement, also if it is empty.
+  i3 announces the workspaces it makes with the same events as the user's, and several events
+  can come before the daemon looks, so for those it is never certain that nobody used them.
   What the user sees stays: the focused workspace keeps the focus, so a workspace opened by
   key is shown on its monitor and has the focus there, and the monitor it was opened on shows
   again what it showed before, also if i3 had closed that workspace as empty, unless the i3
@@ -626,7 +633,7 @@ State is tracked per profile and stored in `$XDG_STATE_HOME/crabrandr/`.
   count, and neither do those the user made while another profile was active. Nothing is moved
   while paused (R-DMN-5), during a trial or without an active profile. A workspace that is there
   while paused or during a trial counts as seen with the profile on screen, and stays after it
-  too.
+  too, unless it is one the daemon showed and nobody has used.
   *What a session is.* The i3 process, told by its id and start time. An i3 that restarts in
   place and a daemon that restarts go on with the session: neither moves anything because of
   this rule. Which workspaces a session has had is kept in the file `crabrandr.session` in the

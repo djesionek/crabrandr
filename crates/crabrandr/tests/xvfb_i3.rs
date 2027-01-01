@@ -1182,7 +1182,72 @@ fn workspaces_opened_in_a_new_session_go_to_their_monitors() {
     assert!(!moved.contains_key("5"));
     two.i3(&format!("focus output {LEFT}"));
     two.i3("workspace 5");
+    // After the login the daemon showed it, and nobody used it before it closed.
+    assert_eq!(two.settled()["5"].0, RIGHT, "opened for the first time");
+    // It closes behind `1`.
+    two.i3("workspace 1");
+    assert!(!two.settled().contains_key("5"));
+    two.i3(&format!("focus output {LEFT}"));
+    two.i3("workspace 5");
     assert_eq!(two.settled()["5"].0, LEFT, "opened a second time");
+}
+
+/// #293: after the login the daemon shows an empty `4` in the middle. It closes behind `2`. If
+/// nobody has used it, it still has its placement when it is opened on the left.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn a_workspace_the_daemon_showed_and_nobody_used_keeps_its_placement() {
+    let mut three = TwoMonitors::start_with_three();
+    three.start_daemon();
+    three.recorded(&["1"]);
+    for (name, output) in [
+        ("9", LEFT),
+        ("2", RIGHT),
+        ("3", RIGHT),
+        ("4", RIGHT),
+        ("1", THIRD),
+        ("10", THIRD),
+    ] {
+        three.put(name, output);
+    }
+    let login = BTreeMap::from([
+        ("9".to_owned(), (LEFT.to_owned(), true, false)),
+        ("4".to_owned(), (RIGHT.to_owned(), true, false)),
+        ("10".to_owned(), (THIRD.to_owned(), true, true)),
+    ]);
+    for (used, expected) in [(false, RIGHT), (true, LEFT)] {
+        three.new_i3();
+        wait_for("the first restore", &login, || three.places());
+        assert_eq!(three.settled(), login);
+        if used {
+            three.i3("workspace 4");
+        }
+        for name in ["9", "2"] {
+            three.session.open_window(name);
+            let places = three.recorded(&[name]);
+            assert_eq!(places[name].0, if name == "9" { LEFT } else { RIGHT });
+        }
+        assert!(!three.places().contains_key("4"));
+        three.i3("workspace 9");
+        three.i3("workspace 4");
+        let places = three.settled();
+        assert_eq!(places["4"], (expected.to_owned(), true, true), "{places:?}");
+        // `10` had the focus after the login, so it was used. It closes behind `1`.
+        three.i3("workspace 9");
+        three.session.open_window("1");
+        assert_eq!(three.recorded(&["1"])["1"].0, THIRD);
+        assert!(!three.places().contains_key("10"));
+        three.i3("workspace 9");
+        three.i3("workspace 10");
+        assert_eq!(three.settled()["10"].0, LEFT);
+        // For the next login.
+        three.i3(&format!("move workspace to output {THIRD}"));
+        if expected == RIGHT {
+            three.i3("workspace 4");
+            three.i3("workspace 10");
+        }
+        three.recorded(&["10"]);
+    }
 }
 
 /// i3 makes up a workspace for an output whose only one is moved away, and takes the first

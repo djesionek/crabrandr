@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use crabrandr_core::wm::WmProcess;
+use crabrandr_core::wm::{Unused, WmProcess};
 use serde::{Deserialize, Serialize};
 
 /// A window manager that is older when the daemon first meets it has been used: what is there
@@ -51,6 +51,9 @@ pub(super) struct Sightings {
     /// The workspaces that were replaced, which are left alone when they come up again
     /// without the user.
     replaced: BTreeSet<String>,
+    /// The workspaces that the daemon showed and nobody has used, by the profile that was on
+    /// screen. They are still new for that one.
+    unused: BTreeMap<String, BTreeSet<String>>,
     /// The session has just begun, and no restore has finished in it.
     fresh: bool,
     /// The connection was lost since the window manager was met.
@@ -109,6 +112,9 @@ impl Sightings {
             let own = session.seen.entry(self.profile.clone()).or_default();
             own.extend(seen);
         }
+        if let Some(unused) = self.unused.remove(old) {
+            self.unused.insert(self.profile.clone(), unused);
+        }
     }
 
     /// Takes note of the window manager that answered, which started `age` ago. Returns
@@ -116,6 +122,7 @@ impl Sightings {
     pub(super) fn meet(&mut self, process: Option<WmProcess>, age: Option<Duration>) -> bool {
         let Some(process) = process.map(|p| (p.id, p.started)) else {
             self.session = None;
+            self.unused.clear();
             return false;
         };
         let from_file = std::mem::take(&mut self.from_file);
@@ -137,6 +144,7 @@ impl Sightings {
         });
         self.adopt.clear();
         self.replaced.clear();
+        self.unused.clear();
         if !begins && !arrived {
             self.adopt_next();
         }
@@ -186,16 +194,42 @@ impl Sightings {
         self.lost = true;
     }
 
-    /// `names` are there and stay where they are.
+    /// The daemon showed `names` with the profile on screen, and nobody has used them yet.
+    pub(super) fn keep_new(&mut self, names: impl IntoIterator<Item = String>) {
+        let unused = self.unused.entry(self.profile.clone()).or_default();
+        unused.extend(names);
+    }
+
+    /// Takes note of what the window manager says about those. To be called with an answer
+    /// from before the state was read: one that had closed then is not the one that is there.
+    pub(super) fn sift(&mut self, now: &Unused) {
+        let mut changed = false;
+        for (profile, names) in &mut self.unused {
+            names.retain(|name| !now.closed.contains(name));
+            let used: Vec<String> = names.difference(&now.open).cloned().collect();
+            names.retain(|name| now.open.contains(name));
+            if let Some(session) = self.session.as_mut().filter(|_| !used.is_empty()) {
+                let seen = session.seen.entry(profile.clone()).or_default();
+                seen.extend(used);
+                changed = true;
+            }
+        }
+        if changed {
+            self.write();
+        }
+    }
+
+    /// `names` are there and stay where they are. Those that nobody has used yet stay new.
     pub(super) fn saw<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
         self.adopt.remove(&self.profile);
         let Some(session) = &mut self.session else {
             return;
         };
+        let unused = self.unused.get(&self.profile).unwrap_or(&NONE);
         let seen = session.seen.entry(self.profile.clone()).or_default();
         let before = seen.len();
         for name in names {
-            if !seen.contains(name) {
+            if !seen.contains(name) && !unused.contains(name) {
                 seen.insert(name.to_owned());
             }
         }

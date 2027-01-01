@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use crabrandr_core::model::ConnectorName;
 use crabrandr_core::wm::{
-    CommandOutcome, ContainerId, Window, WindowId, WmCommand, WmError, WmEvent, WmIntegration,
-    WmOutput, WmProcess, WmState, WmSubscription, WorkspaceState, X11WindowId, places,
+    CommandOutcome, ContainerId, Unused, Window, WindowId, WmCommand, WmError, WmEvent,
+    WmIntegration, WmOutput, WmProcess, WmState, WmSubscription, WorkspaceState, X11WindowId,
+    places,
 };
 
 use crate::{
@@ -254,10 +255,18 @@ impl WmIntegration for I3Wm {
 
     fn state(&mut self) -> Result<WmState, WmError> {
         // One `GET_TREE` reply for both parts, so they describe the same moment.
+        let chosen = lock(&self.chosen).clone();
+        if let Some(chosen) = &chosen {
+            lock(chosen).reads();
+        }
         let tree = self.client.get_tree().map_err(wm_error)?;
+        let windows = windows(&tree);
+        if let Some(chosen) = &chosen {
+            lock(chosen).have_windows(windows.iter().map(|w| w.workspace.as_str()));
+        }
         Ok(WmState {
             workspaces: workspaces(&tree),
-            windows: windows(&tree),
+            windows,
         })
     }
 
@@ -266,7 +275,7 @@ impl WmIntegration for I3Wm {
     /// that exist. A command i3 refuses is reported, not retried.
     fn execute(&mut self, commands: &[WmCommand]) -> Result<Vec<CommandOutcome>, WmError> {
         if let Some(chosen) = &*lock(&self.chosen) {
-            lock(chosen).own = true;
+            lock(chosen).run(commands);
         }
         commands.iter().map(|c| self.execute_one(c)).collect()
     }
@@ -304,6 +313,20 @@ impl WmIntegration for I3Wm {
             Some(chosen) => lock(chosen).unchosen(names),
             None => Vec::new(),
         })
+    }
+
+    fn watch_unused(&mut self, names: &[String]) {
+        if let Some(chosen) = &*lock(&self.chosen) {
+            lock(chosen).watch(names);
+        }
+    }
+
+    fn unused(&mut self) -> Unused {
+        let chosen = &*lock(&self.chosen);
+        chosen
+            .as_ref()
+            .map(|c| lock(c).unused())
+            .unwrap_or_default()
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
@@ -426,7 +449,7 @@ impl Forwarder {
                     lock(&chosen).hear(&event);
                     let event = translate(event, &mut assigned);
                     if matches!(event, Some(WmEvent::Barrier(_))) {
-                        lock(&chosen).own = false;
+                        lock(&chosen).caught_up();
                     }
                     if let Some(event) = event
                         && sender.send(Ok(event)).is_err()

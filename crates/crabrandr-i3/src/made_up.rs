@@ -13,14 +13,17 @@
 //!   somebody, except where the event is known to come from i3 itself or from this crate.
 //!
 //! What the user did before the subscription began cannot be told.
+//!
+//! In the same way it follows whether somebody uses a workspace that this crate showed
+//! ([`Chosen::watch`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Config, Event,
     assignments::{assigned_workspaces, loaded_texts, word},
 };
-use crabrandr_core::wm::places::is_assigned;
+use crabrandr_core::wm::{Unused, WmCommand, places::is_assigned};
 
 /// The names of the first `count` workspaces that i3 makes up with `config`.
 pub(crate) fn first_names(config: &Config, count: usize) -> Vec<String> {
@@ -110,15 +113,87 @@ pub(crate) struct Chosen {
     names: BTreeSet<String>,
     /// Events were missed: anything may have been chosen.
     missed: bool,
-    /// A command of this process runs, whose events are not the user's. Ends with its barrier.
-    pub(crate) own: bool,
+    /// The commands of this process that run. Events that they explain are not the user's.
+    own: Vec<WmCommand>,
     /// The workspace of the last event, which created it.
     created: Option<String>,
     /// i3 gave a new output this workspace, and focuses the one before next.
     returning: Option<String>,
+    /// The workspaces followed for [`unused`](Self::unused) that nobody used, and whether they
+    /// were closed since.
+    watched: BTreeMap<String, bool>,
+    /// Windows that came or were moved, and of which it is not known where to.
+    unplaced: BTreeSet<i64>,
+    /// The watched workspaces that closed while there were such windows.
+    closed_then: BTreeSet<String>,
+    /// How many events told of windows that came, went or were moved.
+    windows: u64,
+    /// The state was read when that many had come, and no barrier has followed.
+    read_at: Option<u64>,
 }
 
 impl Chosen {
+    /// `commands` begin to run.
+    pub(crate) fn run(&mut self, commands: &[WmCommand]) {
+        self.own = commands.to_vec();
+    }
+
+    /// The barrier after the last call has come, and with it all events from before.
+    pub(crate) fn caught_up(&mut self) {
+        self.own.clear();
+        // Nothing happened to a window between the last event heard and the read: it showed
+        // where each of them is.
+        if self.read_at.take() == Some(self.windows) {
+            self.unplaced.clear();
+            self.closed_then.clear();
+        }
+    }
+
+    /// The state is about to be read.
+    pub(crate) fn reads(&mut self) {
+        self.read_at = Some(self.windows);
+    }
+
+    /// The state read has a window on each of `names`.
+    pub(crate) fn have_windows<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        for name in names {
+            if self.watched.get(name) == Some(&false) {
+                self.choose(name);
+            }
+        }
+    }
+
+    pub(crate) fn watch(&mut self, names: &[String]) {
+        for name in names {
+            self.watched.remove(name);
+            self.closed_then.remove(name);
+        }
+        let names = self.unchosen(names.to_vec());
+        self.watched
+            .extend(names.into_iter().map(|name| (name, false)));
+    }
+
+    pub(crate) fn unused(&self) -> Unused {
+        let those = |closed: bool| {
+            let is =
+                move |name: &String, c: bool| (c && !self.closed_then.contains(name)) == closed;
+            let names = self.watched.iter().filter(move |(name, c)| is(name, **c));
+            names.map(|(name, _)| name.clone()).collect()
+        };
+        Unused {
+            open: those(false),
+            closed: those(true),
+        }
+    }
+
+    /// Somebody used the workspace `name`. One that was closed unused before stays that.
+    fn choose(&mut self, name: &str) {
+        self.names.insert(name.to_owned());
+        if self.watched.get(name) == Some(&false) {
+            self.watched.remove(name);
+        }
+    }
+
     /// Takes in an event, in the order they come.
     pub(crate) fn hear(&mut self, event: &Event) {
         let (change, current, old) = match event {
@@ -127,28 +202,108 @@ impl Chosen {
                 current,
                 old,
             } => (change.as_str(), current, old),
+            Event::Window { change, container } => {
+                self.hear_window(change, container.id);
+                return;
+            }
             Event::Reconnected | Event::Unparsed { .. } => {
                 self.missed = true;
+                self.watched.clear();
                 return;
             }
             _ => return,
         };
         let created = self.created.take();
         let returning = self.returning.take();
-        let Some(name) = current.as_ref().and_then(|w| w.name.clone()) else {
+        let Some((name, output)) = current
+            .as_ref()
+            .and_then(|w| Some((w.name.clone()?, w.output.as_deref())))
+        else {
             return;
         };
         let old = old.as_ref().and_then(|w| w.name.as_ref());
         match change {
-            "init" => self.created = Some(name),
-            "empty" | "urgent" | "reload" => {}
+            "init" => {
+                // Shown by this process, also if it was closed before.
+                if self.own.iter().any(|command| shows(command, &name))
+                    && let Some(closed) = self.watched.get_mut(&name)
+                {
+                    *closed = false;
+                }
+                self.created = Some(name);
+            }
+            "empty" => {
+                if let Some(closed) = self.watched.get_mut(&name) {
+                    *closed = true;
+                    if !self.unplaced.is_empty() {
+                        self.closed_then.insert(name);
+                    }
+                }
+            }
+            "urgent" | "reload" => {}
             // For a new output: the workspace was just created, and none was left for it.
             "focus" if created.as_ref() == Some(&name) && old.is_none() => {
                 self.returning = Some(name);
             }
             "focus" if returning.is_some() && returning.as_ref() == old => {}
-            _ if self.own => {}
+            _ if self.is_own(change, &name, output, old) => {}
             _ => {
+                self.choose(&name);
+                // It had the focus.
+                if let Some(old) = old.filter(|old| self.watched.contains_key(*old)) {
+                    self.choose(old);
+                }
+            }
+        }
+    }
+
+    /// Whether a command of this process explains the event. Those that focus do so once.
+    fn is_own(
+        &mut self,
+        change: &str,
+        name: &str,
+        output: Option<&str>,
+        old: Option<&String>,
+    ) -> bool {
+        let explains = |command: &WmCommand| match command {
+            WmCommand::FocusOutput { output: to } => {
+                change == "focus" && output == Some(to.as_str())
+            }
+            WmCommand::FocusWorkspace { workspace } => change == "focus" && workspace == name,
+            // Focused, moved and focused again; in between its output shows another one.
+            WmCommand::MoveWorkspaceToOutput { workspace, .. } => match change {
+                "focus" => workspace == name || Some(workspace) == old,
+                "move" => workspace == name,
+                _ => false,
+            },
+            WmCommand::MoveWindowToWorkspace { .. } => false,
+        };
+        let Some(at) = self.own.iter().position(explains) else {
+            return false;
+        };
+        if !matches!(self.own[at], WmCommand::MoveWorkspaceToOutput { .. }) {
+            self.own.remove(at);
+        }
+        true
+    }
+
+    /// i3 does not say on which workspace a window is. The next state read shows it. If the
+    /// window goes on before that, it may have been on any of them.
+    fn hear_window(&mut self, change: &str, id: i64) {
+        let known = match change {
+            "new" | "move" => self.unplaced.insert(id),
+            "close" => !self.unplaced.remove(&id),
+            // Then it is on the workspace with the focus.
+            "focus" => {
+                self.unplaced.remove(&id);
+                return;
+            }
+            _ => return,
+        };
+        self.windows += 1;
+        if !known {
+            for name in self.unused().open {
+                self.watched.remove(&name);
                 self.names.insert(name);
             }
         }
@@ -165,8 +320,19 @@ impl Chosen {
     }
 }
 
+/// Whether `command` shows the workspace `name`.
+fn shows(command: &WmCommand, name: &str) -> bool {
+    match command {
+        WmCommand::FocusWorkspace { workspace }
+        | WmCommand::MoveWorkspaceToOutput { workspace, .. } => workspace == name,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use crabrandr_core::model::ConnectorName;
+
     use super::*;
 
     fn config(text: &str) -> Config {
@@ -219,7 +385,7 @@ bindsym Mod4+p WORKSPACE 2
     }
 
     fn event(change: &str, current: &str, old: Option<&str>) -> Event {
-        let node = |name: &str| serde_json::json!({"id": 1, "type": "workspace", "name": name});
+        let node = |name: &str| serde_json::json!({"id": 1, "type": "workspace", "name": name, "output": "there"});
         let body = serde_json::json!({
             "change": change, "current": node(current), "old": old.map(node),
         });
@@ -263,14 +429,155 @@ bindsym Mod4+p WORKSPACE 2
 
     #[test]
     fn what_a_command_of_this_process_focuses_is_not_chosen() {
-        let mut chosen = Chosen {
-            own: true,
-            ..Chosen::default()
-        };
+        let mut chosen = Chosen::default();
+        chosen.run(&[show("1")]);
         chosen.hear(&event("focus", "1", Some("2")));
-        chosen.own = false;
+        chosen.caught_up();
         chosen.hear(&event("focus", "2", Some("1")));
         let names = vec!["1".to_owned(), "2".to_owned()];
         assert_eq!(chosen.unchosen(names), ["1"]);
+    }
+
+    /// Somebody presses a key while a command runs.
+    #[test]
+    fn what_a_command_does_not_explain_is_chosen() {
+        let to = |output: &str| WmCommand::FocusOutput {
+            output: ConnectorName::new(output),
+        };
+        // Each with what is left of `1` to `3`.
+        for (command, events, expected) in [
+            (
+                show("1"),
+                vec![event("focus", "2", Some("1"))],
+                vec!["1", "3"],
+            ),
+            (show("1"), vec![event("move", "1", None)], vec!["2", "3"]),
+            (
+                show("1"),
+                vec![
+                    event("focus", "1", Some("2")),
+                    event("focus", "1", Some("2")),
+                ],
+                vec!["2", "3"],
+            ),
+            (
+                to("there"),
+                vec![event("focus", "1", Some("2"))],
+                vec!["1", "2", "3"],
+            ),
+            (
+                to("elsewhere"),
+                vec![event("focus", "1", Some("2"))],
+                vec!["2", "3"],
+            ),
+        ] {
+            let mut chosen = Chosen::default();
+            chosen.run(&[command]);
+            events.iter().for_each(|event| chosen.hear(event));
+            let names = ["1", "2", "3"].map(str::to_owned).to_vec();
+            assert_eq!(chosen.unchosen(names), expected, "{events:?}");
+        }
+    }
+
+    fn show(name: &str) -> WmCommand {
+        WmCommand::FocusWorkspace {
+            workspace: name.to_owned(),
+        }
+    }
+
+    fn window(change: &str, id: i64) -> Event {
+        let body = serde_json::json!({"change": change, "container": {"id": id, "type": "con"}});
+        Event::parse(0x8000_0003, body.to_string().as_bytes()).unwrap()
+    }
+
+    /// `4`, shown by a command, after `events`: "open", "closed" or "used".
+    fn after(events: &[Event]) -> (&'static str, Chosen) {
+        let mut chosen = Chosen::default();
+        chosen.watch(&["4".to_owned()]);
+        chosen.run(&[show("4")]);
+        chosen.hear(&event("init", "4", None));
+        chosen.hear(&event("focus", "4", Some("2")));
+        chosen.caught_up();
+        events.iter().for_each(|event| chosen.hear(event));
+        (fate(&chosen), chosen)
+    }
+
+    fn fate(chosen: &Chosen) -> &'static str {
+        let Unused { open, closed } = chosen.unused();
+        match (open.contains("4"), closed.contains("4")) {
+            (true, false) => "open",
+            (false, true) => "closed",
+            _ => "used",
+        }
+    }
+
+    #[test]
+    fn a_shown_workspace_is_unused_until_somebody_uses_it() {
+        let closes = || event("empty", "4", None);
+        let opens = || event("focus", "4", Some("9"));
+        assert_eq!(after(&[]).0, "open");
+        assert_eq!(after(&[event("focus", "9", Some("10"))]).0, "open");
+        assert_eq!(after(&[closes()]).0, "closed");
+        // The next one of that name is another one.
+        assert_eq!(
+            after(&[closes(), event("init", "4", None), opens()]).0,
+            "closed"
+        );
+        assert_eq!(after(&[opens(), closes()]).0, "used");
+        assert_eq!(
+            after(&[event("focus", "9", Some("4"))]).0,
+            "used",
+            "it had the focus"
+        );
+        assert_eq!(after(&[event("move", "4", None), closes()]).0, "used");
+        assert_eq!(after(&[event("rename", "4", None)]).0, "used");
+        assert_eq!(after(&[Event::Reconnected]).0, "used", "events were missed");
+        // Shown by a command once more.
+        let (_, mut chosen) = after(&[closes()]);
+        chosen.run(&[show("4")]);
+        chosen.hear(&event("init", "4", None));
+        assert_eq!(fate(&chosen), "open");
+        // Used before it was watched.
+        let mut chosen = Chosen::default();
+        chosen.hear(&opens());
+        chosen.watch(&["4".to_owned()]);
+        assert_eq!(fate(&chosen), "used");
+    }
+
+    #[test]
+    fn a_window_that_may_have_been_there_uses_it() {
+        let closes = || event("empty", "4", None);
+        // Opened elsewhere, or not known yet where.
+        assert_eq!(after(&[window("new", 7)]).0, "open");
+        assert_eq!(
+            after(&[window("new", 7), window("focus", 7), window("close", 7)]).0,
+            "open"
+        );
+        assert_eq!(after(&[window("close", 7)]).0, "open");
+        // Gone again before anybody saw where it was.
+        assert_eq!(after(&[window("new", 7), window("close", 7)]).0, "used");
+        assert_eq!(after(&[window("move", 7), window("move", 7)]).0, "used");
+        let passes = [window("move", 7), closes(), window("move", 7)];
+        assert_eq!(after(&passes).0, "used");
+
+        // A read shows where it is, if nothing came in between.
+        for (during, expected) in [(None, "open"), (Some(window("move", 7)), "used")] {
+            let (_, mut chosen) = after(&[window("new", 7)]);
+            chosen.reads();
+            chosen.have_windows(["9"].into_iter());
+            during.iter().for_each(|event| chosen.hear(event));
+            chosen.caught_up();
+            chosen.hear(&window("close", 7));
+            assert_eq!(fate(&chosen), expected);
+        }
+        let (_, mut chosen) = after(&[]);
+        chosen.have_windows(["4"].into_iter());
+        assert_eq!(fate(&chosen), "used");
+        // Closed for certain only once it is known.
+        let (fate_then, mut chosen) = after(&[window("new", 7), closes()]);
+        assert_eq!(fate_then, "open");
+        chosen.reads();
+        chosen.caught_up();
+        assert_eq!(fate(&chosen), "closed");
     }
 }

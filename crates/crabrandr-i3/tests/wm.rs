@@ -7,8 +7,8 @@ use std::thread::{self, JoinHandle};
 
 use crabrandr_core::model::ConnectorName;
 use crabrandr_core::wm::{
-    CommandOutcome, ContainerId, Window, WindowId, WmCommand, WmError, WmEvent, WmIntegration,
-    WmOutput, WorkspaceState, X11WindowId,
+    CommandOutcome, ContainerId, Unused, Window, WindowId, WmCommand, WmError, WmEvent,
+    WmIntegration, WmOutput, WorkspaceState, X11WindowId,
 };
 use crabrandr_i3::I3Wm;
 
@@ -562,6 +562,37 @@ fn barrier_is_announced_after_the_events_sent_before_it() {
     };
     assert_eq!(next(), WmEvent::OutputsChanged);
     assert_eq!(next(), WmEvent::Barrier(token));
+    drop(subscription);
+    join(server, "the fake i3 server thread");
+}
+
+/// One of them has a window in the state read.
+#[test]
+fn a_watched_workspace_with_a_window_is_used() {
+    let dir = Dir::new("watched");
+    let listener = UnixListener::bind(dir.socket()).unwrap();
+    let server = thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut events, _) = listener.accept().unwrap();
+        recv(&mut events).unwrap();
+        send(&mut events, 2, &fixture("subscribe_reply.json"));
+        while let Some((kind, _)) = recv(&mut client) {
+            assert_eq!(kind, 4);
+            send(&mut client, 4, &fixture("get_tree.json"));
+        }
+    });
+    let mut wm = I3Wm::connect_to(dir.socket()).unwrap();
+    let names = ["1: www", "4"].map(str::to_owned);
+    wm.watch_unused(&names);
+    assert_eq!(wm.unused(), Unused::default(), "no events are followed");
+    let subscription = wm.subscribe().unwrap();
+    wm.watch_unused(&names);
+    assert_eq!(wm.unused().open.len(), 2);
+    wm.state().unwrap();
+    let unused = wm.unused();
+    assert_eq!(unused.open.iter().collect::<Vec<_>>(), ["4"]);
+    assert!(unused.closed.is_empty());
+    drop(wm);
     drop(subscription);
     join(server, "the fake i3 server thread");
 }
