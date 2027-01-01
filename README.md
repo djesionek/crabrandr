@@ -235,7 +235,8 @@ workspace still exists (i3 closes a workspace once it is empty). A paused daemon
 nothing by itself.
 
 After a reboot or a new login the workspaces go back to their monitors too: a profile
-remembers the last monitor of each workspace by name. The first time you open a workspace in an
+remembers the last monitor of each workspace by name. Each monitor shows the workspace it showed
+last, unless you have opened something there already. The first time you open a workspace in an
 i3 session, it is shown on that monitor, with the focus. After that it is yours to move. A
 `workspace … output …` line in your i3 config wins over what is remembered.
 

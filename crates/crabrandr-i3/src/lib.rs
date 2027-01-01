@@ -10,6 +10,7 @@ mod assignments;
 mod client;
 mod error;
 mod frame;
+mod made_up;
 mod process;
 mod subscription;
 mod types;

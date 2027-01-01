@@ -168,6 +168,7 @@ fn plan_on(active: &[&str], external_x: i32, state: &WmState, known: &Known) -> 
             recorded: known.recorded,
             arranged: known.arranged,
             replaced: &known.replaced,
+            opened: &BTreeSet::new(),
         },
     )
 }
@@ -232,6 +233,7 @@ fn the_closed_workspace_is_shown_again_though_another_one_is_hidden_there() {
             recorded: known.recorded,
             arranged: false,
             replaced: &known.replaced,
+            opened: &BTreeSet::new(),
         };
         plan_places(
             &snapshot,
@@ -443,4 +445,50 @@ fn an_assignment_covers_its_name_and_a_number_every_name_with_it() {
     assert!(!assigned(&["5: web"], "5: mail"));
     assert!(!assigned(&["web", ""], "mail"));
     assert!(!assigned(&[], "5"));
+}
+
+/// At the first dock, with nothing of the dock's own there: `2` is moved to the dock, which
+/// showed `6` in the last session. Neither that one nor what i3 made covers the window of `2`.
+#[test]
+fn a_closed_or_made_up_workspace_does_not_cover_windows_that_arrive() {
+    let look = |made: &str, opened: &[&str]| {
+        let state = state(
+            vec![
+                ws("2", PANEL, ""),
+                ws("8", PANEL, "focused"),
+                ws(made, DOCK, "visible"),
+            ],
+            &["2", "8"],
+        );
+        let (seen, opened) = (BTreeSet::new(), names(opened));
+        let session = Session {
+            seen: &seen,
+            assigned: &[],
+            recorded: false,
+            arranged: false,
+            replaced: &seen,
+            opened: &opened,
+        };
+        plan_places(
+            &snapshot(),
+            &outputs(&[PANEL, DOCK]),
+            &state,
+            &setup(),
+            &profile(1920),
+            &session,
+        )
+        .commands
+    };
+    let shows = |on_dock: &str| {
+        let mut commands = vec![move_ws("2", DOCK)];
+        commands.extend(show(DOCK, on_dock));
+        commands.extend(show(PANEL, "8"));
+        commands
+    };
+    // `3` belongs on the panel, `9` nowhere.
+    assert_eq!(look("3", &[]), shows("2"));
+    assert_eq!(look("9", &[]), shows("2"));
+    // Opened by the user, perhaps.
+    assert_eq!(look("9", &["9"]), shows("9"));
+    assert_eq!(look("3", &["3"]), shows("3"));
 }

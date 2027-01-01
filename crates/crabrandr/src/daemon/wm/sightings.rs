@@ -5,16 +5,6 @@
 //! A session is one window manager process ([`WmProcess`]): a restart in place goes on with
 //! it, a window manager started anew begins another one. The names are kept in a small file
 //! next to the daemon's socket, so that a daemon that restarts goes on as well.
-//!
-//! # Made by the window manager and not used
-//!
-//! The window manager makes a workspace for an output that has none. If nobody uses it before
-//! it closes, it was not there as far as this module is concerned. Neither the window
-//! manager's events nor its state name who made a workspace: i3 announces its own like the
-//! user's. So one counts as made by the window manager only if it was empty and without the
-//! focus at the look at which it appeared, with no gap in the looks before that, or at the
-//! first look of a session; and as not used only if that was so at every look since. In
-//! any other case it counts as used.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,10 +13,7 @@ use std::{
     time::Duration,
 };
 
-use crabrandr_core::{
-    model::MonitorId,
-    wm::{WmProcess, WmSnapshot, WmState, WorkspacePlace},
-};
+use crabrandr_core::wm::WmProcess;
 use serde::{Deserialize, Serialize};
 
 /// A window manager that is older when the daemon first meets it has been used: what is there
@@ -66,11 +53,8 @@ pub(super) struct Sightings {
     replaced: BTreeSet<String>,
     /// The session has just begun, and no restore has finished in it.
     fresh: bool,
-    /// The workspaces at the last look; `None` if something may have been missed since.
-    present: Option<BTreeSet<String>>,
-    /// Those the window manager made and nobody used, with the monitor the snapshot had for
-    /// them before.
-    unused: BTreeMap<String, Option<MonitorId>>,
+    /// The connection was lost since the window manager was met.
+    lost: bool,
     reported: bool,
 }
 
@@ -110,7 +94,6 @@ impl Sightings {
         }
         profile.clone_into(&mut self.profile);
         self.arrived = watching;
-        self.missed();
         true
     }
 
@@ -138,7 +121,9 @@ impl Sightings {
         let from_file = std::mem::take(&mut self.from_file);
         // What is there was arranged before the profile came on screen, not under it.
         let arrived = std::mem::take(&mut self.arrived);
+        let lost = std::mem::take(&mut self.lost);
         if self.session.as_ref().is_some_and(|s| s.process == process) {
+            self.fresh &= !lost;
             // What appeared while no daemon ran is not new either.
             if from_file && !arrived {
                 self.adopt_next();
@@ -152,14 +137,10 @@ impl Sightings {
         });
         self.adopt.clear();
         self.replaced.clear();
-        self.missed();
         if !begins && !arrived {
             self.adopt_next();
         }
         self.fresh = begins;
-        if begins {
-            self.present = Some(BTreeSet::new());
-        }
         false
     }
 
@@ -176,7 +157,6 @@ impl Sightings {
     /// may be moved, or over a restart in place.
     pub(super) fn adopt_next(&mut self) {
         self.adopt.insert(self.profile.clone());
-        self.missed();
     }
 
     /// Whether the first restore of the profile in this session is still to run.
@@ -192,10 +172,18 @@ impl Sightings {
         if let Some(session) = &mut self.session {
             session.seen.entry(self.profile.clone()).or_default();
         }
-        // What was there when the session began is still what the window manager made.
-        if !std::mem::take(&mut self.fresh) {
-            self.missed();
-        }
+        self.fresh = false;
+    }
+
+    /// Whether the first restore of the session is still to run, and everything since the
+    /// window manager was met is known.
+    pub(super) fn is_session_start(&self) -> bool {
+        self.fresh && !self.lost && self.is_first_restore()
+    }
+
+    /// The connection was lost: something may have been missed.
+    pub(super) fn lose(&mut self) {
+        self.lost = true;
     }
 
     /// `names` are there and stay where they are.
@@ -225,79 +213,6 @@ impl Sightings {
         self.replaced.extend(names);
     }
 
-    /// Something may have happened between the last look and the next.
-    pub(super) fn missed(&mut self) {
-        self.present = None;
-        self.unused.clear();
-    }
-
-    /// `snapshot` as if the unused workspaces that are gone in `state` had never been there.
-    pub(super) fn without_unused(&self, state: &WmState, snapshot: &WmSnapshot) -> WmSnapshot {
-        let mut without = snapshot.clone();
-        for (name, place) in &self.unused {
-            if state.workspaces.iter().any(|w| w.name == *name) {
-                continue;
-            }
-            let Some(at) = without.workspaces.iter().position(|w| w.name == *name) else {
-                continue;
-            };
-            without.workspaces.remove(at);
-            without
-                .gone
-                .extend(place.clone().map(|monitor| WorkspacePlace {
-                    name: name.clone(),
-                    monitor,
-                }));
-        }
-        without
-    }
-
-    /// Looks for workspaces in `state` that the window manager made, and for those of them
-    /// that are used. `snapshot` is the one before this look.
-    pub(super) fn look(&mut self, state: &WmState, snapshot: &WmSnapshot) {
-        let idle = |name: &str| {
-            state
-                .workspaces
-                .iter()
-                .any(|w| w.name == name && !w.focused)
-                && !state.windows.iter().any(|w| w.workspace == name)
-        };
-        self.unused
-            .retain(|name, _| idle(name) || state.workspaces.iter().all(|w| w.name != *name));
-        if let (Some(present), Some(seen)) = (&self.present, self.seen()) {
-            let made: Vec<_> = state
-                .workspaces
-                .iter()
-                .map(|w| &w.name)
-                .filter(|name| !present.contains(*name) && !seen.contains(*name) && idle(name))
-                .map(|name| (name.clone(), place_of(snapshot, name)))
-                .collect();
-            for (name, place) in made {
-                self.unused.entry(name).or_insert(place);
-            }
-        }
-        self.present = Some(state.workspaces.iter().map(|w| w.name.clone()).collect());
-    }
-
-    /// The snapshot without the unused workspaces that are gone in `state` is the one that
-    /// counts: the next one of such a name is new.
-    pub(super) fn forget_unused(&mut self, state: &WmState) {
-        let gone = |name: &String| state.workspaces.iter().all(|w| w.name != *name);
-        let forgotten: Vec<String> = self.unused.keys().filter(|n| gone(n)).cloned().collect();
-        if forgotten.is_empty() {
-            return;
-        }
-        for name in &forgotten {
-            self.unused.remove(name);
-        }
-        if let Some(session) = &mut self.session
-            && let Some(seen) = session.seen.get_mut(&self.profile)
-        {
-            seen.retain(|name| !forgotten.contains(name));
-            self.write();
-        }
-    }
-
     fn write(&mut self) {
         let (Some(path), Some(session)) = (&self.file, &self.session) else {
             return;
@@ -319,22 +234,8 @@ impl Sightings {
     }
 }
 
-/// The monitor `snapshot` has for the workspace `name`.
-fn place_of(snapshot: &WmSnapshot, name: &str) -> Option<MonitorId> {
-    let there = snapshot.workspaces.iter().map(|w| (&w.name, &w.monitor));
-    there
-        .chain(snapshot.gone.iter().map(|w| (&w.name, &w.monitor)))
-        .find(|(known, _)| *known == name)
-        .map(|(_, monitor)| monitor.clone())
-}
-
 #[cfg(test)]
 mod tests {
-    use crabrandr_core::{
-        model::ConnectorName,
-        wm::{ContainerId, Window, WindowId, WorkspaceSnapshot, WorkspaceState, X11WindowId},
-    };
-
     use super::*;
     use crate::testutil::TempDir;
 
@@ -449,110 +350,27 @@ mod tests {
         assert_eq!(sightings.seen(), None);
     }
 
-    /// The names, each with whether it has the focus and a window.
-    fn state(workspaces: &[(&str, bool, bool)]) -> WmState {
-        let output = ConnectorName::new("DP-1");
-        WmState {
-            workspaces: workspaces
-                .iter()
-                .map(|(name, focused, _)| WorkspaceState {
-                    name: (*name).to_owned(),
-                    output: output.clone(),
-                    visible: true,
-                    focused: *focused,
-                })
-                .collect(),
-            windows: workspaces
-                .iter()
-                .filter(|(.., window)| *window)
-                .map(|(name, ..)| Window {
-                    id: WindowId {
-                        container: ContainerId::new(1),
-                        x11: X11WindowId::new(1),
-                    },
-                    class: None,
-                    instance: None,
-                    workspace: (*name).to_owned(),
-                })
-                .collect(),
-        }
-    }
-
-    const ONE: (&str, bool, bool) = ("1", true, true);
-
-    /// Whether `2` is still new after the looks `looks`, in the last of which it is gone.
-    fn unused_after(looks: &[&[(&str, bool, bool)]], between: fn(&mut Sightings)) -> bool {
-        let mut sightings = Sightings::new(None);
-        sightings.meet(process(7, 1), YOUNG);
-        sightings.restored();
-        for (n, look) in looks.iter().enumerate() {
-            if n == 1 {
-                between(&mut sightings);
-            }
-            let state = state(look);
-            sightings.look(&state, &WmSnapshot::default());
-            sightings.saw(look.iter().map(|(name, ..)| *name));
-            sightings.forget_unused(&state);
-        }
-        !sightings.seen().unwrap().contains("2")
-    }
-
+    /// Another restore, or a gap in what is known, ends the start of a session.
     #[test]
-    fn a_workspace_counts_as_used_unless_every_look_shows_that_it_was_not() {
-        const IDLE: (&str, bool, bool) = ("2", false, false);
-        let nothing = |_: &mut Sightings| {};
-        assert!(unused_after(&[&[ONE, IDLE], &[ONE]], nothing));
-        assert!(unused_after(&[&[ONE], &[ONE, IDLE], &[ONE]], nothing));
-        // It had the focus, at the start or later, or a window.
-        let focused = ("2", true, false);
-        let window = ("2", false, true);
-        assert!(!unused_after(&[&[focused], &[ONE]], nothing));
-        for used in [focused, window] {
-            let looks: [&[_]; 4] = [&[ONE, IDLE], &[used], &[ONE, IDLE], &[ONE]];
-            assert!(!unused_after(&looks, nothing), "{used:?}");
-        }
-        // Something was missed, while it was there or before it came.
-        let looks: [&[_]; 3] = [&[ONE, IDLE], &[ONE, IDLE], &[ONE]];
-        assert!(!unused_after(&looks, Sightings::missed));
-        assert!(!unused_after(
-            &[&[ONE], &[ONE, IDLE], &[ONE]],
-            Sightings::restored
-        ));
-        // Used and closed before the window manager made it again.
-        let looks: [&[_]; 5] = [&[ONE], &[ONE, window], &[ONE], &[ONE, IDLE], &[ONE]];
-        assert!(!unused_after(&looks, nothing));
-    }
-
-    /// Where the window manager made it is not remembered.
-    #[test]
-    fn an_unused_workspace_leaves_the_remembered_place_as_it_was() {
-        let external: MonitorId = format!("edid:{}", "a".repeat(64)).parse().unwrap();
-        let place = |name: &str, monitor: &MonitorId| WorkspacePlace {
-            name: name.to_owned(),
-            monitor: monitor.clone(),
+    fn a_session_starts_once_and_with_nothing_missed() {
+        let met = || {
+            let mut sightings = Sightings::new(None);
+            sightings.show(Some("docked"));
+            sightings.meet(process(7, 1), YOUNG);
+            sightings
         };
-        let before = WmSnapshot {
-            gone: vec![place("2", &external)],
-            ..WmSnapshot::default()
-        };
-        let mut sightings = Sightings::new(None);
-        sightings.meet(process(7, 1), YOUNG);
-        let made = state(&[ONE, ("2", false, false), ("3", false, false)]);
-        sightings.look(&made, &before);
-        let recorded = WmSnapshot {
-            workspaces: ["1", "2", "3"]
-                .map(|name| WorkspaceSnapshot {
-                    name: name.to_owned(),
-                    monitor: MonitorId::Internal,
-                    visible: false,
-                    focused: false,
-                })
-                .into(),
-            ..WmSnapshot::default()
-        };
-        assert_eq!(sightings.without_unused(&made, &recorded), recorded);
-        let without = sightings.without_unused(&state(&[ONE]), &recorded);
-        assert_eq!(without.workspaces, recorded.workspaces[..1]);
-        assert_eq!(without.gone, before.gone);
+        assert!(met().is_session_start());
+        let mut restored = met();
+        restored.restored();
+        restored.show(Some("alone"));
+        assert!(restored.is_first_restore() && !restored.is_session_start());
+        let mut lost = met();
+        lost.lose();
+        assert!(!lost.is_session_start());
+        lost.meet(process(7, 1), YOUNG);
+        assert!(!lost.is_session_start());
+        lost.lose();
+        lost.meet(process(8, 2), YOUNG);
+        assert!(lost.is_session_start());
     }
 }

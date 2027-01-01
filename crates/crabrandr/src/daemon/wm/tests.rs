@@ -194,6 +194,10 @@ impl WmIntegration for Wm {
         self.fake.assigned_workspaces()
     }
 
+    fn made_up_workspaces(&mut self, outputs: usize) -> Result<Vec<String>, WmError> {
+        self.fake.made_up_workspaces(outputs)
+    }
+
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
         self.fake.subscribe()
     }
@@ -2580,38 +2584,61 @@ fn a_renamed_profile_goes_on_with_the_workspaces_it_had() {
     });
 }
 
-/// i3 made `1` for the panel. It closes without having been used, and when the user opens it
-/// on the other monitor that is its first time.
+/// `7` on the panel with the focus and `8` on the monitor, both empty and made by the window
+/// manager at its start.
+fn just_started() -> WmState {
+    WmState {
+        workspaces: vec![
+            workspace("7", PANEL, true, true),
+            workspace("8", DOCK, true, false),
+        ],
+        windows: Vec::new(),
+    }
+}
+
+/// The monitors show what they showed when the last session ended, unless a part of it is
+/// switched off, the daemon is paused, or it cannot be told what the window manager made.
 #[test]
-fn a_workspace_that_i3_made_and_nobody_used_is_placed_when_it_is_opened() {
-    for used in [false, true] {
+fn a_new_session_shows_what_the_last_one_showed() {
+    for case in ["", "paused", "workspaces off", "unknown"] {
         in_virtual_time(async {
             let wm = Wm::default();
-            let daemon = remembering(&wm, true).await;
-            new_session(&wm, 2, YOUNG, docked_state()).await;
-            if used {
-                let mut state = docked_state();
-                state.workspaces[0].focused = true;
-                state.workspaces[1].focused = false;
-                change(&wm, state).await;
+            let daemon = remembering(&wm, case != "workspaces off").await;
+            if case != "unknown" {
+                wm.fake.set_made_up(&["7", "8"]);
             }
-            let mut without = with("7", PANEL);
-            without.workspaces.remove(0);
-            without.workspaces[1].visible = true;
-            change(&wm, without.clone()).await;
-            let mut opened = without;
-            // Left visible: the fake would show nothing there once `1` is moved.
-            opened.workspaces[0].focused = false;
-            opened.workspaces.push(workspace("1", DOCK, true, true));
-            change(&wm, opened).await;
-            let moved = wm.commands().contains(&move_ws("1", PANEL));
-            assert_eq!(moved, !used, "{:?}", wm.commands());
-            let home = if used {
-                external_monitor()
-            } else {
-                MonitorId::Internal
+            if case == "paused" {
+                pause(&daemon).await;
+            }
+            new_session(&wm, 2, YOUNG, just_started()).await;
+            let shows = |name: &str| {
+                let workspace = name.to_owned();
+                wm.commands()
+                    .contains(&WmCommand::FocusWorkspace { workspace })
             };
-            assert_eq!(daemon.recorded("1"), Some(home));
+            assert_eq!(shows("1") && shows("2"), case.is_empty(), "{case}");
+            assert_eq!(shows("1") || shows("2"), case.is_empty(), "{case}");
         });
     }
+}
+
+/// The names count for the first restore of the session, not for the first dock in it.
+#[test]
+fn a_first_dock_later_in_a_session_opens_nothing_and_keeps_the_focus() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = undocked_session(&wm, true).await;
+        let before = wm.commands().len();
+        wm.fake.set_made_up(&["1", "3"]);
+        let mut state = just_docked();
+        state.workspaces.retain(|w| w.name != "2");
+        state.windows.retain(|w| w.workspace != "2");
+        dock(&daemon, &wm, state).await;
+        let commands = wm.commands()[before..].to_vec();
+        let shown = |name: &str| WmCommand::FocusWorkspace {
+            workspace: name.to_owned(),
+        };
+        assert!(!commands.contains(&shown("2")), "{commands:?}");
+        assert_eq!(commands.last(), Some(&shown("1")), "{commands:?}");
+    });
 }

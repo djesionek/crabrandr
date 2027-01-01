@@ -46,6 +46,9 @@ pub struct Session<'a> {
     pub arranged: bool,
     /// Workspaces that were replaced before and are there again. They stay.
     pub replaced: &'a BTreeSet<String>,
+    /// Empty workspaces that the user may have opened before the first look of the session.
+    /// They stay, and stay in front.
+    pub opened: &'a BTreeSet<String>,
 }
 
 /// Whether one of the `assigned` names covers the workspace `name`. As in i3, a name that is
@@ -112,8 +115,10 @@ pub fn plan_places(
                 .find(|(name, _)| *name == workspace.name)?;
             let empty = !state.windows.iter().any(|w| w.workspace == workspace.name);
             let idle = empty && !workspace.focused;
-            let stays =
-                (session.arranged && !idle) || (idle && session.replaced.contains(&workspace.name));
+            let stays = (session.arranged && !idle)
+                || (idle
+                    && (session.replaced.contains(&workspace.name)
+                        || session.opened.contains(&workspace.name)));
             (workspace.output != **home && !stays).then_some(Stray {
                 workspace,
                 home,
@@ -199,6 +204,21 @@ pub fn plan_places(
         return plan;
     }
 
+    // One with windows that comes to `output`, where the window manager shows it then.
+    let arriving = |output: &ConnectorName| {
+        let here = moves.iter().rfind(|s| !s.idle && s.home == output);
+        here.map(|s| s.workspace.name.as_str())
+    };
+    // Empty and without the focus at the first look: made up by the window manager.
+    let made_up = |w: &WorkspaceState| {
+        !session.recorded
+            && !w.focused
+            && !session.opened.contains(&w.name)
+            && !state
+                .windows
+                .iter()
+                .any(|window| window.workspace == w.name)
+    };
     // What each output that the commands touch shows in the end.
     let mut shown: BTreeMap<&ConnectorName, &str> = BTreeMap::new();
     for stray in moves.iter().chain(&replaced) {
@@ -211,16 +231,23 @@ pub fn plan_places(
                 .workspaces
                 .iter()
                 .find(|w| w.visible && w.output == *output)
-                .filter(|_| !leaves(output));
+                .filter(|w| !leaves(output) && !(made_up(w) && arriving(output).is_some()));
             let name = match (moved_here, stays) {
                 (Some(here), _) if here.workspace.focused => Some(here.workspace.name.as_str()),
                 (_, Some(stays)) => Some(stays.name.as_str()),
                 (Some(here), None) => Some(here.workspace.name.as_str()),
                 (None, None) => {
-                    let arrives = moves.iter().any(|s| s.home == output);
+                    // One that is closed does not come up in front of one with windows,
+                    // unless it was visible at the last look.
+                    let exists = |name: &str| state.workspaces.iter().any(|w| w.name == name);
+                    let arriving = arriving(output);
                     instead(output)
                         .map(|(name, _)| *name)
-                        .filter(|name| arrives || !hides_one(output) || was_shown(name))
+                        .filter(|name| match arriving {
+                            Some(_) => was_shown(name) || exists(name),
+                            None => !hides_one(output) || was_shown(name),
+                        })
+                        .or(arriving)
                 }
             };
             if let Some(name) = name {

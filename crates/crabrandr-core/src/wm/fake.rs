@@ -63,6 +63,7 @@ struct Inner {
     process: Option<WmProcess>,
     age: Option<Duration>,
     assigned: Vec<String>,
+    made_up: Vec<String>,
     outputs: Vec<WmOutput>,
     state: WmState,
     failures: HashMap<Call, VecDeque<WmError>>,
@@ -133,6 +134,11 @@ impl FakeWm {
     /// Sets what [`WmIntegration::assigned_workspaces`] reports from now on.
     pub fn set_assigned(&self, names: &[&str]) {
         self.lock().assigned = names.iter().map(|name| (*name).to_owned()).collect();
+    }
+
+    /// Sets what [`WmIntegration::made_up_workspaces`] reports from now on.
+    pub fn set_made_up(&self, names: &[&str]) {
+        self.lock().made_up = names.iter().map(|name| (*name).to_owned()).collect();
     }
 
     /// Makes the next call of `call` return `error`. Queued errors are returned one per
@@ -245,6 +251,10 @@ impl WmIntegration for FakeWm {
 
     fn assigned_workspaces(&mut self) -> Result<Vec<String>, WmError> {
         Ok(self.lock().assigned.clone())
+    }
+
+    fn made_up_workspaces(&mut self, _outputs: usize) -> Result<Vec<String>, WmError> {
+        Ok(self.lock().made_up.clone())
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {

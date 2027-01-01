@@ -814,6 +814,7 @@ impl Drop for InProcess {
 /// Not `left` and `right`: in i3 commands these are directions, not names.
 const LEFT: &str = "one";
 const RIGHT: &str = "two";
+const THIRD: &str = "three";
 
 impl TwoMonitors {
     /// `i3_config` is added to the configuration of i3.
@@ -878,6 +879,20 @@ impl TwoMonitors {
         }
     }
 
+    /// The same with a third monitor, [`THIRD`], right of the others.
+    fn start_with_three() -> Self {
+        let mut three = Self::start("");
+        three.session.run(
+            "xrandr",
+            &["--setmonitor", THIRD, "640/200x720/200+1280+0", "none"],
+        );
+        three.display.connect(Self::output(THIRD, 1280));
+        let monitor = identify(&ConnectorName::new(THIRD), None, Some(&Self::mode()), false);
+        three.monitors.insert(THIRD.to_owned(), monitor.id);
+        three.new_i3();
+        three
+    }
+
     /// Takes [`RIGHT`] away, from i3 and from the display.
     fn undock(&mut self) {
         self.display.remove(&ConnectorName::new(RIGHT));
@@ -934,8 +949,8 @@ impl TwoMonitors {
     fn new_i3(&mut self) {
         self.end_i3();
         self.begin_i3();
-        let both = BTreeSet::from([LEFT.to_owned(), RIGHT.to_owned()]);
-        wait_for("i3 to have both outputs", &both, || {
+        let all: BTreeSet<String> = self.monitors.keys().cloned().collect();
+        wait_for("i3 to have its outputs", &all, || {
             self.session.active_outputs()
         });
     }
@@ -1130,16 +1145,16 @@ fn workspaces_opened_in_a_new_session_go_to_their_monitors() {
     two.close(&windows[..4], &["5", "6"]);
 
     two.new_i3();
-    // i3 made `1` on the first output, with the focus, and `2` on the second: both wrong.
+    // i3 made `1` and `2`. The monitors show what they showed last instead.
     let expected = BTreeMap::from([
-        ("1".to_owned(), (RIGHT.to_owned(), true, true)),
-        ("2".to_owned(), (LEFT.to_owned(), true, false)),
+        ("5".to_owned(), (RIGHT.to_owned(), true, false)),
+        ("6".to_owned(), (LEFT.to_owned(), true, true)),
     ]);
     wait_for("the first restore", &expected, || two.places());
-    assert_eq!(two.recorded(&["1", "2"]), expected);
+    assert_eq!(two.recorded(&["5", "6"]), expected);
 
-    let mut shown = BTreeMap::from([(LEFT, "2".to_owned()), (RIGHT, "1".to_owned())]);
-    for n in 3..=6 {
+    let mut shown = BTreeMap::from([(LEFT, "6".to_owned()), (RIGHT, "5".to_owned())]);
+    for n in 1..=4 {
         let (name, home) = (n.to_string(), TwoMonitors::home(n));
         // Opened on the other monitor, which goes on showing what it did.
         let other = if home == LEFT { RIGHT } else { LEFT };
@@ -1164,13 +1179,10 @@ fn workspaces_opened_in_a_new_session_go_to_their_monitors() {
     two.start_daemon();
     thread::sleep(DEBOUNCE * 5);
     assert_eq!(two.settled(), moved, "moved by a restart of the daemon");
-    two.i3("workspace 9");
-    two.i3(&format!("focus output {RIGHT}"));
-    two.i3("workspace 1");
-    two.i3("workspace 7");
+    assert!(!moved.contains_key("5"));
     two.i3(&format!("focus output {LEFT}"));
-    two.i3("workspace 1");
-    assert_eq!(two.settled()["1"].0, LEFT, "opened a second time");
+    two.i3("workspace 5");
+    assert_eq!(two.settled()["5"].0, LEFT, "opened a second time");
 }
 
 /// i3 makes up a workspace for an output whose only one is moved away, and takes the first
@@ -1187,17 +1199,12 @@ fn an_output_left_bare_shows_the_workspace_it_had_last() {
     two.recorded(&["1", "2", "3", "6"]);
     two.new_i3();
     let expected = BTreeMap::from([
-        ("1".to_owned(), (RIGHT.to_owned(), true, true)),
-        ("6".to_owned(), (LEFT.to_owned(), true, false)),
+        ("3".to_owned(), (RIGHT.to_owned(), true, false)),
+        ("6".to_owned(), (LEFT.to_owned(), true, true)),
     ]);
-    // `2` is there as long as it is visible, and `3` is what i3 makes up.
-    wait_for("the first restore", &expected, || {
-        let mut places = two.places();
-        if places.get("2").is_some_and(|(output, ..)| output == RIGHT) {
-            places.remove("2");
-        }
-        places
-    });
+    // `1` belongs on the other monitor, so the first one is bare for a moment.
+    wait_for("the first restore", &expected, || two.places());
+    assert_eq!(two.settled(), expected);
 }
 
 /// An assignment in the configuration of i3 wins over the remembered monitor, for a workspace
@@ -1243,11 +1250,11 @@ fn a_monitor_shows_its_empty_workspace_again() {
     two.arrange();
     two.new_i3();
     let expected = BTreeMap::from([
-        ("1".to_owned(), (RIGHT.to_owned(), true, true)),
-        ("2".to_owned(), (LEFT.to_owned(), true, false)),
+        ("5".to_owned(), (RIGHT.to_owned(), true, false)),
+        ("6".to_owned(), (LEFT.to_owned(), true, true)),
     ]);
     wait_for("the first restore", &expected, || two.places());
-    two.recorded(&["1", "2"]);
+    two.recorded(&["5", "6"]);
     two.session.open_window("2");
     two.recorded(&["2"]);
     two.i3("workspace 4");
@@ -1429,39 +1436,198 @@ fn the_first_dock_of_a_session_puts_workspaces_opened_undocked_on_their_monitors
     assert_eq!(two.settled(), docked, "moved by a restart of the daemon");
 }
 
-/// #293: `2`, which i3 makes at the start, closes before anyone used it. Opened on the other
-/// monitor after that, it goes to its place like any other. Once used it stays.
+/// How a session of i3 ends.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Exit,
+    Terminate,
+    /// The windows close one after another first.
+    CloseThenExit,
+}
+
+/// #293, on three monitors: after a new login with nothing opened each shows the workspace it
+/// showed last, and the last one focused has the focus, however i3 ended. What i3 made closes,
+/// and has its own placement still.
 #[test]
 #[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
-fn a_workspace_i3_made_and_nobody_used_keeps_its_placement() {
+fn every_monitor_shows_its_last_workspace_at_the_start_of_a_session() {
+    let mut three = TwoMonitors::start_with_three();
+    three.start_daemon();
+    three.recorded(&["1"]);
+    let homes = [
+        ("1", THIRD),
+        ("4", THIRD),
+        ("3", LEFT),
+        ("9", LEFT),
+        ("10", THIRD),
+        ("2", RIGHT),
+    ];
+    let mut windows: Vec<u32> = homes.map(|(name, output)| three.put(name, output)).into();
+    let shown =
+        |name: &str, output: &str, focused| (name.to_owned(), (output.to_owned(), true, focused));
+    for (end, focus) in [
+        (End::Exit, "2"),
+        (End::Terminate, "10"),
+        (End::CloseThenExit, "9"),
+    ] {
+        three.i3(&format!("workspace {focus}"));
+        let places = three.recorded(&["2", "9", "10"]);
+        assert!(places[focus].2, "{places:?}");
+        match end {
+            End::Exit => {}
+            End::Terminate => {
+                let pid = three.session.i3_process.child.id().to_string();
+                let mut kill = command(&three.session.tmp.0, "sh");
+                kill.args(["-c", "kill -TERM $0", &pid]);
+                run_to_end(kill);
+                three.session.i3_process.child.wait().unwrap();
+            }
+            End::CloseThenExit => {
+                for window in windows.drain(..) {
+                    three.session.x.destroy_window(window).unwrap();
+                    three.session.x.flush().unwrap();
+                    thread::sleep(DEBOUNCE);
+                }
+                three.session.windows.clear();
+            }
+        }
+        three.new_i3();
+        let expected = BTreeMap::from([
+            shown("9", LEFT, focus == "9"),
+            shown("2", RIGHT, focus == "2"),
+            shown("10", THIRD, focus == "10"),
+        ]);
+        wait_for(&format!("the restore after {end:?}"), &expected, || {
+            three.places()
+        });
+        assert_eq!(three.recorded(&["9", "2", "10"]), expected, "{end:?}");
+        windows.clear();
+        if !matches!(end, End::CloseThenExit) {
+            // For the next end, one window on each and a hidden `4`.
+            for name in ["4", "10", "9", "2"] {
+                windows.push(three.session.open_window(name));
+                three.recorded(&[name]);
+            }
+        }
+    }
+    three.i3(&format!("focus output {LEFT}"));
+    three.session.open_window("1");
+    let places = three.recorded(&["1"]);
+    assert_eq!(places["1"], (THIRD.to_owned(), true, true), "{places:?}");
+}
+
+/// #293: what the user opened before the daemon looked is not covered, with windows or
+/// without, and keeps the focus.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn the_first_restore_covers_nothing_the_user_opened() {
     let mut two = TwoMonitors::start("");
     two.start_daemon();
     two.recorded(&["1"]);
+    // Next time `7` is opened on the other monitor.
+    two.put("7", LEFT);
     two.arrange();
+    // `6` is shown on the first monitor and has the focus, `5` is shown on the second.
+    two.daemon = None;
     two.new_i3();
-    let expected = BTreeMap::from([
-        ("1".to_owned(), (RIGHT.to_owned(), true, true)),
-        ("2".to_owned(), (LEFT.to_owned(), true, false)),
-    ]);
-    wait_for("the first restore", &expected, || two.places());
-    two.recorded(&["1", "2"]);
-    // `4` is put in front of `2`, which i3 then closes.
+    two.session.open_window("6");
+    two.i3(&format!("focus output {RIGHT}"));
+    two.i3("workspace 7");
+    two.i3(&format!("focus output {LEFT}"));
     two.session.open_window("4");
-    let places = two.recorded(&["4"]);
-    assert_eq!(places["4"].0, LEFT, "{places:?}");
-    assert!(!places.contains_key("2"), "{places:?}");
+    two.start_daemon();
+    let places = two.recorded(&["4", "6", "7"]);
+    assert_eq!(two.settled(), places);
+    assert_eq!(places["4"], (LEFT.to_owned(), true, true), "{places:?}");
+    assert_eq!(places["7"], (RIGHT.to_owned(), true, false), "{places:?}");
 
+    // `7` was there and is at home on the second monitor now. Closed and opened again it stays where it is opened.
     two.i3(&format!("focus output {RIGHT}"));
-    let window = two.session.open_window("2");
-    let places = two.recorded(&["2"]);
-    assert_eq!(places["2"], (LEFT.to_owned(), true, true), "{places:?}");
+    two.session.open_window("8");
+    two.recorded(&["8"]);
+    two.i3(&format!("focus output {LEFT}"));
+    two.i3("workspace 7");
+    assert_eq!(two.settled()["7"].0, LEFT);
+}
 
-    two.i3("workspace 4");
-    two.close(&[window], &["1", "4"]);
+/// #293: a workspace counts as used however briefly it was there, as i3's events are not
+/// enough to tell who made it.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn a_workspace_that_was_there_for_a_moment_was_used() {
+    let mut two = TwoMonitors::start("");
+    two.start_daemon();
+    two.recorded(&["1"]);
+    // All but `1` are remembered on the second monitor, which shows `9` in the new session.
+    for (name, output) in [("7", RIGHT), ("8", RIGHT), ("9", RIGHT), ("1", LEFT)] {
+        two.put(name, output);
+    }
+    two.new_i3();
+    two.settled();
     two.i3(&format!("focus output {RIGHT}"));
+    two.i3("workspace 9");
+    two.i3(&format!("focus output {LEFT}"));
+    two.session.open_window("1");
+    two.recorded(&["1", "9"]);
+    for (name, opened) in [
+        (
+            "7",
+            format!("focus output {RIGHT}; workspace 7; focus output {LEFT}"),
+        ),
+        (
+            "8",
+            format!(
+                "focus output {RIGHT}; workspace 6; rename workspace 6 to 8; focus output {LEFT}"
+            ),
+        ),
+    ] {
+        two.i3(&opened);
+        let places = two.recorded(&[name]);
+        assert_eq!(places[name].0, RIGHT, "{places:?}");
+        two.i3(&format!("focus output {RIGHT}"));
+        two.i3("workspace 9");
+        two.recorded(&["9"]);
+        two.i3(&format!("focus output {LEFT}"));
+        two.i3(&format!("workspace {name}"));
+        assert_eq!(two.settled()[name].0, LEFT);
+        two.i3("workspace 1");
+        two.recorded(&["1"]);
+    }
+}
+
+/// #293: at the first dock a workspace with windows is moved to the second monitor, which
+/// showed `4` in the last session. `4` is closed and stays so.
+#[test]
+#[ignore = "needs Xvfb, i3 and xrandr; CI runs it in its own job"]
+fn the_first_dock_opens_no_empty_workspace_in_front_of_windows() {
+    let mut two = TwoMonitors::start("");
+    two.start_daemon_with_both_profiles();
+    two.recorded(&["1"]);
+    let mut windows = Vec::new();
+    for (name, output) in [
+        ("1", LEFT),
+        ("2", RIGHT),
+        ("3", LEFT),
+        ("4", RIGHT),
+        ("5", LEFT),
+    ] {
+        windows.push(two.put(name, output));
+    }
+    two.close(&windows[..3], &["4", "5"]);
+    two.new_i3_undocked();
     two.session.open_window("2");
-    let places = two.recorded(&["2"]);
-    assert_eq!(places["2"].0, RIGHT, "{places:?}");
+    two.session.open_window("3");
+    two.recorded_for(UNDOCKED, &["2", "3"]);
+    two.dock();
+    wait_for("the first dock", &RIGHT.to_owned(), || {
+        two.places()["2"].0.clone()
+    });
+    thread::sleep(DEBOUNCE * 5);
+    let expected = BTreeMap::from([
+        ("2".to_owned(), (RIGHT.to_owned(), true, false)),
+        ("3".to_owned(), (LEFT.to_owned(), true, true)),
+    ]);
+    assert_eq!(two.recorded(&["2", "3"]), expected);
 }
 
 /// #293: the first restore moves `2`, which i3 made, to the monitor that has the window of

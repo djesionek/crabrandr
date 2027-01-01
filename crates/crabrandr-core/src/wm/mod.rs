@@ -318,6 +318,15 @@ pub trait WmIntegration {
     /// See [`places::is_assigned`] for what a name covers.
     fn assigned_workspaces(&mut self) -> Result<Vec<String>, WmError>;
 
+    /// The names of the workspaces that the window manager made by itself at its start or for
+    /// outputs that came since, for `outputs` outputs, except those somebody may have chosen
+    /// or changed since [`subscribe`](Self::subscribe) was called last. The workspaces need
+    /// not exist. A name is given only if it is known to be one of those; empty when that
+    /// cannot be told.
+    fn made_up_workspaces(&mut self, _outputs: usize) -> Result<Vec<String>, WmError> {
+        Ok(Vec::new())
+    }
+
     /// Starts delivering events. The subscription owns its connection and thread and stops
     /// them when dropped; a lost connection arrives as an `Err` item, and the channel
     /// closes when delivery ends.
