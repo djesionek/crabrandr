@@ -3,12 +3,14 @@
 //! commands the core planned.
 //!
 //! This module layer is the IPC client: a blocking [`Client`] for `RUN_COMMAND`,
-//! `GET_TREE`, `GET_WORKSPACES` and `GET_OUTPUTS`, and a [`Subscription`] that owns a
+//! `GET_TREE`, `GET_WORKSPACES`, `GET_OUTPUTS` and `GET_CONFIG`, and a [`Subscription`] that owns a
 //! second connection and thread and survives i3 restarting in place. No async runtime.
 
+mod assignments;
 mod client;
 mod error;
 mod frame;
+mod process;
 mod subscription;
 mod types;
 mod wm;
@@ -17,6 +19,7 @@ pub use client::{Client, DEFAULT_TIMEOUT, socket_path};
 pub use error::{Error, Result};
 pub use subscription::Subscription;
 pub use types::{
-    CommandOutcome, Event, EventKind, Node, Output, Rect, WindowProperties, Workspace,
+    CommandOutcome, Config, Event, EventKind, IncludedConfig, Node, Output, Rect, WindowProperties,
+    Workspace,
 };
 pub use wm::I3Wm;

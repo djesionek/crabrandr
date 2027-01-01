@@ -13,6 +13,7 @@
 
 pub mod fake;
 pub mod persist;
+pub mod places;
 pub mod restore;
 pub mod snapshot;
 
@@ -117,12 +118,32 @@ pub struct WorkspaceSnapshot {
     pub focused: bool,
 }
 
+/// The monitor a workspace that does not exist at the moment was on last (R-WM-8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePlace {
+    pub name: String,
+    pub monitor: MonitorId,
+}
+
 /// The workspace and window arrangement core keeps for a profile (R-WM-1), to restore it
 /// when the profile is applied again (R-WM-3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WmSnapshot {
     pub workspaces: Vec<WorkspaceSnapshot>,
     pub windows: Vec<Window>,
+    /// The workspaces that were there once and are not now, the one that went last at the
+    /// end (R-WM-8). None of them is in `workspaces`.
+    pub gone: Vec<WorkspacePlace>,
+}
+
+/// A window manager process. One that restarts in place stays equal to itself, one started
+/// anew differs, also when it gets the process id of an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmProcess {
+    pub id: u32,
+    /// When it started, in the system's own unit counted from the boot; `None` where that
+    /// cannot be told.
+    pub started: Option<u64>,
 }
 
 /// One step for the window manager to carry out. Core has already resolved monitors to
@@ -167,8 +188,12 @@ pub enum CommandOutcome {
 /// new state: query [`WmIntegration::state`] or [`WmIntegration::outputs`] for that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WmEvent {
-    /// A workspace was created, emptied, renamed, moved, shown or focused.
+    /// A workspace was created, emptied, shown or focused.
     WorkspacesChanged,
+    /// A workspace was moved to another output or renamed by a command. A move of one that
+    /// the configuration assigns ([`WmIntegration::assigned_workspaces`]) is a
+    /// [`WorkspacesChanged`](Self::WorkspacesChanged): the window manager may have made it.
+    WorkspacesArranged,
     /// A window was opened, closed or moved.
     WindowsChanged,
     /// The window manager's view of the outputs changed.
@@ -281,10 +306,17 @@ pub trait WmIntegration {
     /// it: see [`SnapshotTracker`](snapshot::SnapshotTracker#reading-the-state).
     fn barrier(&mut self) -> Result<u64, WmError>;
 
-    /// The id of the window manager process that answered the last call, `None` when it
-    /// cannot be told. A restart in place keeps it, a window manager started anew has
-    /// another one.
-    fn process(&mut self) -> Result<Option<u32>, WmError>;
+    /// The window manager process that answered the last call, `None` when it cannot be
+    /// told. A restart in place keeps it, a window manager started anew has another one.
+    fn process(&mut self) -> Result<Option<WmProcess>, WmError>;
+
+    /// How long ago that process started, `None` when it cannot be told.
+    fn age(&mut self) -> Result<Option<Duration>, WmError>;
+
+    /// The names of the workspaces that the user's configuration of the window manager
+    /// assigns to an output (i3: `workspace <name> output <output>`), as written there.
+    /// See [`places::is_assigned`] for what a name covers.
+    fn assigned_workspaces(&mut self) -> Result<Vec<String>, WmError>;
 
     /// Starts delivering events. The subscription owns its connection and thread and stops
     /// them when dropped; a lost connection arrives as an `Err` item, and the channel

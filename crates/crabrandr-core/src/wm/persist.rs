@@ -27,7 +27,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{ContainerId, Window, WindowId, WmSnapshot, WorkspaceSnapshot, X11WindowId};
+use super::{
+    ContainerId, Window, WindowId, WmSnapshot, WorkspacePlace, WorkspaceSnapshot, X11WindowId,
+};
 use crate::model::MonitorId;
 use crate::store::{StoreError, exists, rename_no_replace, validate_name, write_atomic};
 
@@ -239,13 +241,16 @@ fn is_present(path: &Path) -> Result<bool, SnapshotError> {
 }
 
 /// What is written, and all that is written. Kept apart from [`WmSnapshot`] so that the
-/// format does not change when the types do; a new field is a new version.
+/// format does not change when the types do. A new field is a new version, unless a file
+/// without it is complete: `gone` came later, and is left out while it is empty.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     version: u32,
     workspaces: Vec<WorkspaceEntry>,
     windows: Vec<WindowEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gone: Vec<PlaceEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -255,6 +260,14 @@ struct WorkspaceEntry {
     monitor: MonitorId,
     visible: bool,
     focused: bool,
+}
+
+/// A workspace that does not exist at the moment, with the monitor it was on last.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaceEntry {
+    name: String,
+    monitor: MonitorId,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -315,6 +328,14 @@ fn render(snapshot: &WmSnapshot) -> Result<String, SnapshotError> {
                 workspace: w.workspace.clone(),
             })
             .collect(),
+        gone: snapshot
+            .gone
+            .iter()
+            .map(|place| PlaceEntry {
+                name: place.name.clone(),
+                monitor: place.monitor.clone(),
+            })
+            .collect(),
     };
     let mut doc = toml_edit::ser::to_document(&file).map_err(|e| SnapshotError::Invalid {
         profile: String::new(),
@@ -322,7 +343,7 @@ fn render(snapshot: &WmSnapshot) -> Result<String, SnapshotError> {
     })?;
     // One `[[table]]` per entry instead of one long inline array, so that the file reads
     // and diffs line by line. An empty list stays `key = []`: it must still be there.
-    for key in ["workspaces", "windows"] {
+    for key in ["workspaces", "windows", "gone"] {
         if let Some(item) = doc.get_mut(key)
             && item.as_array().is_some_and(|a| !a.is_empty())
         {
@@ -378,6 +399,14 @@ fn parse(profile: &str, text: &str) -> Result<WmSnapshot, SnapshotError> {
                 class: w.class,
                 instance: w.instance,
                 workspace: w.workspace,
+            })
+            .collect(),
+        gone: file
+            .gone
+            .into_iter()
+            .map(|place| WorkspacePlace {
+                name: place.name,
+                monitor: place.monitor,
             })
             .collect(),
     })

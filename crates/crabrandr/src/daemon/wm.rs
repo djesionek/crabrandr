@@ -53,6 +53,15 @@
 //! ordinary restore. A restore that was already due is planned from what the restarted
 //! window manager shows, matching windows by X11 window id (R-WM-4).
 //!
+//! # A workspace that is new in the session
+//!
+//! A workspace that appears for the first time in a session of the window manager is put on
+//! the monitor the profile's snapshot remembers for it (R-WM-8, [`plan_places`]). That is part
+//! of recording: a state that may be recorded is looked through for such workspaces first, and
+//! recorded once they are in place. Which workspaces the session has had is kept by
+//! [`Sightings`]. Those that appear while nothing may be moved (paused, no active profile),
+//! or that the daemon finds in a running session, count as seen.
+//!
 //! # Without a window manager
 //!
 //! It is connected to only while a profile is active. When it cannot be reached that is
@@ -65,10 +74,11 @@ use crabrandr_core::{
     config::RestoreConfig,
     model::Fingerprint,
     wm::{
-        CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmSnapshot, WmState,
-        WmSubscription,
+        CommandOutcome, WmCommand, WmError, WmEvent, WmIntegration, WmOutput, WmProcess,
+        WmSnapshot, WmState, WmSubscription,
         persist::{SnapshotStore, StoredSnapshot},
-        restore::plan_restore,
+        places::{self, is_assigned, plan_places},
+        restore::{KeepFocus, plan_restore},
         snapshot::{ReadTicket, SnapshotUpdate},
     },
 };
@@ -84,6 +94,9 @@ use super::{
     matching::{Backoff, Intake},
 };
 use crate::engine::ActiveProfile;
+use sightings::Sightings;
+
+mod sightings;
 
 /// The task's name on the event hub.
 const LISTENER: &str = "window-manager";
@@ -114,6 +127,9 @@ pub struct WmConfig {
     pub connect: ConnectWm,
     /// The snapshots are kept in here.
     pub state_dir: PathBuf,
+    /// Where the workspaces this session of the window manager has had are kept; `None` keeps
+    /// them in memory only. It belongs in the runtime directory.
+    pub session_file: Option<PathBuf>,
     /// The `[restore]` table (R-WM-5).
     pub restore: RestoreConfig,
     /// How long the display must be quiet before a restore (`debounce_ms`).
@@ -229,7 +245,16 @@ pub struct WmLoop {
     /// recorded as the profile restored last is gone.
     held: Option<(Fingerprint, Option<Instant>)>,
     /// The window manager process last restored or recorded.
-    process: Option<u32>,
+    process: Option<WmProcess>,
+    /// The workspaces that are not new in this session of the window manager.
+    sightings: Sightings,
+    /// The snapshot was recorded, or found to be up to date, since the last restore.
+    recorded: bool,
+    /// How often a workspace was moved or renamed, and not by this task, since the last look
+    /// for new ones.
+    arranged: u32,
+    /// The same before the connection was lost: it counts if the session goes on.
+    arranged_before: bool,
     /// When the window manager last announced a restart.
     restarting: Option<Instant>,
     /// Something happened since the last snapshot update.
@@ -259,6 +284,10 @@ impl WmLoop {
             last: None,
             held: None,
             process: None,
+            sightings: Sightings::new(config.session_file),
+            recorded: false,
+            arranged: 0,
+            arranged_before: false,
             restarting: None,
             dirty: false,
             hold_logged: false,
@@ -299,7 +328,12 @@ impl WmLoop {
         if self.link.tracker().is_tracking() && !self.dirty {
             return None;
         }
-        let profile = self.applies.active_profile().await?;
+        let Some(profile) = self.applies.active_profile().await else {
+            if self.session.is_some() && self.dirty {
+                self.sightings.adopt_next();
+            }
+            return None;
+        };
         if self.session.is_none() {
             if let Some(at) = self.retry_at.filter(|at| *at > Instant::now()) {
                 return Some(at);
@@ -425,7 +459,9 @@ impl WmLoop {
             Some(Ok(event)) => {
                 self.take_in(event);
                 match event {
-                    WmEvent::WorkspacesChanged | WmEvent::WindowsChanged => self.dirty = true,
+                    WmEvent::WorkspacesChanged
+                    | WmEvent::WorkspacesArranged
+                    | WmEvent::WindowsChanged => self.dirty = true,
                     WmEvent::Exiting => self.lose("it is exiting"),
                     _ => {}
                 }
@@ -439,6 +475,7 @@ impl WmLoop {
         if event == WmEvent::Restarting {
             self.restarting = Some(Instant::now());
         }
+        self.arranged += u32::from(event == WmEvent::WorkspacesArranged);
         self.link.wm_event(event);
     }
 
@@ -516,6 +553,7 @@ impl WmLoop {
         }
         tracing::warn!(why, "lost the window manager");
         self.reported = true;
+        self.arranged_before |= std::mem::take(&mut self.arranged) > 0;
         self.link.wm_event(WmEvent::Resync);
         self.retry_at = Some(Instant::now() + self.backoff.next());
     }
@@ -568,10 +606,13 @@ impl WmLoop {
     async fn restore(&mut self, profile: &ActiveProfile) -> Next {
         // Taken before anything is read: a later suspension outdates all of it.
         let read = self.link.tracker().begin_read();
-        let Some((outputs, process)) = self.ask(|wm| Ok((wm.outputs()?, wm.process()?))).await
+        let Some((outputs, process, age)) = self
+            .ask(|wm| Ok((wm.outputs()?, wm.process()?, wm.age()?)))
+            .await
         else {
             return self.retry_at;
         };
+        self.meet(process, age);
         if self.overtaken(read) {
             return Some(Instant::now());
         }
@@ -597,14 +638,18 @@ impl WmLoop {
                 .as_ref()
                 .is_some_and(|last| last.name == profile.name && last.setup == profile.fingerprint);
         self.restored = Some(Restored::of(profile, at, self.restored.as_ref()));
+        self.recorded = false;
         let executed = if restarted {
             tracing::debug!(profile = %profile.name, "the window manager restarted");
+            self.sightings.adopt_next();
             Ok(Vec::new())
         } else if self.link.claim_move(&profile.fingerprint) {
             self.carry_out(profile, outputs, read).await
         } else {
             // Hands off. What is on screen may be what the window manager made of the
             // change, not what the user arranged: it is not recorded either.
+            self.sightings.adopt_next();
+            self.sightings.restored();
             if !std::mem::replace(&mut self.hold_logged, true) {
                 tracing::info!(
                     profile = %profile.name,
@@ -619,6 +664,7 @@ impl WmLoop {
         if resumed {
             self.hold_logged = false;
             self.process = process;
+            self.sightings.restored();
             self.link.restored();
             tracing::debug!(profile = %profile.name, "restore done; recording again");
             self.backoff.reset();
@@ -641,10 +687,21 @@ impl WmLoop {
         read: ReadTicket,
     ) -> Result<Vec<CommandOutcome>, WmError> {
         let cut_off = || WmError::Connection("the restore was cut off".to_owned());
-        let Some(stored) = self.load(&profile.name) else {
+        let Some(mut stored) = self.load(&profile.name) else {
             return Ok(Vec::new());
         };
         self.last = Some(stored.snapshot.clone());
+        // In a new session the window manager's configuration wins over what was on screen in
+        // an earlier one, and the user looks at what has the focus now.
+        let begins = self.sightings.is_first_restore();
+        if begins && self.restore.workspaces {
+            let assigned = self.assigned().await.ok_or_else(cut_off)?;
+            let assigned = assigned.unwrap_or_default();
+            stored
+                .snapshot
+                .workspaces
+                .retain(|w| !is_assigned(&assigned, &w.name));
+        }
         let state: WmState = self.ask(|wm| wm.state()).await.ok_or_else(cut_off)?;
         let commands: Vec<WmCommand> = plan_restore(
             &stored.snapshot,
@@ -653,6 +710,11 @@ impl WmLoop {
             &profile.setup,
             &profile.layout,
             &self.restore,
+            if begins {
+                KeepFocus::Workspace
+            } else {
+                KeepFocus::Output
+            },
         )
         .commands;
         if !commands.is_empty() {
@@ -667,16 +729,7 @@ impl WmLoop {
             if self.overtaken(read) || !self.link.may_move(&profile.fingerprint) {
                 return Err(cut_off());
             }
-            let executed = self
-                .ask(move |wm| wm.execute(std::slice::from_ref(&command)))
-                .await
-                .ok_or_else(cut_off)?;
-            for outcome in &executed {
-                if let CommandOutcome::Failed { reason } = outcome {
-                    tracing::debug!(%reason, "a restore command failed");
-                }
-            }
-            outcomes.extend(executed);
+            outcomes.extend(self.execute(command).await.ok_or_else(cut_off)?);
         }
         Ok(outcomes)
     }
@@ -702,12 +755,13 @@ impl WmLoop {
     /// Records what the window manager shows, if the tracker lets it (R-WM-1, R-WM-2).
     async fn record(&mut self, profile: &ActiveProfile) -> Next {
         let ticket = self.link.tracker().begin_read();
-        let Some((outputs, state, process)) = self
-            .ask(|wm| Ok((wm.outputs()?, wm.state()?, wm.process()?)))
+        let Some((outputs, state, process, age)) = self
+            .ask(|wm| Ok((wm.outputs()?, wm.state()?, wm.process()?, wm.age()?)))
             .await
         else {
             return self.retry_at;
         };
+        self.meet(process, age);
         let mut stored = self.load(&profile.name)?;
         let update = self.link.tracker().update(
             ticket,
@@ -717,6 +771,16 @@ impl WmLoop {
             &profile.setup,
             &profile.layout,
         );
+        if !matches!(update, SnapshotUpdate::Ignored(_))
+            && self
+                .place_new(profile, ticket, &stored.snapshot, &outputs, &state)
+                .await
+        {
+            // Recorded once it is in place.
+            self.dirty = true;
+            return Some(Instant::now());
+        }
+        self.recorded |= !matches!(update, SnapshotUpdate::Ignored(_));
         match update {
             SnapshotUpdate::Updated(snapshot) => {
                 self.process = process;
@@ -734,6 +798,128 @@ impl WmLoop {
         // Suspended by what the barrier brought in: go on to the restore. Changed by it:
         // what was read may be old, so read again.
         (self.dirty || !self.link.tracker().is_tracking()).then(Instant::now)
+    }
+}
+
+impl WmLoop {
+    /// Takes note of the window manager process that answered.
+    fn meet(&mut self, process: Option<WmProcess>, age: Option<Duration>) {
+        let goes_on = self.sightings.meet(process, age);
+        self.arranged += u32::from(std::mem::take(&mut self.arranged_before) && goes_on);
+    }
+
+    /// Executes one command. `None` when the connection was lost.
+    async fn execute(&mut self, command: WmCommand) -> Option<Vec<CommandOutcome>> {
+        let moves = matches!(command, WmCommand::MoveWorkspaceToOutput { .. });
+        let before = self.arranged;
+        let executed = self
+            .ask(move |wm| wm.execute(std::slice::from_ref(&command)))
+            .await?;
+        // One move is the command's own; any other in the meantime is the user's.
+        if moves && executed.contains(&CommandOutcome::Succeeded) && self.arranged > before {
+            self.arranged -= 1;
+        }
+        log_failures(&executed);
+        Some(executed)
+    }
+
+    /// What the window manager's configuration assigns to an output; the inner `None` when it
+    /// cannot be told, the outer one when the connection was lost.
+    async fn assigned(&mut self) -> Option<Option<Vec<String>>> {
+        self.ask(|wm| {
+            Ok(wm
+                .assigned_workspaces()
+                .inspect_err(|error| {
+                    tracing::debug!(%error, "cannot read the window manager's configuration");
+                })
+                .ok())
+        })
+        .await
+    }
+
+    /// Puts the workspaces of `state` that are new in the session on their remembered
+    /// monitors (R-WM-8). `state` was read after `ticket` and may be recorded. Returns whether
+    /// it must be read again: something was moved, or what was read is outdated.
+    async fn place_new(
+        &mut self,
+        profile: &ActiveProfile,
+        ticket: ReadTicket,
+        snapshot: &WmSnapshot,
+        outputs: &[WmOutput],
+        state: &WmState,
+    ) -> bool {
+        // Stays set until nothing is left to move: the next look must not take for new what
+        // this one leaves to the user.
+        let arranged = self.arranged > 0;
+        let recorded = self.recorded;
+        let may_move = self.restore.workspaces && self.link.may_move(&profile.fingerprint);
+        let plan = |sightings: &Sightings, assigned: &[String]| {
+            let Some(seen) = sightings.seen().filter(|_| may_move) else {
+                return places::Placement::default();
+            };
+            let session = places::Session {
+                seen,
+                assigned,
+                recorded,
+                arranged,
+                replaced: sightings.replaced(),
+            };
+            plan_places(
+                snapshot,
+                outputs,
+                state,
+                &profile.setup,
+                &profile.layout,
+                &session,
+            )
+        };
+        let mut placement = plan(&self.sightings, &[]);
+        if !placement.commands.is_empty() {
+            // The configuration is read only when it matters.
+            let changed = std::mem::take(&mut self.dirty);
+            let Some(assigned) = self.assigned().await else {
+                return true;
+            };
+            if self.dirty || self.overtaken(ticket) {
+                return true;
+            }
+            self.dirty = changed;
+            placement = match assigned {
+                Some(assigned) => plan(&self.sightings, &assigned),
+                None => places::Placement::default(),
+            };
+        }
+        if placement.commands.is_empty() {
+            self.sightings
+                .saw(state.workspaces.iter().map(|w| w.name.as_str()));
+            self.arranged = 0;
+            return false;
+        }
+        tracing::info!(
+            profile = %profile.name,
+            workspaces = ?placement.moved,
+            "putting new workspaces on their monitors"
+        );
+        for command in placement.commands {
+            if self.overtaken(ticket) || !self.link.may_move(&profile.fingerprint) {
+                return true;
+            }
+            if self.execute(command).await.is_none() {
+                return true;
+            }
+        }
+        self.sightings
+            .saw(placement.moved.iter().map(String::as_str));
+        self.sightings.replace(placement.replaced);
+        true
+    }
+}
+
+fn log_failures(executed: &[CommandOutcome]) {
+    for outcome in executed {
+        if let CommandOutcome::Failed { reason } = outcome {
+            tracing::debug!(%reason, "a restore command failed");
+        }
     }
 }
 

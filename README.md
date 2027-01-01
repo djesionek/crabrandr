@@ -234,6 +234,11 @@ while another profile was active returns to the workspace remembered for this on
 workspace still exists (i3 closes a workspace once it is empty). A paused daemon moves
 nothing by itself.
 
+After a reboot or a new login the workspaces go back to their monitors too: a profile
+remembers the last monitor of each workspace by name. The first time you open a workspace in an
+i3 session, it is shown on that monitor, with the focus. After that it is yours to move. A
+`workspace … output …` line in your i3 config wins over what is remembered.
+
 This is on by default. Each part can be switched off in `config.toml`:
 
 ```toml

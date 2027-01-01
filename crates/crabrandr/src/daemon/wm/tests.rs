@@ -182,8 +182,16 @@ impl WmIntegration for Wm {
         self.fake.barrier()
     }
 
-    fn process(&mut self) -> Result<Option<u32>, WmError> {
+    fn process(&mut self) -> Result<Option<WmProcess>, WmError> {
         self.fake.process()
+    }
+
+    fn age(&mut self) -> Result<Option<Duration>, WmError> {
+        self.fake.age()
+    }
+
+    fn assigned_workspaces(&mut self) -> Result<Vec<String>, WmError> {
+        self.fake.assigned_workspaces()
     }
 
     fn subscribe(&self) -> Result<WmSubscription, WmError> {
@@ -303,6 +311,10 @@ impl Daemon {
     }
 
     async fn start_watching(wm: ConnectWm, changes: Option<LidChanges>) -> Self {
+        Self::start_with(wm, changes, true).await
+    }
+
+    async fn start_with(wm: ConnectWm, changes: Option<LidChanges>, workspaces: bool) -> Self {
         let dir = TempDir::new();
         let display = laptop_only();
         let alone = laptop_only();
@@ -337,8 +349,9 @@ impl Daemon {
         let config = WmConfig {
             connect: wm,
             state_dir: dir.path().join("state"),
+            session_file: Some(dir.path().join("wm.session")),
             restore: RestoreConfig {
-                workspaces: true,
+                workspaces,
                 windows: true,
                 focus: true,
             },
@@ -1612,6 +1625,7 @@ fn nothing_is_restored_before_the_first_look_at_the_setup() {
         let config = WmConfig {
             connect: wm.connector(),
             state_dir: dir.path().join("state"),
+            session_file: Some(dir.path().join("wm.session")),
             restore: RestoreConfig {
                 workspaces: true,
                 windows: true,
@@ -2015,5 +2029,367 @@ fn a_pause_stops_a_restore_that_is_running() {
         assert_eq!(daemon.recorded("2"), Some(external_monitor()));
         assert_eq!(daemon.recorded("3"), None);
         assert!(!daemon.applies.wm().tracker().is_tracking());
+    });
+}
+
+// --- Workspaces new in a session (R-WM-8) ---------------------------------------------------
+
+/// A window manager that has just started.
+const YOUNG: Option<Duration> = Some(Duration::from_secs(3));
+
+fn move_ws(name: &str, output: &str) -> WmCommand {
+    WmCommand::MoveWorkspaceToOutput {
+        workspace: name.to_owned(),
+        output: ConnectorName::new(output),
+    }
+}
+
+/// [`docked_state`] with workspace `name` on `output` too.
+fn with(name: &str, output: &str) -> WmState {
+    let mut state = docked_state();
+    state.workspaces.push(workspace(name, output, false, false));
+    state.windows.push(Window {
+        id: WindowId {
+            container: ContainerId::new(8),
+            x11: X11WindowId::new(0x40_0008),
+        },
+        ..window(name)
+    });
+    state
+}
+
+/// The user arranges `state`, or opens or closes what makes it.
+async fn change(wm: &Wm, state: WmState) {
+    wm.show(&DOCKED, state);
+    wm.emit(WmEvent::WorkspacesChanged);
+    quiet().await;
+}
+
+/// A daemon that remembers `5`, now closed, on the monitor.
+async fn remembering(wm: &Wm, workspaces: bool) -> Daemon {
+    wm.show(&DOCKED, docked_state());
+    let daemon = Daemon::start_with(wm.connector(), None, workspaces).await;
+    quiet().await;
+    change(wm, with("5", DOCK)).await;
+    assert_eq!(daemon.recorded("5"), Some(external_monitor()));
+    change(wm, docked_state()).await;
+    assert_eq!(wm.commands(), []);
+    daemon
+}
+
+/// The window manager exits, and a new one shows `state` from the start.
+async fn new_session(wm: &Wm, id: u32, age: Option<Duration>, state: WmState) {
+    wm.emit(WmEvent::Exiting);
+    wm.fake.set_process(Some(id));
+    wm.fake.set_age(age);
+    wm.show(&DOCKED, state);
+    quiet().await;
+}
+
+#[test]
+fn a_workspace_new_in_a_session_is_put_on_its_monitor_once() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        let before = wm.commands().len();
+
+        change(&wm, with("5", PANEL)).await;
+        assert!(wm.commands()[before..].contains(&move_ws("5", DOCK)));
+        assert_eq!(daemon.recorded("5"), Some(external_monitor()));
+        let placed = wm.commands().len();
+
+        // From then on it is the user's: moved, and closed and opened again.
+        wm.emit(WmEvent::WorkspacesArranged);
+        change(&wm, with("5", PANEL)).await;
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+        change(&wm, docked_state()).await;
+        change(&wm, with("5", DOCK)).await;
+        assert_eq!(wm.commands().len(), placed, "{:?}", wm.commands());
+        assert_eq!(daemon.recorded("5"), Some(external_monitor()));
+    });
+}
+
+#[test]
+fn a_workspace_the_user_moved_before_the_daemon_looked_stays() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        let before = wm.commands().len();
+        wm.emit(WmEvent::WorkspacesChanged);
+        wm.emit(WmEvent::WorkspacesArranged);
+        wm.show(&DOCKED, with("5", PANEL));
+        quiet().await;
+        assert_eq!(wm.commands().len(), before, "{:?}", wm.commands());
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+/// Also when the daemon looks late because a restore waits for the display to settle.
+#[test]
+fn a_workspace_the_user_moved_before_a_restore_stays() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        daemon.apply_extended().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!daemon.applies.wm().tracker().is_tracking());
+        wm.show(&DOCKED, with("5", PANEL));
+        wm.emit(WmEvent::WorkspacesArranged);
+        quiet().await;
+        assert!(daemon.applies.wm().tracker().is_tracking());
+        assert!(!wm.commands().contains(&move_ws("5", DOCK)));
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+/// The moves of the restore itself do not count as the user's.
+#[test]
+fn a_restore_that_moves_others_leaves_a_new_workspace_to_be_placed() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        let events = wm.clone();
+        wm.shared.lock().unwrap().on_execute = Some(Box::new(move |command| {
+            if matches!(command, WmCommand::MoveWorkspaceToOutput { .. }) {
+                events.emit(WmEvent::WorkspacesArranged);
+            }
+        }));
+        let mut state = evacuated_state();
+        state.workspaces.push(workspace("5", PANEL, false, false));
+        state.windows.extend(with("5", PANEL).windows.pop());
+        new_session(&wm, 2, YOUNG, state).await;
+        assert!(wm.commands().contains(&move_to_dock()));
+        assert!(wm.commands().contains(&move_ws("5", DOCK)));
+        assert_eq!(daemon.recorded("5"), Some(external_monitor()));
+    });
+}
+
+/// A move by the user while the daemon carries out a command of its own counts.
+#[test]
+fn a_workspace_the_user_moved_during_a_restore_stays() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        let events = wm.clone();
+        wm.shared.lock().unwrap().on_execute = Some(Box::new(move |command| {
+            if *command == move_to_dock() {
+                events.emit(WmEvent::WorkspacesArranged);
+                events.emit(WmEvent::WorkspacesArranged);
+            }
+        }));
+        let mut state = evacuated_state();
+        state.workspaces.push(workspace("5", PANEL, false, false));
+        state.windows.extend(with("5", PANEL).windows.pop());
+        new_session(&wm, 2, YOUNG, state).await;
+        assert!(wm.commands().contains(&move_to_dock()));
+        assert!(!wm.commands().contains(&move_ws("5", DOCK)));
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+/// What the snapshot has as visible may be long gone when a restore was due.
+#[test]
+fn an_old_snapshot_does_not_cover_what_is_there() {
+    for settling in [false, true] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let daemon = remembering(&wm, true).await;
+            new_session(&wm, 2, YOUNG, docked_state()).await;
+            if settling {
+                daemon.apply_extended().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(daemon.applies.wm().tracker().is_tracking(), !settling);
+            // `1` was empty and is closed; `7` has a window and was opened before `5`.
+            let mut state = with("5", PANEL);
+            state.workspaces[0] = workspace("7", PANEL, false, false);
+            state.workspaces[1].focused = false;
+            state.workspaces[2] = workspace("5", PANEL, true, true);
+            state.windows.push(Window {
+                id: WindowId {
+                    container: ContainerId::new(9),
+                    x11: X11WindowId::new(0x40_0009),
+                },
+                ..window("7")
+            });
+            change(&wm, state).await;
+            let commands = wm.commands();
+            assert!(commands.contains(&move_ws("5", DOCK)), "{commands:?}");
+            let again = WmCommand::FocusWorkspace {
+                workspace: "1".to_owned(),
+            };
+            assert_eq!(commands.contains(&again), !settling, "{commands:?}");
+        });
+    }
+}
+
+/// The daemon replaces a workspace that i3 made up, and looks again: what the user moved is
+/// not taken for new then.
+#[test]
+fn a_workspace_the_user_moved_stays_while_another_one_is_replaced() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        change(&wm, with("6", DOCK)).await;
+        change(&wm, docked_state()).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        let mut state = with("5", PANEL);
+        state.workspaces[0] = workspace("6", PANEL, true, false);
+        wm.emit(WmEvent::WorkspacesArranged);
+        change(&wm, state).await;
+        let commands = wm.commands();
+        let again = WmCommand::FocusWorkspace {
+            workspace: "1".to_owned(),
+        };
+        assert!(commands.contains(&again), "{commands:?}");
+        assert!(!commands.contains(&move_ws("5", DOCK)), "{commands:?}");
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+/// What the user moved before the connection was lost counts as long as the session goes on.
+#[test]
+fn a_move_before_the_connection_was_lost_counts_in_the_same_session_only() {
+    for same in [true, false] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let _daemon = remembering(&wm, true).await;
+            new_session(&wm, 2, YOUNG, docked_state()).await;
+            wm.show(&DOCKED, with("5", PANEL));
+            wm.emit(WmEvent::WorkspacesArranged);
+            if !same {
+                wm.fake.set_process(Some(3));
+            }
+            wm.fake.close_subscriptions();
+            quiet().await;
+            quiet().await;
+            let moved = wm.commands().contains(&move_ws("5", DOCK));
+            assert_eq!(moved, !same, "{:?}", wm.commands());
+        });
+    }
+}
+
+/// What is there when the daemon meets a window manager that has run for a while stays; what
+/// is opened after that is new.
+#[test]
+fn in_a_running_session_only_what_appears_later_is_new() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        change(&wm, with("6", DOCK)).await;
+        change(&wm, docked_state()).await;
+        new_session(&wm, 2, Some(Duration::from_secs(3600)), with("5", PANEL)).await;
+        assert!(!wm.commands().contains(&move_ws("5", DOCK)));
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+
+        change(&wm, with("6", PANEL)).await;
+        assert!(wm.commands().contains(&move_ws("6", DOCK)));
+    });
+}
+
+#[test]
+fn a_restart_in_place_moves_no_workspace_that_is_new() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        let before = wm.commands().len();
+        // Opened right before the restart, so not looked at yet.
+        wm.show(&DOCKED, with("5", PANEL));
+        restart(&wm);
+        quiet().await;
+        assert_eq!(wm.commands().len(), before, "{:?}", wm.commands());
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+#[test]
+fn nothing_new_is_moved_while_paused_nor_for_that_after_resume() {
+    for held in [false, true] {
+        in_virtual_time(async {
+            let wm = Wm::default();
+            let daemon = remembering(&wm, true).await;
+            new_session(&wm, 2, YOUNG, docked_state()).await;
+            let before = wm.commands().len();
+            pause(&daemon).await;
+            if held {
+                wm.emit(WmEvent::OutputsChanged);
+            }
+            change(&wm, with("5", PANEL)).await;
+            if !held {
+                // Recording goes on, with `5` where it was opened.
+                assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+            }
+            daemon.pause.resume().unwrap();
+            quiet().await;
+            change(&wm, with("5", PANEL)).await;
+            if held {
+                // Seen while not paused, so it is restored; `5` is not the snapshot's.
+                wm.emit(WmEvent::OutputsChanged);
+                quiet().await;
+                assert!(daemon.applies.wm().tracker().is_tracking());
+            }
+            let commands = wm.commands()[before..].to_vec();
+            assert!(!commands.contains(&move_ws("5", DOCK)), "{commands:?}");
+        });
+    }
+}
+
+#[test]
+fn a_workspace_opened_during_a_trial_stays() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        let before = wm.commands().len();
+        let params = TrialApplyParams {
+            target: Target::Layout { layout: extended() },
+            timeout_secs: 60,
+            expect: None,
+        };
+        let response = daemon.applies.trial_apply(1, params).await;
+        assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+        change(&wm, with("5", PANEL)).await;
+        assert!(daemon.applies.trial_running());
+        assert_eq!(wm.commands().len(), before, "moved during the trial");
+
+        let response = daemon.applies.revert(2).await;
+        assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+        quiet().await;
+        assert!(daemon.applies.wm().tracker().is_tracking());
+        assert!(!wm.commands().contains(&move_ws("5", DOCK)));
+    });
+}
+
+#[test]
+fn with_restore_workspaces_off_nothing_new_is_moved() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, false).await;
+        new_session(&wm, 2, YOUNG, docked_state()).await;
+        change(&wm, with("5", PANEL)).await;
+        assert!(!wm.commands().contains(&move_ws("5", DOCK)));
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
+    });
+}
+
+/// Also over what was on screen when the last session ended.
+#[test]
+fn an_assignment_in_the_configuration_wins_in_a_new_session() {
+    in_virtual_time(async {
+        let wm = Wm::default();
+        let daemon = remembering(&wm, true).await;
+        change(&wm, with("6", DOCK)).await;
+        wm.fake.set_assigned(&["5", "6"]);
+        new_session(&wm, 2, YOUNG, with("6", PANEL)).await;
+        change(&wm, with("5", PANEL)).await;
+        let commands = wm.commands();
+        for name in ["5", "6"] {
+            assert!(!commands.contains(&move_ws(name, DOCK)), "{commands:?}");
+        }
+        assert_eq!(daemon.recorded("5"), Some(MonitorId::Internal));
     });
 }

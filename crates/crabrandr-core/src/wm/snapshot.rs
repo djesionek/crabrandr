@@ -20,8 +20,14 @@
 
 use std::collections::BTreeSet;
 
-use super::{CommandOutcome, WmError, WmEvent, WmOutput, WmSnapshot, WmState, WorkspaceSnapshot};
+use super::{
+    CommandOutcome, WmError, WmEvent, WmOutput, WmSnapshot, WmState, WorkspacePlace,
+    WorkspaceSnapshot,
+};
 use crate::model::{ConnectorName, Layout, MonitorId, Position, Setup};
+
+/// How many workspaces that do not exist at the moment a snapshot remembers (R-WM-8).
+pub const MAX_GONE: usize = 100;
 
 /// What [`SnapshotTracker::update`] decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,9 +88,33 @@ pub(crate) fn update_snapshot(
 ) -> SnapshotUpdate {
     match snapshot_of(outputs, state, setup, profile) {
         Err(reason) => SnapshotUpdate::Ignored(reason),
-        Ok(snapshot) if &snapshot == previous => SnapshotUpdate::Unchanged,
-        Ok(snapshot) => SnapshotUpdate::Updated(snapshot),
+        Ok(mut snapshot) => {
+            snapshot.gone = gone(previous, &snapshot.workspaces);
+            if &snapshot == previous {
+                SnapshotUpdate::Unchanged
+            } else {
+                SnapshotUpdate::Updated(snapshot)
+            }
+        }
     }
+}
+
+/// The places to remember next to the workspaces `now` there: those of `previous` that are
+/// not among them, the newest [`MAX_GONE`].
+fn gone(previous: &WmSnapshot, now: &[WorkspaceSnapshot]) -> Vec<WorkspacePlace> {
+    let just_gone = previous.workspaces.iter().map(|w| WorkspacePlace {
+        name: w.name.clone(),
+        monitor: w.monitor.clone(),
+    });
+    let mut gone: Vec<WorkspacePlace> = previous
+        .gone
+        .iter()
+        .cloned()
+        .chain(just_gone)
+        .filter(|place| !now.iter().any(|w| w.name == place.name))
+        .collect();
+    gone.drain(..gone.len().saturating_sub(MAX_GONE));
+    gone
 }
 
 /// The latch over the output guard (R-WM-2): whether the arrangement i3 shows may still be
@@ -304,7 +334,8 @@ impl SnapshotTracker {
     ///
     /// In the snapshot each workspace is placed on the monitor its connector carries in
     /// `setup`, so that a monitor that comes back on another connector still gets its
-    /// workspaces (SPEC §7 case 2). When monitors mirror each other, the workspaces are
+    /// workspaces (SPEC §7 case 2). A workspace of `previous` that is not in `state` is kept
+    /// with its monitor in [`WmSnapshot::gone`] (R-WM-8). When monitors mirror each other, the workspaces are
     /// placed on the monitor whose output the window manager kept active. Windows are kept
     /// as reported.
     pub fn update(
@@ -376,6 +407,7 @@ fn snapshot_of(
     Ok(WmSnapshot {
         workspaces,
         windows: state.windows.clone(),
+        gone: Vec::new(),
     })
 }
 
@@ -591,6 +623,7 @@ mod tests {
                     snap("4", external(), ""),
                 ],
                 windows: windows(),
+                gone: Vec::new(),
             })
         );
     }
@@ -607,6 +640,80 @@ mod tests {
             update(&first, &outputs, &docked_state()),
             SnapshotUpdate::Unchanged
         );
+    }
+
+    fn recorded(previous: &WmSnapshot, state: &WmState) -> WmSnapshot {
+        match update(previous, &outputs(&[PANEL, DOCK], &[]), state) {
+            SnapshotUpdate::Updated(snapshot) => snapshot,
+            other => panic!("not recorded: {other:?}"),
+        }
+    }
+
+    fn places(snapshot: &WmSnapshot) -> Vec<(&str, &MonitorId)> {
+        snapshot
+            .gone
+            .iter()
+            .map(|place| (place.name.as_str(), &place.monitor))
+            .collect()
+    }
+
+    #[test]
+    fn a_workspace_that_goes_is_remembered_with_its_last_monitor() {
+        let there = recorded(&WmSnapshot::default(), &docked_state());
+        assert_eq!(places(&there), []);
+
+        // `2` and `4` closed; `4` later than `2`.
+        let mut state = docked_state();
+        state.workspaces.remove(1);
+        let without_2 = recorded(&there, &state);
+        state.workspaces.pop();
+        let without_4 = recorded(&without_2, &state);
+        let external = external();
+        assert_eq!(
+            places(&without_4),
+            [("2", &MonitorId::Internal), ("4", &external)]
+        );
+        assert_eq!(
+            update(&without_4, &outputs(&[PANEL, DOCK], &[]), &state),
+            SnapshotUpdate::Unchanged
+        );
+
+        // `2` is back, on the other monitor, and goes again.
+        let closed = state.clone();
+        state.workspaces.push(ws("2", DOCK, ""));
+        let back = recorded(&without_4, &state);
+        assert_eq!(places(&back), [("4", &external)]);
+        let again = recorded(&back, &closed);
+        assert_eq!(places(&again), [("4", &external), ("2", &external)]);
+    }
+
+    #[test]
+    fn an_evacuated_arrangement_changes_no_remembered_place() {
+        let mut previous = recorded(&WmSnapshot::default(), &docked_state());
+        previous.gone.push(WorkspacePlace {
+            name: "9".to_owned(),
+            monitor: external(),
+        });
+        let evacuated = state(vec![ws("3", PANEL, "focused"), ws("9", PANEL, "")]);
+        let result = update(&previous, &outputs(&[PANEL], &[DOCK]), &evacuated);
+        assert!(matches!(result, SnapshotUpdate::Ignored(_)), "{result:?}");
+    }
+
+    #[test]
+    fn the_workspaces_gone_longest_are_forgotten_first() {
+        let mut previous = recorded(&WmSnapshot::default(), &docked_state());
+        previous.gone = (0..MAX_GONE)
+            .map(|n| WorkspacePlace {
+                name: format!("old {n}"),
+                monitor: external(),
+            })
+            .collect();
+        let mut state = docked_state();
+        state.workspaces.pop();
+        let next = recorded(&previous, &state);
+        assert_eq!(next.gone.len(), MAX_GONE);
+        assert_eq!(next.gone[0].name, "old 1");
+        assert_eq!(next.gone[MAX_GONE - 1].name, "4");
     }
 
     #[test]
@@ -900,6 +1007,7 @@ mod tests {
                 snap("4", external(), "focused"),
             ],
             windows: windows(),
+            gone: Vec::new(),
         }
     }
 

@@ -102,6 +102,48 @@ pub enum SkipReason {
     OutputNotActive,
 }
 
+/// The active output a workspace on `monitor` belongs on: the monitor's own, or that of a
+/// monitor the profile places at the same position (a mirror).
+pub(super) fn active_output_of<'a>(
+    monitor: &MonitorId,
+    outputs: &[WmOutput],
+    setup: &'a Setup,
+    profile: &Layout,
+) -> Result<&'a ConnectorName, SkipReason> {
+    let is_active = |connector: &ConnectorName| {
+        outputs
+            .iter()
+            .any(|output| output.active && output.name == *connector)
+    };
+    let connector = setup
+        .connector_of(monitor)
+        .ok_or(SkipReason::MonitorNotConnected)?;
+    if is_active(connector) {
+        return Ok(connector);
+    }
+    let position = |config: &OutputConfig| config.settings().map(|s| s.position);
+    let Some(at) = profile.outputs.get(monitor).and_then(position) else {
+        return Err(SkipReason::OutputNotActive);
+    };
+    profile
+        .outputs
+        .iter()
+        .filter(|(_, config)| position(config) == Some(at))
+        .filter_map(|(other, _)| setup.connector_of(other))
+        .find(|other| is_active(other))
+        .ok_or(SkipReason::OutputNotActive)
+}
+
+/// What has the focus after a restore whose fourth step plans no command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepFocus {
+    /// The output that has it now.
+    Output,
+    /// The workspace that has it now, also when it is moved: at the start of a session it
+    /// is what the user looks at (R-WM-8).
+    Workspace,
+}
+
 /// Plans the restore of `snapshot` onto the window manager's current `outputs` and `state`,
 /// with the monitors of `setup` and the active profile's layout `profile`. See the
 /// [module documentation](self) for the steps and rules.
@@ -112,6 +154,7 @@ pub fn plan_restore(
     setup: &Setup,
     profile: &Layout,
     switches: &RestoreConfig,
+    keep_focus: KeepFocus,
 ) -> RestorePlan {
     let mut planner = Planner {
         snapshot,
@@ -131,16 +174,27 @@ pub fn plan_restore(
         planner.show_workspaces();
     }
     let focus_planned = switches.focus && planner.focus_workspace(switches.workspaces);
-    let mut plan = planner.plan;
     if !focus_planned
-        && !plan.commands.is_empty()
+        && !planner.plan.commands.is_empty()
         && let Some(focused) = state.workspaces.iter().find(|w| w.focused)
     {
-        plan.commands.push(WmCommand::FocusOutput {
-            output: focused.output.clone(),
-        });
+        let moved_to = planner.home_of(&focused.name, switches.workspaces);
+        let commands = &mut planner.plan.commands;
+        match (keep_focus, moved_to) {
+            (KeepFocus::Workspace, Some(output)) => commands.extend([
+                WmCommand::FocusOutput {
+                    output: output.clone(),
+                },
+                WmCommand::FocusWorkspace {
+                    workspace: focused.name.clone(),
+                },
+            ]),
+            _ => commands.push(WmCommand::FocusOutput {
+                output: focused.output.clone(),
+            }),
+        }
     }
-    plan
+    planner.plan
 }
 
 /// The inputs of [`plan_restore`] and the plan built so far.
@@ -154,33 +208,8 @@ struct Planner<'a> {
 }
 
 impl<'a> Planner<'a> {
-    fn is_active(&self, connector: &ConnectorName) -> bool {
-        self.outputs
-            .iter()
-            .any(|output| output.active && output.name == *connector)
-    }
-
-    /// The active output a workspace on `monitor` belongs on: the monitor's own, or that of
-    /// a monitor the profile places at the same position (a mirror).
     fn output_of(&self, monitor: &MonitorId) -> Result<&'a ConnectorName, SkipReason> {
-        let setup: &'a Setup = self.setup;
-        let connector = setup
-            .connector_of(monitor)
-            .ok_or(SkipReason::MonitorNotConnected)?;
-        if self.is_active(connector) {
-            return Ok(connector);
-        }
-        let position = |config: &OutputConfig| config.settings().map(|s| s.position);
-        let Some(at) = self.profile.outputs.get(monitor).and_then(position) else {
-            return Err(SkipReason::OutputNotActive);
-        };
-        self.profile
-            .outputs
-            .iter()
-            .filter(|(_, config)| position(config) == Some(at))
-            .filter_map(|(other, _)| setup.connector_of(other))
-            .find(|other| self.is_active(other))
-            .ok_or(SkipReason::OutputNotActive)
+        active_output_of(monitor, self.outputs, self.setup, self.profile)
     }
 
     /// The current state of a snapshot workspace and the output it belongs on.
@@ -444,6 +473,7 @@ mod tests {
             setup,
             &docked_profile(),
             switches,
+            KeepFocus::Output,
         )
     }
 
@@ -526,6 +556,7 @@ mod tests {
                 // Its workspace "9" is gone.
                 window(id(14, 104), "9"),
             ],
+            gone: Vec::new(),
         }
     }
 
@@ -669,6 +700,7 @@ mod tests {
         let snapshot = WmSnapshot {
             workspaces: vec![],
             windows: vec![window(id(10, 100), "1")],
+            gone: Vec::new(),
         };
         let mut state = WmState {
             workspaces: vec![ws("1", "eDP-1", true, true), ws("2", "eDP-1", false, false)],
@@ -818,6 +850,7 @@ mod tests {
                 snap_ws("5", external(), false, false),
             ],
             windows: vec![window(x, "2"), window(y, "5")],
+            gone: Vec::new(),
         };
         let state = WmState {
             workspaces: vec![
@@ -874,6 +907,7 @@ mod tests {
                 snap_ws("3", external(), true, true),
             ],
             windows: vec![window(w, "1")],
+            gone: Vec::new(),
         };
         let state = WmState {
             workspaces: vec![
@@ -905,6 +939,7 @@ mod tests {
         let snapshot = WmSnapshot {
             workspaces: vec![],
             windows: vec![old],
+            gone: Vec::new(),
         };
         let state = WmState {
             workspaces: vec![ws("1", "eDP-1", true, true), ws("2", "eDP-1", false, false)],
@@ -931,6 +966,7 @@ mod tests {
         let snapshot = WmSnapshot {
             workspaces: vec![snap_ws("1", external(), true, true)],
             windows: vec![],
+            gone: Vec::new(),
         };
         let state = WmState {
             workspaces: vec![ws("1", "eDP-1", true, true)],
@@ -944,6 +980,7 @@ mod tests {
             &docked(),
             &mirror_profile(),
             &ALL_ON,
+            KeepFocus::Output,
         );
         assert_eq!(plan.commands, []);
         assert_eq!(
@@ -959,6 +996,7 @@ mod tests {
         let snapshot = WmSnapshot {
             workspaces: vec![snap_ws("2", external(), false, false)],
             windows: vec![],
+            gone: Vec::new(),
         };
         let state = WmState {
             workspaces: vec![ws("1", "eDP-1", true, true), ws("2", "HDMI-1", true, false)],
@@ -971,6 +1009,7 @@ mod tests {
             &docked(),
             &mirror_profile(),
             &ALL_ON,
+            KeepFocus::Output,
         );
         assert_eq!(plan.commands, [move_ws("2", "eDP-1"), focus_out("eDP-1")]);
     }
@@ -980,6 +1019,7 @@ mod tests {
         let snapshot = WmSnapshot {
             workspaces: vec![snap_ws("1", external(), true, true)],
             windows: vec![],
+            gone: Vec::new(),
         };
         let state = WmState {
             workspaces: vec![ws("1", "eDP-1", true, true)],
@@ -993,6 +1033,7 @@ mod tests {
             &docked(),
             &docked_profile(),
             &ALL_ON,
+            KeepFocus::Output,
         );
         assert_eq!(plan.commands, []);
         let inactive = SkipReason::OutputNotActive;
@@ -1056,5 +1097,39 @@ mod tests {
     fn an_empty_snapshot_plans_nothing() {
         let plan = plan_with(&WmSnapshot::default(), &state(), &docked(), &ALL_ON);
         assert_eq!(plan, RestorePlan::default());
+    }
+
+    /// At the start of a session the focus stays with the workspace, in others with the
+    /// output (R-WM-8, R-WM-5).
+    #[test]
+    fn a_first_restore_keeps_the_focus_on_the_workspace_it_moves() {
+        let mut snapshot = snapshot();
+        snapshot.windows.clear();
+        // The one focused before is gone.
+        snapshot.workspaces[0].focused = false;
+        snapshot.workspaces[3].focused = true;
+        let state = WmState {
+            workspaces: vec![ws("3", "eDP-1", true, true), ws("2", "DP-1", true, false)],
+            windows: Vec::new(),
+        };
+        let outputs = [output("eDP-1", true), output("DP-1", true)];
+        let end = |keep| {
+            let plan = plan_restore(
+                &snapshot,
+                &outputs,
+                &state,
+                &docked(),
+                &docked_profile(),
+                &ALL_ON,
+                keep,
+            );
+            assert!(plan.commands.contains(&move_ws("3", "DP-1")));
+            plan.commands[plan.commands.len() - 2..].to_vec()
+        };
+        assert_eq!(
+            end(KeepFocus::Workspace),
+            [focus_out("DP-1"), focus_ws("3")]
+        );
+        assert_eq!(end(KeepFocus::Output)[1], focus_out("eDP-1"));
     }
 }
