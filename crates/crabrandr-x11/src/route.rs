@@ -6,16 +6,19 @@
 //! ([`plan_gently`]), which turns off what changes first. It does so even where both routes
 //! are the same requests (nothing old is in the way): a dock that was not ready may be now.
 //!
-//! The server can also refuse the screen size while outputs that were moved are lit, though
-//! every one fits. Then, on either route and once the layout before is back, the apply takes the
-//! dark route ([`plan_dark`]), the order of `xrandr`: every CRTC off, the resize, then one
-//! output at a time.
+//! The server can also refuse the screen size though every lit output fits. xorg-server 26.1
+//! does where it counts the position of an output twice. On a server known to do so, the direct
+//! and the gentle route turn such outputs off before the resize, so nothing is refused; on one
+//! that may do so, a refusal tells ([`size_check`](crate::size_check)). A driver may refuse a
+//! size for reasons of its own. Then, on either route and once the layout before is back, the
+//! apply takes the dark route ([`plan_dark`]), the order of `xrandr`: every CRTC off, the
+//! resize, then one output at a time.
 //!
 //! The dark route is not taken at once where moved outputs are to be lit during a resize to a
 //! smaller screen. That would spare the outputs that are refused a change there and back, but
 //! would turn every screen dark for a moment on each such apply (closing the lid of a docked
-//! laptop is one), also where the server accepts the resize. What makes one refuse is not
-//! known, so it cannot be told beforehand.
+//! laptop is one), also where the server accepts the resize. What makes a driver refuse one is
+//! not known, so it cannot be told beforehand.
 //!
 //! Each route is all or nothing by itself ([`exec`](crate::exec)), is planned from the state
 //! read right before it, and runs under a server grab of its own, so other clients are served
@@ -29,6 +32,7 @@ use crabrandr_core::model::ResolvedLayout;
 use crate::exec::{Refusal, Sender, execute_telling};
 use crate::plan::{CrtcConfig, PlanError, PlannedRequest, Request, plan, plan_dark, plan_gently};
 use crate::shown::{explain, mode};
+use crate::size_check::SizeCheck;
 use crate::state::{RandrState, ScreenInfo};
 
 #[cfg(test)]
@@ -56,16 +60,18 @@ impl fmt::Display for Route {
 }
 
 impl Route {
-    /// The requests of this route from `state` on a screen of `screen` to `layout`.
+    /// The requests of this route from `state` on a screen of `screen` to `layout`, for a
+    /// server that checks a screen size by `check`.
     pub fn plan(
         self,
         state: &RandrState,
         screen: &ScreenInfo,
         layout: &ResolvedLayout,
+        check: SizeCheck,
     ) -> Result<Vec<PlannedRequest>, PlanError> {
         match self {
-            Self::Direct => plan(state, screen, layout),
-            Self::Gentle => plan_gently(state, screen, layout),
+            Self::Direct => plan(state, screen, layout, check),
+            Self::Gentle => plan_gently(state, screen, layout, check),
             Self::Dark => plan_dark(state, screen, layout),
         }
     }
@@ -143,7 +149,7 @@ fn told(route: Route, state: &RandrState, refused: &Refusal<'_>) -> String {
     {
         line = format!(
             "{line}; {}",
-            explain(shown.as_ref(), expected, width, height)
+            explain(shown.as_ref(), expected, width, height, refused.check)
         );
     }
     line

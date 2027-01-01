@@ -46,6 +46,9 @@ is applied.
   on a dock move to the left, is made once more in the order of `xrandr`: every output off, the
   size, then one output at a time. The log then lists what was lit and whether it fits
   (R-X11-3, #270).
+- xorg-server 26.1 refuses screen sizes that fit, as it counts the position of an output twice.
+  On that version an output counted too far is turned off before the resize and on again after
+  it, so a change at a dock is made in one go instead of three (R-X11-3, #295).
 - In the editor, the text of an output no longer runs into its neighbours, as with portrait
   monitors: it is broken, shortened or left out to stay inside its box (R-GUI-1, #269).
 
@@ -105,7 +108,7 @@ Documentation and packaging (M6)
 - Tried on one laptop with docks, under i3 with the `modesetting` driver: `save` and `apply`,
   ARandR import and export, automatic profiles, undock and re-dock, the lid closed while
   docked, pause and resume, the chooser, the editor's per-output settings, a dock that had
-  refused a configure (#259), a driver that refuses to resize the screen (#270), and window
+  refused a configure (#259), an X server that refuses a screen size (#270), and window
   restore. Not tried: other drivers, other window managers, a longer time of daily use.
 - **Q8:** there is no tray icon on StatusNotifier-only hosts; 0.1 does not support them
   (#203, SPEC §1). The tray works where XEmbed icons are shown.

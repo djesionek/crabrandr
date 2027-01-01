@@ -22,6 +22,14 @@ pub struct RandrState {
     pub primary: u32,
 }
 
+impl RandrState {
+    /// Width and height of the mode `id`, before any rotation; `None` if it is not listed.
+    pub(crate) fn mode_size(&self, id: u32) -> Option<(u16, u16)> {
+        let mode = self.modes.iter().find(|mode| mode.id == id)?;
+        Some((mode.width, mode.height))
+    }
+}
+
 /// One mode from the screen resources, with the timings its refresh rate follows from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModeInfo {

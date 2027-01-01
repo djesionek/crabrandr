@@ -459,7 +459,7 @@ impl Server {
 /// checks the outcome (see the module docs). Returns the plan.
 #[track_caller]
 fn run((state, screen): (RandrState, ScreenInfo), layout: &ResolvedLayout) -> Vec<PlannedRequest> {
-    let requests = plan(&state, &screen, layout).unwrap();
+    let requests = plan(&state, &screen, layout, SizeCheck::Sound).unwrap();
     let mut server = Server {
         state,
         screen,
@@ -529,7 +529,7 @@ fn run((state, screen): (RandrState, ScreenInfo), layout: &ResolvedLayout) -> Ve
         "the screen is the bounding box"
     );
     assert_eq!(
-        plan(&server.state, &server.screen, layout),
+        plan(&server.state, &server.screen, layout, SizeCheck::Sound),
         Ok(vec![]),
         "planning again needs no request"
     );
@@ -578,7 +578,7 @@ fn screen_size(requests: &[PlannedRequest]) -> Option<(u16, u16, u32, u32)> {
 }
 
 fn plan_error((state, screen): (RandrState, ScreenInfo), layout: &ResolvedLayout) -> PlanError {
-    plan(&state, &screen, layout).unwrap_err()
+    plan(&state, &screen, layout, SizeCheck::Sound).unwrap_err()
 }
 
 use ApplyStep::{Configure, Disable, Primary, Scale as ScaleStep, ScreenSize};
